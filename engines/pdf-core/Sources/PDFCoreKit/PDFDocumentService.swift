@@ -91,10 +91,13 @@ public final class PDFDocumentService: @unchecked Sendable {
             let bounds = selectionParts(for: sel, on: page).map { $0.bounds(for: page) }
             let snippet = contextSnippet(in: page, around: sel, occurrence: occurrence)
             let selString = sel.string ?? trimmed
-            let offset = characterOffset(of: sel, in: page, occurrence: occurrence, fallback: selString)
-            hits.append(SearchHit(pageIndex: pageIndex, characterOffset: offset,
+            let range = matchRange(of: sel, in: page, occurrence: occurrence, fallback: selString)
+            let utf16Length = range.location == NSNotFound ? (selString as NSString).length : range.length
+            hits.append(SearchHit(pageIndex: pageIndex,
+                                  characterOffset: range.location == NSNotFound ? 0 : range.location,
                                   length: selString.count, snippet: snippet, bounds: bounds,
-                                  occurrenceIndex: occurrence))
+                                  occurrenceIndex: occurrence, utf16Length: utf16Length,
+                                  matchedText: selString))
         }
         return hits
     }
@@ -108,12 +111,13 @@ public final class PDFDocumentService: @unchecked Sendable {
         return [sel]
     }
 
-    private static func characterOffset(of sel: PDFSelection, in page: PDFPage, occurrence: Int, fallback: String) -> Int {
-        guard let pageText = page.string as NSString? else { return 0 }
+    /// 在页面文本中定位第 occurrence 次命中（UTF-16 NSRange），返回 NSNotFound 表示未定位。
+    private static func matchRange(of sel: PDFSelection, in page: PDFPage, occurrence: Int, fallback: String) -> NSRange {
+        guard let pageText = page.string as NSString? else { return NSRange(location: NSNotFound, length: 0) }
         var searchRange = NSRange(location: 0, length: pageText.length)
         var found = NSRange(location: NSNotFound, length: 0)
         let target = sel.string ?? fallback
-        guard !target.isEmpty else { return 0 }
+        guard !target.isEmpty else { return found }
         for i in 0...max(0, occurrence) {
             let r = pageText.range(of: target, options: [.caseInsensitive], range: searchRange)
             if r.location == NSNotFound { break }
@@ -123,7 +127,39 @@ public final class PDFDocumentService: @unchecked Sendable {
             searchRange = NSRange(location: nextLoc, length: pageText.length - nextLoc)
             if i == occurrence { break }
         }
-        return found.location == NSNotFound ? 0 : found.location
+        return found
+    }
+
+    /// 由 SearchHit 在单页上构造 PDFSelection（O(1)，不重跑整本 findString）。
+    public static func selection(for hit: SearchHit, in doc: PDFDocument) -> PDFSelection? {
+        guard let page = doc.page(at: hit.pageIndex) else { return nil }
+        let len = hit.utf16Length > 0 ? hit.utf16Length : max(1, hit.length)
+        if hit.characterOffset >= 0 {
+            if let sel = page.selection(for: NSRange(location: hit.characterOffset, length: len)),
+               let s = sel.string, !s.isEmpty {
+                return sel
+            }
+        }
+        // 兜底：在本页文本内按命中序号重新定位一次（不触碰其它页）
+        if let pageText = page.string as NSString? {
+            var searchRange = NSRange(location: 0, length: pageText.length)
+            var found = NSRange(location: NSNotFound, length: 0)
+            let target = hit.matchedText
+            guard !target.isEmpty else { return nil }
+            for i in 0...max(0, hit.occurrenceIndex) {
+                let r = pageText.range(of: target, options: [.caseInsensitive], range: searchRange)
+                if r.location == NSNotFound { break }
+                found = r
+                let next = r.location + max(1, r.length)
+                guard next <= pageText.length else { break }
+                searchRange = NSRange(location: next, length: pageText.length - next)
+                if i == hit.occurrenceIndex { break }
+            }
+            if found.location != NSNotFound {
+                return page.selection(for: found)
+            }
+        }
+        return nil
     }
 
     private static func contextSnippet(in page: PDFPage, around sel: PDFSelection, occurrence: Int, radius: Int = 30) -> String {
@@ -451,8 +487,9 @@ public final class PDFDocumentService: @unchecked Sendable {
             throw PDFEngineError.writeFailed("页面 \(pageIndex + 1) 编码失败")
         }
         let base = (options.fileNamePrefix ?? prefix ?? "page")
-        let name = "\(base)-\(String(format: "%03d", pageIndex + 1)).\(options.format.fileExtension)"
-        let url = options.outputDirectory.appendingPathComponent(name)
+        let baseName = "\(base)-\(String(format: "%03d", pageIndex + 1))"
+        // 逐文件防重名：已存在同名图片时自动追加 -2、-3 …，绝不覆盖旧文件
+        let url = uniqueFileURL(directory: options.outputDirectory, baseName: baseName, ext: options.format.fileExtension)
         try data.write(to: url, options: .atomic)
         return ExportedImage(pageIndex: pageIndex, url: url, pixelWidth: cg.width, pixelHeight: cg.height,
                              byteSize: Int64(data.count))

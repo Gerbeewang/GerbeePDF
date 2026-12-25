@@ -92,6 +92,14 @@ struct GerbeePDFApp: App {
                 Button("对比两个 PDF…") { state.showCompareSheet = true }
                     .disabled(state.document == nil)
                 Button("修复 PDF…") { state.showRepairSheet = true }
+                // 全文搜索：与标题栏「上/下一个匹配」按钮同一动作。本组排在系统「查找」子菜单之前，
+                // 同一快捷键以菜单顺序靠前者为准，因此 ⌘G / ⇧⌘G 由这里接管（不再落到 PDFKit 自带查找）。
+                Button("下一个匹配") { state.stepSearchHit(1) }
+                    .keyboardShortcut("g", modifiers: .command)
+                    .disabled(state.searchHits.isEmpty)
+                Button("上一个匹配") { state.stepSearchHit(-1) }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                    .disabled(state.searchHits.isEmpty)
             }
         }
         Settings {
@@ -607,7 +615,7 @@ struct PDFViewWrapper: NSViewRepresentable {
         let hitKey = state.activeSearchHit.map { "\($0.pageIndex)-\($0.characterOffset)-\($0.occurrenceIndex)" } ?? ""
         if context.coordinator.lastHitKey != hitKey, let hit = state.activeSearchHit {
             context.coordinator.lastHitKey = hitKey
-            context.coordinator.focus(hit: hit, in: nsView, doc: doc, query: state.searchQuery)
+            context.coordinator.focus(hit: hit, in: nsView, doc: doc)
         } else if hitKey.isEmpty {
             context.coordinator.lastHitKey = ""
         }
@@ -632,16 +640,11 @@ struct PDFViewWrapper: NSViewRepresentable {
             }
         }
 
-        /// 定位到指定搜索命中（支持同页多处命中：按 pageIndex + occurrenceIndex 选择对应选区）。
-        func focus(hit: SearchHit, in view: PDFView, doc: PDFDocument, query: String) {
-            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, let page = doc.page(at: hit.pageIndex) else { return }
-            let all = doc.findString(trimmed, withOptions: [.caseInsensitive])
-            let pageSelections = all.filter { $0.pages.first == page }
-            let sel = pageSelections.indices.contains(hit.occurrenceIndex)
-                ? pageSelections[hit.occurrenceIndex]
-                : pageSelections.first
-            if let sel {
+        /// 定位到指定搜索命中：直接用 SearchHit 记录的单页 UTF-16 范围构造选区（O(1)），
+        /// 不在主线程重跑整本 findString；范围构造失败时只在命中页内兜底重定位。
+        func focus(hit: SearchHit, in view: PDFView, doc: PDFDocument) {
+            guard let page = doc.page(at: hit.pageIndex) else { return }
+            if let sel = PDFDocumentService.selection(for: hit, in: doc) {
                 view.setCurrentSelection(sel, animate: true)
             }
             if let first = hit.bounds.first {
@@ -729,15 +732,14 @@ enum OutputNaming {
         return candidate
     }
 
-    static func uniqueImageBase(basedOn url: URL, suffix: String) -> String {
-        let dir = url.deletingLastPathComponent()
-        let base = url.deletingPathExtension().lastPathComponent + suffix
-        var candidate = base
+    /// 不冲突的输出目录（name → name-2 → name-3 …）。Finder 右键「导出图片」等批量输出用，
+    /// 重复执行不会与上一次的结果混在同一目录（目录内单张图片的防重名由导出引擎逐文件处理）。
+    static func uniqueDirectory(in dir: URL, name: String) -> URL {
+        var candidate = dir.appendingPathComponent(name, isDirectory: true)
         var n = 2
-        // 检查任一扩展名是否冲突（由导出引擎追加 -001.png）
-        while FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(candidate)-001.png").path)
-            || FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(candidate)-001.jpg").path) {
-            candidate = "\(base)-\(n)"; n += 1
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = dir.appendingPathComponent("\(name)-\(n)", isDirectory: true)
+            n += 1
         }
         return candidate
     }
@@ -854,7 +856,10 @@ enum FinderRequestBridge {
             // 多选时逐个导出到各自 <文件名>-图片 目录
             let targets = urls.filter { $0.pathExtension.lowercased() == "pdf" }
             let inputs = targets.isEmpty ? [urls[0]] : targets
-            let dirs = inputs.map { $0.deletingLastPathComponent().appendingPathComponent($0.deletingPathExtension().lastPathComponent + "-图片") }
+            let dirs = inputs.map {
+                OutputNaming.uniqueDirectory(in: $0.deletingLastPathComponent(),
+                                             name: $0.deletingPathExtension().lastPathComponent + "-图片")
+            }
             state.runTask("正在导出 \(inputs.count) 个 PDF 的图片…", onSuccess: { _ in
                 if let first = dirs.first { NSWorkspace.shared.open(first) }
             }) { progress in
@@ -883,9 +888,8 @@ enum OpenExternalFiles {
         guard !urls.isEmpty else { return }
         DispatchQueue.main.async {
             if urls.count >= 2 {
-                // 多文件拖入：按说明弹出合并面板并预填文件列表
-                state.pendingMergeFiles = urls
-                state.showMergeSheet = true
+                // 多文件拖入：先整理输入（Word/HTML/Markdown 等转临时 PDF、跳过不支持的文件），再弹出合并面板预填
+                MergeInputPreparation.prepare(urls, state: state)
                 return
             }
             let first = urls[0]
@@ -911,6 +915,105 @@ enum OpenExternalFiles {
             } else {
                 state.open(url: first)
             }
+        }
+    }
+}
+
+/// 多文件合并入口（拖放 / 访达多选 / open -a 多文件）的预处理：PDF 与图片原样保留，
+/// Word/HTML/Markdown/RTF/文本先转成临时 PDF，其它不支持的文件跳过并提示，
+/// 避免 `PDFDocumentService.merge` 报「无法打开 PDF：xxx.md」。
+enum MergeInputPreparation {
+    /// 后台转换结果回传主线程用的线程安全容器
+    private final class Box: @unchecked Sendable {
+        private let lock = NSLock()
+        private var converted: [URL: URL] = [:]
+        private var failed: [String] = []
+        func record(src: URL, out: URL) { lock.lock(); converted[src] = out; lock.unlock() }
+        func recordFailure(_ name: String) { lock.lock(); failed.append(name); lock.unlock() }
+        func take() -> ([URL: URL], [String]) { lock.lock(); defer { lock.unlock() }; return (converted, failed) }
+    }
+
+    /// 整理完成后写入 `state.pendingMergeFiles` 并打开合并面板：
+    /// 面板首次出现由 onAppear 读取，已打开时由 onChange 追加。
+    @MainActor
+    static func prepare(_ urls: [URL], state: AppState) {
+        // 分类结果为局部常量：后台闭包只捕获 let，避免 captured var 跨并发域读写
+        let (direct, toConvert, skipped): (Set<URL>, [URL], [String]) = {
+            var direct: Set<URL> = []
+            var toConvert: [URL] = []
+            var skipped: [String] = []
+            for url in urls {
+                if url.pathExtension.lowercased() == "pdf" || ImageSupport.isSupportedImage(url) {
+                    direct.insert(url)
+                } else if PDFImportService.isSupported(url) {
+                    toConvert.append(url)
+                } else {
+                    skipped.append(url.lastPathComponent)
+                }
+            }
+            return (direct, toConvert, skipped)
+        }()
+        guard !toConvert.isEmpty else {
+            deliver(urls.filter { direct.contains($0) }, skipped: skipped, state: state)
+            return
+        }
+        let box = Box()
+        state.runTask("正在把 \(toConvert.count) 个文档转换为 PDF…", onSuccess: { _ in
+            let (converted, failed) = box.take()
+            // 保持拖入时的原始顺序
+            let ordered = urls.compactMap { converted[$0] ?? (direct.contains($0) ? $0 : nil) }
+            deliver(ordered, skipped: skipped + failed, state: state)
+        }) { progress in
+            for (i, src) in toConvert.enumerated() {
+                // 每个文件放在独立临时子目录，文件名保留原名（合并面板里显示为「原名.pdf」）
+                let dir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("gerbee-merge-\(UUID().uuidString)", isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let out = dir.appendingPathComponent(src.deletingPathExtension().lastPathComponent + ".pdf")
+                do {
+                    _ = try PDFImportService.importToPDF(inputURL: src, outputURL: out)
+                    box.record(src: src, out: out)
+                } catch {
+                    box.recordFailure(src.lastPathComponent)
+                }
+                progress(Double(i + 1) / Double(toConvert.count))
+            }
+            return "文档转换完成"
+        }
+    }
+
+    @MainActor
+    private static func deliver(_ ordered: [URL], skipped: [String], state: AppState) {
+        guard !ordered.isEmpty else {
+            state.errorMessage = "没有可合并的文件：仅支持 PDF、JPG、PNG，以及可转换为 PDF 的 Word、HTML、Markdown、RTF、TXT。"
+                + (skipped.isEmpty ? "" : " 已跳过：\(skipped.joined(separator: "、"))")
+            return
+        }
+        state.pendingMergeFiles.append(contentsOf: ordered)
+        state.showMergeSheet = true
+        if !skipped.isEmpty {
+            state.toast = "已跳过无法合并或转换失败的文件：\(skipped.joined(separator: "、"))"
+        }
+    }
+}
+
+/// 拖放回调解析：按拖入顺序还原文件 URL（loadItem 并发完成，需按索引回填）。
+enum DropLoader {
+    static func loadURLs(_ providers: [NSItemProvider], completion: @escaping @MainActor ([URL]) -> Void) {
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var slots: [Int: URL] = [:]
+        for (i, p) in providers.enumerated() {
+            group.enter()
+            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                defer { group.leave() }
+                guard let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+                lock.lock(); slots[i] = url; lock.unlock()
+            }
+        }
+        group.notify(queue: .main) {
+            let ordered = slots.keys.sorted().compactMap { slots[$0] }
+            Task { @MainActor in completion(ordered) }
         }
     }
 }

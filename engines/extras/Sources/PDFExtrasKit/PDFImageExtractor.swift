@@ -191,8 +191,9 @@ public enum PDFImageExtractor {
 
             let index = (counters[pageIndex] ?? 0) + 1
             counters[pageIndex] = index
-            let name = "\(baseName)-p\(String(format: "%03d", pageIndex + 1))-img\(String(format: "%02d", index)).\(options.format.fileExtension)"
-            let outURL = outputDirectory.appendingPathComponent(name)
+            let outBase = "\(baseName)-p\(String(format: "%03d", pageIndex + 1))-img\(String(format: "%02d", index))"
+            // 防重名：同一目录重复提取时自动追加 -2、-3 …，不覆盖旧图片
+            let outURL = PDFDocumentService.uniqueFileURL(directory: outputDirectory, baseName: outBase, ext: options.format.fileExtension)
             let saved: Bool
             if options.format == .png {
                 saved = writePNG(cgImage, to: outURL)

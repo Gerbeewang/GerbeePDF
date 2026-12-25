@@ -168,15 +168,22 @@ public struct SearchHit: Sendable {
     public var bounds: [CGRect]
     /// 同页内第几次命中（0-based；用于同一页多处命中的精确定位）。
     public var occurrenceIndex: Int
+    /// 命中范围的 UTF-16 长度（与 `PDFPage.selection(for: NSRange)` 的单位一致）。
+    public var utf16Length: Int
+    /// 页面上实际命中的文本（大小写/空白以页面原文为准，用于单页兜底重定位）。
+    public var matchedText: String
 
     public init(pageIndex: Int, characterOffset: Int, length: Int, snippet: String,
-                bounds: [CGRect] = [], occurrenceIndex: Int = 0) {
+                bounds: [CGRect] = [], occurrenceIndex: Int = 0, utf16Length: Int = 0,
+                matchedText: String = "") {
         self.pageIndex = pageIndex
         self.characterOffset = characterOffset
         self.length = length
         self.snippet = snippet
         self.bounds = bounds
         self.occurrenceIndex = occurrenceIndex
+        self.utf16Length = utf16Length
+        self.matchedText = matchedText
     }
 }
 

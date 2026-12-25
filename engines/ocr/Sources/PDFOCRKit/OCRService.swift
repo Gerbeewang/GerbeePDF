@@ -2,9 +2,12 @@
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 import Foundation
 import PDFCoreKit
+import PDFConvertKit
 import PDFKit
 import Vision
 import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import CoreText
 import AppKit
 
@@ -67,19 +70,28 @@ public enum OCRService {
     }
 
     public static func recognize(page: PDFPage, pageIndex: Int, options: Options = Options()) throws -> PageResult {
-        guard var cg = Rasterizer.render(page: page, dpi: options.dpi, transparent: false, grayscale: options.removeBackground) else {
+        guard let cg = Rasterizer.render(page: page, dpi: options.dpi, transparent: false, grayscale: false) else {
             throw PDFEngineError.writeFailed("第 \(pageIndex + 1) 页栅格化失败")
         }
+        let (result, _) = try recognize(cgImage: cg, pageIndex: pageIndex, options: options)
+        return result
+    }
+
+    /// 核心识别：对已渲染好的位图执行 Vision 识别（含可选去背景与纠偏），
+    /// 返回识别结果及“识别时实际使用的方向”（用于把图片/文本层同步摆正）。
+    public static func recognize(cgImage input: CGImage, pageIndex: Int, options: Options = Options())
+        throws -> (PageResult, CGImagePropertyOrientation) {
+        var cg = input
         if options.removeBackground, let cleaned = removeBackground(from: cg) {
             cg = cleaned
         }
-        var lines: [PageResult.Line] = []
         var detected: String?
-
+        // Vision 对无效语言码不报错、只返回空结果，必须在这里显式拦截（否则会静默产出零文本层）
+        let languages = try validatedLanguages(options.languages, level: options.recognitionLevel)
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = options.recognitionLevel
         request.usesLanguageCorrection = options.usesLanguageCorrection
-        request.recognitionLanguages = options.languages
+        request.recognitionLanguages = languages
 
         let handler = VNImageRequestHandler(cgImage: cg, options: [:])
         do {
@@ -88,27 +100,31 @@ public enum OCRService {
             throw PDFEngineError.unsupported("OCR 识别失败：\(error.localizedDescription)")
         }
         var observations = request.results ?? []
-        // 纠偏：若当前方向几乎没识别出内容，尝试其它 3 个方向（90°/180°/270°）并取识别字符最多的方向
-        if options.correctOrientation, recognizedCharacterCount(observations) < 4 {
+        var usedOrientation: CGImagePropertyOrientation = .up
+        // 纠偏：当前方向“字符数过少或平均置信度过低”时尝试其它 3 个方向，
+        // 取“字符数 × 平均置信度”最高者（倒置/侧向页面通常只能识别出少量低置信度噪点字符）
+        if options.correctOrientation, needsOrientationRetry(observationsQuality(observations)) {
             var best = observations
-            var bestCount = recognizedCharacterCount(observations)
+            var bestScore = qualityScore(observationsQuality(observations))
             for orientation: CGImagePropertyOrientation in [.right, .down, .left] {
                 let retry = VNRecognizeTextRequest()
                 retry.recognitionLevel = options.recognitionLevel
                 retry.usesLanguageCorrection = options.usesLanguageCorrection
-                retry.recognitionLanguages = options.languages
+                retry.recognitionLanguages = languages
                 let h = VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:])
                 if (try? h.perform([retry])) != nil {
-                    let count = recognizedCharacterCount(retry.results ?? [])
-                    if count > bestCount {
-                        bestCount = count
+                    let score = qualityScore(observationsQuality(retry.results ?? []))
+                    if score > bestScore {
+                        bestScore = score
                         best = retry.results ?? []
+                        usedOrientation = orientation
                     }
                 }
             }
             observations = best
         }
 
+        var lines: [PageResult.Line] = []
         for observation in observations {
             guard let candidate = observation.topCandidates(1).first else { continue }
             lines.append(PageResult.Line(text: candidate.string, confidence: candidate.confidence,
@@ -116,11 +132,52 @@ public enum OCRService {
             if detected == nil, !candidate.string.isEmpty { detected = "auto" }
         }
         let fullText = lines.map { $0.text }.joined(separator: "\n")
-        return PageResult(pageIndex: pageIndex, text: fullText, lines: lines, detectedLanguage: detected)
+        let result = PageResult(pageIndex: pageIndex, text: fullText, lines: lines, detectedLanguage: detected)
+        return (result, usedOrientation)
     }
 
-    private static func recognizedCharacterCount(_ results: [VNRecognizedTextObservation]) -> Int {
-        results.reduce(0) { $0 + ($1.topCandidates(1).first?.string.count ?? 0) }
+    /// 校验并规范化语言代码：不在当前识别级别支持列表内的一律抛错，而不是交给 Vision 静默返回空结果。
+    static func validatedLanguages(_ languages: [String], level: VNRequestTextRecognitionLevel) throws -> [String] {
+        guard !languages.isEmpty else { return languages }   // 空列表 = Vision 默认
+        let probe = VNRecognizeTextRequest()
+        probe.recognitionLevel = level
+        let supported = (try? probe.supportedRecognitionLanguages()) ?? []
+        guard !supported.isEmpty else { return languages }
+        var byLower: [String: String] = [:]
+        for code in supported { byLower[code.lowercased()] = code }
+        var out: [String] = []
+        for lang in languages where !lang.isEmpty {
+            guard let canonical = byLower[lang.lowercased()] else {
+                throw PDFEngineError.unsupported(
+                    "不支持的 OCR 语言代码：\(lang)（可用：\(supported.joined(separator: "、"))）")
+            }
+            if !out.contains(canonical) { out.append(canonical) }
+        }
+        return out
+    }
+
+    /// 识别质量：有效字符数与平均置信度。
+    private static func observationsQuality(_ results: [VNRecognizedTextObservation]) -> (chars: Int, avgConfidence: Double) {
+        var chars = 0
+        var conf: Double = 0
+        var n = 0
+        for o in results {
+            guard let c = o.topCandidates(1).first else { continue }
+            chars += c.string.count
+            conf += Double(c.confidence)
+            n += 1
+        }
+        return (chars, n == 0 ? 0 : conf / Double(n))
+    }
+
+    /// 评分 = 字符数 × 平均置信度（置信度极低时按 0.05 计，仍以字符数为主）
+    private static func qualityScore(_ q: (chars: Int, avgConfidence: Double)) -> Double {
+        Double(q.chars) * max(q.avgConfidence, 0.05)
+    }
+
+    /// 触发纠偏重试的条件：有效字符不足 24 个，或平均置信度低于 0.4。
+    private static func needsOrientationRetry(_ q: (chars: Int, avgConfidence: Double)) -> Bool {
+        q.chars < 24 || q.avgConfidence < 0.4
     }
 
     /// 去背景：把近白色背景压到纯白，文字/线条保留（简单灰度阈值增强）。
@@ -146,8 +203,9 @@ public enum OCRService {
         return ctx.makeImage()
     }
 
-    /// 生成“可搜索 PDF”：逐页栅格化后真正调用 Vision OCR，把识别结果作为不可见文本层
-    /// 按识别框位置精确叠加，输出新文件。
+    /// 生成“可搜索 PDF”：每页只栅格化一次，先执行 Vision OCR（不吞错），
+    /// 再把位图编码为 JPEG（DCTDecode）嵌入输出页，避免原始位图导致体积暴涨；
+    /// 若纠偏命中了其它方向，则同步把页面图像与隐藏文本层按同一方向摆正。
     /// - 逐页流式处理（单次循环内渲染-识别-绘制-释放），不把整本 PDF 的位图缓存在内存里。
     public static func makeSearchablePDF(url: URL, outputURL: URL, pageIndices: [Int]? = nil,
                                          options: Options = Options(), password: String? = nil,
@@ -156,37 +214,122 @@ public enum OCRService {
         let indices = (pageIndices ?? Array(0..<doc.pageCount)).filter { $0 >= 0 && $0 < doc.pageCount }
         guard !indices.isEmpty else { throw PDFEngineError.emptyDocument }
         guard let firstPage = doc.page(at: indices[0]) else { throw PDFEngineError.emptyDocument }
+        // 先校验语言代码再创建输出文件：无效语言码直接抛错，不留下空壳 PDF
+        _ = try validatedLanguages(options.languages, level: options.recognitionLevel)
         let firstSize = firstPage.gerbeeDisplaySize
         var defaultBox = CGRect(origin: .zero, size: firstSize)
         guard let ctx = CGContext(outputURL as CFURL, mediaBox: &defaultBox, nil) else {
             throw PDFEngineError.writeFailed("无法创建输出 PDF")
         }
+        var wrote = 0
+        do {
+            try writeSearchablePages(doc: doc, indices: indices, ctx: ctx, options: options,
+                                     progress: progress, wrote: &wrote)
+        } catch {
+            // 识别/写入中途失败时删除未完成的输出文件，避免残留损坏或空壳 PDF
+            try? FileManager.default.removeItem(at: outputURL)
+            throw error
+        }
+        ctx.closePDF()
+        guard wrote > 0 else { throw PDFEngineError.emptyDocument }
+        progress?(1.0)
+    }
+
+    private static func writeSearchablePages(doc: PDFDocument, indices: [Int], ctx: CGContext,
+                                             options: Options, progress: ProgressHandler?,
+                                             wrote: inout Int) throws {
 
         for (n, idx) in indices.enumerated() {
+            var pageError: Error?
             autoreleasepool {
                 guard let page = doc.page(at: idx) else { return }
-                let disp = page.gerbeeDisplaySize
-                var box = CGRect(origin: .zero, size: disp)
-                let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
-                ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
-                                  kCGPDFContextCropBox as String: boxData] as CFDictionary)
-                // 1) 栅格化页面
-                let image = Rasterizer.render(page: page, dpi: options.dpi)
-                if let image {
-                    ctx.draw(image, in: box)
-                }
-                // 2) 真正执行 OCR 识别
-                if let result = try? recognize(page: page, pageIndex: idx, options: options) {
+                do {
+                    // 1) 栅格化：整页只渲染一次
+                    guard let rawCG = Rasterizer.render(page: page, dpi: options.dpi) else {
+                        throw PDFEngineError.writeFailed("第 \(idx + 1) 页渲染失败")
+                    }
+                    // 2) 真正执行 OCR 识别（错误向上抛出，不静默吞掉）
+                    let (result, orientation) = try recognize(cgImage: rawCG, pageIndex: idx, options: options)
+                    // 3) 纠偏命中其它方向时，把图像按同一方向摆正（与识别坐标系一致），页面框同步交换宽高
+                    let placed = uprighted(rawCG, displaySize: page.gerbeeDisplaySize, orientation: orientation)
+                    let uprightCG = placed.image
+                    var box = placed.box
+                    let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
+                    ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
+                                      kCGPDFContextCropBox as String: boxData] as CFDictionary)
+                    // 4) 位图按 JPEG(DCTDecode) 嵌入，避免原始 RGBA 体积暴涨
+                    if let jpeg = jpegEmbeddable(uprightCG, quality: 0.85) {
+                        ctx.draw(jpeg, in: box)
+                    } else {
+                        ctx.draw(uprightCG, in: box)
+                    }
+                    // 5) 按识别框写入不可见文字层
                     for line in result.lines where !line.text.isEmpty {
                         drawInvisibleLine(line, pageBox: box, in: ctx)
                     }
+                    ctx.endPDFPage()
+                    wrote += 1
+                } catch {
+                    pageError = error
                 }
-                ctx.endPDFPage()
             }
+            if let pageError { throw pageError }
             progress?(Double(n + 1) / Double(indices.count))
         }
-        ctx.closePDF()
-        progress?(1.0)
+    }
+
+    /// 纠偏结果落地：把位图按识别时使用的方向摆正，并给出与摆正后图像宽高一致的页面框。
+    /// 识别结果 boundingBox 的坐标系就是「摆正后的图像」，因此图像与隐藏文字层必须使用同一个框。
+    static func uprighted(_ image: CGImage, displaySize: CGSize,
+                          orientation: CGImagePropertyOrientation) -> (image: CGImage, box: CGRect) {
+        let upright = rotate(image, to: orientation) ?? image
+        let swapped = (orientation == .right || orientation == .left)
+        let outSize = swapped ? CGSize(width: displaySize.height, height: displaySize.width) : displaySize
+        return (upright, CGRect(origin: .zero, size: outSize))
+    }
+
+    /// 按 Vision orientation 语义把位图旋转/翻转成正立图像：
+    /// `.right` → 顺时针 90°、`.left` → 逆时针 90°、`.down` → 180°（其余按水平翻转）。
+    static func rotate(_ image: CGImage, to orientation: CGImagePropertyOrientation) -> CGImage? {
+        guard orientation != .up else { return image }
+        let w = image.width, h = image.height
+        let swap = (orientation == .left || orientation == .right)
+        let outW = swap ? h : w
+        let outH = swap ? w : h
+        guard let ctx = CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        let fw = CGFloat(outW), fh = CGFloat(outH)
+        let iw = CGFloat(w), ih = CGFloat(h)
+        switch orientation {
+        case .right:   // EXIF 6：存储图顶行在显示右侧 → 顺时针转 90° 摆正（左上角 → 右上角）
+            ctx.translateBy(x: 0, y: fh)
+            ctx.rotate(by: -.pi / 2)
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: iw, height: ih))
+        case .left:    // EXIF 8：存储图顶行在显示左侧 → 逆时针转 90° 摆正（左上角 → 左下角）
+            ctx.translateBy(x: fw, y: 0)
+            ctx.rotate(by: .pi / 2)
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: iw, height: ih))
+        case .down:
+            ctx.translateBy(x: fw, y: fh)
+            ctx.rotate(by: .pi)
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: iw, height: ih))
+        default:
+            ctx.translateBy(x: fw, y: 0)
+            ctx.scaleBy(x: -1, y: 1)
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: iw, height: ih))
+        }
+        return ctx.makeImage()
+    }
+
+    /// 把 CGImage 编码为 JPEG 后再解码回 CGImage，使 CGPDFContext 以 DCTDecode 流嵌入。
+    private static func jpegEmbeddable(_ image: CGImage, quality: CGFloat) -> CGImage? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: max(0.05, min(1.0, quality))] as CFDictionary)
+        guard CGImageDestinationFinalize(dest),
+              let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(src, 0, nil)
     }
 
     /// 把一条 OCR 识别结果按归一化边界框映射到页面坐标后以不可见文本模式绘制。
@@ -273,15 +416,15 @@ public enum WordExporter {
         let workDir = fm.temporaryDirectory.appendingPathComponent("gerbee-word-\(UUID().uuidString)")
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: workDir) }
-        // 加密文档：先解密文本版/临时副本再交给 LibreOffice
+        // 加密文档：先逐页复制到全新 PDFDocument 生成真正无密码的临时输入
+        // （PDFKit 对已解锁文档直接 write 仍会带加密标记，LibreOffice 会转换失败）
         var inputURL = url
         if let password, !password.isEmpty {
-            if let doc = PDFDocument(url: url), doc.isLocked {
-                // 尝试解锁后写到临时副本（PDFKit 写回会丢书签，但 Word 转换不依赖书签）
-                if doc.unlock(withPassword: password) {
-                    let tmpInput = workDir.appendingPathComponent("input.pdf")
-                    if doc.write(to: tmpInput) { inputURL = tmpInput }
-                }
+            let status = DocumentEnhancement.encryptionStatus(url: url)
+            if status.needsPassword || status.encrypted {
+                let tmpInput = workDir.appendingPathComponent("input.pdf")
+                try DocumentEnhancement.decrypt(url: url, password: password, outputURL: tmpInput)
+                inputURL = tmpInput
             }
         }
         progress?(0.2)

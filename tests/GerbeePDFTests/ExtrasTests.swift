@@ -148,7 +148,9 @@ final class ExtrasTests: XCTestCase {
     func testColorService() throws {
         let gray = tmp.appendingPathComponent("gray.pdf")
         try ColorService.convert(url: src, options: .init(mode: .grayscale, dpi: 72), outputURL: gray)
-        let grayPage = try PDFDocumentService.open(url: gray).page(at: 0)!
+        // PDFPage.document 是 weak 引用：必须先持有 PDFDocument，否则绘制时宿主已释放
+        let grayDoc = try PDFDocumentService.open(url: gray)
+        let grayPage = grayDoc.page(at: 0)!
         let img = PDFExtrasSupport.renderRGB(page: grayPage, dpi: 72)!
         let rep = NSBitmapImageRep(cgImage: img)
         var colored = 0
@@ -189,6 +191,38 @@ final class ExtrasTests: XCTestCase {
         doc.write(to: changed)
         let result = try PDFCompareService.compare(left: src, right: changed)
         XCTAssertGreaterThanOrEqual(result.changedPages, 1)
+    }
+
+    // MARK: R2-03 对比 / 工作流：左右文档各自的密码都要传到引擎
+
+    func testCompareEncryptedWithSeparatePasswords() throws {
+        let left = tmp.appendingPathComponent("cmp-left.pdf")
+        let right = tmp.appendingPathComponent("cmp-right.pdf")
+        try DocumentEnhancement.encrypt(url: src, userPassword: "leftpw", ownerPassword: nil, outputURL: left)
+        try DocumentEnhancement.encrypt(url: src, userPassword: "rightpw", ownerPassword: nil, outputURL: right)
+        // 不带密码 / 只带左侧密码：应失败，而不是静默得到错误结果
+        XCTAssertThrowsError(try PDFCompareService.compare(left: left, right: right))
+        XCTAssertThrowsError(try PDFCompareService.compare(left: left, right: right, password: "leftpw"))
+        // 左右各自密码
+        let result = try PDFCompareService.compare(left: left, right: right, password: "leftpw", rightPassword: "rightpw")
+        XCTAssertEqual(result.changedPages, 0)
+        XCTAssertEqual(result.identicalPages, 2)
+    }
+
+    func testWorkflowOnEncryptedInput() throws {
+        let enc = tmp.appendingPathComponent("wf-enc.pdf")
+        try DocumentEnhancement.encrypt(url: src, userPassword: "pw", ownerPassword: nil, outputURL: enc)
+        XCTAssertThrowsError(try PDFWorkflowRunner.run(inputURL: enc, outputURL: tmp.appendingPathComponent("wf-x.pdf"),
+                                                       steps: [.flatten]))
+        let out = tmp.appendingPathComponent("wf-enc-out.pdf")
+        let result = try PDFWorkflowRunner.run(inputURL: enc, outputURL: out,
+                                               steps: [.setMetadata(title: "WF", author: "", subject: "", keywords: ""),
+                                                       .flatten],
+                                               password: "pw")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: result.finalURL.path))
+        let doc = try PDFDocumentService.open(url: out)
+        XCTAssertEqual(doc.pageCount, 2)
+        XCTAssertTrue((doc.page(at: 0)?.string ?? "").contains("Gerbee"), "工作流结果不应是空白页")
     }
 
     func testImport() throws {

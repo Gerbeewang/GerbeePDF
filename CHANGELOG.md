@@ -2,6 +2,30 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v0.3.1 — 2026-12-25
+
+### 中文
+- **修复「导出 Word」完成后误把 `.rtf` / `.docx` 当 PDF 打开并报错**：完成后改为在访达中定位输出文件并交给系统默认应用打开。
+- **修复栅格化压缩保留文本层在旋转页 / 非零原点页文字丢失**：隐藏文字按页面 `/Rotate` 角度与 `MediaBox` 原点一起旋转平移，文字位置与原页对齐；回归测试改为直接调用 `rasterizeCompress` 覆盖 `/Rotate 0/90/180/270` 与非零原点页，不再被「小文件原样拷贝」兜底掩盖。
+- **修复加密 PDF 链路残余断点**：批量工作流、对比 PDF 补齐密码传递（对比左右文档可各用一个密码）；修复 PDF 对未解锁的加密文件先要求密码，不再静默产出空白文档；清理元数据 / 编辑文档属性 / 工作流 / 对比等面板重开带密码的产物时自动带入密码；保版面导出的临时解密改用逐页重建，不再保留加密标记。
+- **修复导出图片防重名**：改为在用户选择的导出目录内逐文件防重名（`*-003.png` → `*-003-2.png`），单页导出、Finder 右键导出（自动用 `<名称>-图片-2` 新目录）与提取内嵌图片均不再覆盖旧图。
+- **修复 OCR 质量与体积**：生成可搜索 PDF 每页只渲染一次；位图以 JPEG（`DCTDecode`）嵌入，体积大幅下降；无效语言代码直接报错而不是静默产出零文本层；纠正了侧向/倒置页面纠偏时的图像旋转方向，页面图像与隐藏文字框同步摆正。
+- **补齐搜索快捷键与性能**：`⌘G` / `⇧⌘G` 在匹配项间前后跳转；切换命中改为用记录的页内 UTF-16 范围在单页直接构造选区，不再在主线程重搜整本 PDF。
+- **合并面板拖放边界**：面板已打开时再拖入文件会追加到列表；混拖 Word/HTML/Markdown 等多文件时先转成 PDF 再合并，不支持的文件跳过并提示。
+- **其他**：复用共享 `CIContext`；EXIF 1~8 测试增加红块严格位于左上象限的断言；测试消除 `Drawing a PDFPage when its PDFDocument is nil` 警告；编译零警告。
+- 版本号 `v0.3.1`（Build 5），主 App 与 Finder 扩展版本同步。
+
+### English
+- **Fixed Word export opening the `.rtf` / `.docx` output as a PDF and erroring**: on success it now reveals the output in Finder and opens it with the system default app.
+- **Fixed rasterized compression losing its text layer on rotated / offset-origin pages**: invisible text now follows the page `/Rotate` angle and `MediaBox` origin so it lines up with the original page; regression tests now call `rasterizeCompress` directly across `/Rotate 0/90/180/270` and offset-origin pages instead of being masked by the “copy original if not smaller” fallback.
+- **Fixed remaining encrypted-PDF gaps**: batch workflow and PDF compare now pass passwords through (compare accepts separate passwords for each side); Repair asks for a password on locked files instead of silently writing a blank document; sheets that reopen password-protected outputs (clean metadata, edit metadata, workflow, compare, etc.) carry the password; the layout-preserving export temp-decrypt path rebuilds pages so encryption flags are gone.
+- **Fixed export-image collision handling**: collision-safe naming now runs inside the user-chosen output directory per file (`*-003.png` → `*-003-2.png`), covering single-page export, Finder export (new `<name>-图片-2` directory) and embedded-image extraction.
+- **Fixed OCR quality and file size**: “make searchable PDF” renders each page once; bitmaps are embedded as JPEG (`DCTDecode`), shrinking output dramatically; unsupported language codes now raise an error instead of silently producing a text-less PDF; corrected the rotation direction when straightening sideways/upside-down pages so the page image and the hidden text layer stay aligned.
+- **Search shortcuts and performance**: `⌘G` / `⇧⌘G` jump between matches; switching hits builds the selection on the single page from the stored UTF-16 range instead of re-running a whole-document search on the main thread.
+- **Merge sheet drag-and-drop edge cases**: dropping files while the sheet is already open appends them; mixed drops with Word/HTML/Markdown convert those to PDF first and skip unsupported files with a notice.
+- **Other**: shared `CIContext`; EXIF 1–8 test now asserts the red block sits strictly in the top-left quadrant; eliminated the `Drawing a PDFPage when its PDFDocument is nil` test warning; zero compiler warnings.
+- Version bumped to `v0.3.1` (Build 5), main App and Finder extension stay in sync.
+
 ## v0.3.0 — 2026-12-25
 
 ### 中文

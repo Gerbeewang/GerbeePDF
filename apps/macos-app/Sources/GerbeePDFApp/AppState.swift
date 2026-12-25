@@ -215,9 +215,12 @@ final class AppState: ObservableObject {
             try? await Task.sleep(nanoseconds: 180_000_000)
             if Task.isCancelled { return }
             // 用独立打开的 PDFDocument 在后台线程搜索，避免与主线程 PDFView 共享非线程安全的同一个 PDFDocument
-            var hits: [SearchHit] = []
+            // 局部常量，避免 captured var 跨并发域读写
+            let hits: [SearchHit]
             if let doc = try? PDFDocumentService.open(url: url, password: password) {
                 hits = PDFDocumentService.search(in: doc, query: query)
+            } else {
+                hits = []
             }
             if Task.isCancelled { return }
             await MainActor.run {

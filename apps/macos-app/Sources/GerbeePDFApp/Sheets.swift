@@ -64,6 +64,19 @@ struct MergeSheet: View {
                 state.pendingMergeFiles = []
             }
         }
+        // 面板已打开时再拖入 / 再从访达发送多文件：不会重新触发 onAppear，这里直接追加到列表
+        .onChange(of: state.pendingMergeFiles) { _, pending in
+            guard !pending.isEmpty else { return }
+            files.append(contentsOf: pending)
+            state.pendingMergeFiles = []
+        }
+        .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
+            DropLoader.loadURLs(providers) { urls in
+                // 与主窗口入口共用同一预处理：Word/HTML/Markdown 等先转 PDF，不支持的文件跳过并提示
+                MergeInputPreparation.prepare(urls, state: state)
+            }
+            return true
+        }
     }
 
     private func filePageCount(_ url: URL) -> Int {
@@ -91,7 +104,7 @@ struct MergeSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在合并 \(inputs.count) 个文件…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: output) }
+            Task { @MainActor in state.open(url: output, password: password) }
         }) { progress in
             try PDFDocumentService.merge(inputs: inputs, outputURL: output, password: password, progress: progress)
             return "已合并为 \(output.lastPathComponent)（\(inputs.count) 个来源）"
@@ -224,8 +237,8 @@ struct ExportImagesSheet: View {
         case 1: pages = state.selectedPages.isEmpty ? [state.currentPageIndex] : state.selectedPages.sorted()
         default: pages = nil
         }
-        // 防重名：目录里已有同名导出的图片时自动追加 -2、-3 前缀
-        let prefix = OutputNaming.uniqueImageBase(basedOn: url, suffix: "")
+        // 文件名前缀用原文档名；防重名由导出引擎在「所选导出目录」内逐文件处理（xxx-003.png → xxx-003-2.png）
+        let prefix = url.deletingPathExtension().lastPathComponent
         let useTransparent = (format == .png) && transparent
         let options = ExportImageOptions(outputDirectory: dir, dpi: CGFloat(dpi), format: format,
                                           jpegQuality: CGFloat(quality), pageIndices: pages,
@@ -293,7 +306,7 @@ struct CompressSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在压缩…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             let r = try PDFCompressor.compress(.init(inputURL: url, outputURL: out, preset: pr, targetBytes: target, password: password), progress: progress)
             var msg = "压缩完成：\(PDFCompressor.formatBytes(r.originalBytes)) → \(PDFCompressor.formatBytes(r.compressedBytes))（节省 \(String(format: "%.0f", r.savedPercent))%）"
@@ -367,7 +380,7 @@ struct WatermarkSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在添加水印…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try DocumentEnhancement.addWatermark(url: url, options: options, pageIndices: pages, outputURL: out, password: password)
             progress(1)
@@ -413,7 +426,7 @@ struct HeaderFooterSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在添加页眉页脚…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try DocumentEnhancement.addHeaderFooter(url: url, options: options, outputURL: out, password: password)
             progress(1)
@@ -475,7 +488,7 @@ struct BookmarkSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在写入书签…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try DocumentEnhancement.writeBookmarks(bms, to: url, outputURL: out, password: password)
             progress(1)
@@ -505,14 +518,14 @@ struct EncryptSheet: View {
                 SecureField("打开密码（必填）", text: $userPassword).textFieldStyle(.roundedBorder)
                 SecureField("所有者密码（可选，默认同打开密码）", text: $ownerPassword).textFieldStyle(.roundedBorder)
             } else {
-                SecureField("当前打开密码", text: $newPassword).textFieldStyle(.roundedBorder)
+                SecureField("当前打开密码（已解锁可直接留空）", text: $newPassword).textFieldStyle(.roundedBorder)
                 Text("解密后输出无密码文件（原文件不会被修改）").font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("执行") { run() }.buttonStyle(.borderedProminent)
-                    .disabled(state.documentURL == nil || (mode == 0 ? userPassword.isEmpty : newPassword.isEmpty))
+                    .disabled(state.documentURL == nil || (mode == 0 ? userPassword.isEmpty : (newPassword.isEmpty && (state.currentPassword ?? "").isEmpty)))
             }
         }.padding(22).frame(width: 460)
     }
@@ -523,7 +536,10 @@ struct EncryptSheet: View {
         let m = mode, up = userPassword, op = ownerPassword, np = newPassword
         let password = state.currentPassword
         dismiss()
-        state.runTask(m == 0 ? "正在加密…" : "正在解密…") { progress in
+        state.runTask(m == 0 ? "正在加密…" : "正在解密…", onSuccess: { _ in
+            // 解密产物无密码，直接打开新文件；加密产物保持原文档（不自动重开锁定的输出）
+            if m == 1 { Task { @MainActor in state.open(url: out) } }
+        }) { progress in
             if m == 0 {
                 try DocumentEnhancement.encrypt(url: url, userPassword: up, ownerPassword: op, outputURL: out, password: password)
             } else {
@@ -611,7 +627,7 @@ struct MetadataSheet: View {
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-清理元数据")
         let password = st.currentPassword
         st.runTask("正在清理元数据…", onSuccess: { _ in
-            Task { @MainActor in st.open(url: out) }
+            Task { @MainActor in st.open(url: out, password: password) }
         }) { progress in
             try DocumentEnhancement.clearMetadata(url: url, outputURL: out, password: password)
             progress(1)
@@ -655,7 +671,7 @@ struct RedactSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在涂黑脱敏…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try DocumentEnhancement.redact(url: url, rectsByPage: [page: [rect]], outputURL: out, password: password)
             progress(1)
@@ -734,7 +750,7 @@ struct FormSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在填充表单…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try DocumentEnhancement.fillForm(url: url, values: vals, outputURL: out, password: password)
             progress(1)
@@ -755,7 +771,7 @@ struct FormSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在盖章…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try DocumentEnhancement.stampImage(url: url, imageURL: imgURL, pageIndex: pageIndex, rect: rect, outputURL: out, password: password)
             progress(1)
@@ -878,7 +894,7 @@ struct OCRSheet: View {
                 self.recognizedPages = result.components(separatedBy: "--- 第 ").count - 1
                 state.showToast("OCR 识别完成（共 \(self.recognizedPages) 页）")
             } else {
-                Task { @MainActor in state.open(url: out) }
+                Task { @MainActor in state.open(url: out, password: password) }
             }
         }) { progress in
             if mode == 0 {
@@ -935,7 +951,10 @@ struct WordExportSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在导出 Word…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            // 导出产物是 RTF / DOCX，不是 PDF，不能交给 state.open 当 PDF 打开；
+            // 在访达中定位（并用系统默认应用打开）即可
+            NSWorkspace.shared.activateFileViewerSelecting([out])
+            NSWorkspace.shared.open(out)
         }) { progress in
             try WordExporter.export(url: url, to: out, strategy: s, password: password, progress: progress)
             return "已导出：\(out.lastPathComponent)"

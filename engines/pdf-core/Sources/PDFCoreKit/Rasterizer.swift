@@ -140,12 +140,13 @@ public enum ImageSupport {
     /// 返回已应用 EXIF 方向（烘焙进像素）的 CGImage；失败时返回原图。
     /// 使用 CoreImage 原生方向烘焙：正确处理 EXIF Orientation 1~8（尤其 5~8 的 90°/270°/镜像），
     /// 并保留原始色域（Display P3 等）。
+    /// 复用的 CoreImage 上下文（CIContext 创建开销大，不应每次调用都新建）。
+    private static let sharedCIContext = CIContext(options: nil)
+
     public static func orientedCGImage(from url: URL) -> CGImage? {
-        if let ci = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) {
-            let ctx = CIContext(options: nil)
-            if let cg = ctx.createCGImage(ci, from: ci.extent) {
-                return cg
-            }
+        if let ci = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]),
+           let cg = sharedCIContext.createCGImage(ci, from: ci.extent) {
+            return cg
         }
         return loadCGImage(from: url)
     }

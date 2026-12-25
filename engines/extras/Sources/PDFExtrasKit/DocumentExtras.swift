@@ -24,7 +24,8 @@ public enum PDFRepairService {
     /// 1) 原文件可正常打开：逐页重写到新文档（清理异常结构）；
     /// 2) 原文件无法打开：扫描对象重建经典 xref 表，再转为新文档；
     /// 3) 仍失败：抛出错误并说明损坏严重。
-    public static func repair(url: URL, outputURL: URL, progress: ProgressHandler? = nil) throws -> RepairResult {
+    public static func repair(url: URL, outputURL: URL, password: String? = nil,
+                              progress: ProgressHandler? = nil) throws -> RepairResult {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw PDFEngineError.fileNotFound(url.path)
         }
@@ -32,6 +33,15 @@ public enum PDFRepairService {
 
         // 方式 1：原文件可读取
         if let doc = PDFDocument(url: url), doc.pageCount > 0 {
+            // 加密文档必须先解锁：未解锁直接复制页面会产出内容全空的锁定空壳
+            if doc.isLocked {
+                guard let password, !password.isEmpty else {
+                    throw PDFEngineError.passwordRequired
+                }
+                guard doc.unlock(withPassword: password) else {
+                    throw PDFEngineError.wrongPassword
+                }
+            }
             if try rewritePagesViaPDFKit(doc: doc, to: outputURL, progress: progress) {
                 return RepairResult(outputURL: outputURL, pageCount: doc.pageCount,
                                     method: "重写文档结构", note: "原文件可读取，已重建为干净的标准 PDF")
@@ -543,9 +553,10 @@ public enum PDFCompareService {
     public static func compare(left: URL, right: URL, dpi: CGFloat = 72,
                                threshold: Double = 0.01,
                                password: String? = nil,
+                               rightPassword: String? = nil,
                                progress: ProgressHandler? = nil) throws -> CompareResult {
         let leftDoc = try PDFDocumentService.open(url: left, password: password)
-        let rightDoc = try PDFDocumentService.open(url: right, password: password)
+        let rightDoc = try PDFDocumentService.open(url: right, password: rightPassword ?? password)
         let maxPages = max(leftDoc.pageCount, rightDoc.pageCount)
         guard maxPages > 0 else { throw PDFEngineError.emptyDocument }
 
@@ -553,14 +564,14 @@ public enum PDFCompareService {
         var identical = 0, changed = 0
 
         for i in 0..<maxPages {
-            guard let lp = leftDoc.page(at: i), let rp = rightDoc.page(at: i) else {
-                let lp = leftDoc.page(at: i)
-                let rp = rightDoc.page(at: i)
+            let leftPage = leftDoc.page(at: i)
+            let rightPage = rightDoc.page(at: i)
+            guard let lp = leftPage, let rp = rightPage else {
                 changed += 1
                 diffs.append(PageDifference(
                     pageIndex: i, differenceRatio: 1.0,
-                    status: lp == nil ? "仅右侧文档有这一页" : "仅左侧文档有这一页",
-                    textSummary: lp == nil ? "右侧第 \(i + 1) 页" : "左侧第 \(i + 1) 页",
+                    status: leftPage == nil ? "仅右侧文档有这一页" : "仅左侧文档有这一页",
+                    textSummary: leftPage == nil ? "右侧第 \(i + 1) 页" : "左侧第 \(i + 1) 页",
                     leftPixelSize: (0, 0), rightPixelSize: (0, 0)))
                 progress?(Double(i + 1) / Double(maxPages))
                 continue

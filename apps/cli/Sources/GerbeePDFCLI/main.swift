@@ -448,7 +448,7 @@ case "halve":
 case "repair":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf>") }
     do {
-        let r = try PDFRepairService.repair(url: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath))
+        let r = try PDFRepairService.repair(url: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), password: password)
         print("修复完成（\(r.method)，\(r.pageCount) 页）-> \(outPath)")
         if !r.note.isEmpty { print(r.note) }
     } catch { fail(error.localizedDescription) }
@@ -496,7 +496,8 @@ case "compare":
     do {
         let r = try PDFCompareService.compare(left: URL(fileURLWithPath: pos[0]), right: URL(fileURLWithPath: pos[1]),
                                               threshold: Double(flags["threshold"] ?? "0.01") ?? 0.01,
-                                              password: password)
+                                              password: password,
+                                              rightPassword: flags["right-password"])
         print("共 \(r.totalPages) 页：一致 \(r.identicalPages) 页，差异 \(r.changedPages) 页")
         for d in r.differences {
             print("第 \(d.pageIndex + 1) 页: \(d.status) \(d.percentText)  \(d.textSummary)")

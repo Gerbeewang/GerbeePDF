@@ -241,6 +241,15 @@ struct ChangelogView: View {
             Text("更新日志").font(.title2.bold())
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    changelogEntry(version: "v0.3.1", date: "2026-12-25", items: [
+                        "修复「导出 Word」完成后误把 RTF/DOCX 当 PDF 打开报错",
+                        "修复栅格化压缩保留文本层在旋转页/非零原点页文字丢失，文字位置与原页对齐",
+                        "加密 PDF 链路补齐：工作流/对比传密码、修复加密文件先解锁、各面板重开带密码产物不再重新锁死",
+                        "导出图片在所选目录内逐文件防重名（单页导出、Finder 右键、提取内嵌图均不再覆盖）",
+                        "OCR：每页只渲染一次、位图以 JPEG 嵌入大幅瘦身、无效语言码直接报错、纠偏后图像与文字层对齐",
+                        "搜索补齐 ⌘G / ⇧⌘G 快捷键，切换匹配改为单页 O(1) 定位不再整本重搜",
+                        "合并面板已打开时拖入文件会追加；混拖 Word/HTML/Markdown 自动转 PDF 后合并",
+                    ])
                     changelogEntry(version: "v0.3.0", date: "2026-12-25", items: [
                         "「更多」文档工具面板恢复弹出，25 个子工具可正常切换打开",
                         "加密 PDF 全链路修复：冷启动弹出密码框、解锁后各工具不再报缺密码、⌘S 不再误覆盖加密文件",

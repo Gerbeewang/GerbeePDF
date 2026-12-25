@@ -150,12 +150,13 @@ public enum PDFCompressor {
         var reached = true
         var note = ""
 
+        let candidateCount = candidates.count   // 局部常量：后台进度闭包只读，避免捕获可变数组
         for (ci, preset) in candidates.enumerated() {
             let attemptURL = tmpDir.appendingPathComponent("attempt-\(preset.rawValue).pdf")
             let bytes = try compressOnce(doc: doc, sourceURL: request.inputURL, preset: preset,
                                          outputURL: attemptURL, request: request,
                                          progress: { p in
-                                            let segment = 1.0 / Double(candidates.count)
+                                            let segment = 1.0 / Double(candidateCount)
                                             progress?(Double(ci) * segment + p * segment)
                                          })
             if bytes < bestBytes {
@@ -273,60 +274,55 @@ public enum PDFCompressor {
         guard wrote > 0 else { throw PDFEngineError.emptyDocument }
     }
 
-    /// 保留文本层：把原页每个字符按页面坐标以不可见文字绘制（保留可搜索/可选中）。
-    /// 使用字符边界框定位，比整行粗略排布精确得多，且兼容旋转页。
+    /// 保留文本层：按行把原页文字以不可见文本写入输出页（保留可搜索/可选中）。
+    /// - 通过 PDFPage.selection 取逐行选区，并用 `page.transform(for:)` 把原始页面坐标变换到
+    ///   输出页的显示坐标系（自动处理 /Rotate 旋转与 MediaBox 原点偏移），旋转页文字不再飞出画布；
+    /// - 文字沿原页 +x 轴方向绘制（旋转页按页面旋转角旋转文字方向），字号取原始行高，
+    ///   避免旋转页被横向压缩成大字号窄条；
+    /// - 整行绘制，不劈裂 UTF-16 代理对，且每页仅几十条绘制指令，避免流膨胀。
     static func overlayInvisibleText(from page: PDFPage, pageBox: CGRect, in ctx: CGContext) {
-        guard let text = page.string, !text.isEmpty else { return }
-        let attr = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 10)])
-        let layoutManager = NSLayoutManager()
-        let textStorage = NSTextStorage(attributedString: attr)
-        textStorage.addLayoutManager(layoutManager)
-        let textContainer = NSTextContainer(size: pageBox.size)
-        textContainer.lineFragmentPadding = 0
-        layoutManager.addTextContainer(textContainer)
-        layoutManager.ensureLayout(for: textContainer)
-        // 先尝试按字符矩形精确绘制：PDFPage.characterBounds(at:) 给出页面坐标
-        let pageString = page.string ?? ""
-        let ns = pageString as NSString
-        let length = min(ns.length, text.count)
-        var drawn = 0
+        struct Row {
+            let text: String
+            let origin: CGPoint
+            let angle: CGFloat
+            let fontSize: CGFloat
+            let width: CGFloat
+        }
+        var rows: [Row] = []
+        let mediaBox = page.bounds(for: .mediaBox)
+        let displayTransform = page.transform(for: .mediaBox)
+        // 原页 +x 方向在显示坐标系中的方向角（0 → 0，/Rotate 90 → -90°，180 → 180°，270 → +90°）
+        let angle = atan2(displayTransform.b, displayTransform.a)
+        if let whole = page.selection(for: mediaBox) {
+            for line in whole.selectionsByLine() {
+                let text = line.string ?? ""
+                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+                let raw = line.bounds(for: page)
+                guard raw.width > 0.5, raw.height > 0.5 else { continue }
+                let baseline = CGPoint(x: raw.minX, y: raw.minY + raw.height * 0.15).applying(displayTransform)
+                rows.append(Row(text: text, origin: baseline, angle: angle,
+                                fontSize: max(4, raw.height * 0.8), width: raw.width))
+            }
+        }
+        // 兜底：选区不可用（例如纯图像页），不写文本层（avoid misaligned garbage）
+        if rows.isEmpty { return }
         ctx.saveGState()
         ctx.setTextDrawingMode(.invisible)
-        for i in 0..<length {
-            let ch = ns.substring(with: NSRange(location: i, length: 1))
-            if ch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            let rect = page.characterBounds(at: i)
-            guard rect.width > 0, rect.height > 0 else { continue }
-            let fontSize = max(2, rect.height * 0.8)
-            let chAttr = NSAttributedString(string: ch, attributes: [.font: NSFont.systemFont(ofSize: fontSize)])
-            let line = CTLineCreateWithAttributedString(chAttr)
+        for row in rows {
+            let font = NSFont.systemFont(ofSize: row.fontSize)
+            let attr = NSAttributedString(string: row.text, attributes: [.font: font])
+            let line = CTLineCreateWithAttributedString(attr)
             let natural = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
             guard natural > 0 else { continue }
             ctx.saveGState()
-            ctx.translateBy(x: rect.minX, y: rect.minY + rect.height * 0.15)
-            ctx.scaleBy(x: rect.width / natural, y: 1)
+            ctx.translateBy(x: row.origin.x, y: row.origin.y)
+            if row.angle != 0 { ctx.rotate(by: row.angle) }
+            ctx.scaleBy(x: row.width / natural, y: 1)
             ctx.textPosition = .zero
             CTLineDraw(line, ctx)
             ctx.restoreGState()
-            drawn += 1
         }
         ctx.restoreGState()
-        if drawn == 0 {
-            // 兜底：按行绘制在页面底部
-            let lines = pageString.components(separatedBy: "\n").filter { !$0.isEmpty }
-            var y = pageBox.minY + 24
-            for line in lines {
-                if y > pageBox.maxY - 12 { break }
-                let lAttr = NSAttributedString(string: line, attributes: [.font: NSFont.systemFont(ofSize: 10)])
-                let ctLine = CTLineCreateWithAttributedString(lAttr)
-                ctx.saveGState()
-                ctx.setTextDrawingMode(.invisible)
-                ctx.textPosition = CGPoint(x: pageBox.minX + 24, y: y)
-                CTLineDraw(ctLine, ctx)
-                ctx.restoreGState()
-                y += 12
-            }
-        }
     }
 
     static func encodeJPEGData(_ image: CGImage, quality: CGFloat) -> Data? {

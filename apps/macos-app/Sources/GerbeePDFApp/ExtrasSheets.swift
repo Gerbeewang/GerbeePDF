@@ -129,7 +129,7 @@ struct CropSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在裁剪…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try PageLayoutService.crop(url: url, options: .init(rect: rect, pageIndices: pages), outputURL: out, password: password, progress: progress)
             return "裁剪完成：\(out.lastPathComponent)"
@@ -185,7 +185,7 @@ struct PageSizeSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在调整页面尺寸…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try PageLayoutService.changePageSize(url: url, options: options, outputURL: out, password: password, progress: progress)
             return "页面尺寸已调整：\(out.lastPathComponent)"
@@ -245,12 +245,13 @@ struct NUpSheet: View {
                                                    drawBorder: drawBorder, showPageNumbers: showPageNumbers)
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-N合1")
         let password = state.currentPassword
+        let sheetCount = perSheet   // 后台闭包只读局部常量（主线程隔离的视图状态不能跨并发域引用）
         dismiss()
         state.runTask("正在拼版…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try PageLayoutService.nUp(url: url, options: options, outputURL: out, password: password, progress: progress)
-            return "已生成 \(perSheet) 合 1 拼版：\(out.lastPathComponent)"
+            return "已生成 \(sheetCount) 合 1 拼版：\(out.lastPathComponent)"
         }
     }
 }
@@ -296,7 +297,7 @@ struct BookletSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在生成小册子…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             let padded = try PageLayoutService.makeBooklet(url: url, options: options, outputURL: out, password: password, progress: progress)
             return "小册子已生成（共 \(padded) 页 → \(padded / 4) 张纸双面）：\(out.lastPathComponent)"
@@ -355,7 +356,7 @@ struct PosterSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在生成海报分块…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             let r = try PageLayoutService.makePoster(url: url, options: options, outputURL: out, password: password, progress: progress)
             return "已生成 \(r.columns)×\(r.rows) = \(r.pageCount) 块：\(out.lastPathComponent)"
@@ -393,7 +394,7 @@ struct HalveSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在拆分页面…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try PageLayoutService.halvePages(url: url, vertical: v, outputURL: out, password: password, progress: progress)
             return "已拆半：\(out.lastPathComponent)"
@@ -407,6 +408,7 @@ struct RepairSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var inputCandidates = ""
+    @State private var repairPassword = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -416,6 +418,7 @@ struct RepairSheet: View {
                 Text("当前文档：\(url.lastPathComponent)").font(.caption).foregroundStyle(.secondary)
             }
             Text("也可以选择一个无法打开的 PDF 文件来修复。").font(.caption).foregroundStyle(.secondary)
+            SecureField("加密 PDF 的打开密码（若加密则填）", text: $repairPassword).textFieldStyle(.roundedBorder).frame(width: 280)
             HStack {
                 Button("修复当前文档") { repair(state.documentURL) }.disabled(state.documentURL == nil)
                 Button("选择损坏文件…") { pickAndRepair() }
@@ -438,10 +441,12 @@ struct RepairSheet: View {
     private func repair(_ url: URL?) {
         guard let url else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-修复")
+        let isCurrentDoc = (url == state.documentURL)
+        let password = isCurrentDoc ? state.currentPassword : (repairPassword.isEmpty ? nil : repairPassword)
         state.runTask("正在修复…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
-            let r = try PDFRepairService.repair(url: url, outputURL: out, progress: progress)
+            let r = try PDFRepairService.repair(url: url, outputURL: out, password: password, progress: progress)
             return "修复完成（\(r.method)，\(r.pageCount) 页）：\(out.lastPathComponent)"
         }
     }
@@ -472,7 +477,7 @@ struct FlattenSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在拍平批注与表单…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try FlattenService.flatten(url: url, outputURL: out, password: password, progress: progress)
             return "已拍平：\(out.lastPathComponent)"
@@ -521,14 +526,15 @@ struct ColorSheet: View {
         let options = ColorService.Options(mode: mode, brightness: CGFloat(brightness),
                                            contrast: CGFloat(contrast), saturation: CGFloat(saturation),
                                            dpi: CGFloat(dpi))
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-\(mode.displayName)")
+        let modeName = mode.displayName   // 后台闭包只读局部常量（主线程隔离的视图状态不能跨并发域引用）
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-\(modeName)")
         let password = state.currentPassword
         dismiss()
         state.runTask("正在进行颜色转换…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try ColorService.convert(url: url, options: options, outputURL: out, password: password, progress: progress)
-            return "\(mode.displayName)完成：\(out.lastPathComponent)"
+            return "\(modeName)完成：\(out.lastPathComponent)"
         }
     }
 }
@@ -584,7 +590,7 @@ struct EditMetadataSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在保存文档属性…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             try MetadataService.write(meta, to: url, outputURL: out, password: password)
             progress(1)
@@ -595,10 +601,23 @@ struct EditMetadataSheet: View {
 
 // MARK: - 文档对比
 
+/// 线程安全的对比结果暂存盒（替代非隔离静态变量，避免并发数据竞争）。
+final class CompareResultBox: @unchecked Sendable {
+    static let shared = CompareResultBox()
+    private let lock = NSLock()
+    private var value: PDFCompareService.CompareResult?
+    func store(_ r: PDFCompareService.CompareResult) { lock.lock(); value = r; lock.unlock() }
+    func take() -> PDFCompareService.CompareResult? {
+        lock.lock(); defer { value = nil; lock.unlock() }
+        return value
+    }
+}
+
 struct CompareSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var otherURL: URL?
+    @State private var otherPassword: String = ""
     @State private var threshold: Double = 0.01
     @State private var result: PDFCompareService.CompareResult?
 
@@ -612,6 +631,9 @@ struct CompareSheet: View {
                 Button("选择对比文件…") { pick() }
             }
             if let otherURL { Text("对比：\(otherURL.lastPathComponent)").font(.callout).lineLimit(1) }
+            if otherURL != nil {
+                SecureField("对比文件密码（若加密则填）", text: $otherPassword).textFieldStyle(.roundedBorder).frame(width: 260)
+            }
             HStack { Text("差异阈值"); Slider(value: $threshold, in: 0.001...0.05).frame(width: 160); Text(String(format: "%.1f%%", threshold * 100)) }
             if let r = result {
                 Divider()
@@ -645,17 +667,20 @@ struct CompareSheet: View {
         guard let left = state.documentURL, let right = otherURL else { return }
         let th = threshold
         let password = state.currentPassword
+        let rightPassword = otherPassword.isEmpty ? nil : otherPassword
         state.runTask("正在对比文档…", onSuccess: { _ in
-            if let r = Self.lastComputed { self.result = r }
+            if let r = CompareResultBox.shared.take() {
+                self.result = r
+            }
         }) { progress in
-            let r = try PDFCompareService.compare(left: left, right: right, threshold: th, progress: progress)
-            Self.lastComputed = r
+            let r = try PDFCompareService.compare(left: left, right: right, threshold: th,
+                                                  password: password, rightPassword: rightPassword,
+                                                  progress: progress)
+            // 同步回调在后台线程执行：把结果写入线程安全的盒子，由 onSuccess 在主线程取回
+            CompareResultBox.shared.store(r)
             return "对比完成：\(r.changedPages) 页有差异 / 共 \(r.totalPages) 页"
         }
     }
-
-    /// 供对比任务回调读取最近结果（清除 PDFCompareService 的全局静态存储）。
-    private static var lastComputed: PDFCompareService.CompareResult?
 }
 
 // MARK: - 导入转换（HTML / Word / 文本 / Markdown → PDF）
@@ -716,9 +741,10 @@ struct ImportSheet: View {
         let out = OutputNaming.uniqueURL(basedOn: input, suffix: "-转换", directory: input.deletingLastPathComponent())
         let options = PDFImportService.Options(landscape: landscape, margin: CGFloat(margin),
                                                fontSize: CGFloat(fontSize), showPageNumbers: showPageNumbers)
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在转换文档为 PDF…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
             let pages = try PDFImportService.importToPDF(inputURL: input, outputURL: out, options: options, progress: progress)
             return "已转换 \(pages) 页：\(out.lastPathComponent)"
@@ -790,11 +816,12 @@ struct WorkflowSheet: View {
         guard let url = state.documentURL else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-工作流")
         let currentSteps = steps
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在运行工作流…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.open(url: out, password: password) }
         }) { progress in
-            let r = try PDFWorkflowRunner.run(inputURL: url, outputURL: out, steps: currentSteps, progress: progress)
+            let r = try PDFWorkflowRunner.run(inputURL: url, outputURL: out, steps: currentSteps, password: password, progress: progress)
             return "工作流完成（\(currentSteps.count) 步）：\(r.finalURL.lastPathComponent)"
         }
     }
