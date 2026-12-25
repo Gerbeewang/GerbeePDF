@@ -1,0 +1,4 @@
+// 复制为 Config/Local.xcconfig（已在 .gitignore 中忽略）后填写
+// 不要提交真实证书或密码
+SIGN_IDENTITY = Developer ID Application: Your Name (TEAMID)
+NOTARY_PROFILE = gerbeepdf-notary

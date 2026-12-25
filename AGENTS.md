@@ -25,3 +25,14 @@
 
 > 以下规则由 AI 在执行过程中自动追加，用户无需手动填写。遇到项目特有的约定、用户明确要求、反复踩坑的经验时，直接写入本节。
 
+- **双架构是硬门槛**：主 App、Finder 扩展、CLI 必须同时含 `arm64` 与 `x86_64`；`packaging/macos/build.sh` 已内置 `lipo -archs` 硬校验，任何改动后都要跑一遍并确认三个二进制均为 `x86_64 arm64`。
+- **APFS 大小写不敏感坑**：App 可执行文件 `Contents/MacOS/GerbeePDF` 与 CLI `gerbeepdf` 会被视为同一文件而互相覆盖；包内 CLI 固定命名为 `gerbeepdf-cli`，不要改回。
+- **Finder 扩展**：必须链接 `-e _NSExtensionMain` 且带 `com.apple.security.app-sandbox`（否则 pkd 拒绝加载）；扩展与主 App 的通信以 `gerbeepdf://` URL Scheme 为主通道（App Group 容器在未配置 entitlement 时对沙盒扩展不可见）。
+- **PDFKit 写回限制**：`PDFDocument.write` 会丢失 `PDFOutline` 与部分元数据；书签用 `CGPDFContextSetOutline` 重建 PDF 持久化（会丢批注/表单）；加密文档解密需逐页复制到全新 `PDFDocument` 再写，否则仍带加密标记；清理元数据用 `doc.documentAttributes = [:]`。
+- **压缩体积**：纯矢量小 PDF 栅格化后可能反而更大；`PDFCompressor` 若所有档位都不小于原文件，会保留原文件并给出提示。栅格化压缩以 JPEG 编码后回读的 CGImage 为源，才能让 CoreGraphics 用 `DCTDecode` 流嵌入。
+- **签名与公证**：默认 ad-hoc 签名；正式包用环境变量 `SIGN_IDENTITY`（Developer ID Application）+ `NOTARIZE=1`（`NOTARY_PROFILE` 或 `APPLE_ID/APPLE_TEAM_ID/APPLE_APP_PASSWORD`）驱动，密钥不进仓库（`Config/Local.xcconfig` 已 gitignore）。
+- **打赏二维码**：只保留 `assets/donate-qr-placeholder` 占位槽位，不得把真实收款码或个人信息硬编码/提交进公开仓库；替换前必须先问用户。
+- **合规**：根目录 `LICENSE` 是 MITNC-1.1（source-available，非 OSI 开源）；GPL/AGPL 风险或大体积引擎（Poppler、Ghostscript 等）禁止进主仓库，只作为独立可选扩展包/外部二进制，详见 `THIRD_PARTY_NOTICES.md`。
+- **本地验证习惯**：`swift test` 应保持全绿（6 个冒烟测试，含 OCR 约 40s）；出包后用 `open dist/GerbeePDF.app` 实机启动并打开 PDF 截图确认，CLI 用 `gerbeepdf-cli info` 验证。
+
+

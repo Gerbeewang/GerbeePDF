@@ -1,0 +1,58 @@
+name: Build & Release (macOS Universal)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_16.app || true
+
+      - name: Show toolchain
+        run: swift --version && xcodebuild -version || true
+
+      - name: Build Universal DMG (ad-hoc signed when no secrets)
+        env:
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          NOTARIZE: ${{ secrets.MACOS_NOTARIZE }}
+          NOTARY_PROFILE: ${{ secrets.MACOS_NOTARY_PROFILE }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          chmod +x packaging/macos/build.sh
+          bash packaging/macos/build.sh
+
+      - name: Verify architectures
+        run: |
+          lipo -archs dist/GerbeePDF.app/Contents/MacOS/GerbeePDF
+          lipo -archs dist/GerbeePDF.app/Contents/MacOS/gerbeepdf-cli
+          lipo -archs dist/GerbeePDF.app/Contents/PlugIns/GerbeePDF-finder.appex/Contents/MacOS/GerbeePDFFinderSync
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: GerbeePDF-macOS-Universal
+          path: |
+            dist/GerbeePDF-macOS-Universal.dmg
+            dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release (tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/GerbeePDF-macOS-Universal.dmg
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

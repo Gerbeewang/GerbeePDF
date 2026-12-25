@@ -1,0 +1,24 @@
+# macOS
+.DS_Store
+*.swp
+.build/
+build/
+dist/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# 本地配置 / 私密信息（不要把签名凭据、打赏二维码等硬编码进仓库）
+Config/Local.xcconfig
+*.p12
+*.cer
+*.mobileprovision
+*Notarization*.json
+.env
+
+# 生成产物
+*.dmg
+*.pkg
+*.app
+*.zip
+*.log

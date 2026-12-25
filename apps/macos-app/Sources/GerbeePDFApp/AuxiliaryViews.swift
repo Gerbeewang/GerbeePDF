@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+import SwiftUI
+import PDFCoreKit
+import PDFConvertKit
+import PDFOCRKit
+import AppKit
+
+// MARK: - 关于 GerbeePDF（含检查更新 + 请作者喝咖啡）
+
+struct AboutView: View {
+    @EnvironmentObject var updater: UpdateChecker
+    @Environment(\.dismiss) private var dismiss
+    @State private var showDonate = false
+    @State private var showChangelog = false
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "doc.richtext.fill").font(.system(size: 64)).foregroundStyle(.tint)
+            Text("GerbeePDF").font(.largeTitle.bold())
+            Text("版本 \(GerbeePDFInfo.version)（Build \(GerbeePDFInfo.build)）").foregroundStyle(.secondary)
+            Text("本地离线 PDF 工作台 · 无云端、无账号、无上传").font(.callout).foregroundStyle(.secondary)
+
+            Divider()
+
+            // 检查更新区域
+            updateSection
+
+            Divider()
+
+            HStack(spacing: 12) {
+                Button {
+                    showDonate = true
+                } label: {
+                    Label("请作者喝咖啡 ☕️", systemImage: "cup.and.saucer.fill")
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    if let url = URL(string: "https://github.com/Gerbeewang/GerbeePDF") { NSWorkspace.shared.open(url) }
+                } label: { Label("GitHub 仓库", systemImage: "link") }
+                .buttonStyle(.bordered)
+
+                Button {
+                    showChangelog = true
+                } label: { Label("更新日志", systemImage: "list.bullet.rectangle") }
+                .buttonStyle(.bordered)
+            }
+
+            Text("授权：MITNC-1.1（Source-Available）。GPL/AGPL 风险组件不在主仓库，详见 THIRD_PARTY_NOTICES.md")
+                .font(.caption2).foregroundStyle(.tertiary).multilineTextAlignment(.center)
+
+            HStack {
+                Spacer()
+                Button("关闭") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(28)
+        .frame(width: 520)
+        .sheet(isPresented: $showDonate) { DonateView() }
+        .sheet(isPresented: $showChangelog) { ChangelogView() }
+    }
+
+    @ViewBuilder
+    private var updateSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch updater.state {
+            case .idle:
+                HStack {
+                    Text("检查更新").font(.headline)
+                    Spacer()
+                    Button("检查更新") { updater.check() }.buttonStyle(.borderedProminent)
+                }
+            case .checking:
+                HStack { ProgressView(); Text("正在检查更新…").foregroundStyle(.secondary) }
+            case .upToDate(let current, let latest):
+                HStack {
+                    Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
+                    Text("已是最新版本（当前 v\(current)，最新 v\(latest)）")
+                    Spacer()
+                    Button("重新检查") { updater.check() }
+                }
+            case .available(let info):
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Image(systemName: "arrow.down.circle.fill").foregroundStyle(.blue)
+                        Text("发现新版本 v\(info.version)").font(.headline)
+                        Spacer()
+                        Button("查看 Release 页面") { updater.openManualURL(info.htmlURL) }
+                    }
+                    if !info.notes.isEmpty {
+                        ScrollView {
+                            Text(info.notes).font(.callout).frame(maxWidth: .infinity, alignment: .leading)
+                        }.frame(maxHeight: 110)
+                        .padding(8).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    HStack {
+                        Button("下载更新") { updater.download(info) }.buttonStyle(.borderedProminent)
+                        Button("取消") { updater.cancelDownload() }
+                    }
+                }
+            case .downloading(let info, let progress):
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("正在下载 v\(info.version)…").font(.headline)
+                    ProgressView(value: progress).progressViewStyle(.linear)
+                    Text("\(Int(progress * 100))%").font(.caption).monospacedDigit()
+                    HStack {
+                        Spacer()
+                        Button("取消下载") { updater.cancelDownload() }
+                    }
+                }
+            case .downloaded(let info, let fileURL):
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("下载完成：v\(info.version)").font(.headline)
+                    Text(fileURL.path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text("已保存到“下载”目录。替换应用后，如右键菜单未刷新，可重新注册扩展或重启 Finder。")
+                        .font(.caption).foregroundStyle(.orange)
+                    HStack {
+                        Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
+                        Button("重新注册扩展 / 重启 Finder") {
+                            let msg = FinderExtensionManager.reregisterExtension(restartFinder: true)
+                            updater.state = .upToDate(current: GerbeePDFInfo.version, latest: "\(info.version)（已下载）")
+                            _ = msg
+                        }
+                    }
+                }
+            case .failed(let message, let manualURL):
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("检查更新失败：\(message)").foregroundStyle(.red).font(.callout)
+                    Text("可能是网络不可用或被阻断。可手动打开 GitHub Releases 页面下载最新版本：")
+                        .font(.caption).foregroundStyle(.secondary)
+                    HStack {
+                        Button("打开 Releases 页面") { updater.openManualURL(manualURL) }
+                        Button("重试") { updater.check() }
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+// MARK: - 请作者喝咖啡（占位二维码槽位，不硬编码真实收款信息）
+
+struct DonateView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var qrImage: NSImage?
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text("请作者喝杯咖啡").font(.title2.bold())
+            Text("GerbeePDF 完全免费且本地离线运行。如果它对你有帮助，可以请作者喝杯咖啡。")
+                .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+
+            ZStack {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .frame(width: 220, height: 220)
+                if let qrImage {
+                    Image(nsImage: qrImage).resizable().interpolation(.none).frame(width: 200, height: 200)
+                } else {
+                    VStack(spacing: 8) {
+                        Image(systemName: "qrcode").font(.system(size: 64)).foregroundStyle(.tertiary)
+                        Text("二维码占位槽位").font(.caption).foregroundStyle(.secondary)
+                        Text("assets/donate-qr-placeholder").font(.caption2).foregroundStyle(.tertiary)
+                    }
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if qrImage == nil {
+                    Text("待维护者确认后替换").font(.caption2).foregroundStyle(.tertiary).padding(.bottom, 8)
+                }
+            }
+
+            Text("说明：此处不包含任何真实收款二维码或个人信息；维护者确认收款方式后，再替换 assets/donate-qr-placeholder 中的占位资源。")
+                .font(.caption2).foregroundStyle(.tertiary).multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+
+            HStack {
+                if qrImage != nil { Button("从占位资源移除") { qrImage = nil } }
+                Spacer()
+                Button("关闭") { dismiss() }
+            }
+        }
+        .padding(24)
+        .frame(width: 420)
+        .onAppear { loadPlaceholderQR() }
+    }
+
+    /// 从应用资源/仓库 assets 目录读取占位二维码（如果存在真实替换图）。
+    private func loadPlaceholderQR() {
+        let candidates = [
+            Bundle.main.resourceURL?.appendingPathComponent("assets").appendingPathComponent(GerbeePDFInfo.donateAssetPath),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(GerbeePDFInfo.donateAssetPath),
+        ]
+        for c in candidates.compactMap({ $0 }) {
+            for ext in ["png", "jpg", "jpeg"] {
+                let u = c.appendingPathExtension(ext)
+                if FileManager.default.fileExists(atPath: u.path), let img = NSImage(contentsOf: u) {
+                    qrImage = img
+                    return
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 更新日志
+
+struct ChangelogView: View {
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("更新日志").font(.title2.bold())
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    changelogEntry(version: "v0.1.0", date: "2026-12-25", items: [
+                        "P0 首发：本地查看 / 搜索 / 缩略图虚拟滚动",
+                        "页面组织：合并、拆分、删页、旋转、提取、重排",
+                        "导出图片（PNG / JPG / 可调 DPI）",
+                        "基础压缩调大小（多档 + 目标体积）",
+                        "Finder 右键菜单：打开 / 快速合并 / 压缩 / 导出图片",
+                        "检查更新（GitHub Releases）+ 打赏占位槽位",
+                    ])
+                    changelogEntry(version: "P1 计划", date: "规划中", items: [
+                        "轻量批注（高亮 / 便签）、水印 / 页眉页脚 / 书签",
+                        "加密 / 解密、清理元数据、真涂黑脱敏",
+                        "基础填表与本地签章、元素体积分析",
+                    ])
+                    changelogEntry(version: "P2 计划", date: "规划中", items: [
+                        "离线 OCR（纠偏 / 去背景 / 识别）",
+                        "导出 Word（保版面 / 可编辑双策略）",
+                    ])
+                }
+            }
+            HStack { Spacer(); Button("关闭") { dismiss() } }
+        }
+        .padding(24)
+        .frame(width: 460, height: 420)
+    }
+
+    private func changelogEntry(version: String, date: String, items: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack { Text(version).font(.headline); Text(date).font(.caption).foregroundStyle(.secondary) }
+            ForEach(items, id: \.self) { Text("• \($0)").font(.callout) }
+        }
+    }
+}
+
+// MARK: - 设置
+
+struct SettingsView: View {
+    @EnvironmentObject var state: AppState
+    @EnvironmentObject var updater: UpdateChecker
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        TabView {
+            generalTab.tabItem { Label("通用", systemImage: "gearshape") }
+            finderTab.tabItem { Label("访达扩展", systemImage: "contextualmenu.and.cursorarrow") }
+            updateTab.tabItem { Label("更新", systemImage: "arrow.triangle.2.circlepath") }
+        }
+        .padding(18)
+    }
+
+    private var generalTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("GerbeePDF v\(GerbeePDFInfo.version)").font(.headline)
+            Text("本地离线处理：所有 PDF 操作均在设备本地完成，不上传文件、不需要账号。").font(.callout).foregroundStyle(.secondary)
+            Divider()
+            HStack { Text("数据处理目录"); Spacer(); Text("仅当前文件所在目录与临时目录").font(.caption).foregroundStyle(.secondary) }
+            Toggle("导出 Word 使用 LibreOffice（可选扩展，检测到后可用保版面）",
+                   isOn: Binding(get: { WordExporter.findLibreOffice() != nil },
+                                 set: { _ in })).disabled(true)
+            Text("LibreOffice 路径可在命令行通过 defaults write 配置（非主仓库分发组件）。").font(.caption2).foregroundStyle(.tertiary)
+            Spacer()
+        }.padding(8)
+    }
+
+    private var finderTab: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Image(systemName: state.extensionEnabled ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(state.extensionEnabled ? .green : .orange)
+                Text(state.extensionEnabled ? "访达扩展已启用" : "访达扩展未启用").font(.headline)
+                Spacer()
+                Button("刷新状态") { state.extensionEnabled = FinderExtensionManager.isExtensionEnabled() }
+            }
+            Text("在系统设置 → 通用 → 登录项与扩展 → 文件扩展 中勾选 GerbeePDF，即可在访达右键菜单看到 GerbeePDF 快捷菜单。")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Button("打开系统设置引导") { FinderExtensionManager.openExtensionSettings() }
+                Button("重新注册扩展") {
+                    state.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: false)
+                }
+                Button("重启访达") { FinderExtensionManager.reregisterExtension(restartFinder: true) }
+            }
+            if let note = state.extensionNote {
+                ScrollView { Text(note).font(.caption).monospaced() }.frame(maxHeight: 90)
+            }
+            Spacer()
+        }.padding(8)
+    }
+
+    private var updateTab: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("当前版本 v\(GerbeePDFInfo.version)").font(.headline)
+                Spacer()
+                Button("检查更新") { updater.check() }.buttonStyle(.borderedProminent)
+            }
+            Text("更新来源：GitHub Releases（\(GerbeePDFInfo.githubOwner)/\(GerbeePDFInfo.githubRepo)）。离线或网络异常时会给出提示与手动地址。")
+                .font(.callout).foregroundStyle(.secondary)
+            if case .upToDate = updater.state {
+                Text("已是最新版本").foregroundStyle(.green)
+            }
+            Spacer()
+        }.padding(8)
+    }
+}
+
+// MARK: - 访达扩展引导（主工具栏入口）
+
+struct FinderGuideSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Finder 右键菜单").font(.title2.bold())
+            HStack {
+                Image(systemName: state.extensionEnabled ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(state.extensionEnabled ? .green : .orange)
+                Text(state.extensionEnabled ? "扩展已启用：选中 PDF / JPG / PNG 后可右键使用 GerbeePDF 菜单"
+                                           : "扩展未启用：请在系统设置中勾选 GerbeePDF，或使用下方兜底方案")
+                    .font(.callout)
+            }
+            HStack {
+                Button("打开系统设置引导") { FinderExtensionManager.openExtensionSettings() }
+                Button("重新注册扩展") { state.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: false) }
+                Button("重启访达") { _ = FinderExtensionManager.reregisterExtension(restartFinder: true) }
+                Button("刷新状态") { state.extensionEnabled = FinderExtensionManager.isExtensionEnabled() }
+            }
+            Button("安装快速操作兜底（Finder 右键 → 快速操作）") {
+                state.extensionNote = FinderExtensionManager.installQuickAction()
+            }
+            if let note = state.extensionNote {
+                ScrollView { Text(note).font(.caption).monospaced() }.frame(maxHeight: 70)
+            }
+            Divider()
+            Text("未启用/受限时的兜底方案").font(.headline)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(FinderExtensionManager.fallbackInstructions, id: \.title) { item in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title).font(.callout.bold())
+                            Text(item.detail).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }.frame(maxHeight: 170)
+            Text("右键菜单项：用 GerbeePDF 打开 / 快速合并为 PDF / 压缩 PDF / 导出为图片。合并结果默认输出到同目录并自动防重名覆盖。")
+                .font(.caption2).foregroundStyle(.tertiary)
+            HStack { Spacer(); Button("关闭") { dismiss() } }
+        }
+        .padding(22)
+        .frame(width: 620, height: 520)
+        .onAppear { state.extensionEnabled = FinderExtensionManager.isExtensionEnabled() }
+    }
+}
+
+// MARK: - 批注面板
+
+struct AnnotationSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var note = ""
+    @State private var color: AnnotationColor = .yellow
+    @State private var annotations: [String] = []
+    @State private var mode = 0   // 0 高亮 1 便签
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("轻量批注").font(.title2.bold())
+            Text("当前页：第 \(state.currentPageIndex + 1) 页。高亮添加在页面中部区域，便签放在页面右下。").font(.caption).foregroundStyle(.secondary)
+            Picker("类型", selection: $mode) {
+                Text("高亮").tag(0); Text("便签").tag(1)
+            }.pickerStyle(.segmented)
+            Picker("颜色", selection: $color) {
+                ForEach(AnnotationColor.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }
+            TextField("批注内容（可选）", text: $note).textFieldStyle(.roundedBorder)
+            List(annotations, id: \.self) { Text($0) }.frame(minHeight: 100)
+            HStack {
+                Button("刷新列表") { refresh() }
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("添加并保存") { add() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+            }
+        }
+        .padding(22).frame(width: 500, height: 360)
+        .onAppear { refresh() }
+    }
+
+    private func refresh() {
+        guard let doc = state.document, let page = doc.page(at: state.currentPageIndex) else { annotations = []; return }
+        annotations = page.annotations.map { a in
+            let c = a.contents ?? ""
+            return "\(a.type ?? "未知")" + (c.isEmpty ? "" : "：\(c)")
+        }
+    }
+
+    private func add() {
+        guard let url = state.documentURL, let doc = state.document, let page = doc.page(at: state.currentPageIndex) else { return }
+        if mode == 0 {
+            let box = page.bounds(for: .mediaBox)
+            let rect = CGRect(x: box.minX + 50, y: box.midY, width: min(240, box.width - 100), height: 36)
+            _ = AnnotationService.addHighlight(page: page, rect: rect, color: color, note: note.isEmpty ? nil : note)
+        } else {
+            let box = page.bounds(for: .mediaBox)
+            _ = AnnotationService.addStickyNote(page: page, at: CGPoint(x: box.maxX - 60, y: box.maxY - 80), text: note.isEmpty ? "便签" : note, color: color)
+        }
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-批注")
+        let d = doc
+        dismiss()
+        state.runTask("正在保存批注…") { progress in
+            try PDFDocumentService.write(doc: d, to: out)
+            progress(1)
+            return "批注已保存：\(out.lastPathComponent)"
+        }
+    }
+}
