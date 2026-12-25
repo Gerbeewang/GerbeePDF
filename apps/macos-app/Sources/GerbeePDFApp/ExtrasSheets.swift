@@ -23,7 +23,7 @@ struct ExtractImagesSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("提取 PDF 内嵌图片").font(.title2.bold())
-            Text("从当前文档中抽取嵌入的图片对象（JPEG 直接保留原图，其他以无损 PNG 导出），不会导出整页截图。").font(.callout).foregroundStyle(.secondary)
+            Text("从当前文档中抽取嵌入的图片对象，不会导出整页截图。所有图片都会先解码、再按下方所选格式重新编码导出（PNG 无损 / JPG 可调质量），与 PDF 内的原始字节不逐字节一致；透明通道与 1/2/4/16 位、索引色图片暂不支持，会被跳过。").font(.callout).foregroundStyle(.secondary)
             Picker("输出格式", selection: $format) {
                 Text("PNG（无损）").tag(ExportImageFormat.png)
                 Text("JPG（体积小）").tag(ExportImageFormat.jpeg)

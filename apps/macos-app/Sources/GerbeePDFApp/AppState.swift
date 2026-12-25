@@ -4,6 +4,7 @@ import Foundation
 import PDFKit
 import PDFCoreKit
 import AppKit
+import UniformTypeIdentifiers
 import SwiftUI
 
 /// 主 App 全局状态（@MainActor）。
@@ -212,5 +213,54 @@ final class AppState: ObservableObject {
 
     func showToast(_ message: String) {
         toast = message
+    }
+
+    // MARK: - 保存 / 另存为
+
+    /// ⌘S：把当前内存中的文档写回当前文件。
+    /// - 加密文档（解锁后直接写回会丢失密码保护）与临时转换文档（图片临时转成 PDF）自动转为「另存为」。
+    func saveDocument() {
+        guard let url = documentURL, let doc = document else { return }
+        if doc.isEncrypted || isTemporaryURL(url) {
+            saveDocumentAs()
+            return
+        }
+        do {
+            let dir = url.deletingLastPathComponent()
+            let tmp = dir.appendingPathComponent(".gerbee-save-\(UUID().uuidString).pdf")
+            guard doc.write(to: tmp) else { throw PDFEngineError.writeFailed(url.lastPathComponent) }
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try FileManager.default.moveItem(at: tmp, to: url)
+            }
+            summary = try? PDFDocumentService.summary(url: url)
+            showToast("已保存：\(url.lastPathComponent)")
+        } catch {
+            errorMessage = "保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// ⇧⌘S：把当前文档另存为新文件，并切换到新文件。
+    func saveDocumentAs() {
+        guard let doc = document else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = documentURL?.lastPathComponent ?? "未命名.pdf"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let out = panel.url else { return }
+        do {
+            guard doc.write(to: out) else { throw PDFEngineError.writeFailed(out.lastPathComponent) }
+            open(url: out)
+            showToast("已另存为：\(out.lastPathComponent)")
+        } catch {
+            errorMessage = "另存为失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func isTemporaryURL(_ url: URL) -> Bool {
+        let tmp = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        return path.hasPrefix(tmp) || path.hasPrefix("/private/tmp/") || path.hasPrefix("/tmp/")
     }
 }

@@ -2,11 +2,27 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v0.2.1 — 2026-12-25
+
+### 中文
+- **修复侧边栏右键「旋转 90°」看不到效果**：旋转/删页/提取后自动打开生成的新文件并保持当前页位置（此前只写新文件，界面仍显示旧文档，看起来像没反应）。
+- **新增保存与另存为**：`⌘S` 保存（写回当前文件）、`⇧⌘S` 另存为；加密文档与临时转换文档自动走另存为；「文件」菜单新增对应菜单项。
+- **修复最小化后 Dock 点击不弹出窗口**：`applicationShouldHandleReopen` 会恢复最小化/隐藏窗口；新增窗口离屏自愈（窗口完全在屏幕外或尺寸异常时自动居中恢复）。
+- **修复系统「打开方式 / open -a 带文件 / 拖到 Dock」不打开文件**：`onOpenURL` 现在分发 `file://` 到打开逻辑（此前只处理 `gerbeepdf://`），并支持直接把 HTML / Word / RTF / 文本 / Markdown 自动转为临时 PDF 打开。
+- 新增功能同步补充到 `FEATURES_GUIDE.md`。
+
+### English
+- **Fixed sidebar “Rotate 90°” having no visible effect**: rotate/delete/extract now reopen the generated file and keep the current page (previously only wrote the new file while the UI kept showing the old document).
+- **Added Save & Save As**: `⌘S` saves in place, `⇧⌘S` opens Save As; encrypted and temporary documents automatically fall back to Save As; File menu items added.
+- **Fixed Dock click not restoring a minimized window**: `applicationShouldHandleReopen` now deminiaturizes/hides properly, plus off-screen window self-healing (re-centers if completely off-screen or abnormally small).
+- **Fixed system “Open With / open -a with file / drag to Dock” not opening files**: `onOpenURL` now routes `file://` to the open logic (previously only handled `gerbeepdf://`), and auto-converts HTML/Word/RTF/text/Markdown to a temporary PDF when opened.
+- New features documented in `FEATURES_GUIDE.md`.
+
 ## v0.2.0 — 2026-12-25
 
 ### 中文
 - **新增 PDF 工具箱（PDFExtrasKit，独立引擎模块）**：覆盖 PDF24 常见但原来缺失的 10+ 项能力，均为纯系统框架（PDFKit / CoreGraphics / CoreText / CoreImage）实现，不引入第三方引擎。
-- **提取内嵌图片**：解析 PDF 内嵌图像对象（XObject /Image，支持嵌套 Form 与 ICCBased 色彩空间），JPEG 原样导出、其余转 PNG，支持最小像素过滤与去重。
+- **提取内嵌图片**：解析 PDF 内嵌图像对象（XObject /Image，支持嵌套 Form 与 ICCBased 色彩空间），统一解码后按所选格式重新编码导出（PNG 无损 / JPG 可调质量，非逐字节原样），支持最小像素过滤与去重。已知限制：暂不支持透明通道（SMask）与 1/2/4/16 位、索引色图片。
 - **页面裁剪 / 改纸张 / 拼版**：裁剪页面（矢量保留、文字可搜索）；修改页面尺寸（A4/A3/A5/Letter/Legal/自定义 + 等比缩放居中）；N 合 1（2×1、2×2、3×2…）；小册子（骑马钉双面顺序，自动补 4 的倍数）；海报分块（放大后切块拼接打印）；一页拆两半。
 - **修复损坏 PDF**：可读文件逐页重写；无法打开时纯字节扫描 `N G obj` 对象并重建经典 xref 表、重新生成 trailer。
 - **拍平批注与表单**：通过重绘把批注/表单外观烘焙进页面，输出不可再编辑文档（文字仍可搜索）。
@@ -21,7 +37,7 @@
 
 ### English
 - **New PDF toolbox (`PDFExtrasKit`, standalone engine module)** covering 10+ capabilities PDF24 has that were previously missing; implemented entirely with system frameworks (PDFKit / CoreGraphics / CoreText / CoreImage), no third-party engines.
-- **Extract embedded images** from PDF image XObjects (nested forms + ICCBased color spaces supported); JPEGs exported as-is, others to PNG, with min-size filter and dedup.
+- **Extract embedded images** from PDF image XObjects (nested forms + ICCBased color spaces supported); every image is decoded and re-encoded to the selected format (lossless PNG / adjustable-quality JPG — not byte-identical to the embedded stream), with min-size filter and dedup. Known limits: no SMask transparency, and 1/2/4/16-bit and Indexed images are skipped.
 - **Crop / resize / imposition**: crop pages (vector preserved, text searchable); change page size (A4/A3/A5/Letter/Legal/custom, aspect-fit centered); N-up; booklet (saddle-stitch ordering, padded to multiple of 4); poster tiling; halve pages.
 - **Repair broken PDFs**: rewrite readable files page-by-page; for unopenable files, byte-scan `N G obj` objects, rebuild the classic xref table and trailer.
 - **Flatten annotations & forms** by redrawing pages into a fresh PDF; output is non-editable while text stays searchable.

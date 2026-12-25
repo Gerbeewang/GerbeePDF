@@ -15,23 +15,20 @@ import UniformTypeIdentifiers
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Finder “打开方式”、拖到 Dock、`open -a GerbeePDF file` 都会走这里。
     func application(_ application: NSApplication, open urls: [URL]) {
-        Task { @MainActor in
-            let state = AppState.shared
-            guard let first = urls.first else { return }
-            if ImageSupport.isSupportedImage(first) {
-                let tmp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent(first.deletingPathExtension().lastPathComponent + ".pdf")
-                try? PDFPageBuilder.writeImagePDF(images: [first], outputURL: tmp)
-                state.open(url: tmp)
-            } else {
-                state.open(url: first)
-            }
-            application.activate(ignoringOtherApps: true)
-        }
+        guard !urls.isEmpty else { return }
+        OpenExternalFiles.open(urls, state: AppState.shared)
+        application.activate(ignoringOtherApps: true)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { sender.windows.first?.makeKeyAndOrderFront(nil) }
+        // Dock 点击 / 重新激活时：把最小化或隐藏的窗口恢复出来；
+        // 没有任何窗口时交给 SwiftUI 的 WindowGroup 重新创建窗口。
+        sender.activate(ignoringOtherApps: true)
+        guard !sender.windows.isEmpty else { return true }
+        for window in sender.windows where window.canBecomeKey {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        }
         return true
     }
 }
@@ -48,13 +45,33 @@ struct GerbeePDFApp: App {
                 .environmentObject(state)
                 .environmentObject(updater)
                 .frame(minWidth: 1080, minHeight: 700)
-                .onOpenURL { url in FinderRequestBridge.handle(url: url) }
+                .background(WindowAccessor { window in
+                    // 窗口重新出现/恢复时把窗口拉回可见屏幕范围，避免 App 像“没弹出来”
+                    window.centerIfOffscreen()
+                })
+                .onOpenURL { url in
+                    // 系统“打开方式 / 拖到 Dock / open -a 带文件”会走 onOpenURL（file://）；
+                    // gerbeepdf:// 来自 Finder 扩展；两者都在这里分发。
+                    if url.isFileURL {
+                        OpenExternalFiles.open([url], state: state)
+                    } else {
+                        FinderRequestBridge.handle(url: url)
+                    }
+                }
                 .onAppear { FinderRequestBridge.start() }
         }
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("打开…") { OpenPanel.openDocument(state: state) }
                     .keyboardShortcut("o", modifiers: .command)
+            }
+            CommandGroup(replacing: .saveItem) {
+                Button("保存") { state.saveDocument() }
+                    .keyboardShortcut("s", modifiers: .command)
+                    .disabled(state.document == nil)
+                Button("另存为…") { state.saveDocumentAs() }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                    .disabled(state.document == nil)
             }
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") { updater.check() }
@@ -84,6 +101,48 @@ struct GerbeePDFApp: App {
 }
 
 // MARK: - 主内容
+
+/// 拿到 SwiftUI 宿主窗口，便于修正窗口位置/在 Dock 点击恢复时确保窗口可见。
+struct WindowAccessor: NSViewRepresentable {
+    let onWindow: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            if let window = view.window {
+                window.centerIfOffscreen()
+                onWindow(window)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if let window = nsView.window {
+                window.centerIfOffscreen()
+                onWindow(window)
+            }
+        }
+    }
+}
+
+extension NSWindow {
+    /// 若窗口完全不在任何屏幕可见范围内（或尺寸异常），把它挪回主屏并给一个合理尺寸。
+    func centerIfOffscreen() {
+        let visible = NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame
+        guard let visible else { return }
+        let screen = NSScreen.screens.first(where: { $0.frame.intersects(frame) }) ?? NSScreen.main
+        let screenFrame = screen?.visibleFrame ?? visible
+        let isOffscreen = !screenFrame.intersects(frame.insetBy(dx: 4, dy: 4))
+        let suspiciouslySmall = frame.width < 300 || frame.height < 200
+        if isOffscreen || suspiciouslySmall {
+            let size = suspiciouslySmall ? NSSize(width: 1080, height: 720) : frame.size
+            let origin = NSPoint(x: screenFrame.midX - size.width / 2, y: screenFrame.midY - size.height / 2)
+            setFrame(NSRect(origin: origin, size: size), display: true)
+        }
+    }
+}
 
 struct ContentView: View {
     @EnvironmentObject var state: AppState
@@ -523,11 +582,26 @@ struct PDFViewWrapper: NSViewRepresentable {
 // MARK: - 页面组织操作
 
 enum PageOrganizer {
+    /// 输出后自动打开新文件并保持当前页位置。
+    @MainActor
+    private static func reopen(_ out: URL, keepingPage page: Int, state: AppState) {
+        Task { @MainActor in
+            state.open(url: out)
+            if let doc = state.document, doc.pageCount > 0 {
+                state.currentPageIndex = min(max(0, page), doc.pageCount - 1)
+                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: state.currentPageIndex)
+            }
+        }
+    }
+
     @MainActor
     static func delete(pages: [Int], state: AppState) {
         guard let url = state.documentURL, !pages.isEmpty else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-已删页")
-        state.runTask("正在删除页面…") { progress in
+        let page = state.currentPageIndex
+        state.runTask("正在删除页面…", onSuccess: { _ in
+            reopen(out, keepingPage: page, state: state)
+        }) { progress in
             try PDFDocumentService.deletePages(url: url, pageIndices: pages, outputURL: out)
             progress(1)
             return "已删除 \(pages.count) 页"
@@ -538,7 +612,10 @@ enum PageOrganizer {
     static func rotate(pages: [Int], degrees: Int, state: AppState) {
         guard let url = state.documentURL else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-已旋转")
-        state.runTask("正在旋转页面…") { progress in
+        let page = state.currentPageIndex
+        state.runTask("正在旋转页面…", onSuccess: { _ in
+            reopen(out, keepingPage: page, state: state)
+        }) { progress in
             try PDFDocumentService.rotatePages(url: url, pageIndices: pages, rotation: degrees, outputURL: out)
             progress(1)
             return "已旋转 \(pages.count) 页"
@@ -549,7 +626,9 @@ enum PageOrganizer {
     static func extract(pages: [Int], state: AppState) {
         guard let url = state.documentURL, !pages.isEmpty else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-提取")
-        state.runTask("正在提取页面…") { progress in
+        state.runTask("正在提取页面…", onSuccess: { _ in
+            reopen(out, keepingPage: 0, state: state)
+        }) { progress in
             try PDFDocumentService.extractPages(url: url, pageIndices: pages, outputURL: out)
             progress(1)
             return "已提取 \(pages.count) 页"
@@ -652,6 +731,34 @@ enum FinderRequestBridge {
             }) { progress in
                 let results = try PDFDocumentService.exportImages(url: urls[0], options: .init(outputDirectory: dir, dpi: 150, format: .png), progress: progress)
                 return "已导出 \(results.count) 张图片到 \(dir.lastPathComponent)"
+            }
+        }
+    }
+}
+
+
+/// 处理来自系统“打开方式 / 拖到 Dock / open -a 文件 / 访达扩展”的文件打开请求。
+enum OpenExternalFiles {
+    @MainActor
+    static func open(_ urls: [URL], state: AppState) {
+        guard let first = urls.first else { return }
+        DispatchQueue.main.async {
+            if ImageSupport.isSupportedImage(first) {
+                let tmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(first.deletingPathExtension().lastPathComponent + ".pdf")
+                try? PDFPageBuilder.writeImagePDF(images: [first], outputURL: tmp)
+                state.open(url: tmp)
+            } else if PDFImportService.isSupported(first) {
+                // 文档类（HTML/Word/RTF/文本/Markdown）自动转为临时 PDF 后打开
+                let tmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(first.deletingPathExtension().lastPathComponent + "-转换.pdf")
+                if (try? PDFImportService.importToPDF(inputURL: first, outputURL: tmp)) != nil {
+                    state.open(url: tmp)
+                } else {
+                    state.open(url: first)
+                }
+            } else {
+                state.open(url: first)
             }
         }
     }
