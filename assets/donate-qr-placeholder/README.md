@@ -1,8 +1,11 @@
-# 打赏二维码占位槽位
+# 打赏收款码
 
-本目录仅存放**占位图**，不包含任何真实收款二维码或个人信息。
+本目录存放 GerbeePDF「请作者喝咖啡」弹窗使用的收款码图片：
 
-替换流程（由项目维护者确认后执行）：
-1. 将真实收款码保存为 `donate-qr.png`（建议 600×600 以上，PNG/JPG）。
-2. 同步更新应用内“请作者喝咖啡”弹窗读取的路径（`assets/donate-qr-placeholder/`）。
-3. 不要把真实收款码或其他个人收款信息硬编码进源码或提交到公开仓库前先确认。
+- `donate-wechat.png` — 微信支付收款码
+- `donate-alipay.jpg` — 支付宝收款码
+
+说明：二维码为项目维护者提供的真实收款码，仅用于用户自愿打赏。
+应用启动/弹窗时从应用包内 `Resources/assets/donate-qr-placeholder/` 读取；
+源码目录下的 `assets/donate-qr-placeholder/` 为打包源文件。
+`placeholder.png` / `donate-qr.png` / `donate-qr.jpg` 为早期占位图，可保留作兜底。

@@ -15,7 +15,7 @@
 - 导出图片：PNG / JPG、可调 DPI（72–600）、质量、灰度、透明背景
 - 基础压缩调大小：无损 / 轻度 / 均衡 / 强力 / 极限，支持“目标体积”自动逐级搜索
 - Finder 右键菜单：用 GerbeePDF 打开 / 快速合并为 PDF / 压缩 PDF / 导出为图片
-- 检查更新（GitHub Releases API）、关于弹窗与“请作者喝咖啡”占位槽位
+- 检查更新（GitHub Releases API）、关于弹窗与“请作者喝咖啡”（微信 / 支付宝收款码）
 
 ### P1（引擎与 UI 已提供）
 - 轻量批注（高亮 / 便签 / 自由文本）
@@ -46,7 +46,7 @@ GerbeePDF/
 │   ├── convert/                           # P1 批注/水印/加密/脱敏/表单/分析（PDFConvertKit）
 │   └── ocr/                               # P2 离线 OCR + Word 导出（PDFOCRKit）
 ├── packaging/macos/                       # 双架构打包脚本、Info.plist、entitlements、Quick Action 脚本
-├── assets/donate-qr-placeholder/          # 打赏二维码占位槽位（不含真实收款信息）
+├── assets/donate-qr-placeholder/          # 打赏收款码（微信 / 支付宝）
 ├── tests/                                 # 测试目录
 ├── .github/workflows/build-release.yml    # GitHub Actions 自动构建 Release
 ├── Package.swift                          # SPM 工程（一次构建双架构）
@@ -112,7 +112,7 @@ bash packaging/macos/build.sh
 ## 检查更新与打赏
 
 - 关于弹窗与设置页均有“检查更新”，请求 GitHub Releases API 对比 `vX.Y.Z`，展示更新日志与下载进度；离线时给出提示和手动 Releases 链接。
-- “请作者喝咖啡”仅提供**占位二维码槽位**（`assets/donate-qr-placeholder`），不含真实收款二维码或个人信息；由维护者确认后自行替换。
+- “请作者喝咖啡”展示微信支付 / 支付宝收款码（`assets/donate-qr-placeholder/`），由项目维护者提供，仅用于自愿打赏。
 
 ## 命令行工具 `gerbeepdf`
 

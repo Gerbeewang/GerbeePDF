@@ -141,11 +141,12 @@ struct AboutView: View {
     }
 }
 
-// MARK: - 请作者喝咖啡（占位二维码槽位，不硬编码真实收款信息）
+// MARK: - 请作者喝咖啡（微信 / 支付宝收款码）
 
 struct DonateView: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var qrImage: NSImage?
+    @State private var wechatImage: NSImage?
+    @State private var alipayImage: NSImage?
 
     var body: some View {
         VStack(spacing: 14) {
@@ -153,55 +154,71 @@ struct DonateView: View {
             Text("GerbeePDF 完全免费且本地离线运行。如果它对你有帮助，可以请作者喝杯咖啡。")
                 .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-                    .frame(width: 220, height: 220)
-                if let qrImage {
-                    Image(nsImage: qrImage).resizable().interpolation(.none).frame(width: 200, height: 200)
-                } else {
-                    VStack(spacing: 8) {
-                        Image(systemName: "qrcode").font(.system(size: 64)).foregroundStyle(.tertiary)
-                        Text("二维码占位槽位").font(.caption).foregroundStyle(.secondary)
-                        Text("assets/donate-qr-placeholder").font(.caption2).foregroundStyle(.tertiary)
-                    }
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if qrImage == nil {
-                    Text("待维护者确认后替换").font(.caption2).foregroundStyle(.tertiary).padding(.bottom, 8)
-                }
+            HStack(alignment: .top, spacing: 18) {
+                QRCard(title: "微信支付", image: wechatImage, tint: .green)
+                QRCard(title: "支付宝", image: alipayImage, tint: .blue)
             }
 
-            Text("说明：此处不包含任何真实收款二维码或个人信息；维护者确认收款方式后，再替换 assets/donate-qr-placeholder 中的占位资源。")
-                .font(.caption2).foregroundStyle(.tertiary).multilineTextAlignment(.center)
-                .frame(maxWidth: 360)
+            Text("扫码后按提示输入任意金额即可。感谢支持！")
+                .font(.caption).foregroundStyle(.secondary)
 
             HStack {
-                if qrImage != nil { Button("从占位资源移除") { qrImage = nil } }
                 Spacer()
                 Button("关闭") { dismiss() }
             }
         }
         .padding(24)
-        .frame(width: 420)
-        .onAppear { loadPlaceholderQR() }
+        .frame(width: 620)
+        .onAppear { loadDonateQRs() }
     }
 
-    /// 从应用资源/仓库 assets 目录读取占位二维码（如果存在真实替换图）。
-    private func loadPlaceholderQR() {
-        let candidates = [
-            Bundle.main.resourceURL?.appendingPathComponent("assets").appendingPathComponent(GerbeePDFInfo.donateAssetPath),
-            URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(GerbeePDFInfo.donateAssetPath),
+    /// 从应用资源 / 仓库 assets 目录读取打赏收款码。
+    private func loadDonateQRs() {
+        wechatImage = Self.loadImage(named: "donate-wechat", ext: "png")
+        alipayImage = Self.loadImage(named: "donate-alipay", ext: "jpg")
+    }
+
+    private static func loadImage(named: String, ext: String) -> NSImage? {
+        let candidates: [URL?] = [
+            Bundle.main.resourceURL?.appendingPathComponent("assets").appendingPathComponent("donate-qr-placeholder").appendingPathComponent("\(named).\(ext)"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("assets").appendingPathComponent("donate-qr-placeholder").appendingPathComponent("\(named).\(ext)"),
         ]
         for c in candidates.compactMap({ $0 }) {
-            for ext in ["png", "jpg", "jpeg"] {
-                let u = c.appendingPathExtension(ext)
-                if FileManager.default.fileExists(atPath: u.path), let img = NSImage(contentsOf: u) {
-                    qrImage = img
-                    return
+            if FileManager.default.fileExists(atPath: c.path), let img = NSImage(contentsOf: c) {
+                return img
+            }
+        }
+        return nil
+    }
+}
+
+struct QRCard: View {
+    let title: String
+    let image: NSImage?
+    let tint: Color
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .frame(width: 230, height: 300)
+                if let image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 214, height: 284)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                } else {
+                    VStack(spacing: 6) {
+                        Image(systemName: "qrcode").font(.system(size: 50)).foregroundStyle(.tertiary)
+                        Text("二维码缺失").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
+            Text(title).font(.callout.bold()).foregroundStyle(tint)
         }
     }
 }
