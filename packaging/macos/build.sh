@@ -30,7 +30,14 @@ swift build -c release --arch arm64 --arch x86_64 --scratch-path "$SCRATCH" \
 swift build -c release --arch arm64 --arch x86_64 --scratch-path "$SCRATCH" \
     --product gerbeepdf
 
-BIN_DIR="$SCRATCH/out/Products/Release"
+# 产物目录由 swift build 自己解析：本地 swiftpm 输出到 <scratch>/out/Products/Release，
+# 而 CI（Xcode 16 / Swift 6.0）走 xcodebuild 后端会输出到 <scratch>/apple/...，不能写死路径。
+BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --scratch-path "$SCRATCH" --show-bin-path)"
+if [ ! -x "$BIN_DIR/GerbeePDFApp" ] || [ ! -x "$BIN_DIR/gerbeepdf" ] || [ ! -x "$BIN_DIR/GerbeePDFFinderSync" ]; then
+    echo "ERROR: 产物目录缺少可执行文件: $BIN_DIR" >&2
+    ls -la "$BIN_DIR" >&2 || true
+    exit 1
+fi
 ls -la "$BIN_DIR"
 
 # ---- 2. 组装 .app ----
