@@ -22,3 +22,7 @@ Config/Local.xcconfig
 *.app
 *.zip
 *.log
+
+# 本地代码审计报告（仅本地留存，不上传 GitHub）
+audit/
+BUG_AUDIT_REPORT.md
