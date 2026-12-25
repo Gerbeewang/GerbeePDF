@@ -33,6 +33,7 @@
 - **签名与公证**：默认 ad-hoc 签名；正式包用环境变量 `SIGN_IDENTITY`（Developer ID Application）+ `NOTARIZE=1`（`NOTARY_PROFILE` 或 `APPLE_ID/APPLE_TEAM_ID/APPLE_APP_PASSWORD`）驱动，密钥不进仓库（`Config/Local.xcconfig` 已 gitignore）。
 - **打赏二维码**：用户已明确提供并授权提交的微信/支付宝收款码放在 `assets/donate-qr-placeholder/`（`donate-wechat.png`、`donate-alipay.jpg`），由资源文件运行时读取、不硬编码进源码；以后若要更换仍先问用户。
 - **合规**：根目录 `LICENSE` 是 MITNC-1.1（source-available，非 OSI 开源）；GPL/AGPL 风险或大体积引擎（Poppler、Ghostscript 等）禁止进主仓库，只作为独立可选扩展包/外部二进制，详见 `THIRD_PARTY_NOTICES.md`。
-- **本地验证习惯**：`swift test` 应保持全绿（6 个冒烟测试，含 OCR 约 40s）；出包后用 `open dist/GerbeePDF.app` 实机启动并打开 PDF 截图确认，CLI 用 `gerbeepdf-cli info` 验证。
+- **本地验证习惯**：`swift test` 应保持全绿（17 个冒烟测试，含 OCR）；出包后用 `open dist/GerbeePDF.app` 实机启动并打开 PDF 截图确认，CLI 用 `gerbeepdf-cli info` 验证。
+- **功能清单表格（唯一功能索引）**：根目录 `FEATURES_GUIDE.md` 是用户维护的「功能 → 怎么使用（使用教程）」两列表格。**以后每增加一个新功能，必须在 `FEATURES_GUIDE.md` 对应分类下继续向下补充一行（功能 + 操作教程）**；**用户提出想加新功能时，先读 `FEATURES_GUIDE.md` 查重**，已有相同/近似的功能就沿用或增强，不要重复造入口，确认无重复再开发。
 
 
