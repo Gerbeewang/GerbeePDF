@@ -241,6 +241,10 @@ struct ChangelogView: View {
             Text("更新日志").font(.title2.bold())
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    changelogEntry(version: "v0.3.3", date: "2026-12-26", items: [
+                        "修复通过「打开方式 / open -a / 访达多选」打开文件时每次多弹出一个窗口的问题（改为单窗口）",
+                        "修复多文件打开时合并面板只收到最后一个文件；多选 PDF / 图片 / Word / HTML / Markdown 稳定预填合并列表",
+                    ])
                     changelogEntry(version: "v0.3.2", date: "2026-12-26", items: [
                         "修复加密 PDF 以「保版面」策略导出 Word 时误报 LibreOffice 未能生成 DOCX 文件",
                         "新增加密 PDF Word 导出回归测试（可编辑与保版面全链路）",

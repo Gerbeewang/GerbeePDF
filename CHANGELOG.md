@@ -2,6 +2,18 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v0.3.3 — 2026-12-26
+
+### 中文
+- **修复通过「打开方式 / `open -a` / 访达多选」打开文件时每次多弹出一个窗口**：主场景由 `WindowGroup` 改为单窗口 `Window`；文件打开回调二次去重，并在 150ms 内合并同批到达的 URL，多选文件稳定弹出预填好的合并面板（含 Markdown/HTML/Word 先转 PDF），不再产生重复窗口或重复弹窗。
+- **修复多文件打开时合并面板只收到最后一个文件**：移除会截走文件 URL 的 `onOpenURL` 修饰器，统一由 `NSApplicationDelegate.application(_:open:)` 分发文件 URL 与 `gerbeepdf://` 扩展回调。
+- 版本号 `v0.3.3`（Build 7），主 App 与 Finder 扩展同步。
+
+### English
+- **Fixed an extra window appearing every time a file is opened via Finder “Open With”, `open -a`, or a multi-file selection**: the main scene is now a single-window `Window` instead of `WindowGroup`; file-open callbacks are de-duplicated and URLs arriving within 150 ms are coalesced into one batch, so multi-file opens reliably bring up the pre-filled merge sheet (converting Markdown/HTML/Word to PDF first) with no duplicate windows or sheets.
+- **Fixed the merge sheet receiving only the last file when opening multiple files at once**: removed the `onOpenURL` modifier that swallowed file URLs; file URLs and Finder-extension `gerbeepdf://` callbacks are now both routed through `NSApplicationDelegate.application(_:open:)`.
+- Version bumped to `v0.3.3` (Build 7), main App and Finder extension stay in sync.
+
 ## v0.3.2 — 2026-12-26
 
 ### 中文

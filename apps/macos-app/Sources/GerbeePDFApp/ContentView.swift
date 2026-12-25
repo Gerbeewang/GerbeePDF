@@ -13,16 +13,40 @@ import UniformTypeIdentifiers
 // MARK: - 主 App 入口
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// 系统可能在 100ms 内多次回调 application(_:open:)（例如 `open -a 应用 a.pdf b.pdf` 或访达多选），
+    /// 短暂聚合后再统一分发：1 个文件直接打开，多个文件弹合并面板。
+    private var pendingOpenURLs: [URL] = []
+    private var openCoalesceWork: DispatchWorkItem?
+
     /// Finder “打开方式”、拖到 Dock、`open -a GerbeePDF file` 都会走这里。
     func application(_ application: NSApplication, open urls: [URL]) {
         guard !urls.isEmpty else { return }
-        OpenExternalFiles.open(urls, state: AppState.shared)
-        application.activate(ignoringOtherApps: true)
+        let fileURLs = urls.filter { $0.isFileURL }
+        // 自定义 URL Scheme（gerbeepdf://，来自 Finder 扩展）不走文件合并逻辑
+        for url in urls where !url.isFileURL {
+            FinderRequestBridge.handle(url: url)
+        }
+        guard !fileURLs.isEmpty else { return }
+        for url in fileURLs where !pendingOpenURLs.contains(url) {
+            pendingOpenURLs.append(url)
+        }
+        openCoalesceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let batch = self.pendingOpenURLs
+            self.pendingOpenURLs = []
+            self.openCoalesceWork = nil
+            guard !batch.isEmpty else { return }
+            OpenExternalFiles.open(batch, state: AppState.shared)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        openCoalesceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // Dock 点击 / 重新激活时：把最小化或隐藏的窗口恢复出来；
-        // 没有任何窗口时交给 SwiftUI 的 WindowGroup 重新创建窗口。
+        // 没有任何窗口时交给 SwiftUI 的 Window 重新创建窗口。
         sender.activate(ignoringOtherApps: true)
         guard !sender.windows.isEmpty else { return true }
         for window in sender.windows where window.canBecomeKey {
@@ -40,7 +64,10 @@ struct GerbeePDFApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        WindowGroup {
+        // 单窗口应用：必须用 Window 而不是 WindowGroup。WindowGroup 会把每次「打开方式 / open -a 文件」
+        // 当成新的窗口请求，导致每打开一个文件就多出一个窗口（多选文件时窗口成倍增加）；
+        // 文件打开统一走 AppDelegate.application(_:open:) 这一个入口，onOpenURL 只处理 gerbeepdf:// 扩展回调。
+        Window("GerbeePDF", id: "main") {
             ContentView()
                 .environmentObject(state)
                 .environmentObject(updater)
@@ -49,15 +76,6 @@ struct GerbeePDFApp: App {
                     // 窗口重新出现/恢复时把窗口拉回可见屏幕范围，避免 App 像“没弹出来”
                     window.centerIfOffscreen()
                 })
-                .onOpenURL { url in
-                    // 系统“打开方式 / 拖到 Dock / open -a 带文件”会走 onOpenURL（file://）；
-                    // gerbeepdf:// 来自 Finder 扩展；两者都在这里分发。
-                    if url.isFileURL {
-                        OpenExternalFiles.open([url], state: state)
-                    } else {
-                        FinderRequestBridge.handle(url: url)
-                    }
-                }
                 .onAppear { FinderRequestBridge.start() }
         }
         .commands {
