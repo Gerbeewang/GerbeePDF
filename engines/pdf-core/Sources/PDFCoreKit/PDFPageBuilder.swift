@@ -37,25 +37,35 @@ public enum PDFPageBuilder {
     }
 
     /// 将多张图片合并为一个多页 PDF 文件（保持顺序与原始像素尺寸）。
+    /// 逐张解码、绘制并释放，避免整批位图同时驻留内存。
     public static func writeImagePDF(images: [URL], outputURL: URL) throws {
         guard !images.isEmpty else { throw PDFEngineError.emptyDocument }
-        guard let first = try? imagePage(url: images[0]) else {
+        // 仅用图片头信息校验第一张图片，避免重复解码（BUG-17）
+        let firstSize = ImageSupport.imagePixelSize(images[0])
+            ?? CGSize(width: 595, height: 842)
+        guard firstSize.width > 0, firstSize.height > 0 else {
             throw PDFEngineError.cannotOpen(images[0].lastPathComponent)
         }
-        let firstBox = first.bounds(for: .mediaBox)
-        var box = firstBox
-        guard let ctx = CGContext(outputURL as CFURL, mediaBox: &box, nil) else {
+        var defaultBox = CGRect(origin: .zero, size: firstSize)
+        guard let ctx = CGContext(outputURL as CFURL, mediaBox: &defaultBox, nil) else {
             throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
         }
+        var wrote = 0
         for url in images {
-            guard let image = ImageSupport.orientedCGImage(from: url) else { continue }
-            let size = CGSize(width: max(1, image.width), height: max(1, image.height))
-            var pageBox = CGRect(origin: .zero, size: size)
-            let boxData = NSData(bytes: &pageBox, length: MemoryLayout<CGRect>.size)
-            ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData] as CFDictionary)
-            ctx.draw(image, in: pageBox)
-            ctx.endPDFPage()
+            autoreleasepool {
+                guard let image = ImageSupport.orientedCGImage(from: url) else { return }
+                let size = CGSize(width: max(1, image.width), height: max(1, image.height))
+                var pageBox = CGRect(origin: .zero, size: size)
+                let boxData = NSData(bytes: &pageBox, length: MemoryLayout<CGRect>.size)
+                ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData] as CFDictionary)
+                ctx.draw(image, in: pageBox)
+                ctx.endPDFPage()
+                wrote += 1
+            }
         }
         ctx.closePDF()
+        guard wrote > 0 else {
+            throw PDFEngineError.cannotOpen(images[0].lastPathComponent)
+        }
     }
 }

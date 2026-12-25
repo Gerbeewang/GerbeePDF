@@ -113,14 +113,23 @@ public enum PageLayoutService {
         public var margin: CGFloat
         /// 是否把尺寸方向匹配每页原始方向（横向页继续横向）。
         public var keepOrientation: Bool
+        /// 显式方向策略：nil 按 keepOrientation 逻辑；.landscape/.portrait 强制全部页面方向。
+        public var orientation: Orientation?
+
+        public enum Orientation: String, CaseIterable, Sendable, Codable {
+            case portrait
+            case landscape
+        }
 
         public init(targetPreset: PageSizePreset = .a4, customSize: CGSize? = nil,
-                    scaleContent: Bool = true, margin: CGFloat = 0, keepOrientation: Bool = true) {
+                    scaleContent: Bool = true, margin: CGFloat = 0, keepOrientation: Bool = true,
+                    orientation: Orientation? = nil) {
             self.targetPreset = targetPreset
             self.customSize = customSize
             self.scaleContent = scaleContent
             self.margin = margin
             self.keepOrientation = keepOrientation
+            self.orientation = orientation
         }
     }
 
@@ -149,7 +158,11 @@ public enum PageLayoutService {
             guard let page = doc.page(at: i) else { continue }
             let disp = PDFExtrasSupport.displaySize(of: page)
             var target = baseSize
-            if options.keepOrientation {
+            if let explicit = options.orientation {
+                if explicit == .landscape {
+                    target = CGSize(width: baseSize.height, height: baseSize.width)
+                }
+            } else if options.keepOrientation {
                 let isLandscape = disp.width > disp.height
                 if isLandscape { target = CGSize(width: baseSize.height, height: baseSize.width) }
             } else if defaultLandscape {

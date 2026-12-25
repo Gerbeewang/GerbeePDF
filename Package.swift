@@ -14,7 +14,7 @@ let package = Package(
         .library(name: "PDFExtrasKit", targets: ["PDFExtrasKit"]),
         .executable(name: "gerbeepdf", targets: ["GerbeePDFCLI"]),
         .executable(name: "GerbeePDFApp", targets: ["GerbeePDFApp"]),
-        
+        .executable(name: "GerbeePDFFinderSync", targets: ["GerbeePDFFinderSync"]),
     ],
     targets: [
         // P0 核心：模型、文档操作、页面组织、栅格化、合并/拆分、导出图片

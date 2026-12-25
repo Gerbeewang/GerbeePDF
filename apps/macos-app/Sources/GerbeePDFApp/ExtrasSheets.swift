@@ -54,9 +54,10 @@ struct ExtractImagesSheet: View {
         guard panel.runModal() == .OK, let dir = panel.url else { return }
         let options = PDFImageExtractor.Options(format: format, jpegQuality: CGFloat(quality),
                                                 minPixelSize: max(1, minSize), deduplicate: deduplicate)
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在提取内嵌图片…") { progress in
-            let results = try PDFImageExtractor.extractImages(from: url, outputDirectory: dir, options: options, progress: progress)
+            let results = try PDFImageExtractor.extractImages(from: url, outputDirectory: dir, options: options, password: password, progress: progress)
             let ok = results.filter { $0.fileURL != nil }
             let skipped = results.count - ok.count
             var msg = "已提取 \(ok.count) 张图片到 \(dir.lastPathComponent)"
@@ -125,11 +126,12 @@ struct CropSheet: View {
         default: pages = nil
         }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-裁剪")
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在裁剪…", onSuccess: { _ in
             Task { @MainActor in state.open(url: out) }
         }) { progress in
-            try PageLayoutService.crop(url: url, options: .init(rect: rect, pageIndices: pages), outputURL: out, progress: progress)
+            try PageLayoutService.crop(url: url, options: .init(rect: rect, pageIndices: pages), outputURL: out, password: password, progress: progress)
             return "裁剪完成：\(out.lastPathComponent)"
         }
     }
@@ -180,11 +182,12 @@ struct PageSizeSheet: View {
                                                       scaleContent: scaleContent, margin: CGFloat(max(0, margin)),
                                                       keepOrientation: keepOrientation)
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-改纸张")
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在调整页面尺寸…", onSuccess: { _ in
             Task { @MainActor in state.open(url: out) }
         }) { progress in
-            try PageLayoutService.changePageSize(url: url, options: options, outputURL: out, progress: progress)
+            try PageLayoutService.changePageSize(url: url, options: options, outputURL: out, password: password, progress: progress)
             return "页面尺寸已调整：\(out.lastPathComponent)"
         }
     }
@@ -241,11 +244,12 @@ struct NUpSheet: View {
                                                    gap: CGFloat(gap), margin: CGFloat(margin),
                                                    drawBorder: drawBorder, showPageNumbers: showPageNumbers)
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-N合1")
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在拼版…", onSuccess: { _ in
             Task { @MainActor in state.open(url: out) }
         }) { progress in
-            try PageLayoutService.nUp(url: url, options: options, outputURL: out, progress: progress)
+            try PageLayoutService.nUp(url: url, options: options, outputURL: out, password: password, progress: progress)
             return "已生成 \(perSheet) 合 1 拼版：\(out.lastPathComponent)"
         }
     }
@@ -265,7 +269,7 @@ struct BookletSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("生成小册子（对折装订）").font(.title2.bold())
             Text("按“对折骑马钉”顺序重排页面：每张纸左右各一页，双面打印后对折即可装订成册。页数会自动补足到 4 的倍数（补白页）。").font(.callout).foregroundStyle(.secondary)
-            Text("当前文档共 \(state.summary?.pageCount ?? 0) 页 → 补足为 \(((state.summary?.pageCount ?? 0) + 3) / 4 * 4) 页（\((state.summary?.pageCount ?? 0) + 3) / 4 * 4 / 4 * 4 / 4 张纸，双面）").font(.caption).foregroundStyle(.secondary)
+            Text("当前文档共 \(state.summary?.pageCount ?? 0) 页 → 补足为 \(((state.summary?.pageCount ?? 0) + 3) / 4 * 4) 页（\(((state.summary?.pageCount ?? 0) + 3) / 4) 张纸，双面）").font(.caption).foregroundStyle(.secondary)
             Picker("输出纸张", selection: $landscape) {
                 Text("A4 横向（推荐，对折成 A5）").tag(true)
                 Text("A4 纵向").tag(false)
@@ -289,11 +293,12 @@ struct BookletSheet: View {
         let options = PageLayoutService.BookletOptions(landscape: landscape, gap: CGFloat(gap),
                                                        margin: CGFloat(margin), drawBorder: drawBorder)
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-小册子")
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在生成小册子…", onSuccess: { _ in
             Task { @MainActor in state.open(url: out) }
         }) { progress in
-            let padded = try PageLayoutService.makeBooklet(url: url, options: options, outputURL: out, progress: progress)
+            let padded = try PageLayoutService.makeBooklet(url: url, options: options, outputURL: out, password: password, progress: progress)
             return "小册子已生成（共 \(padded) 页 → \(padded / 4) 张纸双面）：\(out.lastPathComponent)"
         }
     }
@@ -347,11 +352,12 @@ struct PosterSheet: View {
                                                       rows: autoGrid ? nil : max(1, rows),
                                                       overlap: CGFloat(overlap), drawBorder: drawBorder)
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-海报分块")
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在生成海报分块…", onSuccess: { _ in
             Task { @MainActor in state.open(url: out) }
         }) { progress in
-            let r = try PageLayoutService.makePoster(url: url, options: options, outputURL: out, progress: progress)
+            let r = try PageLayoutService.makePoster(url: url, options: options, outputURL: out, password: password, progress: progress)
             return "已生成 \(r.columns)×\(r.rows) = \(r.pageCount) 块：\(out.lastPathComponent)"
         }
     }
@@ -384,11 +390,12 @@ struct HalveSheet: View {
         guard let url = state.documentURL else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-拆半")
         let v = vertical
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在拆分页面…", onSuccess: { _ in
             Task { @MainActor in state.open(url: out) }
         }) { progress in
-            try PageLayoutService.halvePages(url: url, vertical: v, outputURL: out, progress: progress)
+            try PageLayoutService.halvePages(url: url, vertical: v, outputURL: out, password: password, progress: progress)
             return "已拆半：\(out.lastPathComponent)"
         }
     }
@@ -462,11 +469,12 @@ struct FlattenSheet: View {
     private func run() {
         guard let url = state.documentURL else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-拍平")
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在拍平批注与表单…", onSuccess: { _ in
             Task { @MainActor in state.open(url: out) }
         }) { progress in
-            try FlattenService.flatten(url: url, outputURL: out, progress: progress)
+            try FlattenService.flatten(url: url, outputURL: out, password: password, progress: progress)
             return "已拍平：\(out.lastPathComponent)"
         }
     }
@@ -514,11 +522,12 @@ struct ColorSheet: View {
                                            contrast: CGFloat(contrast), saturation: CGFloat(saturation),
                                            dpi: CGFloat(dpi))
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-\(mode.displayName)")
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在进行颜色转换…", onSuccess: { _ in
             Task { @MainActor in state.open(url: out) }
         }) { progress in
-            try ColorService.convert(url: url, options: options, outputURL: out, progress: progress)
+            try ColorService.convert(url: url, options: options, outputURL: out, password: password, progress: progress)
             return "\(mode.displayName)完成：\(out.lastPathComponent)"
         }
     }
@@ -558,7 +567,7 @@ struct EditMetadataSheet: View {
     private func loadIfNeeded() {
         guard !loaded, let url = state.documentURL else { return }
         loaded = true
-        if let m = try? MetadataService.read(from: url) {
+        if let m = try? MetadataService.read(from: url, password: state.currentPassword) {
             title = m.title; author = m.author; subject = m.subject
             keywords = m.keywords.joined(separator: ", ")
             creator = m.creator; producer = m.producer
@@ -572,11 +581,12 @@ struct EditMetadataSheet: View {
         let meta = MetadataService.DocumentMetadata(title: title, author: author, subject: subject,
                                                     keywords: kws, creator: creator, producer: producer)
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-属性")
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在保存文档属性…", onSuccess: { _ in
             Task { @MainActor in state.open(url: out) }
         }) { progress in
-            try MetadataService.write(meta, to: url, outputURL: out)
+            try MetadataService.write(meta, to: url, outputURL: out, password: password)
             progress(1)
             return "文档属性已保存：\(out.lastPathComponent)"
         }
@@ -634,14 +644,18 @@ struct CompareSheet: View {
     private func run() {
         guard let left = state.documentURL, let right = otherURL else { return }
         let th = threshold
+        let password = state.currentPassword
         state.runTask("正在对比文档…", onSuccess: { _ in
-            if let r = PDFCompareService.lastResult { self.result = r }
+            if let r = Self.lastComputed { self.result = r }
         }) { progress in
             let r = try PDFCompareService.compare(left: left, right: right, threshold: th, progress: progress)
-            PDFCompareService.lastResult = r
+            Self.lastComputed = r
             return "对比完成：\(r.changedPages) 页有差异 / 共 \(r.totalPages) 页"
         }
     }
+
+    /// 供对比任务回调读取最近结果（清除 PDFCompareService 的全局静态存储）。
+    private static var lastComputed: PDFCompareService.CompareResult?
 }
 
 // MARK: - 导入转换（HTML / Word / 文本 / Markdown → PDF）
@@ -826,24 +840,23 @@ struct PrintSheet: View {
         guard let url = state.documentURL else { return }
         let m = mode, c = max(1, columns), r = max(1, rows), land = landscape
         dismiss()
+        let password = state.currentPassword
         if m == 0 {
             Task { @MainActor in
-                if let view = PrintService.Console.shared.currentPDFView, let doc = view.document {
-                    view.print(with: NSPrintInfo.shared, autoRotate: true)
-                } else {
-                    PrintService.print(url: url)
-                }
+                PrintService.Console.shared.printCurrentDocument(nil)
             }
         } else {
-            // 生成拼版后打印（后台处理，避免阻塞 UI）
+            // 生成拼版后打印（后台处理，避免阻塞 UI）；打印完成后清理临时文件
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-print-\(UUID().uuidString).pdf")
             state.runTask("正在生成打印版…", onSuccess: { _ in
                 Task { @MainActor in
                     PrintService.print(url: tmp)
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    try? FileManager.default.removeItem(at: tmp)
                 }
             }) { progress in
                 try PageLayoutService.nUp(url: url, options: .init(columns: c, rows: r, landscape: land,
-                                                                   drawBorder: true), outputURL: tmp, progress: progress)
+                                                                   drawBorder: true), outputURL: tmp, password: password, progress: progress)
                 return "已生成打印版"
             }
         }

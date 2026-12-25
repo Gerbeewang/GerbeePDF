@@ -36,9 +36,14 @@ cat > "$QA_MERGE/Contents/document.wflow" <<WF
     <key>ActionName</key><string>Run Shell Script</string>
     <key>ActionParameters</key><dict>
       <key>COMMAND_STRING</key><string>set -e
-OUT="\$(dirname "\$1")/\$(basename "\$1" .pdf)-合并-\$(date +%H%M%S).pdf"
+# 用去掉扩展名的文件名作为合并结果前缀（兼容 .jpg / .png 混合选择，不再残留旧扩展名）
+FIRST="\$1"
+BASE="\$(basename "\$FIRST")"
+BASE="\${BASE%.*}"
+OUT="\$(dirname "\$FIRST")/\${BASE}-合并-\$(date +%H%M%S).pdf"
 "$CLI" merge "\$OUT" "\$@"
-osascript -e "display notification \"合并完成: \$OUT\" with title \"GerbeePDF\""</string>
+# 通过 argv 安全传参给 osascript，避免路径含引号/反引号/\$(...) 时破坏语法或注入命令
+osascript -e 'on run argv' -e 'display notification ("合并完成: " &amp; item 1 of argv) with title "GerbeePDF"' -e 'end run' "\$OUT"</string>
       <key>CheckedForUserDefaultShell</key><true/>
       <key>inputMethod</key><integer>1</integer>
       <key>shell</key><string>/bin/bash</string>
@@ -68,7 +73,6 @@ QA_COMPRESS="$SERVICES_DIR/GerbeePDF-压缩PDF.workflow"
 rm -rf "$QA_COMPRESS"; mkdir -p "$QA_COMPRESS/Contents"
 cp "$QA_MERGE/Contents/Info.plist" "$QA_COMPRESS/Contents/Info.plist"
 sed -i '' 's/GerbeePDF：快速合并为 PDF/GerbeePDF：压缩 PDF/' "$QA_COMPRESS/Contents/Info.plist"
-sed -i '' 's|"$CLI" merge "\$OUT" "\$@"|"$CLI" compress "\$1" --out "\$OUT"|' "$QA_MERGE/Contents/document.wflow" 2>/dev/null || true
 cat > "$QA_COMPRESS/Contents/document.wflow" <<WF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -82,9 +86,19 @@ cat > "$QA_COMPRESS/Contents/document.wflow" <<WF
     <key>ActionName</key><string>Run Shell Script</string>
     <key>ActionParameters</key><dict>
       <key>COMMAND_STRING</key><string>set -e
-OUT="\$(dirname "\$1")/\$(basename "\$1" .pdf)-压缩.pdf"
-"$CLI" compress "\$1" --out "\$OUT"
-osascript -e "display notification \"压缩完成: \$OUT\" with title \"GerbeePDF\""</string>
+# 遍历全部选中的 PDF，逐个压缩（不再只处理第 1 个）
+COUNT=0
+for f in "\$@"; do
+  case "\$f" in
+    *.pdf|*.PDF) ;;
+    *) continue ;;
+  esac
+  OUT="\${f%.*}-压缩.pdf"
+  "$CLI" compress "\$f" --out "\$OUT"
+  COUNT=\$((COUNT + 1))
+done
+# 统一通知（通过 argv 安全传参）
+osascript -e 'on run argv' -e 'display notification ("压缩完成，共 " &amp; item 1 of argv &amp; " 个文件") with title "GerbeePDF"' -e 'end run' "\$COUNT"</string>
       <key>CheckedForUserDefaultShell</key><true/>
       <key>inputMethod</key><integer>1</integer>
       <key>shell</key><string>/bin/bash</string>
@@ -110,5 +124,5 @@ osascript -e "display notification \"压缩完成: \$OUT\" with title \"GerbeePD
 WF
 
 /System/Library/CoreServices/pbs -update 2>/dev/null || true
-echo "已安装快速操作到 $SERVICES_DIR："
+echo "已安装快速操作到 ${SERVICES_DIR}:"
 ls -d "$SERVICES_DIR"/GerbeePDF-*.workflow

@@ -68,10 +68,10 @@ struct GerbeePDFApp: App {
             CommandGroup(replacing: .saveItem) {
                 Button("保存") { state.saveDocument() }
                     .keyboardShortcut("s", modifiers: .command)
-                    .disabled(state.document == nil)
+                    .disabled(state.document == nil || state.needsPassword)
                 Button("另存为…") { state.saveDocumentAs() }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
-                    .disabled(state.document == nil)
+                    .disabled(state.document == nil || state.needsPassword)
             }
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") { updater.check() }
@@ -79,6 +79,7 @@ struct GerbeePDFApp: App {
             CommandGroup(replacing: .printItem) {
                 Button("打印…") { PrintService.Console.shared.printCurrentDocument(nil) }
                     .keyboardShortcut("p", modifiers: .command)
+                    .disabled(state.document == nil)
             }
             CommandGroup(after: .pasteboard) {
                 Divider()
@@ -87,7 +88,9 @@ struct GerbeePDFApp: App {
                     else { NotificationCenter.default.post(name: .gerbeeOpenImportSheet, object: nil) }
                 }
                 Button("批量工作流…") { state.showWorkflowSheet = true }
+                    .disabled(state.document == nil)
                 Button("对比两个 PDF…") { state.showCompareSheet = true }
+                    .disabled(state.document == nil)
                 Button("修复 PDF…") { state.showRepairSheet = true }
             }
         }
@@ -152,6 +155,10 @@ struct ContentView: View {
         ZStack {
             if state.document != nil {
                 MainWorkspace()
+            } else if state.needsPassword {
+                // 冷启动打开加密 PDF：此时还没有任何文档，需要在这里展示密码输入界面
+                PasswordPromptView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 EmptyStateView()
             }
@@ -176,6 +183,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: $state.showAbout) { AboutView().environmentObject(updater) }
         .sheet(isPresented: $state.showSettings) { SettingsView().environmentObject(state).environmentObject(updater) }
+        .sheet(isPresented: $state.showMetadataSheet) { MetadataSheet() }
         .sheet(isPresented: $state.showMergeSheet) { MergeSheet() }
         .sheet(isPresented: $state.showSplitSheet) { SplitSheet() }
         .sheet(isPresented: $state.showExportImagesSheet) { ExportImagesSheet() }
@@ -238,7 +246,7 @@ struct ContentView: View {
             Button { state.showCompressSheet = true } label: { Label("压缩", systemImage: "arrow.down.right.and.arrow.up.left") }
                 .disabled(state.document == nil).help("压缩 PDF 体积")
             Button { state.showPrintSheet = true } label: { Label("打印", systemImage: "printer") }
-                .help("打印当前 PDF（⌘P）")
+                .disabled(state.document == nil).help("打印当前 PDF（⌘P）")
             Button { state.showFinderGuide = true } label: { Label("右键菜单", systemImage: "contextualmenu.and.cursorarrow") }
                 .help("Finder 右键菜单与系统扩展")
             Spacer()
@@ -280,20 +288,19 @@ struct EmptyStateView: View {
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) {
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var urls: [URL] = []
         for p in providers {
+            group.enter()
             p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                defer { group.leave() }
                 guard let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                DispatchQueue.main.async {
-                    if ImageSupport.isSupportedImage(url) {
-                        // 图片先转成临时 PDF 或提示；这里直接作为一页 PDF 打开会丢，转换后打开
-                        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".pdf")
-                        try? PDFPageBuilder.writeImagePDF(images: [url], outputURL: tmp)
-                        state.open(url: tmp)
-                    } else {
-                        state.open(url: url)
-                    }
-                }
+                lock.lock(); urls.append(url); lock.unlock()
             }
+        }
+        group.notify(queue: .main) {
+            OpenExternalFiles.open(urls, state: state)
         }
     }
 }
@@ -318,13 +325,7 @@ enum OpenPanel {
         panel.allowsMultipleSelection = false
         panel.message = "选择 PDF 或图片文件"
         if panel.runModal() == .OK, let url = panel.url {
-            if ImageSupport.isSupportedImage(url) {
-                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".pdf")
-                try? PDFPageBuilder.writeImagePDF(images: [url], outputURL: tmp)
-                state.open(url: tmp)
-            } else {
-                state.open(url: url)
-            }
+            OpenExternalFiles.open([url], state: state)
         }
     }
 }
@@ -355,6 +356,24 @@ struct MainWorkspace: View {
         .searchable(text: $state.searchQuery, placement: .toolbar, prompt: "搜索文档内容")
         .onSubmit(of: .search) { state.performSearch() }
         .onChange(of: state.searchQuery) { _, _ in state.performSearch() }
+        .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
+            // 已打开文档时也能拖入：多文件弹出合并面板，单文件直接打开
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var urls: [URL] = []
+            for p in providers {
+                group.enter()
+                p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    defer { group.leave() }
+                    guard let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+                    lock.lock(); urls.append(url); lock.unlock()
+                }
+            }
+            group.notify(queue: .main) {
+                OpenExternalFiles.open(urls, state: state)
+            }
+            return true
+        }
     }
 }
 
@@ -370,7 +389,7 @@ struct PasswordPromptView: View {
                 .onSubmit { state.submitPassword() }
             if let err = state.openError { Text(err).foregroundStyle(.red).font(.callout) }
             HStack {
-                Button("取消") { state.closeDocument() }
+                Button("取消") { state.cancelPasswordPrompt() }
                 Button("解锁") { state.submitPassword() }.buttonStyle(.borderedProminent)
             }
         }
@@ -392,7 +411,15 @@ struct DocumentHeaderBar: View {
             }
             Spacer()
             if !state.searchHits.isEmpty || !state.searchQuery.isEmpty {
-                Text("\(state.searchHits.count) 处匹配").font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text(searchPositionText).font(.caption).foregroundStyle(.secondary)
+                    Button { state.stepSearchHit(-1) } label: { Image(systemName: "chevron.up") }
+                        .buttonStyle(.borderless).disabled(state.searchHits.isEmpty)
+                        .help("上一个匹配（⇧⌘G）")
+                    Button { state.stepSearchHit(1) } label: { Image(systemName: "chevron.down") }
+                        .buttonStyle(.borderless).disabled(state.searchHits.isEmpty)
+                        .help("下一个匹配（⌘G）")
+                }
             }
             Picker("视图", selection: Binding(get: { state.isSelectionMode }, set: { state.isSelectionMode = $0 })) {
                 Label("阅读", systemImage: "doc.text").tag(false)
@@ -402,6 +429,17 @@ struct DocumentHeaderBar: View {
             Button { state.showMetadataSheet = true } label: { Label("更多", systemImage: "ellipsis.circle") }
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
+    }
+
+    private var searchPositionText: String {
+        if state.searchHits.isEmpty {
+            return state.searchInProgress ? "搜索中…" : "0 处匹配"
+        }
+        if let active = state.activeSearchHit,
+           let idx = state.searchHits.firstIndex(where: { $0.pageIndex == active.pageIndex && $0.characterOffset == active.characterOffset && $0.occurrenceIndex == active.occurrenceIndex }) {
+            return "第 \(idx + 1) / \(state.searchHits.count) 处"
+        }
+        return "\(state.searchHits.count) 处匹配"
     }
 }
 
@@ -426,8 +464,9 @@ struct SidebarView: View {
                     ScrollView {
                         LazyVStack(spacing: 10) {
                             ForEach(Array(state.pageOrder.enumerated()), id: \.offset) { orderIndex, pageIndex in
+                                let cellKey = cellID(doc: doc, pageIndex: pageIndex)
                                 ThumbnailCell(pageIndex: pageIndex, doc: doc)
-                                    .id(pageIndex)
+                                    .id(cellKey)
                                     .onTapGesture {
                                         if state.isSelectionMode {
                                             state.toggleSelection(pageIndex)
@@ -450,13 +489,20 @@ struct SidebarView: View {
                         .padding(8)
                     }
                     .onChange(of: state.currentPageIndex) { _, new in
-                        withAnimation { proxy.scrollTo(new, anchor: .center) }
+                        if let doc = state.document {
+                            withAnimation { proxy.scrollTo(cellID(doc: doc, pageIndex: new), anchor: .center) }
+                        }
                     }
                 }
             } else {
                 Text("未打开文档").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    /// 缩略图唯一键：包含文档实例身份、页码与页面旋转角，切换文档/旋转/删页后强制刷新。
+    private func cellID(doc: PDFDocument, pageIndex: Int) -> String {
+        "\(ObjectIdentifier(doc).hashValue)-\(pageIndex)-\(doc.page(at: pageIndex)?.rotation ?? 0)"
     }
 }
 
@@ -465,6 +511,10 @@ struct ThumbnailCell: View {
     let doc: PDFDocument
     @EnvironmentObject var state: AppState
     @State private var image: NSImage?
+
+    private var cellKey: String {
+        "\(ObjectIdentifier(doc).hashValue)-\(pageIndex)-\(doc.page(at: pageIndex)?.rotation ?? 0)"
+    }
 
     var body: some View {
         VStack(spacing: 4) {
@@ -497,7 +547,11 @@ struct ThumbnailCell: View {
             Text("\(pageIndex + 1)")
                 .font(.caption2).foregroundStyle(.secondary)
         }
-        .task(id: pageIndex) { await loadThumbnail() }
+        .id(cellKey)
+        .task(id: cellKey) {
+            image = nil
+            await loadThumbnail()
+        }
     }
 
     private var isCurrent: Bool { state.currentPageIndex == pageIndex }
@@ -549,19 +603,20 @@ struct PDFViewWrapper: NSViewRepresentable {
         PrintService.Console.shared.currentPDFView = nsView
         PrintService.Console.shared.currentDocumentURL = state.documentURL
         if nsView.document !== doc { nsView.document = doc }
-        if let hit = state.activeSearchHit, let page = doc.page(at: hit.pageIndex) {
-            if let sel = doc.findString(state.searchQuery, withOptions: [.caseInsensitive]).first(where: { $0.pages.first == page }) {
-                nsView.setCurrentSelection(sel, animate: true)
-                if let first = hit.bounds.first {
-                    nsView.go(to: first, on: page)
-                }
-            }
+        // 仅当活动命中变化时才在 PDFView 中定位（避免任何视图刷新都在主线程重跑整本 findString）
+        let hitKey = state.activeSearchHit.map { "\($0.pageIndex)-\($0.characterOffset)-\($0.occurrenceIndex)" } ?? ""
+        if context.coordinator.lastHitKey != hitKey, let hit = state.activeSearchHit {
+            context.coordinator.lastHitKey = hitKey
+            context.coordinator.focus(hit: hit, in: nsView, doc: doc, query: state.searchQuery)
+        } else if hitKey.isEmpty {
+            context.coordinator.lastHitKey = ""
         }
     }
 
     final class Coordinator: NSObject {
         weak var pdfView: PDFView?
         let state: AppState
+        var lastHitKey: String = ""
         init(state: AppState) { self.state = state }
 
         @objc func jump(_ note: Notification) {
@@ -576,6 +631,28 @@ struct PDFViewWrapper: NSViewRepresentable {
                 if state.currentPageIndex != idx { state.currentPageIndex = idx }
             }
         }
+
+        /// 定位到指定搜索命中（支持同页多处命中：按 pageIndex + occurrenceIndex 选择对应选区）。
+        func focus(hit: SearchHit, in view: PDFView, doc: PDFDocument, query: String) {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let page = doc.page(at: hit.pageIndex) else { return }
+            let all = doc.findString(trimmed, withOptions: [.caseInsensitive])
+            let pageSelections = all.filter { $0.pages.first == page }
+            let sel = pageSelections.indices.contains(hit.occurrenceIndex)
+                ? pageSelections[hit.occurrenceIndex]
+                : pageSelections.first
+            if let sel {
+                view.setCurrentSelection(sel, animate: true)
+            }
+            if let first = hit.bounds.first {
+                view.go(to: first, on: page)
+            } else {
+                view.go(to: page)
+            }
+            Task { @MainActor in
+                if state.currentPageIndex != hit.pageIndex { state.currentPageIndex = hit.pageIndex }
+            }
+        }
     }
 }
 
@@ -586,7 +663,7 @@ enum PageOrganizer {
     @MainActor
     private static func reopen(_ out: URL, keepingPage page: Int, state: AppState) {
         Task { @MainActor in
-            state.open(url: out)
+            state.open(url: out, password: state.currentPassword)
             if let doc = state.document, doc.pageCount > 0 {
                 state.currentPageIndex = min(max(0, page), doc.pageCount - 1)
                 NotificationCenter.default.post(name: .gerbeeJumpToPage, object: state.currentPageIndex)
@@ -599,10 +676,11 @@ enum PageOrganizer {
         guard let url = state.documentURL, !pages.isEmpty else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-已删页")
         let page = state.currentPageIndex
+        let password = state.currentPassword
         state.runTask("正在删除页面…", onSuccess: { _ in
             reopen(out, keepingPage: page, state: state)
         }) { progress in
-            try PDFDocumentService.deletePages(url: url, pageIndices: pages, outputURL: out)
+            try PDFDocumentService.deletePages(url: url, pageIndices: pages, outputURL: out, password: password)
             progress(1)
             return "已删除 \(pages.count) 页"
         }
@@ -613,10 +691,11 @@ enum PageOrganizer {
         guard let url = state.documentURL else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-已旋转")
         let page = state.currentPageIndex
+        let password = state.currentPassword
         state.runTask("正在旋转页面…", onSuccess: { _ in
             reopen(out, keepingPage: page, state: state)
         }) { progress in
-            try PDFDocumentService.rotatePages(url: url, pageIndices: pages, rotation: degrees, outputURL: out)
+            try PDFDocumentService.rotatePages(url: url, pageIndices: pages, rotation: degrees, outputURL: out, password: password)
             progress(1)
             return "已旋转 \(pages.count) 页"
         }
@@ -626,10 +705,11 @@ enum PageOrganizer {
     static func extract(pages: [Int], state: AppState) {
         guard let url = state.documentURL, !pages.isEmpty else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-提取")
+        let password = state.currentPassword
         state.runTask("正在提取页面…", onSuccess: { _ in
             reopen(out, keepingPage: 0, state: state)
         }) { progress in
-            try PDFDocumentService.extractPages(url: url, pageIndices: pages, outputURL: out)
+            try PDFDocumentService.extractPages(url: url, pageIndices: pages, outputURL: out, password: password)
             progress(1)
             return "已提取 \(pages.count) 页"
         }
@@ -672,14 +752,30 @@ extension Notification.Name {
 
 enum FinderRequestBridge {
     private static var started = false
+    /// 最近已处理的请求 ID 去重表（三通道并发到达时只执行一次）
+    private static var processedIDs: [String] = []
+    private static let processedLimit = 64
+
+    private static func markProcessed(_ id: String?) {
+        guard let id, !id.isEmpty else { return }
+        if processedIDs.contains(id) { return }
+        processedIDs.append(id)
+        if processedIDs.count > processedLimit { processedIDs.removeFirst(processedIDs.count - processedLimit) }
+    }
+
+    private static func isProcessed(_ id: String?) -> Bool {
+        guard let id, !id.isEmpty else { return false }
+        return processedIDs.contains(id)
+    }
 
     @MainActor
     static func start() {
         guard !started else { return }
         started = true
         DistributedNotificationCenter.default().addObserver(forName: GerbeeShared.distributedNotification,
-                                                             object: nil, queue: .main) { _ in
-            Task { @MainActor in handlePending() }
+                                                             object: nil, queue: .main) { note in
+            let id = note.object as? String
+            Task { @MainActor in handlePending(triggerID: id) }
         }
         // 启动时处理残留请求
         Task { @MainActor in handlePending() }
@@ -687,15 +783,31 @@ enum FinderRequestBridge {
 
     @MainActor
     static func handle(url: URL) {
-        guard let (action, paths) = GerbeeShared.URLScheme.parse(url) else { return }
-        execute(action: action, paths: paths)
+        guard let parsed = GerbeeShared.URLScheme.parseWithID(url) else { return }
+        if isProcessed(parsed.id) { return }
+        markProcessed(parsed.id)
+        // 清理同 ID 的磁盘 JSON 与其它通道重复投递
+        if let id = parsed.id, !id.isEmpty {
+            GerbeeShared.removeRequest(id: id)
+        } else {
+            // 旧版扩展不带 id：按动作+路径去重
+            let key = "legacy-\(parsed.action.rawValue)-\(parsed.paths.joined(separator: "|"))"
+            if isProcessed(key) { return }
+            markProcessed(key)
+        }
+        execute(action: parsed.action, paths: parsed.paths)
     }
 
     @MainActor
-    static func handlePending() {
+    static func handlePending(triggerID: String? = nil) {
+        // 按创建时间顺序处理所有未去重请求（队列中的多个请求不丢弃）；同 ID 仅执行一次
         let requests = GerbeeShared.drainRequests()
-        guard let last = requests.last else { return }
-        execute(action: last.action, paths: last.urls)
+        for req in requests {
+            if isProcessed(req.id) { continue }
+            markProcessed(req.id)
+            execute(action: req.action, paths: req.urls)
+        }
+        _ = triggerID
     }
 
     @MainActor
@@ -706,31 +818,58 @@ enum FinderRequestBridge {
         NSApp.activate(ignoringOtherApps: true)
         switch action {
         case .open:
-            state.open(url: urls[0])
+            OpenExternalFiles.open([urls[0]], state: state)
             NSApp.activate(ignoringOtherApps: true)
         case .quickMerge:
             let out = OutputNaming.uniqueURL(basedOn: urls[0], suffix: "-合并", directory: urls[0].deletingLastPathComponent())
             state.runTask("正在合并 \(urls.count) 个文件…", onSuccess: { _ in
-                state.open(url: out)
+                Task { @MainActor in state.open(url: out) }
             }) { progress in
                 try PDFDocumentService.merge(inputs: urls, outputURL: out, progress: progress)
                 return "已合并为 \(out.lastPathComponent)"
             }
         case .compress:
-            let out = OutputNaming.uniqueURL(basedOn: urls[0], suffix: "-压缩")
-            state.runTask("正在压缩…", onSuccess: { _ in
-                state.open(url: out)
+            // 多选时逐个压缩
+            let targets = urls.filter { $0.pathExtension.lowercased() == "pdf" }
+            let inputs = targets.isEmpty ? [urls[0]] : targets
+            let outs = inputs.map { OutputNaming.uniqueURL(basedOn: $0, suffix: "-压缩") }
+            state.runTask("正在压缩 \(inputs.count) 个 PDF…", onSuccess: { _ in
+                if let first = outs.first { Task { @MainActor in state.open(url: first) } }
             }) { progress in
-                let r = try PDFCompressor.compress(.init(inputURL: urls[0], outputURL: out, preset: .balanced), progress: progress)
-                return "压缩完成：\(PDFCompressor.formatBytes(r.compressedBytes))（节省 \(String(format: "%.0f", r.savedPercent))%）"
+                var savedTotal: Int64 = 0
+                var lastResult: CompressionResult?
+                for (i, input) in inputs.enumerated() {
+                    let r = try PDFCompressor.compress(.init(inputURL: input, outputURL: outs[i], preset: .balanced)) { p in
+                        progress((Double(i) + p) / Double(inputs.count))
+                    }
+                    savedTotal += r.savedBytes
+                    lastResult = r
+                }
+                if inputs.count == 1, let r = lastResult {
+                    return "压缩完成：\(PDFCompressor.formatBytes(r.compressedBytes))（节省 \(String(format: "%.0f", r.savedPercent))%）"
+                }
+                return "已压缩 \(inputs.count) 个 PDF（共节省 \(PDFCompressor.formatBytes(savedTotal))）"
             }
         case .exportImages:
-            let dir = urls[0].deletingLastPathComponent().appendingPathComponent(urls[0].deletingPathExtension().lastPathComponent + "-图片")
-            state.runTask("正在导出图片…", onSuccess: { _ in
-                NSWorkspace.shared.open(dir)
+            // 多选时逐个导出到各自 <文件名>-图片 目录
+            let targets = urls.filter { $0.pathExtension.lowercased() == "pdf" }
+            let inputs = targets.isEmpty ? [urls[0]] : targets
+            let dirs = inputs.map { $0.deletingLastPathComponent().appendingPathComponent($0.deletingPathExtension().lastPathComponent + "-图片") }
+            state.runTask("正在导出 \(inputs.count) 个 PDF 的图片…", onSuccess: { _ in
+                if let first = dirs.first { NSWorkspace.shared.open(first) }
             }) { progress in
-                let results = try PDFDocumentService.exportImages(url: urls[0], options: .init(outputDirectory: dir, dpi: 150, format: .png), progress: progress)
-                return "已导出 \(results.count) 张图片到 \(dir.lastPathComponent)"
+                var total = 0
+                for (i, input) in inputs.enumerated() {
+                    let results = try PDFDocumentService.exportImages(
+                        url: input,
+                        options: .init(outputDirectory: dirs[i], dpi: 150, format: .png),
+                        progress: { p in progress((Double(i) + p) / Double(inputs.count)) })
+                    total += results.count
+                }
+                if dirs.count == 1 {
+                    return "已导出 \(total) 张图片到 \(dirs[0].lastPathComponent)"
+                }
+                return "已导出 \(total) 张图片到 \(dirs.count) 个文件夹"
             }
         }
     }
@@ -741,21 +880,33 @@ enum FinderRequestBridge {
 enum OpenExternalFiles {
     @MainActor
     static func open(_ urls: [URL], state: AppState) {
-        guard let first = urls.first else { return }
+        guard !urls.isEmpty else { return }
         DispatchQueue.main.async {
+            if urls.count >= 2 {
+                // 多文件拖入：按说明弹出合并面板并预填文件列表
+                state.pendingMergeFiles = urls
+                state.showMergeSheet = true
+                return
+            }
+            let first = urls[0]
             if ImageSupport.isSupportedImage(first) {
                 let tmp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent(first.deletingPathExtension().lastPathComponent + ".pdf")
-                try? PDFPageBuilder.writeImagePDF(images: [first], outputURL: tmp)
-                state.open(url: tmp)
+                    .appendingPathComponent("gerbee-\(UUID().uuidString)-\(first.deletingPathExtension().lastPathComponent).pdf")
+                do {
+                    try PDFPageBuilder.writeImagePDF(images: [first], outputURL: tmp)
+                    state.open(url: tmp)
+                } catch {
+                    state.errorMessage = "无法转换图片：\(error.localizedDescription)"
+                }
             } else if PDFImportService.isSupported(first) {
                 // 文档类（HTML/Word/RTF/文本/Markdown）自动转为临时 PDF 后打开
                 let tmp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent(first.deletingPathExtension().lastPathComponent + "-转换.pdf")
-                if (try? PDFImportService.importToPDF(inputURL: first, outputURL: tmp)) != nil {
+                    .appendingPathComponent("gerbee-\(UUID().uuidString)-\(first.deletingPathExtension().lastPathComponent)-转换.pdf")
+                do {
+                    _ = try PDFImportService.importToPDF(inputURL: first, outputURL: tmp)
                     state.open(url: tmp)
-                } else {
-                    state.open(url: first)
+                } catch {
+                    state.errorMessage = "无法转换文件：\(error.localizedDescription)"
                 }
             } else {
                 state.open(url: first)

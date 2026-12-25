@@ -57,11 +57,18 @@ struct MergeSheet: View {
         }
         .padding(22)
         .frame(width: 620, height: 460)
+        .onAppear {
+            // 拖入多文件时预填文件列表
+            if !state.pendingMergeFiles.isEmpty {
+                files = state.pendingMergeFiles
+                state.pendingMergeFiles = []
+            }
+        }
     }
 
     private func filePageCount(_ url: URL) -> Int {
         if ImageSupport.isSupportedImage(url) { return 1 }
-        return (try? PDFDocumentService.summary(url: url).pageCount) ?? 0
+        return (try? PDFDocumentService.summary(url: url, password: state.currentPassword).pageCount) ?? 0
     }
 
     private func addFiles() {
@@ -81,9 +88,12 @@ struct MergeSheet: View {
     private func runMerge() {
         let inputs = files
         let output = outputURL ?? OutputNaming.uniqueURL(basedOn: inputs[0], suffix: "-合并")
+        let password = state.currentPassword
         dismiss()
-        state.runTask("正在合并 \(inputs.count) 个文件…") { progress in
-            try PDFDocumentService.merge(inputs: inputs, outputURL: output, progress: progress)
+        state.runTask("正在合并 \(inputs.count) 个文件…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: output) }
+        }) { progress in
+            try PDFDocumentService.merge(inputs: inputs, outputURL: output, password: password, progress: progress)
             return "已合并为 \(output.lastPathComponent)（\(inputs.count) 个来源）"
         }
     }
@@ -97,6 +107,7 @@ struct SplitSheet: View {
     @State private var mode = 0
     @State private var everyN = 2
     @State private var rangeText = ""
+    @State private var rangeError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -112,6 +123,9 @@ struct SplitSheet: View {
             if mode == 2 {
                 TextField("1-3,5", text: $rangeText).textFieldStyle(.roundedBorder).frame(width: 260)
                 Text("页范围从 1 开始，逗号分隔，每段生成一个文件").font(.caption).foregroundStyle(.secondary)
+                if let rangeError {
+                    Text(rangeError).font(.caption).foregroundStyle(.red)
+                }
             }
             Text("输出目录：原文件所在目录，自动按 split-xxx.pdf 命名并防重名。").font(.caption).foregroundStyle(.secondary)
             HStack {
@@ -129,31 +143,23 @@ struct SplitSheet: View {
         switch mode {
         case 0: splitMode = .eachPage
         case 1: splitMode = .everyN(max(1, everyN))
-        default: splitMode = .ranges(parseRanges(rangeText))
-        }
-        let options = PDFDocumentService.SplitOptions(mode: splitMode, outputDirectory: dir, fileNamePrefix: url.deletingPathExtension().lastPathComponent + "-split")
-        dismiss()
-        state.runTask("正在拆分…") { progress in
-            let outputs = try PDFDocumentService.split(url: url, options: options)
-            progress(1)
-            return "已拆分为 \(outputs.count) 个文件"
-        }
-    }
-
-    private func parseRanges(_ text: String) -> [[Int]] {
-        var groups: [[Int]] = []
-        for part in text.split(whereSeparator: { ",，;；".contains($0) }) {
-            let s = part.trimmingCharacters(in: .whitespaces)
-            if s.contains("-") {
-                let comps = s.split(separator: "-").compactMap { Int($0) }
-                if comps.count == 2 {
-                    groups.append(Array((comps[0]...comps[1]).map { $0 - 1 }))
-                }
-            } else if let n = Int(s) {
-                groups.append([n - 1])
+        default:
+            do {
+                splitMode = .ranges(try PDFDocumentService.parsePageRanges(rangeText))
+                rangeError = nil
+            } catch {
+                rangeError = error.localizedDescription
+                return
             }
         }
-        return groups
+        let options = PDFDocumentService.SplitOptions(mode: splitMode, outputDirectory: dir, fileNamePrefix: url.deletingPathExtension().lastPathComponent + "-split")
+        let password = state.currentPassword
+        dismiss()
+        state.runTask("正在拆分…") { progress in
+            let outputs = try PDFDocumentService.split(url: url, options: options, password: password)
+            progress(1)
+            return outputs.count == 1 ? "已拆分为 \(outputs[0].lastPathComponent)" : "已拆分为 \(outputs.count) 个文件"
+        }
     }
 }
 
@@ -193,7 +199,8 @@ struct ExportImagesSheet: View {
                 Text("全部页面").tag(2)
             }.pickerStyle(.segmented)
             Toggle("灰度输出", isOn: $grayscale)
-            Toggle("透明背景（PNG）", isOn: $transparent)
+            Toggle("透明背景（PNG）", isOn: Binding(get: { transparent && format == .png }, set: { transparent = $0 }))
+                .disabled(format == .jpeg)
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
@@ -217,13 +224,17 @@ struct ExportImagesSheet: View {
         case 1: pages = state.selectedPages.isEmpty ? [state.currentPageIndex] : state.selectedPages.sorted()
         default: pages = nil
         }
+        // 防重名：目录里已有同名导出的图片时自动追加 -2、-3 前缀
+        let prefix = OutputNaming.uniqueImageBase(basedOn: url, suffix: "")
+        let useTransparent = (format == .png) && transparent
         let options = ExportImageOptions(outputDirectory: dir, dpi: CGFloat(dpi), format: format,
                                           jpegQuality: CGFloat(quality), pageIndices: pages,
-                                          fileNamePrefix: url.deletingPathExtension().lastPathComponent,
-                                          transparentBackground: false, grayscale: grayscale)
+                                          fileNamePrefix: prefix,
+                                          transparentBackground: useTransparent, grayscale: grayscale)
+        let password = state.currentPassword
         dismiss()
         state.runTask("正在导出图片…") { progress in
-            let results = try PDFDocumentService.exportImages(url: url, options: options, progress: progress)
+            let results = try PDFDocumentService.exportImages(url: url, options: options, password: password, progress: progress)
             let total = results.reduce(Int64(0)) { $0 + $1.byteSize }
             return "已导出 \(results.count) 张图片（\(PDFCompressor.formatBytes(total))）到 \(dir.lastPathComponent)"
         }
@@ -263,7 +274,7 @@ struct CompressSheet: View {
                 }
                 Text("会从所选档位开始逐级增强压缩，直到达到目标体积或到达极限档位。").font(.caption).foregroundStyle(.secondary)
             }
-            Text("说明：轻度及以上档位会把页面重编码为 JPEG（文字不再可选中，但可配合 OCR 重新生成可搜索文本层）；无损档保留文本与矢量。")
+            Text("说明：轻度及以上档位会把页面重编码为 JPEG（默认保留隐藏文本层，仍可搜索/选中；无损档保留文本与矢量）。")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Spacer()
@@ -279,9 +290,12 @@ struct CompressSheet: View {
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-压缩")
         let target: Int64? = useTarget ? Int64(max(0, targetMB * 1024 * 1024 + targetKB * 1024)) : nil
         let pr = preset
+        let password = state.currentPassword
         dismiss()
-        state.runTask("正在压缩…") { progress in
-            let r = try PDFCompressor.compress(.init(inputURL: url, outputURL: out, preset: pr, targetBytes: target), progress: progress)
+        state.runTask("正在压缩…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            let r = try PDFCompressor.compress(.init(inputURL: url, outputURL: out, preset: pr, targetBytes: target, password: password), progress: progress)
             var msg = "压缩完成：\(PDFCompressor.formatBytes(r.originalBytes)) → \(PDFCompressor.formatBytes(r.compressedBytes))（节省 \(String(format: "%.0f", r.savedPercent))%）"
             if !r.note.isEmpty { msg += "；\(r.note)" }
             return msg
@@ -341,13 +355,21 @@ struct WatermarkSheet: View {
         let pages: [Int]?
         switch scope {
         case 0: pages = [state.currentPageIndex]
-        case 1: pages = state.selectedPages.sorted()
+        case 1:
+            guard !state.selectedPages.isEmpty else {
+                state.errorMessage = "尚未选中页面：请先在左侧缩略图栏（或「组织」视图）勾选要加水印的页面，或改用「当前页 / 全部页面」。"
+                return
+            }
+            pages = state.selectedPages.sorted()
         default: pages = nil
         }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-水印")
+        let password = state.currentPassword
         dismiss()
-        state.runTask("正在添加水印…") { progress in
-            try DocumentEnhancement.addWatermark(url: url, options: options, pageIndices: pages, outputURL: out)
+        state.runTask("正在添加水印…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try DocumentEnhancement.addWatermark(url: url, options: options, pageIndices: pages, outputURL: out, password: password)
             progress(1)
             return "水印已添加：\(out.lastPathComponent)"
         }
@@ -388,9 +410,12 @@ struct HeaderFooterSheet: View {
                                            footerLeft: fl, footerCenter: fc, footerRight: fr,
                                            fontSize: CGFloat(fontSize))
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-页眉页脚")
+        let password = state.currentPassword
         dismiss()
-        state.runTask("正在添加页眉页脚…") { progress in
-            try DocumentEnhancement.addHeaderFooter(url: url, options: options, outputURL: out)
+        state.runTask("正在添加页眉页脚…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try DocumentEnhancement.addHeaderFooter(url: url, options: options, outputURL: out, password: password)
             progress(1)
             return "页眉页脚已添加：\(out.lastPathComponent)"
         }
@@ -447,9 +472,12 @@ struct BookmarkSheet: View {
         guard let url = state.documentURL else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-书签")
         let bms = items
+        let password = state.currentPassword
         dismiss()
-        state.runTask("正在写入书签…") { progress in
-            try DocumentEnhancement.writeBookmarks(bms, to: url, outputURL: out)
+        state.runTask("正在写入书签…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try DocumentEnhancement.writeBookmarks(bms, to: url, outputURL: out, password: password)
             progress(1)
             return "书签已保存：\(out.lastPathComponent)（共 \(bms.count) 条）"
         }
@@ -493,12 +521,13 @@ struct EncryptSheet: View {
         guard let url = state.documentURL else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: mode == 0 ? "-加密" : "-解密")
         let m = mode, up = userPassword, op = ownerPassword, np = newPassword
+        let password = state.currentPassword
         dismiss()
         state.runTask(m == 0 ? "正在加密…" : "正在解密…") { progress in
             if m == 0 {
-                try DocumentEnhancement.encrypt(url: url, userPassword: up, ownerPassword: op, outputURL: out)
+                try DocumentEnhancement.encrypt(url: url, userPassword: up, ownerPassword: op, outputURL: out, password: password)
             } else {
-                try DocumentEnhancement.decrypt(url: url, password: np, outputURL: out)
+                try DocumentEnhancement.decrypt(url: url, password: np.isEmpty ? (password ?? "") : np, outputURL: out)
             }
             progress(1)
             return m == 0 ? "加密完成：\(out.lastPathComponent)" : "解密完成：\(out.lastPathComponent)"
@@ -526,38 +555,40 @@ struct MetadataSheet: View {
             }
             Divider()
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
-                toolButton("清理元数据", "eraser", .orange) { runClearMetadata() }
-                toolButton("真涂黑脱敏", "rectangle.fill", .black) { state.showRedactSheet = true }
-                toolButton("加密 / 解密", "lock", .blue) { state.showEncryptSheet = true }
-                toolButton("填表与签章", "signature", .purple) { state.showFormSheet = true }
-                toolButton("水印", "drop", .cyan) { state.showWatermarkSheet = true }
-                toolButton("页眉页脚", "textformat.size", .gray) { state.showHeaderFooterSheet = true }
-                toolButton("书签", "bookmark", .indigo) { state.showBookmarkSheet = true }
-                toolButton("元素体积分析", "chart.pie", .pink) { state.showVolumeSheet = true }
-                toolButton("离线 OCR", "text.viewfinder", .green) { state.showOCRCSheet = true }
-                toolButton("导出 Word", "doc.text", .blue) { state.showWordExportSheet = true }
-                toolButton("提取内嵌图片", "photo.on.rectangle.angled", .teal) { state.showExtractImagesSheet = true }
-                toolButton("裁剪页面", "crop", .brown) { state.showCropSheet = true }
-                toolButton("修改页面尺寸", "rectangle.portrait.and.arrow.right", .mint) { state.showPageSizeSheet = true }
-                toolButton("N 合 1", "square.grid.2x2.fill", .indigo) { state.showNUpSheet = true }
-                toolButton("小册子", "book.fill", .orange) { state.showBookletSheet = true }
-                toolButton("海报分块", "square.grid.3x3", .red) { state.showPosterSheet = true }
-                toolButton("一页拆两半", "rectangle.split.2x1", .green) { state.showHalveSheet = true }
-                toolButton("拍平批注表单", "square.on.square", .gray) { state.showFlattenSheet = true }
-                toolButton("颜色与色域", "paintpalette", .purple) { state.showColorSheet = true }
-                toolButton("编辑文档属性", "tag", .cyan) { state.showEditMetadataSheet = true }
-                toolButton("修复 PDF", "wrench.and.screwdriver", .yellow) { state.showRepairSheet = true }
-                toolButton("对比 PDF", "arrow.left.arrow.right", .blue) { state.showCompareSheet = true }
-                toolButton("导入转 PDF", "square.and.arrow.down", .pink) { state.showImportSheet = true }
-                toolButton("批量工作流", "gearshape.2", .indigo) { state.showWorkflowSheet = true }
-                toolButton("打印", "printer", .gray) { state.showPrintSheet = true }
+                toolButton("清理元数据", "eraser", .orange) { st in runClearMetadata(st) }
+                toolButton("真涂黑脱敏", "rectangle.fill", .black) { st in st.showRedactSheet = true }
+                toolButton("加密 / 解密", "lock", .blue) { st in st.showEncryptSheet = true }
+                toolButton("填表与签章", "signature", .purple) { st in st.showFormSheet = true }
+                toolButton("水印", "drop", .cyan) { st in st.showWatermarkSheet = true }
+                toolButton("页眉页脚", "textformat.size", .gray) { st in st.showHeaderFooterSheet = true }
+                toolButton("书签", "bookmark", .indigo) { st in st.showBookmarkSheet = true }
+                toolButton("元素体积分析", "chart.pie", .pink) { st in st.showVolumeSheet = true }
+                toolButton("离线 OCR", "text.viewfinder", .green) { st in st.showOCRCSheet = true }
+                toolButton("导出 Word", "doc.text", .blue) { st in st.showWordExportSheet = true }
+                toolButton("提取内嵌图片", "photo.on.rectangle.angled", .teal) { st in st.showExtractImagesSheet = true }
+                toolButton("裁剪页面", "crop", .brown) { st in st.showCropSheet = true }
+                toolButton("修改页面尺寸", "rectangle.portrait.and.arrow.right", .mint) { st in st.showPageSizeSheet = true }
+                toolButton("N 合 1", "square.grid.2x2.fill", .indigo) { st in st.showNUpSheet = true }
+                toolButton("小册子", "book.fill", .orange) { st in st.showBookletSheet = true }
+                toolButton("海报分块", "square.grid.3x3", .red) { st in st.showPosterSheet = true }
+                toolButton("一页拆两半", "rectangle.split.2x1", .green) { st in st.showHalveSheet = true }
+                toolButton("拍平批注表单", "square.on.square", .gray) { st in st.showFlattenSheet = true }
+                toolButton("颜色与色域", "paintpalette", .purple) { st in st.showColorSheet = true }
+                toolButton("编辑文档属性", "tag", .cyan) { st in st.showEditMetadataSheet = true }
+                toolButton("修复 PDF", "wrench.and.screwdriver", .yellow) { st in st.showRepairSheet = true }
+                toolButton("对比 PDF", "arrow.left.arrow.right", .blue) { st in st.showCompareSheet = true }
+                toolButton("导入转 PDF", "square.and.arrow.down", .pink) { st in st.showImportSheet = true }
+                toolButton("批量工作流", "gearshape.2", .indigo) { st in st.showWorkflowSheet = true }
+                toolButton("打印", "printer", .gray) { st in st.showPrintSheet = true }
             }
             HStack { Spacer(); Button("关闭") { dismiss() } }
         }.padding(22).frame(width: 620)
     }
 
-    private func toolButton(_ title: String, _ symbol: String, _ color: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    private func toolButton(_ title: String, _ symbol: String, _ color: Color, action: @escaping (AppState) -> Void) -> some View {
+        Button {
+            openTool(action)
+        } label: {
             VStack(spacing: 6) {
                 Image(systemName: symbol).font(.title2).foregroundStyle(color)
                 Text(title).font(.callout)
@@ -565,12 +596,24 @@ struct MetadataSheet: View {
         }.buttonStyle(.bordered)
     }
 
-    private func runClearMetadata() {
-        guard let url = state.documentURL else { return }
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-清理元数据")
+    /// 先关闭当前「更多」弹窗，再打开目标面板，避免同级 .sheet 状态冲突导致面板弹不出来。
+    private func openTool(_ action: @escaping (AppState) -> Void) {
+        let st = state
+        st.showMetadataSheet = false
         dismiss()
-        state.runTask("正在清理元数据…") { progress in
-            try DocumentEnhancement.clearMetadata(url: url, outputURL: out)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            action(st)
+        }
+    }
+
+    private func runClearMetadata(_ st: AppState) {
+        guard let url = st.documentURL else { return }
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-清理元数据")
+        let password = st.currentPassword
+        st.runTask("正在清理元数据…", onSuccess: { _ in
+            Task { @MainActor in st.open(url: out) }
+        }) { progress in
+            try DocumentEnhancement.clearMetadata(url: url, outputURL: out, password: password)
             progress(1)
             return "元数据已清理：\(out.lastPathComponent)"
         }
@@ -609,9 +652,12 @@ struct RedactSheet: View {
         let rect = CGRect(x: Double(x) ?? 0, y: Double(y) ?? 0, width: Double(w) ?? 0, height: Double(h) ?? 0)
         let page = state.currentPageIndex
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-涂黑")
+        let password = state.currentPassword
         dismiss()
-        state.runTask("正在涂黑脱敏…") { progress in
-            try DocumentEnhancement.redact(url: url, rectsByPage: [page: [rect]], outputURL: out)
+        state.runTask("正在涂黑脱敏…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try DocumentEnhancement.redact(url: url, rectsByPage: [page: [rect]], outputURL: out, password: password)
             progress(1)
             return "已对第 \(page + 1) 页涂黑：\(out.lastPathComponent)"
         }
@@ -625,7 +671,11 @@ struct FormSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var fields: [DocumentEnhancement.FormField] = []
     @State private var values: [String: String] = [:]
-    @State private var signaturePage: Int = 0
+    @State private var signaturePage: Int = 1
+    @State private var stampX: Double = 320
+    @State private var stampY: Double = 80
+    @State private var stampW: Double = 180
+    @State private var stampH: Double = 70
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -636,9 +686,13 @@ struct FormSheet: View {
                 List(fields) { field in
                     HStack {
                         Text(field.name).frame(width: 140, alignment: .leading)
-                        TextField(field.value ?? "", text: Binding(
-                            get: { values[field.name] ?? field.value ?? "" },
-                            set: { values[field.name] = $0 }))
+                        if field.hasFieldName {
+                            TextField(field.value ?? "", text: Binding(
+                                get: { values[field.name] ?? field.value ?? "" },
+                                set: { values[field.name] = $0 }))
+                        } else {
+                            Text(field.value ?? "（无字段名，只读）").foregroundStyle(.secondary)
+                        }
                     }
                 }.frame(minHeight: 140)
             }
@@ -646,9 +700,16 @@ struct FormSheet: View {
             HStack {
                 Text("签章位置：第")
                 TextField("1", value: $signaturePage, format: .number).frame(width: 50)
-                Text("页（用 PNG 图片签章）")
+                Text("页（共 \(state.summary?.pageCount ?? 0) 页）")
                 Button("选择签章图片并盖章…") { pickSignature() }
                 Spacer()
+            }
+            HStack {
+                Text("位置 X"); TextField("320", value: $stampX, format: .number).frame(width: 60)
+                Text("Y"); TextField("80", value: $stampY, format: .number).frame(width: 60)
+                Text("宽"); TextField("180", value: $stampW, format: .number).frame(width: 60)
+                Text("高"); TextField("70", value: $stampH, format: .number).frame(width: 60)
+                Text("pt（左下角为原点）").font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 Spacer()
@@ -657,11 +718,12 @@ struct FormSheet: View {
                     .disabled(fields.isEmpty || state.documentURL == nil)
             }
         }
-        .padding(22).frame(width: 620, height: 380)
+        .padding(22).frame(width: 620, height: 430)
         .onAppear {
+            signaturePage = state.currentPageIndex + 1
             guard let doc = state.document else { return }
             fields = DocumentEnhancement.formFields(in: doc)
-            for f in fields { values[f.name] = f.value ?? "" }
+            for f in fields where f.hasFieldName { values[f.name] = f.value ?? "" }
         }
     }
 
@@ -669,9 +731,12 @@ struct FormSheet: View {
         guard let url = state.documentURL else { return }
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-填表")
         let vals = values
+        let password = state.currentPassword
         dismiss()
-        state.runTask("正在填充表单…") { progress in
-            try DocumentEnhancement.fillForm(url: url, values: vals, outputURL: out)
+        state.runTask("正在填充表单…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try DocumentEnhancement.fillForm(url: url, values: vals, outputURL: out, password: password)
             progress(1)
             return "表单已保存：\(out.lastPathComponent)"
         }
@@ -683,12 +748,16 @@ struct FormSheet: View {
         panel.allowedContentTypes = [.png, .jpeg]
         panel.message = "选择签名/签章图片（PNG 或 JPG，建议透明背景 PNG）"
         guard panel.runModal() == .OK, let imgURL = panel.url else { return }
-        let pageIndex = max(0, min(state.summary?.pageCount ?? 1, signaturePage - 1))
+        let pageCount = max(1, state.summary?.pageCount ?? 1)
+        let pageIndex = max(0, min(pageCount - 1, signaturePage - 1))
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-盖章")
-        let rect = CGRect(x: 320, y: 80, width: 180, height: 70)
+        let rect = CGRect(x: stampX, y: stampY, width: max(1, stampW), height: max(1, stampH))
+        let password = state.currentPassword
         dismiss()
-        state.runTask("正在盖章…") { progress in
-            try DocumentEnhancement.stampImage(url: url, imageURL: imgURL, pageIndex: pageIndex, rect: rect, outputURL: out)
+        state.runTask("正在盖章…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try DocumentEnhancement.stampImage(url: url, imageURL: imgURL, pageIndex: pageIndex, rect: rect, outputURL: out, password: password)
             progress(1)
             return "已盖章到第 \(pageIndex + 1) 页：\(out.lastPathComponent)"
         }
@@ -745,6 +814,7 @@ struct OCRSheet: View {
     @State private var removeBackground = false
     @State private var outputMode = 0   // 0 提取文本 1 生成可搜索 PDF
     @State private var resultText = ""
+    @State private var recognizedPages = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -757,15 +827,40 @@ struct OCRSheet: View {
                 Text("提取文本").tag(0); Text("生成可搜索 PDF").tag(1)
             }.pickerStyle(.segmented)
             if outputMode == 0 {
+                if recognizedPages > 0 {
+                    HStack {
+                        Text("识别完成：共 \(recognizedPages) 页").font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("复制文本") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(resultText, forType: .string)
+                            state.showToast("已复制识别文本")
+                        }
+                        Button("导出 TXT…") { exportTXT() }
+                    }
+                }
                 TextEditor(text: $resultText).font(.system(.body, design: .monospaced)).frame(minHeight: 140)
             }
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }
+                Button(outputMode == 0 ? "关闭" : "取消") { dismiss() }
                 Button(outputMode == 0 ? "开始识别" : "生成可搜索 PDF") { run() }.buttonStyle(.borderedProminent)
-                    .disabled(state.documentURL == nil)
+                    .disabled(state.documentURL == nil || state.isBusy)
             }
         }.padding(22).frame(width: 600, height: outputMode == 0 ? 460 : 300)
+    }
+
+    private func exportTXT() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = (state.documentURL?.deletingPathExtension().lastPathComponent ?? "OCR") + "-OCR.txt"
+        guard panel.runModal() == .OK, let out = panel.url else { return }
+        do {
+            try resultText.write(to: out, atomically: true, encoding: .utf8)
+            state.showToast("已导出：\(out.lastPathComponent)")
+        } catch {
+            state.errorMessage = "导出失败：\(error.localizedDescription)"
+        }
     }
 
     private func run() {
@@ -774,14 +869,24 @@ struct OCRSheet: View {
         let options = OCRService.Options(languages: langs.isEmpty ? ["zh-Hans", "en-US"] : langs, removeBackground: removeBackground, dpi: CGFloat(dpi))
         let mode = outputMode
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-OCR")
-        dismiss()
-        state.runTask(mode == 0 ? "正在识别文字…" : "正在生成可搜索 PDF…") { progress in
+        let password = state.currentPassword
+        if mode == 1 { dismiss() }
+        state.runTask(mode == 0 ? "正在识别文字…" : "正在生成可搜索 PDF…", onSuccess: { result in
             if mode == 0 {
-                let results = try OCRService.recognize(url: url, options: options, progress: progress)
-                let text = results.map { "--- 第 \($0.pageIndex + 1) 页 ---\n\($0.text)" }.joined(separator: "\n\n")
-                return "OCR_TEXT:" + text
+                // 文本结果回填到 TextEditor，不关闭弹窗
+                self.resultText = result
+                self.recognizedPages = result.components(separatedBy: "--- 第 ").count - 1
+                state.showToast("OCR 识别完成（共 \(self.recognizedPages) 页）")
             } else {
-                try OCRService.makeSearchablePDF(url: url, outputURL: out, options: options, progress: progress)
+                Task { @MainActor in state.open(url: out) }
+            }
+        }) { progress in
+            if mode == 0 {
+                let results = try OCRService.recognize(url: url, options: options, password: password, progress: progress)
+                let text = results.map { "--- 第 \($0.pageIndex + 1) 页 ---\n\($0.text)" }.joined(separator: "\n\n")
+                return text
+            } else {
+                try OCRService.makeSearchablePDF(url: url, outputURL: out, options: options, password: password, progress: progress)
                 return "可搜索 PDF 已生成：\(out.lastPathComponent)"
             }
         }
@@ -794,6 +899,10 @@ struct WordExportSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var strategy: WordExportStrategy = .editable
+
+    private var outputExtension: String {
+        strategy == .editable ? "rtf" : "docx"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -814,14 +923,21 @@ struct WordExportSheet: View {
     private func run() {
         guard let url = state.documentURL else { return }
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [UTType.rtf]
-        // 可编辑模式输出 RTF（Word/WPS 可直接打开编辑）；保版面模式依赖可选 LibreOffice 输出 docx
-        panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + (strategy == .editable ? ".rtf" : ".docx")
+        // 保存面板类型随策略变化：可编辑 → .rtf；保版面 → .docx（不再锁死 .rtf）
+        if strategy == .editable {
+            panel.allowedContentTypes = [UTType.rtf]
+        } else {
+            panel.allowedContentTypes = [UTType(filenameExtension: "docx") ?? .data]
+        }
+        panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "." + outputExtension
         guard panel.runModal() == .OK, let out = panel.url else { return }
         let s = strategy
+        let password = state.currentPassword
         dismiss()
-        state.runTask("正在导出 Word…") { progress in
-            try WordExporter.export(url: url, to: out, strategy: s, progress: progress)
+        state.runTask("正在导出 Word…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try WordExporter.export(url: url, to: out, strategy: s, password: password, progress: progress)
             return "已导出：\(out.lastPathComponent)"
         }
     }

@@ -6,6 +6,7 @@ import CoreGraphics
 import AppKit
 import ImageIO
 import UniformTypeIdentifiers
+import CoreImage
 
 /// 页面栅格化工具：按 DPI 把 PDF 页面渲染为 CGImage，并编码为 PNG/JPEG。
 public enum Rasterizer {
@@ -20,20 +21,32 @@ public enum Rasterizer {
     public static func render(page: PDFPage, dpi: CGFloat, maxPixelDimension: CGFloat? = nil,
                               transparent: Bool = false, grayscale: Bool = false) -> CGImage? {
         let safeDPI = max(1, min(dpi, 1200))
-        let bounds = page.bounds(for: .mediaBox)
-        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        // 使用「显示尺寸」：已考虑 /Rotate 旋转与 MediaBox 原点归一化。
+        // PDFPage.draw(with:to:) 会自动应用页面旋转并做 -mediaBox.origin 平移，
+        // 所以画布必须按旋转后的显示尺寸建立，且不能再手动平移。
+        let display = page.gerbeeDisplaySize
+        guard display.width > 0, display.height > 0 else { return nil }
 
         var scale = safeDPI / 72.0
-        let pixelW = bounds.width * scale
-        let pixelH = bounds.height * scale
+        let pixelW = display.width * scale
+        let pixelH = display.height * scale
         if let limit = maxPixelDimension, max(pixelW, pixelH) > limit {
-            scale = limit / max(bounds.width, bounds.height)
+            scale = limit / max(display.width, display.height)
         }
-        let width = max(1, Int((bounds.width * scale).rounded()))
-        let height = max(1, Int((bounds.height * scale).rounded()))
+        let width = max(1, Int((display.width * scale).rounded()))
+        let height = max(1, Int((display.height * scale).rounded()))
 
-        let colorSpace = grayscale ? CGColorSpaceCreateDeviceGray() : CGColorSpaceCreateDeviceRGB()
-        let alphaInfo: CGImageAlphaInfo = grayscale ? .none : .premultipliedLast
+        // 灰度 + 透明：DeviceGray 需要带 Alpha 通道（premultipliedLast，8-bit gray + 8-bit alpha），
+        // 否则透明区域会变成纯黑。
+        let colorSpace: CGColorSpace
+        let alphaInfo: CGImageAlphaInfo
+        if grayscale {
+            colorSpace = CGColorSpaceCreateDeviceGray()
+            alphaInfo = transparent ? .premultipliedLast : .none
+        } else {
+            colorSpace = CGColorSpaceCreateDeviceRGB()
+            alphaInfo = .premultipliedLast
+        }
         guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: colorSpace, bitmapInfo: alphaInfo.rawValue) else {
             return nil
@@ -51,7 +64,6 @@ public enum Rasterizer {
         ctx.interpolationQuality = .high
         ctx.setShouldAntialias(true)
         ctx.scaleBy(x: scale, y: scale)
-        ctx.translateBy(x: -bounds.origin.x, y: -bounds.origin.y)
         // PDFPage.draw(with:to:) 会自动处理页面旋转与坐标翻转
         page.draw(with: .mediaBox, to: ctx)
 
@@ -76,12 +88,22 @@ public enum Rasterizer {
 
     /// 页面缩略图（供 UI 虚拟滚动列表使用；不阻塞主线程时请异步调用）。
     public static func thumbnail(page: PDFPage, maxSize: CGSize) -> CGImage? {
-        let bounds = page.bounds(for: .mediaBox)
-        guard bounds.width > 0, bounds.height > 0 else { return nil }
-        let scale = min(maxSize.width / bounds.width, maxSize.height / bounds.height)
-        let target = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+        let display = page.gerbeeDisplaySize
+        guard display.width > 0, display.height > 0 else { return nil }
+        let scale = min(maxSize.width / display.width, maxSize.height / display.height)
+        let target = CGSize(width: max(1, display.width * scale), height: max(1, display.height * scale))
         let image = page.thumbnail(of: NSSize(width: target.width, height: target.height), for: .mediaBox)
         return image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    }
+}
+
+public extension PDFPage {
+    /// 页面「显示尺寸」（已考虑 /Rotate 旋转与 MediaBox 原点归一化）。
+    /// 导出图片、压缩、OCR、涂黑、拼版建画布时统一以此为准。
+    var gerbeeDisplaySize: CGSize {
+        let b = bounds(for: .mediaBox)
+        let r = b.applying(transform(for: .mediaBox))
+        return CGSize(width: max(1, abs(r.width)), height: max(1, abs(r.height)))
     }
 }
 
@@ -116,28 +138,15 @@ public enum ImageSupport {
     }
 
     /// 返回已应用 EXIF 方向（烘焙进像素）的 CGImage；失败时返回原图。
+    /// 使用 CoreImage 原生方向烘焙：正确处理 EXIF Orientation 1~8（尤其 5~8 的 90°/270°/镜像），
+    /// 并保留原始色域（Display P3 等）。
     public static func orientedCGImage(from url: URL) -> CGImage? {
-        guard let image = loadCGImage(from: url) else { return nil }
-        let o = orientation(of: url)
-        guard o != 1 else { return image }
-        let swap = o >= 5
-        let outW = swap ? image.height : image.width
-        let outH = swap ? image.width : image.height
-        guard let ctx = CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpaceCreateDeviceRGB(),
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return image }
-        let w = CGFloat(outW), h = CGFloat(outH)
-        switch o {
-        case 2: ctx.translateBy(x: w, y: 0); ctx.scaleBy(x: -1, y: 1)
-        case 3: ctx.translateBy(x: w, y: h); ctx.rotate(by: .pi)
-        case 4: ctx.translateBy(x: 0, y: h); ctx.scaleBy(x: 1, y: -1)
-        case 5: ctx.rotate(by: .pi / 2); ctx.scaleBy(x: 1, y: -1)
-        case 6: ctx.translateBy(x: w, y: 0); ctx.rotate(by: .pi / 2)
-        case 7: ctx.translateBy(x: w, y: h); ctx.rotate(by: -.pi / 2); ctx.scaleBy(x: -1, y: 1)
-        case 8: ctx.translateBy(x: 0, y: h); ctx.rotate(by: -.pi / 2)
-        default: break
+        if let ci = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) {
+            let ctx = CIContext(options: nil)
+            if let cg = ctx.createCGImage(ci, from: ci.extent) {
+                return cg
+            }
         }
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: swap ? h : w, height: swap ? w : h))
-        return ctx.makeImage() ?? image
+        return loadCGImage(from: url)
     }
 }

@@ -72,17 +72,19 @@ public enum PDFRepairService {
     private static func rewritePagesViaCG(cgDoc: CGPDFDocument, to url: URL, progress: ProgressHandler?) throws {
         let total = cgDoc.numberOfPages
         guard let first = cgDoc.page(at: 1) else { throw PDFEngineError.emptyDocument }
-        var box = first.getBoxRect(.mediaBox)
+        // 按显示尺寸（已考虑 /Rotate 旋转）建立页面框，并用 CGPDFPageRenderer 绘制以保留旋转角
+        var box = CGRect(origin: .zero, size: CGPDFPageRenderer.displaySize(of: first))
         guard let ctx = CGContext(url as CFURL, mediaBox: &box, nil) else {
             throw PDFEngineError.writeFailed(url.lastPathComponent)
         }
         for i in 1...total {
             guard let page = cgDoc.page(at: i) else { continue }
-            let pb = page.getBoxRect(.mediaBox)
-            var b = pb
+            let disp = CGPDFPageRenderer.displaySize(of: page)
+            var b = CGRect(origin: .zero, size: disp)
             let boxData = NSData(bytes: &b, length: MemoryLayout<CGRect>.size)
-            ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData] as CFDictionary)
-            ctx.drawPDFPage(page)
+            ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
+                              kCGPDFContextCropBox as String: boxData] as CFDictionary)
+            CGPDFPageRenderer.drawPage(page, in: CGRect(origin: .zero, size: disp), context: ctx)
             ctx.endPDFPage()
             progress?(Double(i) / Double(total))
         }
@@ -444,23 +446,65 @@ public enum FlattenService {
         let total = doc.pageCount
         guard total > 0 else { throw PDFEngineError.emptyDocument }
         let valid = (pageIndices ?? Array(0..<total)).filter { $0 >= 0 && $0 < total }
-        guard let first = doc.page(at: 0) else { throw PDFEngineError.emptyDocument }
-        let firstSize = PDFExtrasSupport.displaySize(of: first)
-        guard let ctx = PDFExtrasSupport.beginPDFContext(at: outputURL, pageSize: firstSize) else {
-            throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+        guard !valid.isEmpty else { throw PDFEngineError.invalidSelection("未选择有效页面") }
+        let validSet = Set(valid)
+        // 拍平全部页面时用 CGPDFContext 直接重绘（文字仍可搜索）；
+        // 仅拍平部分页面时，把未选中的页面原样复制（保留可交互批注/表单），选中页重绘后替换。
+        if validSet.count == total {
+            guard let first = doc.page(at: 0) else { throw PDFEngineError.emptyDocument }
+            let firstSize = PDFExtrasSupport.displaySize(of: first)
+            guard let ctx = PDFExtrasSupport.beginPDFContext(at: outputURL, pageSize: firstSize) else {
+                throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+            }
+            for idx in 0..<total {
+                guard let page = doc.page(at: idx) else { continue }
+                let disp = PDFExtrasSupport.displaySize(of: page)
+                var box = CGRect(origin: .zero, size: disp)
+                let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
+                ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
+                                  kCGPDFContextCropBox as String: boxData] as CFDictionary)
+                ctx.saveGState()
+                page.draw(with: .mediaBox, to: ctx)
+                ctx.restoreGState()
+                ctx.endPDFPage()
+                progress?(Double(idx + 1) / Double(total))
+            }
+            ctx.closePDF()
+            return
         }
-        for (n, idx) in valid.enumerated() {
+        let outDoc = PDFDocument()
+        for idx in 0..<total {
             guard let page = doc.page(at: idx) else { continue }
-            let disp = PDFExtrasSupport.displaySize(of: page)
-            var box = CGRect(origin: .zero, size: disp)
-            let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
-            ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
-                              kCGPDFContextCropBox as String: boxData] as CFDictionary)
-            page.draw(with: .mediaBox, to: ctx)
-            ctx.endPDFPage()
-            progress?(Double(n + 1) / Double(valid.count))
+            if validSet.contains(idx) {
+                let flat = try flattenedPage(page)
+                outDoc.insert(flat, at: outDoc.pageCount)
+            } else if let copied = page.copy() as? PDFPage {
+                outDoc.insert(copied, at: outDoc.pageCount)
+            }
+            progress?(Double(idx + 1) / Double(total))
         }
+        guard outDoc.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+    }
+
+    /// 把单页拍平成只含页面内容（批注外观已烘焙、无交互元素）的 PDFPage。
+    private static func flattenedPage(_ page: PDFPage) throws -> PDFPage {
+        let disp = PDFExtrasSupport.displaySize(of: page)
+        let data = NSMutableData()
+        var box = CGRect(origin: .zero, size: disp)
+        guard let consumer = CGDataConsumer(data: data as CFMutableData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &box, nil) else {
+            throw PDFEngineError.writeFailed("拍平页构造失败")
+        }
+        ctx.beginPDFPage(nil)
+        ctx.saveGState()
+        page.draw(with: .mediaBox, to: ctx)
+        ctx.restoreGState()
+        ctx.endPDFPage()
         ctx.closePDF()
+        guard let d = PDFDocument(data: data as Data), let p = d.page(at: 0) else {
+            throw PDFEngineError.writeFailed("拍平页写出失败")
+        }
+        return (p.copy() as? PDFPage) ?? p
     }
 }
 
@@ -468,9 +512,6 @@ public enum FlattenService {
 
 /// 文档对比：逐页对比两个 PDF 的内容差异。
 public enum PDFCompareService {
-
-    /// 最近一次对比结果（供 UI 在同一任务回调中读取）。
-    public nonisolated(unsafe) static var lastResult: CompareResult?
 
     public struct PageDifference: Sendable, Identifiable {
         public var id: Int { pageIndex }
@@ -501,9 +542,10 @@ public enum PDFCompareService {
     /// 对比两个 PDF（逐页渲染成同尺寸位图后比较像素差异 + 文本差异）。
     public static func compare(left: URL, right: URL, dpi: CGFloat = 72,
                                threshold: Double = 0.01,
+                               password: String? = nil,
                                progress: ProgressHandler? = nil) throws -> CompareResult {
-        let leftDoc = try PDFDocumentService.open(url: left)
-        let rightDoc = try PDFDocumentService.open(url: right)
+        let leftDoc = try PDFDocumentService.open(url: left, password: password)
+        let rightDoc = try PDFDocumentService.open(url: right, password: password)
         let maxPages = max(leftDoc.pageCount, rightDoc.pageCount)
         guard maxPages > 0 else { throw PDFEngineError.emptyDocument }
 
@@ -556,9 +598,9 @@ public enum PDFCompareService {
                              totalPages: maxPages)
     }
 
-    /// 比较两张图（按较小尺寸对齐后采样逐像素比较不同比例）。
+    /// 比较两张图（按最大尺寸对齐，超出任一侧边界的采样点直接计为差异，页尺寸不同也能检出差异）。
     static func pixelDifference(_ a: CGImage, _ b: CGImage) -> Double {
-        let w = min(a.width, b.width), h = min(a.height, b.height)
+        let w = max(a.width, b.width), h = max(a.height, b.height)
         guard w > 0, h > 0 else { return 1 }
         guard let ap = a.dataProvider?.data, let bp = b.dataProvider?.data else { return 1 }
         let aLen = CFDataGetLength(ap), bLen = CFDataGetLength(bp)
@@ -571,11 +613,16 @@ public enum PDFCompareService {
         while y < h {
             var x = 0
             while x < w {
-                let ai = min(y * aRow + x * aBpp, aLen - 1)
-                let bi = min(y * bRow + x * bBpp, bLen - 1)
-                let ar = Double(abytes[ai]), ag = Double(abytes[min(ai + 1, aLen - 1)]), ab = Double(abytes[min(ai + 2, aLen - 1)])
-                let br = Double(bbytes[bi]), bg = Double(bbytes[min(bi + 1, bLen - 1)]), bb = Double(bbytes[min(bi + 2, bLen - 1)])
-                if abs(ar - br) > 24 || abs(ag - bg) > 24 || abs(ab - bb) > 24 { different += 1 }
+                if x >= a.width || y >= a.height || x >= b.width || y >= b.height {
+                    // 超出任一侧页面边界：直接计为差异
+                    different += 1
+                } else {
+                    let ai = min(y * aRow + x * aBpp, aLen - 1)
+                    let bi = min(y * bRow + x * bBpp, bLen - 1)
+                    let ar = Double(abytes[ai]), ag = Double(abytes[min(ai + 1, aLen - 1)]), ab = Double(abytes[min(ai + 2, aLen - 1)])
+                    let br = Double(bbytes[bi]), bg = Double(bbytes[min(bi + 1, bLen - 1)]), bb = Double(bbytes[min(bi + 2, bLen - 1)])
+                    if abs(ar - br) > 24 || abs(ag - bg) > 24 || abs(ab - bb) > 24 { different += 1 }
+                }
                 total += 1
                 x += sampleStep
             }

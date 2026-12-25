@@ -94,8 +94,8 @@ final class GerbeePDFFinderSync: FIFinderSync {
         let sorted = Self.sortURLs(urls)
         let paths = sorted.map { $0.path }
         let request = GerbeeShared.Request(action: action, urls: paths)
-        // 通道 1：URL Scheme（最可靠：唤起/启动主 App 并携带动作与文件路径）
-        if let url = GerbeeShared.URLScheme.makeURL(action: action, paths: paths) {
+        // 通道 1：URL Scheme（最可靠：唤起/启动主 App 并携带动作、文件路径与请求 ID，主 App 按 ID 去重）
+        if let url = GerbeeShared.URLScheme.makeURL(action: action, paths: paths, id: request.id) {
             DispatchQueue.main.async {
                 NSWorkspace.shared.open(url)
             }

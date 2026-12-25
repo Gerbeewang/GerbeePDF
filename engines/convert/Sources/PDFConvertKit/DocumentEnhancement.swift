@@ -4,6 +4,7 @@ import Foundation
 import PDFCoreKit
 import PDFKit
 import CoreGraphics
+import CoreText
 import AppKit
 
 /// 批注颜色选择（面向 UI 的简单枚举）。
@@ -37,16 +38,18 @@ public enum AnnotationColor: String, CaseIterable, Sendable, Codable {
 public enum AnnotationService {
 
     /// 在指定页添加高亮（矩形区域，页面坐标 pt）。
+    /// PDFKit 的 `quadrilateralPoints` 坐标是相对 `ann.bounds.origin` 的局部坐标，
+    /// 写出 `/QuadPoints` 时 PDFKit 会自动加上 bounds.origin；传页面绝对坐标会导致双倍偏移。
     @discardableResult
     public static func addHighlight(page: PDFPage, rect: CGRect, color: AnnotationColor = .yellow,
                                     note: String? = nil) -> PDFAnnotation {
         let ann = PDFAnnotation(bounds: rect, forType: .highlight, withProperties: nil)
         ann.color = color.nsColor.withAlphaComponent(0.45)
         ann.quadrilateralPoints = [
-            NSValue(point: CGPoint(x: rect.minX, y: rect.maxY)),
-            NSValue(point: CGPoint(x: rect.maxX, y: rect.maxY)),
-            NSValue(point: CGPoint(x: rect.minX, y: rect.minY)),
-            NSValue(point: CGPoint(x: rect.maxX, y: rect.minY)),
+            NSValue(point: CGPoint(x: 0, y: rect.height)),
+            NSValue(point: CGPoint(x: rect.width, y: rect.height)),
+            NSValue(point: CGPoint(x: 0, y: 0)),
+            NSValue(point: CGPoint(x: rect.width, y: 0)),
         ]
         if let note, !note.isEmpty { ann.contents = note }
         page.addAnnotation(ann)
@@ -167,48 +170,126 @@ public struct BookmarkItem: Sendable, Equatable, Identifiable, Codable {
 /// 文档清理/加密/元数据/涂黑/表单签章/水印页眉页脚服务（P1）。
 public enum DocumentEnhancement {
 
-    // MARK: 水印
+    // MARK: - 文本绘制辅助（写入页面内容流，不可被阅读器直接删除）
 
-    /// 给全部页面（或指定页）添加水印，并写出新文件。水印以注释形式叠加，不破坏原文本。
+    /// 在页面内容流中以指定中心点绘制一行文字（可旋转）。
+    private static func drawCenteredText(_ text: String, font: NSFont, color: NSColor,
+                                         center: CGPoint, rotationDegrees: CGFloat, context ctx: CGContext) {
+        guard !text.isEmpty else { return }
+        let attr = NSAttributedString(string: text, attributes: [
+            .font: font,
+            .foregroundColor: color,
+        ])
+        let line = CTLineCreateWithAttributedString(attr)
+        let bounds = CTLineGetBoundsWithOptions(line, [.useOpticalBounds])
+        ctx.saveGState()
+        ctx.setTextDrawingMode(.fill)
+        ctx.translateBy(x: center.x, y: center.y)
+        if abs(rotationDegrees) > 0.01 {
+            ctx.rotate(by: rotationDegrees * .pi / 180)
+        }
+        ctx.textPosition = CGPoint(x: -bounds.midX, y: -bounds.midY)
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
+    }
+
+    /// 以基线位置绘制一行文字，用于页眉页脚。
+    private static func drawText(_ text: String, font: NSFont, color: NSColor,
+                                 baselineOrigin: CGPoint, context ctx: CGContext) -> CGFloat {
+        guard !text.isEmpty else { return 0 }
+        let attr = NSAttributedString(string: text, attributes: [
+            .font: font,
+            .foregroundColor: color,
+        ])
+        let line = CTLineCreateWithAttributedString(attr)
+        let width = CTLineGetTypographicBounds(line, nil, nil, nil)
+        ctx.saveGState()
+        ctx.setTextDrawingMode(.fill)
+        ctx.textPosition = baselineOrigin
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
+        return CGFloat(width)
+    }
+
+    private static func textWidth(_ text: String, font: NSFont) -> CGFloat {
+        (text as NSString).size(withAttributes: [.font: font]).width
+    }
+
+    // MARK: - 水印
+
+    /// 给全部页面（或指定页）添加水印，并写出新文件。
+    /// 水印通过 CoreGraphics 直接写入页面内容流（矢量、不可被阅读器一键删除），
+    /// 居中/平铺布局按 `rotationDegrees` 真正旋转；旋转页与非零 MediaBox 原点按显示尺寸绘制。
     public static func addWatermark(url: URL, options: WatermarkOptions, pageIndices: [Int]? = nil,
                                     outputURL: URL, password: String? = nil) throws {
         let doc = try PDFDocumentService.open(url: url, password: password)
-        let indices = pageIndices ?? Array(0..<doc.pageCount)
-        for idx in indices {
-            guard let page = doc.page(at: idx) else { continue }
-            applyWatermark(to: page, options: options)
+        let total = doc.pageCount
+        guard total > 0 else { throw PDFEngineError.emptyDocument }
+        let targets: Set<Int>
+        if let pageIndices {
+            let valid = pageIndices.filter { $0 >= 0 && $0 < total }
+            guard !valid.isEmpty else { throw PDFEngineError.invalidSelection("未选择有效页面") }
+            targets = Set(valid)
+        } else {
+            targets = Set(0..<total)
         }
-        guard doc.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+        guard !options.text.isEmpty else { throw PDFEngineError.invalidSelection("水印文字不能为空") }
+
+        let font = NSFont.boldSystemFont(ofSize: options.fontSize)
+        let color = options.color.withAlphaComponent(options.opacity)
+
+        guard let first = doc.page(at: 0) else { throw PDFEngineError.emptyDocument }
+        let firstSize = first.gerbeeDisplaySize
+        var defaultBox = CGRect(origin: .zero, size: firstSize)
+        guard let ctx = CGContext(outputURL as CFURL, mediaBox: &defaultBox, nil) else {
+            throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+        }
+        for idx in 0..<total {
+            guard let page = doc.page(at: idx) else { continue }
+            let disp = page.gerbeeDisplaySize
+            var box = CGRect(origin: .zero, size: disp)
+            let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
+            ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
+                              kCGPDFContextCropBox as String: boxData] as CFDictionary)
+            ctx.saveGState()
+            page.draw(with: .mediaBox, to: ctx)
+            ctx.restoreGState()
+            if targets.contains(idx) {
+                ctx.saveGState()
+                ctx.setAlpha(options.opacity)
+                drawWatermark(in: box, text: options.text, font: font, color: color,
+                              options: options, context: ctx)
+                ctx.restoreGState()
+            }
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
     }
 
-    private static func applyWatermark(to page: PDFPage, options: WatermarkOptions) {
-        let box = page.bounds(for: .mediaBox)
-        let text = options.text
-        guard !text.isEmpty else { return }
-        let font = NSFont.boldSystemFont(ofSize: options.fontSize)
-        let textWidth = (text as NSString).size(withAttributes: [.font: font]).width
+    private static func drawWatermark(in box: CGRect, text: String, font: NSFont, color: NSColor,
+                                      options: WatermarkOptions, context ctx: CGContext) {
+        let textWidth = textWidth(text, font: font)
         let textHeight = (text as NSString).size(withAttributes: [.font: font]).height
-
         switch options.layout {
         case .center:
-            let rect = CGRect(x: box.midX - textWidth / 2, y: box.midY - textHeight / 2,
-                              width: textWidth, height: textHeight)
-            let ann = makeWatermarkAnnotation(rect: rect, text: text, font: font, options: options, angle: options.rotationDegrees)
-            page.addAnnotation(ann)
+            drawCenteredText(text, font: font, color: color,
+                             center: CGPoint(x: box.midX, y: box.midY),
+                             rotationDegrees: options.rotationDegrees, context: ctx)
         case .topLeft, .topRight, .bottomLeft, .bottomRight:
             let margin: CGFloat = 24
-            var x = box.minX + margin
-            var y = box.minY + margin
+            let center: CGPoint
             switch options.layout {
-            case .topLeft: x = box.minX + margin; y = box.maxY - textHeight - margin
-            case .topRight: x = box.maxX - textWidth - margin; y = box.maxY - textHeight - margin
-            case .bottomLeft: x = box.minX + margin; y = box.minY + margin
-            case .bottomRight: x = box.maxX - textWidth - margin; y = box.minY + margin
-            default: break
+            case .topLeft:
+                center = CGPoint(x: box.minX + margin + textWidth / 2, y: box.maxY - margin - textHeight / 2)
+            case .topRight:
+                center = CGPoint(x: box.maxX - margin - textWidth / 2, y: box.maxY - margin - textHeight / 2)
+            case .bottomLeft:
+                center = CGPoint(x: box.minX + margin + textWidth / 2, y: box.minY + margin + textHeight / 2)
+            default:
+                center = CGPoint(x: box.maxX - margin - textWidth / 2, y: box.minY + margin + textHeight / 2)
             }
-            let rect = CGRect(x: x, y: y, width: textWidth, height: textHeight)
-            let ann = makeWatermarkAnnotation(rect: rect, text: text, font: font, options: options, angle: options.rotationDegrees)
-            page.addAnnotation(ann)
+            drawCenteredText(text, font: font, color: color, center: center,
+                             rotationDegrees: 0, context: ctx)
         case .tiled:
             let stepX = textWidth * 1.8 + 40
             let stepY = textHeight * 4.0 + 40
@@ -216,28 +297,14 @@ public enum DocumentEnhancement {
             while y < box.maxY + stepY {
                 var x = box.minX
                 while x < box.maxX + stepX {
-                    let rect = CGRect(x: x, y: y, width: textWidth, height: textHeight)
-                    let ann = makeWatermarkAnnotation(rect: rect, text: text, font: font, options: options, angle: options.rotationDegrees)
-                    page.addAnnotation(ann)
+                    let center = CGPoint(x: x + textWidth / 2, y: y + textHeight / 2)
+                    drawCenteredText(text, font: font, color: color, center: center,
+                                     rotationDegrees: options.rotationDegrees, context: ctx)
                     x += stepX
                 }
                 y += stepY
             }
         }
-    }
-
-    private static func makeWatermarkAnnotation(rect: CGRect, text: String, font: NSFont,
-                                                options: WatermarkOptions, angle: CGFloat) -> PDFAnnotation {
-        let ann = PDFAnnotation(bounds: rect, forType: .freeText, withProperties: nil)
-        ann.contents = text
-        ann.font = font
-        ann.fontColor = options.color.withAlphaComponent(options.opacity)
-        ann.color = .clear
-        // PDFKit 的自由文本旋转可通过 appearance 的旋转支持有限；简单起见保留水平/轻微旋转通过 bounds 扩大近似
-        if abs(angle) > 0.01 {
-            // 用自定义 App 外观不可持久化，这里保持水平，避免丢失；UI 上仍通过中心斜向布局表现
-        }
-        return ann
     }
 
     // MARK: 页眉页脚
@@ -246,48 +313,69 @@ public enum DocumentEnhancement {
                                        outputURL: URL, password: String? = nil) throws {
         let doc = try PDFDocumentService.open(url: url, password: password)
         let total = doc.pageCount
+        guard total > 0 else { throw PDFEngineError.emptyDocument }
         let title = doc.documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String ?? ""
-        let indices = pageIndices ?? Array(0..<total)
-        for idx in indices {
-            guard let page = doc.page(at: idx) else { continue }
-            let box = page.bounds(for: .mediaBox)
-            let fallback = fallbackValue(index: idx)
-            let replacements = ["{page}": "\(idx + 1)", "{pages}": "\(total)", "{title}": title, "{date}": fallback]
-            func resolve(_ s: String) -> String {
-                var r = s
-                for (k, v) in replacements { r = r.replacingOccurrences(of: k, with: v) }
-                return r
-            }
-            let topY = box.maxY - options.fontSize - 8
-            let bottomY: CGFloat = 8
-            let fields: [(String, HeaderFooterOptions.Position, Bool)] = [
-                (resolve(options.headerLeft), .left, true),
-                (resolve(options.headerCenter), .center, true),
-                (resolve(options.headerRight), .right, true),
-                (resolve(options.footerLeft), .left, false),
-                (resolve(options.footerCenter), .center, false),
-                (resolve(options.footerRight), .right, false),
-            ]
-            for (text, pos, isHeader) in fields where !text.isEmpty {
-                let font = NSFont.systemFont(ofSize: options.fontSize)
-                let width: CGFloat = 400
-                let x: CGFloat
-                switch pos {
-                case .left: x = box.minX + 24
-                case .center: x = box.midX - width / 2
-                case .right: x = box.maxX - width - 24
-                }
-                let rect = CGRect(x: x, y: isHeader ? topY : bottomY, width: width, height: options.fontSize + 6)
-                let ann = PDFAnnotation(bounds: rect, forType: .freeText, withProperties: nil)
-                ann.contents = text
-                ann.font = font
-                ann.fontColor = options.color
-                ann.color = .clear
-                ann.alignment = pos == .left ? .left : (pos == .center ? .center : .right)
-                page.addAnnotation(ann)
-            }
+        let targets: Set<Int>
+        if let pageIndices {
+            let valid = pageIndices.filter { $0 >= 0 && $0 < total }
+            guard !valid.isEmpty else { throw PDFEngineError.invalidSelection("未选择有效页面") }
+            targets = Set(valid)
+        } else {
+            targets = Set(0..<total)
         }
-        guard doc.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+        let font = NSFont.systemFont(ofSize: options.fontSize)
+        guard let first = doc.page(at: 0) else { throw PDFEngineError.emptyDocument }
+        var defaultBox = CGRect(origin: .zero, size: first.gerbeeDisplaySize)
+        guard let ctx = CGContext(outputURL as CFURL, mediaBox: &defaultBox, nil) else {
+            throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+        }
+        for idx in 0..<total {
+            guard let page = doc.page(at: idx) else { continue }
+            let disp = page.gerbeeDisplaySize
+            var box = CGRect(origin: .zero, size: disp)
+            let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
+            ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
+                              kCGPDFContextCropBox as String: boxData] as CFDictionary)
+            ctx.saveGState()
+            page.draw(with: .mediaBox, to: ctx)
+            ctx.restoreGState()
+            if targets.contains(idx) {
+                let fallback = fallbackValue(index: idx)
+                let replacements = ["{page}": "\(idx + 1)", "{pages}": "\(total)", "{title}": title, "{date}": fallback]
+                func resolve(_ s: String) -> String {
+                    var r = s
+                    for (k, v) in replacements { r = r.replacingOccurrences(of: k, with: v) }
+                    return r
+                }
+                let topBaseline = box.maxY - options.fontSize - 8
+                let bottomBaseline: CGFloat = 8
+                let fields: [(String, HeaderFooterOptions.Position, Bool)] = [
+                    (resolve(options.headerLeft), .left, true),
+                    (resolve(options.headerCenter), .center, true),
+                    (resolve(options.headerRight), .right, true),
+                    (resolve(options.footerLeft), .left, false),
+                    (resolve(options.footerCenter), .center, false),
+                    (resolve(options.footerRight), .right, false),
+                ]
+                ctx.saveGState()
+                ctx.setAlpha(1)
+                for (text, pos, isHeader) in fields where !text.isEmpty {
+                    let w = textWidth(text, font: font)
+                    let x: CGFloat
+                    switch pos {
+                    case .left: x = box.minX + 24
+                    case .center: x = box.midX - w / 2
+                    case .right: x = box.maxX - 24 - w
+                    }
+                    _ = drawText(text, font: font, color: options.color,
+                                 baselineOrigin: CGPoint(x: x, y: isHeader ? topBaseline : bottomBaseline),
+                                 context: ctx)
+                }
+                ctx.restoreGState()
+            }
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
     }
 
     private static func fallbackValue(index: Int) -> String {
@@ -323,22 +411,29 @@ public enum DocumentEnhancement {
     /// 将书签树写入文档并持久化。
     /// PDFKit 写 PDF 会丢失 outline，故这里使用 CoreGraphics `CGPDFContextSetOutline` 重新生成 PDF；
     /// 注意：重绘会丢失注释/表单，因此调用方需在无注释文档上使用，或接受批注丢失。
-    public static func writeBookmarks(_ bookmarks: [BookmarkItem], to url: URL, outputURL: URL) throws {
+    public static func writeBookmarks(_ bookmarks: [BookmarkItem], to url: URL, outputURL: URL,
+                                      password: String? = nil) throws {
         guard FileManager.default.fileExists(atPath: url.path) else { throw PDFEngineError.fileNotFound(url.path) }
-        try PDFOutlineWriter.rewriteWithOutline(source: url, bookmarks: bookmarks, output: outputURL)
+        try PDFOutlineWriter.rewriteWithOutline(source: url, bookmarks: bookmarks, output: outputURL, password: password)
     }
 
     /// 把书签写入一个新的 PDF 文件（通过 CGPDFContextSetOutline 生成书签大纲）。
-    /// 保留页面内容文本，不保留注释。
+    /// 保留页面内容与旋转角度（重建时按显示尺寸绘制并把 /Rotate 烘焙进内容），不保留注释。
     public enum PDFOutlineWriter {
-        public static func rewriteWithOutline(source: URL, bookmarks: [BookmarkItem], output: URL) throws {
+        public static func rewriteWithOutline(source: URL, bookmarks: [BookmarkItem], output: URL,
+                                              password: String? = nil) throws {
             guard let cg = CGPDFDocument(source as CFURL) else {
                 throw PDFEngineError.cannotOpen(source.lastPathComponent)
             }
+            if cg.isEncrypted {
+                guard let password, !password.isEmpty else { throw PDFEngineError.passwordRequired }
+                guard cg.unlockWithPassword(password) else { throw PDFEngineError.wrongPassword }
+            }
             let pageCount = cg.numberOfPages
             guard pageCount > 0 else { throw PDFEngineError.emptyDocument }
+            guard let firstPage = cg.page(at: 1) else { throw PDFEngineError.emptyDocument }
 
-            var box = cg.page(at: 1)!.getBoxRect(.mediaBox)
+            var box = CGRect(origin: .zero, size: CGPDFPageRenderer.displaySize(of: firstPage))
             guard let ctx = CGContext(output as CFURL, mediaBox: &box, nil) else {
                 throw PDFEngineError.writeFailed(output.lastPathComponent)
             }
@@ -360,11 +455,12 @@ public enum DocumentEnhancement {
             }
             for i in 1...pageCount {
                 guard let page = cg.page(at: i) else { continue }
-                let pbox = page.getBoxRect(.mediaBox)
-                var pb = pbox
+                let disp = CGPDFPageRenderer.displaySize(of: page)
+                var pb = CGRect(origin: .zero, size: disp)
                 let pageData = NSData(bytes: &pb, length: MemoryLayout<CGRect>.size)
-                ctx.beginPDFPage([kCGPDFContextMediaBox as String: pageData] as CFDictionary)
-                ctx.drawPDFPage(page)
+                ctx.beginPDFPage([kCGPDFContextMediaBox as String: pageData,
+                                  kCGPDFContextCropBox as String: pageData] as CFDictionary)
+                CGPDFPageRenderer.drawPage(page, in: CGRect(origin: .zero, size: disp), context: ctx)
                 ctx.endPDFPage()
             }
             ctx.closePDF()
@@ -375,8 +471,8 @@ public enum DocumentEnhancement {
 
     /// 加密 PDF（设置用户密码与权限）。
     public static func encrypt(url: URL, userPassword: String, ownerPassword: String?,
-                               outputURL: URL) throws {
-        let doc = try PDFDocumentService.open(url: url)
+                               outputURL: URL, password: String? = nil) throws {
+        let doc = try PDFDocumentService.open(url: url, password: password)
         let owner = (ownerPassword?.isEmpty == false) ? ownerPassword! : userPassword
         guard doc.write(to: outputURL, withOptions: [
             .userPasswordOption: userPassword,
@@ -422,19 +518,14 @@ public enum DocumentEnhancement {
     /// 然后重新生成该页为图像 PDF，确保底层文本/图像信息不再可提取。
     /// - Parameters:
     ///   - pageIndices: 要涂黑的页（0-based）
-    ///   - rectsByPage: 每页的涂黑矩形（页面坐标 pt）
+    ///   - rectsByPage: 每页的涂黑矩形（页面显示坐标 pt，原点在左下角）
     public static func redact(url: URL, rectsByPage: [Int: [CGRect]], outputURL: URL,
                               password: String? = nil) throws {
         let doc = try PDFDocumentService.open(url: url, password: password)
         let count = doc.pageCount
         guard count > 0 else { throw PDFEngineError.emptyDocument }
         let redactedSet = Set(rectsByPage.keys)
-        // 对含涂黑的页栅格化，其他页保持矢量通过 CG 流式复制
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-redact-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        // 先对每页生成新的页对象
+        // 对含涂黑的页栅格化，其他页保持矢量
         let outDoc = PDFDocument()
         for i in 0..<count {
             guard let page = doc.page(at: i) else { continue }
@@ -450,26 +541,26 @@ public enum DocumentEnhancement {
     }
 
     private static func rasterizeRedactedPage(page: PDFPage, rects: [CGRect]) throws -> PDFPage {
-        let box = page.bounds(for: .mediaBox)
+        // 使用显示尺寸（已考虑 /Rotate），画布与输出页面框一致，不裁切。
+        let size = page.gerbeeDisplaySize
         let scale: CGFloat = 2.0
-        let w = Int(box.width * scale), h = Int(box.height * scale)
+        let w = max(1, Int((size.width * scale).rounded())), h = max(1, Int((size.height * scale).rounded()))
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
             throw PDFEngineError.writeFailed("涂黑页栅格化失败")
         }
+        ctx.scaleBy(x: CGFloat(w) / size.width, y: CGFloat(h) / size.height)
         ctx.setFillColor(CGColor(gray: 1, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
-        ctx.scaleBy(x: scale, y: scale)
+        ctx.fill(CGRect(origin: .zero, size: size))
         page.draw(with: .mediaBox, to: ctx)
-        // 涂黑矩形（PDF 页面坐标 -> 栅格坐标，y 轴翻转由 CG 处理，这里按页面坐标直接画）
         ctx.setFillColor(CGColor(gray: 0, alpha: 1))
         for r in rects {
             ctx.fill(r)
         }
         guard let img = ctx.makeImage() else { throw PDFEngineError.writeFailed("涂黑页生成失败") }
         let data = NSMutableData()
-        var pageBox = box
+        var pageBox = CGRect(origin: .zero, size: size)
         guard let consumer = CGDataConsumer(data: data as CFMutableData),
               let out = CGContext(consumer: consumer, mediaBox: &pageBox, nil) else {
             throw PDFEngineError.writeFailed("涂黑页写出失败")
@@ -493,6 +584,18 @@ public enum DocumentEnhancement {
         public var fieldType: String
         public var value: String?
         public var pageIndex: Int
+        /// 该 Widget 是否有真实字段名（无字段名的匿名 Widget 仅展示，不可按名填充）。
+        public var hasFieldName: Bool
+
+        public init(id: String, name: String, fieldType: String, value: String?, pageIndex: Int,
+                    hasFieldName: Bool = true) {
+            self.id = id
+            self.name = name
+            self.fieldType = fieldType
+            self.value = value
+            self.pageIndex = pageIndex
+            self.hasFieldName = hasFieldName
+        }
     }
 
     /// 枚举文档中的表单字段。
@@ -501,65 +604,126 @@ public enum DocumentEnhancement {
         for i in 0..<doc.pageCount {
             guard let page = doc.page(at: i) else { continue }
             for a in page.annotations where a.type == "Widget" {
-                let name = a.fieldName ?? a.widgetStringValue ?? "field-\(result.count)"
+                let realName = a.fieldName
+                let name = realName ?? a.widgetStringValue ?? "field-\(result.count)"
+                let value: String?
+                if a.widgetFieldType == .button {
+                    value = a.buttonWidgetState == .onState ? a.buttonWidgetStateString : nil
+                } else {
+                    value = a.widgetStringValue
+                }
                 result.append(FormField(id: "\(i)-\(result.count)", name: name,
                                         fieldType: a.widgetFieldType.rawValue,
-                                        value: a.widgetStringValue, pageIndex: i))
+                                        value: value, pageIndex: i,
+                                        hasFieldName: realName != nil))
             }
         }
         return result
     }
 
     /// 填充文本型表单字段（按字段名）。
+    /// - 单选按钮组（同名字段多个 Widget）按选项值（buttonWidgetStateString）区分选中；
+    /// - 无真实字段名的匿名 Widget 跳过。
     public static func fillForm(url: URL, values: [String: String], outputURL: URL,
                                 password: String? = nil) throws {
         let doc = try PDFDocumentService.open(url: url, password: password)
+        // 先收集所有按钮组（按字段名分组）
+        var buttonGroups: [String: [PDFAnnotation]] = [:]
         for i in 0..<doc.pageCount {
             guard let page = doc.page(at: i) else { continue }
             for a in page.annotations where a.type == "Widget" {
-                if let name = a.fieldName, let v = values[name] {
-                    if a.widgetFieldType == .button {
-                        a.buttonWidgetState = (v == "1" || v.lowercased() == "true" || v.lowercased() == "on") ? .onState : .offState
+                if a.widgetFieldType == .button, let name = a.fieldName {
+                    buttonGroups[name, default: []].append(a)
+                }
+            }
+        }
+        for i in 0..<doc.pageCount {
+            guard let page = doc.page(at: i) else { continue }
+            for a in page.annotations where a.type == "Widget" {
+                guard let name = a.fieldName, let v = values[name] else { continue }
+                if a.widgetFieldType == .button {
+                    if let group = buttonGroups[name], group.count > 1 {
+                        // 单选按钮组：按选项值匹配
+                        let matched = (a.buttonWidgetStateString.caseInsensitiveCompare(v) == .orderedSame)
+                        a.buttonWidgetState = matched ? .onState : .offState
                     } else {
-                        a.widgetStringValue = v
+                        let on = (v == "1" || v.lowercased() == "true" || v.lowercased() == "on")
+                        a.buttonWidgetState = on ? .onState : .offState
                     }
+                } else {
+                    a.widgetStringValue = v
                 }
             }
         }
         guard doc.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
     }
 
-    /// 在指定页盖一个本地签章图片（PNG/JPG），作为 Stamp 注释嵌入（不会自动签名，仅图像盖章）。
+    /// 在指定页盖一个本地签章图片（PNG/JPG），直接合成进页面内容流（保留透明通道），
+    /// 所有阅读器 100% 一致显示，而不是依赖 PDFKit 不支持的 /AP 私有写法。
     public static func stampImage(url: URL, imageURL: URL, pageIndex: Int, rect: CGRect,
                                   outputURL: URL, password: String? = nil) throws {
-        let doc = try PDFDocumentService.open(url: url, password: password)
-        guard let page = doc.page(at: pageIndex) else { throw PDFEngineError.invalidPageIndex(pageIndex) }
         guard let image = NSImage(contentsOf: imageURL) else {
             throw PDFEngineError.cannotOpen(imageURL.lastPathComponent)
         }
-        let stamp = PDFAnnotation(bounds: rect, forType: .stamp, withProperties: nil)
-        // 通过 PDFKit 私有样式键写入图像外观（若失败则退化为带边框的文本章）
-        stamp.setValue(image, forAnnotationKey: PDFAnnotationKey(rawValue: "AP"))
-        page.addAnnotation(stamp)
-        guard doc.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+        try overlayImage(on: url, image: image, pageIndex: pageIndex, rect: rect,
+                         outputURL: outputURL, password: password)
     }
 
     /// 手写签名：将绘制好的签名图片（PNG）叠加到页面指定位置；与文本/表单不同，它是可见的墨迹。
     public static func addSignature(url: URL, signatureImage: NSImage, pageIndex: Int, rect: CGRect,
                                     outputURL: URL, password: String? = nil) throws {
+        try overlayImage(on: url, image: signatureImage, pageIndex: pageIndex, rect: rect,
+                         outputURL: outputURL, password: password)
+    }
+
+    /// 把签章/签名图片合成到目标页（CoreGraphics 重绘，保留旋转页方向与透明通道）。
+    private static func overlayImage(on url: URL, image: NSImage, pageIndex: Int, rect: CGRect,
+                                     outputURL: URL, password: String?) throws {
         let doc = try PDFDocumentService.open(url: url, password: password)
-        guard let page = doc.page(at: pageIndex) else { throw PDFEngineError.invalidPageIndex(pageIndex) }
-        // 用 FreeText 无法放图；用临时 PNG 走 Stamp 或以图像页叠加。
-        if let tiff = signatureImage.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]) {
-            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-sig-\(UUID().uuidString).png")
-            try png.write(to: tmp)
-            defer { try? FileManager.default.removeItem(at: tmp) }
-            let stamp = PDFAnnotation(bounds: rect, forType: .stamp, withProperties: nil)
-            stamp.setValue(signatureImage, forAnnotationKey: PDFAnnotationKey(rawValue: "AP"))
-            page.addAnnotation(stamp)
+        let total = doc.pageCount
+        guard pageIndex >= 0, pageIndex < total else { throw PDFEngineError.invalidPageIndex(pageIndex) }
+        guard rect.width > 0, rect.height > 0 else {
+            throw PDFEngineError.invalidSelection("签章区域宽高必须大于 0")
         }
-        guard doc.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+        guard let cgImage = cgImage(from: image) else {
+            throw PDFEngineError.cannotOpen("签章图片无法解码")
+        }
+        guard let first = doc.page(at: 0) else { throw PDFEngineError.emptyDocument }
+        var defaultBox = CGRect(origin: .zero, size: first.gerbeeDisplaySize)
+        guard let ctx = CGContext(outputURL as CFURL, mediaBox: &defaultBox, nil) else {
+            throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+        }
+        for i in 0..<total {
+            guard let page = doc.page(at: i) else { continue }
+            let disp = page.gerbeeDisplaySize
+            var box = CGRect(origin: .zero, size: disp)
+            let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
+            ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
+                              kCGPDFContextCropBox as String: boxData] as CFDictionary)
+            ctx.saveGState()
+            page.draw(with: .mediaBox, to: ctx)
+            ctx.restoreGState()
+            if i == pageIndex {
+                ctx.saveGState()
+                ctx.draw(cgImage, in: rect)
+                ctx.restoreGState()
+            }
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+    }
+
+    /// 把 NSImage 转成合适的 CGImage（优先取位图表示，保留 alpha）。
+    private static func cgImage(from image: NSImage) -> CGImage? {
+        if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return cg
+        }
+        if let tiff = image.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let cg = rep.cgImage {
+            return cg
+        }
+        return nil
     }
 
     // MARK: 元素体积分析
@@ -590,13 +754,13 @@ enum PDFObjectAnalyzer {
         let regex = try! NSRegularExpression(pattern: #"(\d+)\s+\d+\s+obj\b"#)
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
         var results: [DocumentEnhancement.ElementSize] = []
-        var total: Int64 = 0
         for (i, m) in matches.enumerated() {
             let start = m.range.location
             let end = i + 1 < matches.count ? matches[i + 1].range.location : ns.length
+            // ISO-Latin-1 下 1 个 UTF-16 单元严格对应 1 个原始字节，直接用区间长度，
+            // 不能转 UTF-8 统计（0x80..0xFF 会膨胀为 2 字节，体积虚高约 1.5 倍）
+            let bytes = Int64(end - start)
             let chunk = ns.substring(with: NSRange(location: start, length: end - start))
-            let bytes = Int64(chunk.utf8.count)
-            total += bytes
             let kind: String
             if chunk.contains("/Subtype /Image") || chunk.contains("/Subtype/Image") {
                 kind = "图片"

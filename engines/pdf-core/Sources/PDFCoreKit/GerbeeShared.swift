@@ -63,11 +63,20 @@ public enum GerbeeShared {
         return any
     }
 
+    /// 删除指定 id 的待处理请求文件（用于 URL Scheme 通道到达后清理同 ID 的 JSON，避免重复执行）。
+    public static func removeRequest(id: String) {
+        let fm = FileManager.default
+        for dir in candidateDirectories() {
+            let url = dir.appendingPathComponent("\(id).json")
+            try? fm.removeItem(at: url)
+        }
+    }
+
     // MARK: - URL Scheme 通道（沙盒扩展跨进程唤起主 App 最可靠的方式）
     public enum URLScheme {
         public static let scheme = "gerbeepdf"
 
-        public static func makeURL(action: Request.Action, paths: [String]) -> URL? {
+        public static func makeURL(action: Request.Action, paths: [String], id: String = UUID().uuidString) -> URL? {
             guard let data = try? JSONSerialization.data(withJSONObject: paths) else { return nil }
             let b64 = data.base64EncodedString()
                 .replacingOccurrences(of: "+", with: "-")
@@ -76,25 +85,34 @@ public enum GerbeeShared {
             var comps = URLComponents()
             comps.scheme = scheme
             comps.host = action.rawValue
-            comps.queryItems = [URLQueryItem(name: "paths", value: b64)]
+            comps.queryItems = [
+                URLQueryItem(name: "paths", value: b64),
+                URLQueryItem(name: "id", value: id),
+            ]
             return comps.url
         }
 
         public static func parse(_ url: URL) -> (action: Request.Action, paths: [String])? {
+            guard let parsed = parseWithID(url) else { return nil }
+            return (parsed.action, parsed.paths)
+        }
+
+        public static func parseWithID(_ url: URL) -> (action: Request.Action, paths: [String], id: String?)? {
             guard url.scheme?.lowercased() == scheme, let host = url.host,
                   let action = Request.Action(rawValue: host) else { return nil }
             guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
                   let raw = comps.queryItems?.first(where: { $0.name == "paths" })?.value else { return nil }
+            let id = comps.queryItems?.first(where: { $0.name == "id" })?.value
             var b64 = raw.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
             while b64.count % 4 != 0 { b64 += "=" }
             guard let data = Data(base64Encoded: b64),
                   let arr = try? JSONSerialization.jsonObject(with: data) as? [String] else { return nil }
-            return (action, arr)
+            return (action, arr, id)
         }
     }
 
     /// 读取并移除所有待处理请求（按创建时间排序，多目录去重）。
-    public static func drainRequests() -> [Request] {
+    public static func drainRequests(excludingIDs excluded: Set<String> = []) -> [Request] {
         let fm = FileManager.default
         var seen = Set<String>()
         var requests: [Request] = []
@@ -104,7 +122,7 @@ public enum GerbeeShared {
             guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
             for f in files where f.pathExtension == "json" {
                 if let data = try? Data(contentsOf: f), let req = try? decoder.decode(Request.self, from: data) {
-                    if seen.insert(req.id).inserted { requests.append(req) }
+                    if !excluded.contains(req.id), seen.insert(req.id).inserted { requests.append(req) }
                 }
                 try? fm.removeItem(at: f)
             }

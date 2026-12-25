@@ -42,8 +42,17 @@ cp "$BIN_DIR/gerbeepdf" "$APP/Contents/MacOS/gerbeepdf-cli"
 cp "$BIN_DIR/GerbeePDFFinderSync" "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/MacOS/GerbeePDFFinderSync"
 cp "$ROOT/packaging/macos/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/packaging/macos/FinderSyncInfo.plist" "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/Info.plist"
-sed -i '' "s|<string>0.1.0</string>|<string>${VERSION}</string>|g" "$APP/Contents/Info.plist" "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/Info.plist"
-sed -i '' "s|<string>1</string>|<string>${BUILD_NUMBER}</string>|g" "$APP/Contents/Info.plist" "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/Info.plist"
+# 用 PlistBuddy 精确设置版本号（避免 sed 硬编码匹配旧版本号失效，也不误伤值为 1 的其它配置项）
+for plist in "$APP/Contents/Info.plist" "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/Info.plist"; do
+    /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$plist"
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUMBER}" "$plist"
+done
+# 校验主 App 与 Finder 扩展版本完全一致，且与 GerbeePDFInfo 同步
+APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+EXT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/Info.plist")"
+if [ "$APP_VER" != "$VERSION" ] || [ "$EXT_VER" != "$VERSION" ]; then
+    echo "ERROR: 版本号不一致（期望 $VERSION，主 App $APP_VER，扩展 $EXT_VER）" >&2; exit 1
+fi
 
 # 资源：图标 + 打赏占位
 if [ -f "$ROOT/packaging/macos/AppIcon.icns" ]; then
@@ -118,7 +127,8 @@ fi
 echo "==> 生成 DMG"
 DMG_STAGE="$SCRATCH/dmg-stage"
 rm -rf "$DMG_STAGE"; mkdir -p "$DMG_STAGE"
-cp -R "$APP" "$DMG_STAGE/$APP_NAME.app"
+# 用 ditto 完整保留扩展属性与签名结构
+ditto "$APP" "$DMG_STAGE/$APP_NAME.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 # 说明文件
 cat > "$DMG_STAGE/安装说明.txt" <<TXT
@@ -132,6 +142,10 @@ GerbeePDF v${VERSION} macOS Universal
 TXT
 hdiutil create -volname "${APP_NAME} ${VERSION}" -srcfolder "$DMG_STAGE" \
     -ov -format UDZO -imagekey zlib-level=9 "$DMG" >/dev/null
+# 正式签名时对 DMG 本体也签名
+if [ -n "$SIGN_IDENTITY" ]; then
+    codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG"
+fi
 
 # ---- 7. 清理 DMG 暂存副本，避免系统出现两个同名 GerbeePDF.app ----
 rm -rf "$DMG_STAGE"

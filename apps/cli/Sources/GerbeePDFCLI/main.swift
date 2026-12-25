@@ -17,6 +17,7 @@ func printUsage() {
     GerbeePDF \(GerbeePDFInfo.version) 本地离线 PDF 工具
 
     用法: gerbeepdf <命令> [选项]
+    通用: 加密 PDF 在各命令后加 --password <打开密码>
 
     只读:
       info <pdf>                         输出页数/尺寸/元数据
@@ -51,7 +52,7 @@ func printUsage() {
     扩展工具:
       extract-images <pdf> --out <目录> [--format png|jpg] [--min 16] [--no-dedup]
       crop <pdf> --rect x,y,w,h --out <pdf> [--pages 1-3]
-      pagesize <pdf> --size a4|a3|a5|letter|legal|WxH --out <pdf> [--landscape] [--no-scale] [--margin 0]
+      pagesize <pdf> --size a4|a3|a5|letter|legal|WxH --out <pdf> [--landscape] [--portrait] [--no-scale] [--margin 0]
       nup <pdf> --out <pdf> [--cols 2 --rows 2] [--landscape] [--gap 8] [--margin 24] [--no-border] [--page-numbers]
       booklet <pdf> --out <pdf> [--landscape] [--gap 0] [--margin 0] [--border]
       poster <pdf> --out <pdf> [--scale 2] [--cols N --rows N] [--overlap 0] [--pages 1-3]
@@ -66,6 +67,13 @@ func printUsage() {
     """)
 }
 
+/// 已知布尔开关白名单：这些选项永不消耗下一个参数（即使下一个参数以 `--` 开头），
+/// 从根本上避免 `--watermark --text "--机密--"` 这样的文本被误吞。
+let booleanSwitches: Set<String> = [
+    "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
+    "no-border", "page-numbers", "border", "vertical", "help",
+]
+
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
     var pos: [String] = []
     var flags: [String: String] = [:]
@@ -75,13 +83,24 @@ func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: Stri
         let a = args[i]
         if a.hasPrefix("--") {
             let key = String(a.dropFirst(2))
-            if i + 1 < args.count, !args[i + 1].hasPrefix("--") {
-                flags[key] = args[i + 1]
-                i += 2
-            } else {
+            if booleanSwitches.contains(key) {
                 switches.insert(key)
                 i += 1
+                continue
             }
+            // 带值选项：只有当下一个参数是已知布尔开关时才视为无值开关；
+            // 其余（包括以 `--` 开头的文本值，如 --text "--机密--"）都作为当前选项的值。
+            if i + 1 < args.count {
+                let next = args[i + 1]
+                let nextIsKnownSwitch = next.hasPrefix("--") && booleanSwitches.contains(String(next.dropFirst(2)))
+                if !nextIsKnownSwitch {
+                    flags[key] = next
+                    i += 2
+                    continue
+                }
+            }
+            switches.insert(key)
+            i += 1
         } else {
             pos.append(a); i += 1
         }
@@ -95,8 +114,11 @@ func parsePageList(_ s: String) -> [Int] {
         let t = part.trimmingCharacters(in: .whitespaces)
         if t.contains("-") {
             let nums = t.split(separator: "-").compactMap { Int($0) }
-            if nums.count == 2, nums[0] <= nums[1] { out.append(contentsOf: Array(nums[0]...nums[1]).map { $0 - 1 }) }
-        } else if let n = Int(t) { out.append(n - 1) }
+            // 逆序或非法区间（如 5-3）直接忽略/报错，避免 Swift Range 致命崩溃
+            if nums.count == 2, nums[0] >= 1, nums[1] >= nums[0] {
+                out.append(contentsOf: Array(nums[0]...nums[1]).map { $0 - 1 })
+            }
+        } else if let n = Int(t), n >= 1 { out.append(n - 1) }
     }
     return out.filter { $0 >= 0 }
 }
@@ -118,13 +140,14 @@ if cmd == "help" || cmd == "--help" || cmd == "-h" { printUsage(); exit(0) }
 
 let rest = Array(all.dropFirst())
 let (pos, flags, switches) = parseArgs(rest)
+let password = flags["password"]
 
 switch cmd {
 case "info":
     guard let path = pos.first else { fail("需要 PDF 路径") }
     let url = URL(fileURLWithPath: path)
     do {
-        let s = try PDFDocumentService.summary(url: url)
+        let s = try PDFDocumentService.summary(url: url, password: password)
         print("文件: \(path)")
         print("页数: \(s.pageCount)")
         if let sz = s.firstPageSize { print("首页尺寸: \(Int(sz.width)) x \(Int(sz.height)) pt") }
@@ -141,7 +164,7 @@ case "text":
     let url = URL(fileURLWithPath: path)
     let pages = flags["pages"].map(parsePageList)
     do {
-        for t in try PDFDocumentService.extractText(url: url, pages: pages) {
+        for t in try PDFDocumentService.extractText(url: url, pages: pages, password: password) {
             print("--- 第 \(t.pageIndex + 1) 页 ---")
             print(t.text)
         }
@@ -151,7 +174,7 @@ case "search":
     guard pos.count >= 2 else { fail("用法: gerbeepdf search <pdf> <关键词>") }
     let url = URL(fileURLWithPath: pos[0])
     do {
-        let doc = try PDFDocumentService.open(url: url)
+        let doc = try PDFDocumentService.open(url: url, password: password)
         let hits = PDFDocumentService.search(in: doc, query: pos[1])
         print("命中 \(hits.count) 处")
         for h in hits { print("第 \(h.pageIndex + 1) 页: \(h.snippet)") }
@@ -162,7 +185,7 @@ case "merge":
     let out = URL(fileURLWithPath: pos[0])
     let inputs = pos.dropFirst().map { URL(fileURLWithPath: $0) }
     do {
-        try PDFDocumentService.merge(inputs: inputs, outputURL: out) { p in
+        try PDFDocumentService.merge(inputs: inputs, outputURL: out, password: password) { p in
             FileHandle.standardError.write(Data("进度 \(Int(p * 100))%\r".utf8))
         }
         print("已合并 \(inputs.count) 个文件 -> \(out.path)")
@@ -177,20 +200,16 @@ case "split":
     case "each": mode = .eachPage
     case "n": mode = .everyN(max(1, Int(flags["n"] ?? "2") ?? 2))
     case "ranges":
-        let ranges = (flags["ranges"] ?? "").split(whereSeparator: { ",，;；".contains($0) }).map { seg -> [Int] in
-            let s = seg.trimmingCharacters(in: .whitespaces)
-            if s.contains("-") {
-                let n = s.split(separator: "-").compactMap { Int($0) }
-                if n.count == 2 { return Array(n[0]...n[1]).map { $0 - 1 } }
-            }
-            return Int(s).map { [$0 - 1] } ?? []
-        }.filter { !$0.isEmpty }
-        mode = .ranges(ranges)
+        do {
+            let ranges = try PDFDocumentService.parsePageRanges(flags["ranges"] ?? "")
+            mode = .ranges(ranges)
+        } catch { fail(error.localizedDescription) }
     default: fail("未知 mode: \(modeStr)")
     }
     do {
         let outs = try PDFDocumentService.split(url: url, options: .init(mode: mode, outputDirectory: URL(fileURLWithPath: outDir),
-                                                                         fileNamePrefix: url.deletingPathExtension().lastPathComponent + "-split"))
+                                                                         fileNamePrefix: url.deletingPathExtension().lastPathComponent + "-split"),
+                                                password: password)
         print("已拆分 \(outs.count) 个文件到 \(outDir)")
     } catch { fail(error.localizedDescription) }
 
@@ -200,15 +219,15 @@ case "delete", "rotate", "extract", "reorder":
     do {
         switch cmd {
         case "delete":
-            try PDFDocumentService.deletePages(url: url, pageIndices: parsePageList(flags["pages"] ?? ""), outputURL: out)
+            try PDFDocumentService.deletePages(url: url, pageIndices: parsePageList(flags["pages"] ?? ""), outputURL: out, password: password)
         case "rotate":
             let deg = Int(flags["degrees"] ?? "90") ?? 90
-            try PDFDocumentService.rotatePages(url: url, pageIndices: parsePageList(flags["pages"] ?? ""), rotation: deg, outputURL: out)
+            try PDFDocumentService.rotatePages(url: url, pageIndices: parsePageList(flags["pages"] ?? ""), rotation: deg, outputURL: out, password: password)
         case "extract":
-            try PDFDocumentService.extractPages(url: url, pageIndices: parsePageList(flags["pages"] ?? ""), outputURL: out)
+            try PDFDocumentService.extractPages(url: url, pageIndices: parsePageList(flags["pages"] ?? ""), outputURL: out, password: password)
         default:
             let order = (flags["order"] ?? "").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)).map { $0 - 1 } }
-            try PDFDocumentService.reorder(url: url, newOrder: order, outputURL: out)
+            try PDFDocumentService.reorder(url: url, newOrder: order, outputURL: out, password: password)
         }
         print("完成 -> \(out.path)")
     } catch { fail(error.localizedDescription) }
@@ -219,8 +238,14 @@ case "images":
     let fmt: ExportImageFormat = (flags["format"]?.lowercased() == "jpg" || flags["format"]?.lowercased() == "jpeg") ? .jpeg : .png
     let dpi = CGFloat(Double(flags["dpi"] ?? "150") ?? 150)
     let pages = flags["pages"].map(parsePageList)
+    let transparent = switches.contains("transparent") || flags["transparent"] == "1" || flags["transparent"] == "true"
+    let grayscale = switches.contains("grayscale") || flags["grayscale"] == "1" || flags["grayscale"] == "true"
     do {
-        let results = try PDFDocumentService.exportImages(url: url, options: .init(outputDirectory: URL(fileURLWithPath: outDir), dpi: dpi, format: fmt, pageIndices: pages, fileNamePrefix: url.deletingPathExtension().lastPathComponent))
+        let results = try PDFDocumentService.exportImages(url: url,
+            options: .init(outputDirectory: URL(fileURLWithPath: outDir), dpi: dpi, format: fmt,
+                           pageIndices: pages, fileNamePrefix: url.deletingPathExtension().lastPathComponent,
+                           transparentBackground: transparent && fmt == .png, grayscale: grayscale),
+            password: password)
         for r in results { print("\(r.url.lastPathComponent)  \(r.pixelWidth)x\(r.pixelHeight)  \(PDFCompressor.formatBytes(r.byteSize))") }
         print("共导出 \(results.count) 张")
     } catch { fail(error.localizedDescription) }
@@ -236,7 +261,7 @@ case "compress":
         else if let v = Int64(s) { target = v }
     }
     do {
-        let r = try PDFCompressor.compress(.init(inputURL: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), preset: preset, targetBytes: target))
+        let r = try PDFCompressor.compress(.init(inputURL: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), preset: preset, targetBytes: target, password: password))
         print("\(PDFCompressor.formatBytes(r.originalBytes)) -> \(PDFCompressor.formatBytes(r.compressedBytes))（节省 \(String(format: "%.1f", r.savedPercent))%，档位 \(r.usedPreset.rawValue)）")
         if !r.note.isEmpty { print(r.note) }
     } catch { fail(error.localizedDescription) }
@@ -245,20 +270,21 @@ case "watermark":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf>") }
     let text = flags["text"] ?? "机密 CONFIDENTIAL"
     do {
-        try DocumentEnhancement.addWatermark(url: URL(fileURLWithPath: inPath), options: .init(text: text), outputURL: URL(fileURLWithPath: outPath))
+        try DocumentEnhancement.addWatermark(url: URL(fileURLWithPath: inPath), options: .init(text: text), outputURL: URL(fileURLWithPath: outPath), password: password)
         print("水印已添加 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
 case "headerfooter":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf>") }
-    let h = (flags["header"] ?? "").split(separator: "|").map(String.init)
-    let f = (flags["footer"] ?? "").split(separator: "|").map(String.init)
+    // 保留空段（如 "|居中标题|"），不再吞掉前导空串导致居中/居右内容跑到最左侧
+    let h = (flags["header"] ?? "").split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+    let f = (flags["footer"] ?? "").split(separator: "|", omittingEmptySubsequences: false).map(String.init)
     func at(_ a: [String], _ i: Int) -> String { i < a.count ? a[i] : "" }
     do {
         try DocumentEnhancement.addHeaderFooter(url: URL(fileURLWithPath: inPath),
             options: .init(headerLeft: at(h, 0), headerCenter: at(h, 1), headerRight: at(h, 2),
                            footerLeft: at(f, 0), footerCenter: at(f, 1), footerRight: at(f, 2)),
-            outputURL: URL(fileURLWithPath: outPath))
+            outputURL: URL(fileURLWithPath: outPath), password: password)
         print("页眉页脚已添加 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -279,7 +305,7 @@ case "decrypt":
 case "clean-meta":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf>") }
     do {
-        try DocumentEnhancement.clearMetadata(url: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath))
+        try DocumentEnhancement.clearMetadata(url: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), password: password)
         print("元数据已清理 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -288,7 +314,7 @@ case "redact":
     let page = max(0, (Int(flags["page"] ?? "1") ?? 1) - 1)
     let rect = parseRect(flags["rect"] ?? "40,700,200,40")
     do {
-        try DocumentEnhancement.redact(url: URL(fileURLWithPath: inPath), rectsByPage: [page: [rect]], outputURL: URL(fileURLWithPath: outPath))
+        try DocumentEnhancement.redact(url: URL(fileURLWithPath: inPath), rectsByPage: [page: [rect]], outputURL: URL(fileURLWithPath: outPath), password: password)
         print("已涂黑第 \(page + 1) 页 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -305,10 +331,10 @@ case "ocr":
     let options = OCRService.Options(languages: langs, removeBackground: switches.contains("remove-bg"))
     do {
         if let outPath = flags["out"] {
-            try OCRService.makeSearchablePDF(url: url, outputURL: URL(fileURLWithPath: outPath), pageIndices: pages, options: options)
+            try OCRService.makeSearchablePDF(url: url, outputURL: URL(fileURLWithPath: outPath), pageIndices: pages, options: options, password: password)
             print("可搜索 PDF 已生成 -> \(outPath)")
         } else {
-            for r in try OCRService.recognize(url: url, pageIndices: pages, options: options) {
+            for r in try OCRService.recognize(url: url, pageIndices: pages, options: options, password: password) {
                 print("--- 第 \(r.pageIndex + 1) 页 ---")
                 print(r.text)
             }
@@ -319,7 +345,7 @@ case "word":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <rtf>") }
     let strategy: WordExportStrategy = (flags["strategy"] == "layout") ? .layoutPreserving : .editable
     do {
-        try WordExporter.export(url: URL(fileURLWithPath: inPath), to: URL(fileURLWithPath: outPath), strategy: strategy)
+        try WordExporter.export(url: URL(fileURLWithPath: inPath), to: URL(fileURLWithPath: outPath), strategy: strategy, password: password)
         print("已导出 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -332,7 +358,7 @@ case "extract-images":
     let options = PDFImageExtractor.Options(format: fmt, minPixelSize: max(1, Int(flags["min"] ?? "16") ?? 16),
                                             deduplicate: !switches.contains("no-dedup"))
     do {
-        let results = try PDFImageExtractor.extractImages(from: url, outputDirectory: URL(fileURLWithPath: outDir), options: options)
+        let results = try PDFImageExtractor.extractImages(from: url, outputDirectory: URL(fileURLWithPath: outDir), options: options, password: password)
         let ok = results.filter { $0.fileURL != nil }
         for r in ok { print("\(r.fileURL!.lastPathComponent)  \(r.pixelWidth)x\(r.pixelHeight)  \(PDFCompressor.formatBytes(r.byteSize))") }
         print("共提取 \(ok.count) 张图片到 \(outDir)")
@@ -343,7 +369,7 @@ case "crop":
     let rect = parseRect(rectStr)
     let pages = flags["pages"].map(parsePageList)
     do {
-        try PageLayoutService.crop(url: URL(fileURLWithPath: inPath), options: .init(rect: rect, pageIndices: pages), outputURL: URL(fileURLWithPath: outPath))
+        try PageLayoutService.crop(url: URL(fileURLWithPath: inPath), options: .init(rect: rect, pageIndices: pages), outputURL: URL(fileURLWithPath: outPath), password: password)
         print("裁剪完成 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -363,12 +389,15 @@ case "pagesize":
         preset = .custom
         custom = CGSize(width: p[0], height: p[1])
     }
+    // --landscape 强制横向输出（此前传 keepOrientation 会让竖版原文档继续保持竖向，--landscape 失效）
+    let orientation: PageLayoutService.ResizeOptions.Orientation? = switches.contains("landscape") ? .landscape : (switches.contains("portrait") ? .portrait : nil)
     let options = PageLayoutService.ResizeOptions(targetPreset: preset, customSize: custom,
                                                   scaleContent: !switches.contains("no-scale"),
                                                   margin: CGFloat(Double(flags["margin"] ?? "0") ?? 0),
-                                                  keepOrientation: !switches.contains("landscape"))
+                                                  keepOrientation: true,
+                                                  orientation: orientation)
     do {
-        try PageLayoutService.changePageSize(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath))
+        try PageLayoutService.changePageSize(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
         print("页面尺寸已调整 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -381,7 +410,7 @@ case "nup":
                                                drawBorder: !switches.contains("no-border"),
                                                showPageNumbers: switches.contains("page-numbers"))
     do {
-        try PageLayoutService.nUp(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath))
+        try PageLayoutService.nUp(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
         print("N 合 1 完成 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -392,7 +421,7 @@ case "booklet":
                                                   margin: CGFloat(Double(flags["margin"] ?? "0") ?? 0),
                                                   drawBorder: switches.contains("border"))
     do {
-        let padded = try PageLayoutService.makeBooklet(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath))
+        let padded = try PageLayoutService.makeBooklet(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
         print("小册子已生成（\(padded) 页 -> \(padded / 4) 张纸双面）-> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -405,14 +434,14 @@ case "poster":
                                                   drawBorder: !switches.contains("no-border"))
     do {
         let pages = flags["pages"].map(parsePageList)
-        let r = try PageLayoutService.makePoster(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), pageIndices: pages)
+        let r = try PageLayoutService.makePoster(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), pageIndices: pages, password: password)
         print("海报分块完成：\(r.columns)×\(r.rows) = \(r.pageCount) 块 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
 case "halve":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf>") }
     do {
-        try PageLayoutService.halvePages(url: URL(fileURLWithPath: inPath), vertical: switches.contains("vertical"), outputURL: URL(fileURLWithPath: outPath))
+        try PageLayoutService.halvePages(url: URL(fileURLWithPath: inPath), vertical: switches.contains("vertical"), outputURL: URL(fileURLWithPath: outPath), password: password)
         print("拆半完成 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -427,7 +456,7 @@ case "repair":
 case "flatten":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf>") }
     do {
-        try FlattenService.flatten(url: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), pageIndices: flags["pages"].map(parsePageList))
+        try FlattenService.flatten(url: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), pageIndices: flags["pages"].map(parsePageList), password: password)
         print("已拍平 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -441,7 +470,7 @@ case "color":
                                        saturation: CGFloat(Double(flags["saturation"] ?? "1") ?? 1),
                                        dpi: CGFloat(Double(flags["dpi"] ?? "150") ?? 150))
     do {
-        try ColorService.convert(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath))
+        try ColorService.convert(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
         print("\(mode.displayName)完成 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -449,7 +478,7 @@ case "metadata":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf>") }
     let url = URL(fileURLWithPath: inPath)
     do {
-        var m = try MetadataService.read(from: url)
+        var m = try MetadataService.read(from: url, password: password)
         if let v = flags["title"] { m.title = v }
         if let v = flags["author"] { m.author = v }
         if let v = flags["subject"] { m.subject = v }
@@ -458,7 +487,7 @@ case "metadata":
         }
         if let v = flags["creator"] { m.creator = v }
         if let v = flags["producer"] { m.producer = v }
-        try MetadataService.write(m, to: url, outputURL: URL(fileURLWithPath: outPath))
+        try MetadataService.write(m, to: url, outputURL: URL(fileURLWithPath: outPath), password: password)
         print("文档属性已更新 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -466,7 +495,8 @@ case "compare":
     guard pos.count >= 2 else { fail("用法: gerbeepdf compare <left.pdf> <right.pdf>") }
     do {
         let r = try PDFCompareService.compare(left: URL(fileURLWithPath: pos[0]), right: URL(fileURLWithPath: pos[1]),
-                                              threshold: Double(flags["threshold"] ?? "0.01") ?? 0.01)
+                                              threshold: Double(flags["threshold"] ?? "0.01") ?? 0.01,
+                                              password: password)
         print("共 \(r.totalPages) 页：一致 \(r.identicalPages) 页，差异 \(r.changedPages) 页")
         for d in r.differences {
             print("第 \(d.pageIndex + 1) 页: \(d.status) \(d.percentText)  \(d.textSummary)")
@@ -510,7 +540,7 @@ case "workflow":
         }
     }
     do {
-        let r = try PDFWorkflowRunner.run(inputURL: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), steps: steps)
+        let r = try PDFWorkflowRunner.run(inputURL: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), steps: steps, password: password)
         for line in r.log { print(line) }
         print("工作流完成 -> \(outPath)")
     } catch { fail(error.localizedDescription) }

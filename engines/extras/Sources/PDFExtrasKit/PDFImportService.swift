@@ -207,17 +207,27 @@ public enum PDFImportService {
         let footerFont = NSFont.systemFont(ofSize: 9)
 
         while start < totalLength && pageNumber <= maxPages {
-            let frame = CTFramesetterCreateFrame(framesetter, CFRange(location: start, length: 0), path, nil)
-            let visible = CTFrameGetVisibleStringRange(frame)
+            var frame = CTFramesetterCreateFrame(framesetter, CFRange(location: start, length: 0), path, nil)
+            var visible = CTFrameGetVisibleStringRange(frame)
             if visible.length == 0 {
-                // 页面放不下任何字符（例如单字超大），强制前进 1 个字符避免死循环
-                if pageNumber == 1 {
-                    let attr = NSAttributedString(string: String(attributed.string.prefix(1)),
-                                                  attributes: [.font: NSFont.systemFont(ofSize: options.fontSize)])
-                    CTFrameDraw(CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(attr as CFAttributedString),
-                                                        CFRange(location: 0, length: 0), path, nil), ctx)
-                }
-                break
+                // 页面放不下任何字符（例如单字超大）：开新页后至少绘制 1 个字符并前进，避免死循环或空文档报错
+                let oneChar = String(attributed.string.dropFirst(start).prefix(1))
+                let attr = NSAttributedString(string: oneChar, attributes: [
+                    .font: NSFont.systemFont(ofSize: min(options.fontSize, 8)),
+                    .foregroundColor: NSColor.black,
+                ])
+                frame = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(attr as CFAttributedString),
+                                                 CFRange(location: 0, length: 0), path, nil)
+                visible = CFRange(location: start, length: max(1, oneChar.utf16.count))
+                ctx.beginPDFPage(nil)
+                ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+                ctx.fill(box)
+                CTFrameDraw(frame, ctx)
+                ctx.endPDFPage()
+                start += visible.length
+                pageNumber += 1
+                progress?(min(1.0, Double(start) / Double(totalLength)))
+                continue
             }
             ctx.beginPDFPage(nil)
             ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
@@ -262,6 +272,8 @@ enum MarkdownRenderer {
             para.paragraphSpacing = fontSize * 0.45
             let line = NSMutableAttributedString(attributedString: inline(text, base: attributes))
             line.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: line.length))
+            // 每段末尾必须补换行符，否则连续非空行（列表、标题、引用等）会全部粘连到同一行
+            line.append(NSAttributedString(string: "\n", attributes: attributes))
             output.append(line)
         }
 
@@ -316,6 +328,7 @@ enum MarkdownRenderer {
                     .foregroundColor: NSColor.darkGray,
                 ]))
                 line.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: line.length))
+                line.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: fontSize), .foregroundColor: NSColor.darkGray]))
                 output.append(line)
                 continue
             }
@@ -350,7 +363,8 @@ enum MarkdownRenderer {
             }
             if m.range(at: 1).location != NSNotFound {
                 var attrs = base
-                attrs[.font] = NSFont.monospacedSystemFont(ofSize: (base[.font] as? NSFont)?.pointSize ?? 14 - 1, weight: .regular)
+                let codeSize = max(6, ((base[.font] as? NSFont)?.pointSize ?? 14) - 1)
+                attrs[.font] = NSFont.monospacedSystemFont(ofSize: codeSize, weight: .regular)
                 attrs[.backgroundColor] = NSColor(white: 0.93, alpha: 1)
                 result.append(NSAttributedString(string: ns.substring(with: m.range(at: 1)), attributes: attrs))
             } else if m.range(at: 2).location != NSNotFound {

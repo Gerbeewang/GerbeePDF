@@ -7,6 +7,7 @@ import CoreGraphics
 import AppKit
 import ImageIO
 import UniformTypeIdentifiers
+import CoreText
 
 /// 压缩档位。
 public enum CompressionPreset: String, CaseIterable, Sendable, Codable {
@@ -65,9 +66,10 @@ public struct CompressionRequest: Sendable {
     public var preset: CompressionPreset
     /// 目标体积（字节）；设置后会从当前档位继续向更低质量搜索，直到达标或达到极限档。
     public var targetBytes: Int64?
-    /// 保留文本层：栅格化压缩时，对原页面有文本的页保留隐藏文本（不可见但可搜索）。
+    /// 保留文本层：栅格化压缩时，把原页面文本按词组位置以不可见文字重新叠加（保留可搜索/可选中）。
     public var keepTextLayer: Bool
-    /// 是否允许把文档页栅格化（强力压缩时牺牲文本清晰度）。无损档忽略该值。
+    /// 是否允许把文档页栅格化（强力压缩时牺牲文本清晰度）。无损档忽略该值；
+    /// 设为 false 时所有档位都回退为无损重写。
     public var allowRasterize: Bool
     /// 密码（加密 PDF）。
     public var password: String?
@@ -108,9 +110,9 @@ public struct CompressionResult: Sendable {
 }
 
 /// 压缩引擎：本地离线，分两路：
-/// 1) 无损：PDFKit 原生写选项（优化图片、JPEG 重编码）；
+/// 1) 无损：PDFKit 原生写选项（仅优化结构）；
 /// 2) 轻/均衡/强/极限：整页按目标 DPI 栅格化 + JPEG 重编码（以 DCTDecode 流直接写入 PDF），
-///    不保留可选中文本（纯图像页）；可选“保留文本层”通过 OCR 引擎后再写。
+///    默认保留可搜索文本层（隐藏文字），可关闭。
 public enum PDFCompressor {
 
     /// 压缩入口。
@@ -137,6 +139,10 @@ public enum PDFCompressor {
                 candidates = Array(order[idx...])
             }
         }
+        // allowRasterize == false 时全部回退为无损重写
+        if !request.allowRasterize {
+            candidates = [.lossless]
+        }
 
         var bestURL: URL?
         var bestBytes: Int64 = .max
@@ -145,7 +151,6 @@ public enum PDFCompressor {
         var note = ""
 
         for (ci, preset) in candidates.enumerated() {
-            // 如果同时允许不栅格化且栅格化版本反而更大，保留原样（仅无损模式）
             let attemptURL = tmpDir.appendingPathComponent("attempt-\(preset.rawValue).pdf")
             let bytes = try compressOnce(doc: doc, sourceURL: request.inputURL, preset: preset,
                                          outputURL: attemptURL, request: request,
@@ -199,61 +204,129 @@ public enum PDFCompressor {
     private static func compressOnce(doc: PDFDocument, sourceURL: URL, preset: CompressionPreset,
                                      outputURL: URL, request: CompressionRequest,
                                      progress: @escaping ProgressHandler) throws -> Int64 {
+        let fm = FileManager.default
         if preset == .lossless {
+            // 无损档：不重编码图片（不设 saveImagesAsJPEGOption），只优化文档结构
             let ok = doc.write(to: outputURL, withOptions: [
                 .optimizeImagesForScreenOption: false,
-                .saveImagesAsJPEGOption: true,
             ])
-            if !ok { try? FileManager.default.copyItem(at: sourceURL, to: outputURL) }
+            if !ok { try? fm.copyItem(at: sourceURL, to: outputURL) }
             progress(1)
-            let size = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-            if size == 0 { try FileManager.default.copyItem(at: sourceURL, to: outputURL) }
-            return max(size, 1)
+            let size = (try? fm.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            if size == 0 {
+                // 兜底：若写入产出 0 字节空文件，先删除目标再复制源文件（否则 copyItem 会因“文件已存在”抛错）
+                try? fm.removeItem(at: outputURL)
+                try fm.copyItem(at: sourceURL, to: outputURL)
+            }
+            let finalSize = (try? fm.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            return max(finalSize, 1)
         }
 
         guard let dpi = preset.rasterDPI else { throw PDFEngineError.unsupported("未知压缩档位") }
         try rasterizeCompress(doc: doc, dpi: dpi, jpegQuality: preset.jpegQuality, outputURL: outputURL,
-                              keepTextLayer: false, progress: progress)
-        let size = (try? FileManager.default.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                              keepTextLayer: request.keepTextLayer, progress: progress)
+        let size = (try? fm.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? 0
         return size
     }
 
     /// 整页栅格化压缩：按 DPI 渲染每页 -> JPEG 编码 -> 以 JPEG 流直接写入 PDF（DCTDecode）。
+    /// - 逐页流式处理（渲染、编码、绘制、释放），不把整本 PDF 的位图同时缓存在内存中。
+    /// - 画布与新页面框使用页面「显示尺寸」（已考虑 /Rotate 旋转），旋转页不会被裁切。
+    /// - keepTextLayer == true 时把原页文本词框以不可见文字叠加，保留可搜索/可选中。
     public static func rasterizeCompress(doc: PDFDocument, dpi: CGFloat, jpegQuality: CGFloat,
                                          outputURL: URL, keepTextLayer: Bool = false,
                                          progress: ProgressHandler? = nil) throws {
         let count = doc.pageCount
-        var boxes: [CGRect] = []
-        var jpegImages: [CGImage] = []
-        for i in 0..<count {
-            guard let page = doc.page(at: i) else { continue }
-            let box = page.bounds(for: .mediaBox)
-            boxes.append(box)
-            guard let cg = Rasterizer.render(page: page, dpi: dpi) else {
-                throw PDFEngineError.writeFailed("第 \(i + 1) 页渲染失败")
-            }
-            // 经过 JPEG 编解码，使 CGPDFContext 以 DCTDecode 流嵌入（大幅缩小体积）
-            guard let srcJpeg = encodeJPEGData(cg, quality: jpegQuality),
-                  let src = CGImageSourceCreateWithData(srcJpeg as CFData, nil),
-                  let jpegCG = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-                throw PDFEngineError.writeFailed("第 \(i + 1) 页 JPEG 编码失败")
-            }
-            jpegImages.append(jpegCG)
-            progress?(Double(i + 1) / Double(count))
-        }
-        guard !jpegImages.isEmpty else { throw PDFEngineError.emptyDocument }
-        var firstBox = boxes.first ?? CGRect(x: 0, y: 0, width: 595, height: 842)
+        guard count > 0 else { throw PDFEngineError.emptyDocument }
+        guard let firstPage = doc.page(at: 0) else { throw PDFEngineError.emptyDocument }
+        var firstBox = CGRect(origin: .zero, size: firstPage.gerbeeDisplaySize)
         guard let ctx = CGContext(outputURL as CFURL, mediaBox: &firstBox, nil) else {
             throw PDFEngineError.writeFailed("无法创建输出 PDF")
         }
-        for (i, image) in jpegImages.enumerated() {
-            var box = boxes[i]
-            let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
-            ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData] as CFDictionary)
-            ctx.draw(image, in: box)
-            ctx.endPDFPage()
+        var wrote = 0
+        for i in 0..<count {
+            try autoreleasepool {
+                guard let page = doc.page(at: i) else { return }
+                let disp = page.gerbeeDisplaySize
+                var box = CGRect(origin: .zero, size: disp)
+                let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
+                guard let cg = Rasterizer.render(page: page, dpi: dpi) else {
+                    throw PDFEngineError.writeFailed("第 \(i + 1) 页渲染失败")
+                }
+                // 经过 JPEG 编解码，使 CGPDFContext 以 DCTDecode 流嵌入（大幅缩小体积）
+                guard let srcJpeg = encodeJPEGData(cg, quality: jpegQuality),
+                      let src = CGImageSourceCreateWithData(srcJpeg as CFData, nil),
+                      let jpegCG = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                    throw PDFEngineError.writeFailed("第 \(i + 1) 页 JPEG 编码失败")
+                }
+                ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData] as CFDictionary)
+                ctx.draw(jpegCG, in: box)
+                if keepTextLayer {
+                    overlayInvisibleText(from: page, pageBox: box, in: ctx)
+                }
+                ctx.endPDFPage()
+                wrote += 1
+            }
+            progress?(Double(i + 1) / Double(count))
         }
         ctx.closePDF()
+        guard wrote > 0 else { throw PDFEngineError.emptyDocument }
+    }
+
+    /// 保留文本层：把原页每个字符按页面坐标以不可见文字绘制（保留可搜索/可选中）。
+    /// 使用字符边界框定位，比整行粗略排布精确得多，且兼容旋转页。
+    static func overlayInvisibleText(from page: PDFPage, pageBox: CGRect, in ctx: CGContext) {
+        guard let text = page.string, !text.isEmpty else { return }
+        let attr = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 10)])
+        let layoutManager = NSLayoutManager()
+        let textStorage = NSTextStorage(attributedString: attr)
+        textStorage.addLayoutManager(layoutManager)
+        let textContainer = NSTextContainer(size: pageBox.size)
+        textContainer.lineFragmentPadding = 0
+        layoutManager.addTextContainer(textContainer)
+        layoutManager.ensureLayout(for: textContainer)
+        // 先尝试按字符矩形精确绘制：PDFPage.characterBounds(at:) 给出页面坐标
+        let pageString = page.string ?? ""
+        let ns = pageString as NSString
+        let length = min(ns.length, text.count)
+        var drawn = 0
+        ctx.saveGState()
+        ctx.setTextDrawingMode(.invisible)
+        for i in 0..<length {
+            let ch = ns.substring(with: NSRange(location: i, length: 1))
+            if ch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            let rect = page.characterBounds(at: i)
+            guard rect.width > 0, rect.height > 0 else { continue }
+            let fontSize = max(2, rect.height * 0.8)
+            let chAttr = NSAttributedString(string: ch, attributes: [.font: NSFont.systemFont(ofSize: fontSize)])
+            let line = CTLineCreateWithAttributedString(chAttr)
+            let natural = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+            guard natural > 0 else { continue }
+            ctx.saveGState()
+            ctx.translateBy(x: rect.minX, y: rect.minY + rect.height * 0.15)
+            ctx.scaleBy(x: rect.width / natural, y: 1)
+            ctx.textPosition = .zero
+            CTLineDraw(line, ctx)
+            ctx.restoreGState()
+            drawn += 1
+        }
+        ctx.restoreGState()
+        if drawn == 0 {
+            // 兜底：按行绘制在页面底部
+            let lines = pageString.components(separatedBy: "\n").filter { !$0.isEmpty }
+            var y = pageBox.minY + 24
+            for line in lines {
+                if y > pageBox.maxY - 12 { break }
+                let lAttr = NSAttributedString(string: line, attributes: [.font: NSFont.systemFont(ofSize: 10)])
+                let ctLine = CTLineCreateWithAttributedString(lAttr)
+                ctx.saveGState()
+                ctx.setTextDrawingMode(.invisible)
+                ctx.textPosition = CGPoint(x: pageBox.minX + 24, y: y)
+                CTLineDraw(ctLine, ctx)
+                ctx.restoreGState()
+                y += 12
+            }
+        }
     }
 
     static func encodeJPEGData(_ image: CGImage, quality: CGFloat) -> Data? {

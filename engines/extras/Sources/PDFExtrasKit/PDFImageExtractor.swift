@@ -5,6 +5,7 @@ import PDFCoreKit
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+import CryptoKit
 
 /// 从 PDF 中提取内嵌图片（XObject /Image），支持嵌套 Form XObject。
 /// 纯 CoreGraphics 解析，不依赖第三方库。
@@ -44,12 +45,16 @@ public enum PDFImageExtractor {
 
     /// 提取 PDF 内嵌图片到输出目录。
     public static func extractImages(from url: URL, outputDirectory: URL, options: Options = Options(),
-                                     progress: ProgressHandler? = nil) throws -> [ExtractedImage] {
+                                     password: String? = nil, progress: ProgressHandler? = nil) throws -> [ExtractedImage] {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw PDFEngineError.fileNotFound(url.path)
         }
         guard let cgDoc = CGPDFDocument(url as CFURL) else {
             throw PDFEngineError.cannotOpen(url.lastPathComponent)
+        }
+        if cgDoc.isEncrypted && !cgDoc.isUnlocked {
+            guard let password, !password.isEmpty else { throw PDFEngineError.passwordRequired }
+            guard cgDoc.unlockWithPassword(password) else { throw PDFEngineError.wrongPassword }
         }
         let total = cgDoc.numberOfPages
         guard total > 0 else { throw PDFEngineError.emptyDocument }
@@ -57,18 +62,17 @@ public enum PDFImageExtractor {
 
         let indices = (options.pageIndices ?? Array(0..<total)).filter { $0 >= 0 && $0 < total }
         var results: [ExtractedImage] = []
-        var seenHashes = Set<Int>()
+        var seenHashes = Set<String>()
         let baseName = url.deletingPathExtension().lastPathComponent
         var counters: [Int: Int] = [:]
 
         for (idx, pageIndex) in indices.enumerated() {
             guard let page = cgDoc.page(at: pageIndex + 1), let dict = page.dictionary else { continue }
-            var resources: CGPDFDictionaryRef?
-            guard CGPDFDictionaryGetDictionary(dict, "Resources", &resources), let resources else {
+            guard let resources = inheritedResources(of: dict) else {
                 progress?(Double(idx + 1) / Double(max(1, indices.count)))
                 continue
             }
-            var visitedForms = Set<ObjectIdentifier>()
+            var visitedForms = Set<UInt>()
             extractFromResources(resources, pageIndex: pageIndex, options: options,
                                  outputDirectory: outputDirectory, baseName: baseName,
                                  counters: &counters, seenHashes: &seenHashes, visitedForms: &visitedForms,
@@ -76,6 +80,26 @@ public enum PDFImageExtractor {
             progress?(Double(idx + 1) / Double(max(1, indices.count)))
         }
         return results
+    }
+
+    /// 查找页面资源字典：先读当前页 /Resources，缺失时沿 /Parent 向上继承。
+    private static func inheritedResources(of dict: CGPDFDictionaryRef) -> CGPDFDictionaryRef? {
+        var current: CGPDFDictionaryRef? = dict
+        var depth = 0
+        while let d = current, depth < 32 {
+            var resources: CGPDFDictionaryRef?
+            if CGPDFDictionaryGetDictionary(d, "Resources", &resources), let resources {
+                return resources
+            }
+            var parent: CGPDFDictionaryRef?
+            if CGPDFDictionaryGetDictionary(d, "Parent", &parent), let parent {
+                current = parent
+                depth += 1
+            } else {
+                break
+            }
+        }
+        return nil
     }
 
     // MARK: - 遍历资源
@@ -88,8 +112,8 @@ public enum PDFImageExtractor {
     private static func extractFromResources(_ resources: CGPDFDictionaryRef, pageIndex: Int,
                                              options: Options,
                                              outputDirectory: URL, baseName: String,
-                                             counters: inout [Int: Int], seenHashes: inout Set<Int>,
-                                             visitedForms: inout Set<ObjectIdentifier>, results: inout [ExtractedImage]) {
+                                             counters: inout [Int: Int], seenHashes: inout Set<String>,
+                                             visitedForms: inout Set<UInt>, results: inout [ExtractedImage]) {
         var xobjects: CGPDFDictionaryRef?
         guard CGPDFDictionaryGetDictionary(resources, "XObject", &xobjects), let xobjects else { return }
 
@@ -113,7 +137,7 @@ public enum PDFImageExtractor {
             let subtype = String(cString: subtypePtr)
 
             if subtype == "Form" {
-                let formID = ObjectIdentifier(stream as AnyObject)
+                let formID = UInt(bitPattern: unsafeBitCast(stream, to: UnsafeRawPointer.self))
                 guard !visitedForms.contains(formID) else { continue }
                 visitedForms.insert(formID)
                 var formResources: CGPDFDictionaryRef?
@@ -261,19 +285,13 @@ public enum PDFImageExtractor {
 
     // MARK: - 辅助
 
-    private static func contentHash(_ data: Data, width: Int, height: Int) -> Int {
-        var hasher = Hasher()
-        hasher.combine(width)
-        hasher.combine(height)
-        hasher.combine(data.count)
-        // 采样若干位置，避免整块哈希开销
-        let step = max(1, data.count / 512)
-        var i = 0
-        while i < data.count {
-            hasher.combine(data[data.startIndex + i])
-            i += step
-        }
-        return hasher.finalize()
+    /// 完整 SHA256 哈希（避免随机种子采样哈希碰撞误去重）。
+    private static func contentHash(_ data: Data, width: Int, height: Int) -> String {
+        var hasher = SHA256()
+        withUnsafeBytes(of: Int64(width)) { hasher.update(bufferPointer: $0) }
+        withUnsafeBytes(of: Int64(height)) { hasher.update(bufferPointer: $0) }
+        hasher.update(data: data)
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     private static func writePNG(_ image: CGImage, to url: URL) -> Bool {

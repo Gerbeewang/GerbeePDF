@@ -2,6 +2,28 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v0.3.0 — 2026-12-25
+
+### 中文
+- **修复「更多」文档工具面板完全无法打开**：补绑 `MetadataSheet` 的 `.sheet`，并在打开子工具前先关闭父弹窗，25 个文档工具入口全部恢复。
+- **加密 PDF 全链路修复**：冷启动打开加密 PDF 弹出密码框；触发密码时不再改写当前文档路径（`⌘S` 不会覆盖毁坏加密文件）；解锁后保存密码供所有工具复用；`compose` 与删除/旋转/提取/重排补齐密码参数，合并/拆分加密 PDF 正常。
+- **离线 OCR 修复**：生成可搜索 PDF 真正调用 Vision 识别并按识别框写入不可见文字层；提取文本不再关闭弹窗丢结果，支持复制文本与导出 TXT。
+- **签章 / 水印 / 页眉页脚改为 CoreGraphics 写入页面内容流**：透明通道保留、居中斜向水印真正旋转、不可被阅读器一键删除；高亮批注坐标修正为局部坐标；批注面板补齐「自由文本」并在完成后自动打开带批注的新文件。
+- **崩溃与覆盖修复**：统一页码范围解析（逆序/非法范围返回友好错误，不再触发 Swift Range 崩溃）；拆分与导出图片自动防重名。
+- **图像与页面方向修复**：EXIF Orientation 1~8（iPhone 竖拍）改用 CoreImage 原生方向烘焙；带 `/Rotate` 或非零 MediaBox 原点的页面在导出图片、压缩、OCR、涂黑时按显示尺寸建画布，不再裁切；书签/修复保留页面旋转。
+- **体验修复**：缩略图切换文档/旋转/删页后即时刷新；全文搜索自动跳转并支持上下切换与同页多处命中；导出图片「透明背景」真正生效且灰度+透明不变黑；导出 Word 保存类型随策略切换并修复 LibreOffice 误报；无损压缩不再有损重编码，栅格化压缩保留隐藏文本层并逐页流式处理防 OOM；Finder 右键请求按 ID 去重、多选全部处理；设置页「更新」显示完整检查/下载状态；CLI 全命令支持 `--password`、`--landscape` 生效、`headerfooter` 保留空段、`--` 开头的文本不再被吞；修复打包脚本版本号替换、Quick Action 脚本注入与多选问题。
+- 版本号 `v0.3.0`（Build 4），主 App 与 Finder 扩展版本同步。
+
+### English
+- **Fixed the “More” document-tools sheet not opening at all**: bound the missing `MetadataSheet` `.sheet` and close the parent sheet before opening a sub-tool — all 25 tool entries work again.
+- **Encrypted PDF end-to-end fixes**: cold-start encrypted PDFs now show the password prompt; requesting a password no longer rewrites the current document URL (so `⌘S` can no longer overwrite/corrupt the encrypted file); the unlocked password is retained for all tools; `compose` and delete/rotate/extract/reorder accept passwords so merging/splitting encrypted PDFs works.
+- **Offline OCR fixes**: “Make searchable PDF” now actually runs Vision OCR and writes invisible text aligned to recognition boxes; “Extract text” no longer closes the sheet and loses the result — copy and export TXT are available.
+- **Stamps / watermark / header-footer write into page content via CoreGraphics**: alpha preserved, centered diagonal watermark actually rotates, not deletable with one click; highlight annotation uses local quad-point coordinates; annotation sheet adds Free Text and reopens the annotated file automatically.
+- **Crash & overwrite fixes**: unified page-range parsing (reversed/invalid ranges return a friendly error instead of a Swift Range crash); split and image export use collision-safe naming.
+- **Image & page orientation fixes**: EXIF Orientation 1–8 (iPhone portrait) uses native CoreImage orientation baking; `/Rotate` and non-zero MediaBox origin pages build canvases from display size in image export, compression, OCR and redaction (no clipping); bookmarks/repair preserve page rotation.
+- **UX fixes**: thumbnails refresh on document switch/rotate/delete; full-text search jumps automatically and supports prev/next plus multiple hits per page; Export Images “transparent background” actually works and grayscale+transparent keeps alpha; Word export save type follows strategy and LibreOffice false-negative is fixed; lossless compression no longer re-encodes lossily, raster compression keeps a hidden text layer and streams page-by-page to avoid OOM; Finder requests deduplicate by ID and process all selected files; Settings → Updates shows full check/download states; CLI supports `--password` on all commands, `--landscape` works, `headerfooter` keeps empty segments and `--`-prefixed text is not swallowed; packaging version replacement and Quick Action injection/multi-select issues fixed.
+- Version bumped to `v0.3.0` (Build 4), main App and Finder extension stay in sync.
+
 ## v0.2.1 — 2026-12-25
 
 ### 中文

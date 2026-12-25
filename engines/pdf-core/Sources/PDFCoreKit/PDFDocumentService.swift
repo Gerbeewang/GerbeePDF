@@ -34,7 +34,13 @@ public final class PDFDocumentService: @unchecked Sendable {
     public static func summary(url: URL, password: String? = nil) throws -> DocumentSummary {
         let doc = try open(url: url, password: password)
         let attrs = doc.documentAttributes ?? [:]
-        let keywordsRaw = (attrs[PDFDocumentAttribute.keywordsAttribute] as? String) ?? ""
+        // 兼容两种存储形态：元数据写入时用 [String]，部分 PDF 用逗号分隔 String。
+        let keywordsRaw: String
+        if let arr = attrs[PDFDocumentAttribute.keywordsAttribute] as? [String] {
+            keywordsRaw = arr.joined(separator: ", ")
+        } else {
+            keywordsRaw = (attrs[PDFDocumentAttribute.keywordsAttribute] as? String) ?? ""
+        }
         let keywords = keywordsRaw.split(whereSeparator: { ",;，；".contains($0) }).map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
         var firstSize: PageSize?
@@ -69,31 +75,73 @@ public final class PDFDocumentService: @unchecked Sendable {
     // MARK: - 搜索
 
     /// 全文搜索（PDFKit 内置，支持所有页面）。
+    /// 同一页多处命中时按出现顺序编号 `occurrenceIndex`，并给出对应位置的独立 bounds 与摘要。
     public static func search(in doc: PDFDocument, query: String, maxResults: Int = 2000) -> [SearchHit] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         let selections = doc.findString(trimmed, withOptions: [.caseInsensitive])
         var hits: [SearchHit] = []
+        var occurrenceByPage: [Int: Int] = [:]
         for sel in selections {
             guard hits.count < maxResults else { break }
             guard let page = sel.pages.first else { continue }
             let pageIndex = doc.index(for: page)
-            let bounds = [sel.bounds(for: page)]
-            let snippet = contextSnippet(in: page, around: sel)
+            let occurrence = occurrenceByPage[pageIndex, default: 0]
+            occurrenceByPage[pageIndex] = occurrence + 1
+            let bounds = selectionParts(for: sel, on: page).map { $0.bounds(for: page) }
+            let snippet = contextSnippet(in: page, around: sel, occurrence: occurrence)
             let selString = sel.string ?? trimmed
-            let offset = (page.string as NSString?)?.range(of: selString).location ?? NSNotFound
-            hits.append(SearchHit(pageIndex: pageIndex, characterOffset: offset == NSNotFound ? 0 : offset,
-                                  length: selString.count, snippet: snippet, bounds: bounds))
+            let offset = characterOffset(of: sel, in: page, occurrence: occurrence, fallback: selString)
+            hits.append(SearchHit(pageIndex: pageIndex, characterOffset: offset,
+                                  length: selString.count, snippet: snippet, bounds: bounds,
+                                  occurrenceIndex: occurrence))
         }
         return hits
     }
 
-    private static func contextSnippet(in page: PDFPage, around sel: PDFSelection, radius: Int = 30) -> String {
+    /// 把 PDFSelection 拆成逐行的子选区（跨行命中时 bounds 更精确）。
+    private static func selectionParts(for sel: PDFSelection, on page: PDFPage) -> [PDFSelection] {
+        let lineSelections = sel.selectionsByLine()
+        if !lineSelections.isEmpty {
+            return lineSelections
+        }
+        return [sel]
+    }
+
+    private static func characterOffset(of sel: PDFSelection, in page: PDFPage, occurrence: Int, fallback: String) -> Int {
+        guard let pageText = page.string as NSString? else { return 0 }
+        var searchRange = NSRange(location: 0, length: pageText.length)
+        var found = NSRange(location: NSNotFound, length: 0)
+        let target = sel.string ?? fallback
+        guard !target.isEmpty else { return 0 }
+        for i in 0...max(0, occurrence) {
+            let r = pageText.range(of: target, options: [.caseInsensitive], range: searchRange)
+            if r.location == NSNotFound { break }
+            found = r
+            let nextLoc = r.location + max(1, r.length)
+            guard nextLoc <= pageText.length else { break }
+            searchRange = NSRange(location: nextLoc, length: pageText.length - nextLoc)
+            if i == occurrence { break }
+        }
+        return found.location == NSNotFound ? 0 : found.location
+    }
+
+    private static func contextSnippet(in page: PDFPage, around sel: PDFSelection, occurrence: Int, radius: Int = 30) -> String {
         guard let pageText = page.string else { return sel.string ?? "" }
         let ns = pageText as NSString
         let target = sel.string ?? ""
         guard !target.isEmpty else { return target }
-        let found = ns.range(of: target)
+        var searchRange = NSRange(location: 0, length: ns.length)
+        var found = NSRange(location: NSNotFound, length: 0)
+        for i in 0...max(0, occurrence) {
+            let r = ns.range(of: target, options: [.caseInsensitive], range: searchRange)
+            if r.location == NSNotFound { break }
+            found = r
+            let nextLoc = r.location + max(1, r.length)
+            guard nextLoc <= ns.length else { break }
+            searchRange = NSRange(location: nextLoc, length: ns.length - nextLoc)
+            if i == occurrence { break }
+        }
         guard found.location != NSNotFound else { return target }
         let start = max(0, found.location - radius)
         let end = min(ns.length, found.location + found.length + radius)
@@ -111,6 +159,41 @@ public final class PDFDocumentService: @unchecked Sendable {
             result.append(ExtractedText(pageIndex: i, text: page.string ?? ""))
         }
         return result
+    }
+
+    // MARK: - 页码范围解析
+
+    /// 解析形如 `"1-3,5"` 的页码范围文本为 0-based 页索引分组。
+    /// - 校验：起止必须 ≥ 1、且 `end >= start`；逆序（如 `5-3`）或非法区间抛出 `invalidSelection`，
+    ///   绝不触发 Swift Range 致命错误。UI 与 CLI 共用此函数。
+    public static func parsePageRanges(_ text: String) throws -> [[Int]] {
+        var groups: [[Int]] = []
+        for part in text.split(whereSeparator: { ",，;；".contains($0) }) {
+            let s = part.trimmingCharacters(in: .whitespaces)
+            guard !s.isEmpty else { continue }
+            if s.contains("-") {
+                let comps = s.split(separator: "-").map { $0.trimmingCharacters(in: .whitespaces) }
+                guard comps.count == 2, let start = Int(comps[0]), let end = Int(comps[1]) else {
+                    throw PDFEngineError.invalidSelection("页码范围格式无效：\(s)")
+                }
+                guard start >= 1, end >= 1 else {
+                    throw PDFEngineError.invalidSelection("页码必须从 1 开始：\(s)")
+                }
+                guard end >= start else {
+                    throw PDFEngineError.invalidSelection("页码范围无效：\(s)（起始页不能大于结束页）")
+                }
+                groups.append(Array(start...end).map { $0 - 1 })
+            } else {
+                guard let n = Int(s), n >= 1 else {
+                    throw PDFEngineError.invalidSelection("页码无效：\(s)")
+                }
+                groups.append([n - 1])
+            }
+        }
+        guard !groups.isEmpty else {
+            throw PDFEngineError.invalidSelection("未输入有效的页码范围")
+        }
+        return groups
     }
 
     // MARK: - 页面操作（基于文件写到新文件，不修改源文件）
@@ -142,7 +225,8 @@ public final class PDFDocumentService: @unchecked Sendable {
                 if let existing = openedDocs[ref.source] {
                     doc = existing
                 } else {
-                    doc = try open(url: ref.source)
+                    // 使用引用的密码（或 options 里附带的密码）解锁加密源文档
+                    doc = try open(url: ref.source, password: ref.password)
                     openedDocs[ref.source] = doc
                 }
                 guard ref.pageIndex >= 0, ref.pageIndex < doc.pageCount,
@@ -192,15 +276,13 @@ public final class PDFDocumentService: @unchecked Sendable {
     public static func merge(inputs: [URL], outputURL: URL, password: String? = nil,
                              progress: ProgressHandler? = nil) throws {
         var refs: [PDFPageRef] = []
-        var opened: [URL: PDFDocument] = [:]
         for input in inputs {
             if ImageSupport.isSupportedImage(input) {
                 refs.append(PDFPageRef(source: input, pageIndex: 0))
             } else {
                 let doc = try open(url: input, password: password)
-                opened[input] = doc
                 for i in 0..<doc.pageCount {
-                    refs.append(PDFPageRef(source: input, pageIndex: i))
+                    refs.append(PDFPageRef(source: input, pageIndex: i, password: password))
                 }
             }
         }
@@ -210,15 +292,15 @@ public final class PDFDocumentService: @unchecked Sendable {
     /// 把多个来源按“分组合并”为单个输出（例如多个 PDF 合并后保留各自原始页序）。
     /// 与 merge 相同，但支持为每个输入单独指定页范围。
     public static func mergeGroups(_ groups: [(url: URL, pages: [Int]?)], outputURL: URL,
-                                   progress: ProgressHandler? = nil) throws {
+                                   password: String? = nil, progress: ProgressHandler? = nil) throws {
         var refs: [PDFPageRef] = []
         for g in groups {
             if ImageSupport.isSupportedImage(g.url) {
                 refs.append(PDFPageRef(source: g.url, pageIndex: 0))
             } else {
-                let doc = try open(url: g.url)
+                let doc = try open(url: g.url, password: password)
                 let pages = g.pages ?? Array(0..<doc.pageCount)
-                for p in pages { refs.append(PDFPageRef(source: g.url, pageIndex: p)) }
+                for p in pages { refs.append(PDFPageRef(source: g.url, pageIndex: p, password: password)) }
             }
         }
         try compose(pages: refs, options: MergeOptions(outputURL: outputURL), progress: progress)
@@ -281,34 +363,47 @@ public final class PDFDocumentService: @unchecked Sendable {
         try FileManager.default.createDirectory(at: options.outputDirectory, withIntermediateDirectories: true)
         var outputs: [URL] = []
         for (gi, pages) in groups.enumerated() {
-            let name: String
+            let baseName: String
             if pages.count == 1 {
-                name = "\(options.fileNamePrefix)-\(String(format: "%03d", pages[0] + 1)).pdf"
+                baseName = "\(options.fileNamePrefix)-\(String(format: "%03d", pages[0] + 1))"
             } else {
-                name = "\(options.fileNamePrefix)-\(String(format: "%03d", gi + 1))_p\(pages[0] + 1)-\(pages.last! + 1).pdf"
+                baseName = "\(options.fileNamePrefix)-\(String(format: "%03d", gi + 1))_p\(pages[0] + 1)-\(pages.last! + 1)"
             }
-            let outURL = options.outputDirectory.appendingPathComponent(name)
-            let refs = pages.map { PDFPageRef(source: url, pageIndex: $0) }
+            // 防重名：已存在同名文件则追加 -2、-3 …，不覆盖旧文件
+            let outURL = uniqueFileURL(directory: options.outputDirectory, baseName: baseName, ext: "pdf")
+            let refs = pages.map { PDFPageRef(source: url, pageIndex: $0, password: password) }
             try compose(pages: refs, options: MergeOptions(outputURL: outURL))
             outputs.append(outURL)
         }
         return outputs
     }
 
+    /// 在目录内生成不冲突的文件 URL（base.ext → base-2.ext → base-3.ext …）。
+    public static func uniqueFileURL(directory: URL, baseName: String, ext: String) -> URL {
+        let fm = FileManager.default
+        var candidate = directory.appendingPathComponent("\(baseName).\(ext)")
+        var n = 2
+        while fm.fileExists(atPath: candidate.path) {
+            candidate = directory.appendingPathComponent("\(baseName)-\(n).\(ext)")
+            n += 1
+        }
+        return candidate
+    }
+
     // MARK: - 删页 / 旋转 / 提取 / 重排
 
-    public static func deletePages(url: URL, pageIndices: [Int], outputURL: URL) throws {
-        let doc = try open(url: url)
+    public static func deletePages(url: URL, pageIndices: [Int], outputURL: URL, password: String? = nil) throws {
+        let doc = try open(url: url, password: password)
         let total = doc.pageCount
         let remove = Set(pageIndices)
         let keep = (0..<total).filter { !remove.contains($0) }
         guard !keep.isEmpty else { throw PDFEngineError.invalidSelection("不能删除所有页面") }
-        let refs = keep.map { PDFPageRef(source: url, pageIndex: $0) }
+        let refs = keep.map { PDFPageRef(source: url, pageIndex: $0, password: password) }
         try compose(pages: refs, options: MergeOptions(outputURL: outputURL))
     }
 
-    public static func rotatePages(url: URL, pageIndices: [Int], rotation: Int, outputURL: URL) throws {
-        let doc = try open(url: url)
+    public static func rotatePages(url: URL, pageIndices: [Int], rotation: Int, outputURL: URL, password: String? = nil) throws {
+        let doc = try open(url: url, password: password)
         let total = doc.pageCount
         let targets = pageIndices.isEmpty ? Array(0..<total) : pageIndices
         let targetSet = Set(targets)
@@ -316,29 +411,30 @@ public final class PDFDocumentService: @unchecked Sendable {
             throw PDFEngineError.invalidSelection("旋转页码超出范围")
         }
         let refs = (0..<total).map { i in
-            PDFPageRef(source: url, pageIndex: i, additionalRotation: targetSet.contains(i) ? rotation : 0)
+            PDFPageRef(source: url, pageIndex: i, additionalRotation: targetSet.contains(i) ? rotation : 0, password: password)
         }
         try compose(pages: refs, options: MergeOptions(outputURL: outputURL))
     }
 
     /// 提取指定页到新文档。
-    public static func extractPages(url: URL, pageIndices: [Int], outputURL: URL) throws {
-        let doc = try open(url: url)
+    public static func extractPages(url: URL, pageIndices: [Int], outputURL: URL, password: String? = nil) throws {
+        let doc = try open(url: url, password: password)
         let total = doc.pageCount
         let valid = pageIndices.filter { $0 >= 0 && $0 < total }
         guard !valid.isEmpty else { throw PDFEngineError.invalidSelection("未选择有效页面") }
-        let refs = valid.map { PDFPageRef(source: url, pageIndex: $0) }
+        let refs = valid.map { PDFPageRef(source: url, pageIndex: $0, password: password) }
         try compose(pages: refs, options: MergeOptions(outputURL: outputURL))
     }
 
     /// 重排页面（输出新的页序；可配合旋转）。
-    public static func reorder(url: URL, newOrder: [Int], outputURL: URL, rotationPerPage: [Int: Int] = [:]) throws {
-        let doc = try open(url: url)
+    public static func reorder(url: URL, newOrder: [Int], outputURL: URL, rotationPerPage: [Int: Int] = [:],
+                               password: String? = nil) throws {
+        let doc = try open(url: url, password: password)
         let total = doc.pageCount
         guard newOrder.count == total, Set(newOrder) == Set(0..<total) else {
             throw PDFEngineError.invalidSelection("新页序必须是 0..\(total - 1) 的排列")
         }
-        let refs = newOrder.map { PDFPageRef(source: url, pageIndex: $0, additionalRotation: rotationPerPage[$0] ?? 0) }
+        let refs = newOrder.map { PDFPageRef(source: url, pageIndex: $0, additionalRotation: rotationPerPage[$0] ?? 0, password: password) }
         try compose(pages: refs, options: MergeOptions(outputURL: outputURL))
     }
 

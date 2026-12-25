@@ -129,11 +129,14 @@ public struct PDFPageRef: Sendable, Equatable, Codable {
     public var pageIndex: Int
     /// 附加旋转角度（0/90/180/270），叠加在源页面旋转之上。
     public var additionalRotation: Int
+    /// 打开源 PDF 所需密码（加密文档必填，nil 表示未加密）。
+    public var password: String?
 
-    public init(source: URL, pageIndex: Int, additionalRotation: Int = 0) {
+    public init(source: URL, pageIndex: Int, additionalRotation: Int = 0, password: String? = nil) {
         self.source = source
         self.pageIndex = pageIndex
         self.additionalRotation = additionalRotation
+        self.password = password
     }
 }
 
@@ -163,13 +166,17 @@ public struct SearchHit: Sendable {
     public var snippet: String
     /// 命中文本在页面上的矩形（pt，PDF 坐标系；可能为空表示未定位）。
     public var bounds: [CGRect]
+    /// 同页内第几次命中（0-based；用于同一页多处命中的精确定位）。
+    public var occurrenceIndex: Int
 
-    public init(pageIndex: Int, characterOffset: Int, length: Int, snippet: String, bounds: [CGRect] = []) {
+    public init(pageIndex: Int, characterOffset: Int, length: Int, snippet: String,
+                bounds: [CGRect] = [], occurrenceIndex: Int = 0) {
         self.pageIndex = pageIndex
         self.characterOffset = characterOffset
         self.length = length
         self.snippet = snippet
         self.bounds = bounds
+        self.occurrenceIndex = occurrenceIndex
     }
 }
 

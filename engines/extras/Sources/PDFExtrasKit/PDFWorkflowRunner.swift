@@ -54,6 +54,7 @@ public enum PDFWorkflowRunner {
     ///   - steps: 步骤列表
     ///   - progress: 总进度 0~1
     public static func run(inputURL: URL, outputURL: URL, steps: [Step],
+                           password: String? = nil,
                            progress: ProgressHandler? = nil) throws -> Result {
         guard FileManager.default.fileExists(atPath: inputURL.path) else {
             throw PDFEngineError.fileNotFound(inputURL.path)
@@ -89,7 +90,8 @@ public enum PDFWorkflowRunner {
             case .compress(let preset, let target):
                 let out = isLast ? outputURL : intermediate
                 let r = try PDFCompressor.compress(.init(inputURL: current, outputURL: out,
-                                                         preset: preset, targetBytes: target),
+                                                         preset: preset, targetBytes: target,
+                                                         password: password),
                                                    progress: stepProgress)
                 current = out
                 log.append("压缩：\(PDFCompressor.formatBytes(r.originalBytes)) → \(PDFCompressor.formatBytes(r.compressedBytes))")
@@ -98,7 +100,7 @@ public enum PDFWorkflowRunner {
             case .watermark(let text, let opacity, let layout):
                 let out = isLast ? outputURL : intermediate
                 let options = WatermarkOptions(text: text, opacity: CGFloat(opacity), layout: layout)
-                try DocumentEnhancement.addWatermark(url: current, options: options, outputURL: out)
+                try DocumentEnhancement.addWatermark(url: current, options: options, outputURL: out, password: password)
                 current = out
                 log.append("水印：\(text)")
 
@@ -110,7 +112,7 @@ public enum PDFWorkflowRunner {
                 func at(_ a: [String], _ idx: Int) -> String { idx < a.count ? a[idx] : "" }
                 let options = HeaderFooterOptions(headerLeft: at(h, 0), headerCenter: at(h, 1), headerRight: at(h, 2),
                                                   footerLeft: at(f, 0), footerCenter: at(f, 1), footerRight: at(f, 2))
-                try DocumentEnhancement.addHeaderFooter(url: current, options: options, outputURL: out)
+                try DocumentEnhancement.addHeaderFooter(url: current, options: options, outputURL: out, password: password)
                 current = out
                 log.append("页眉页脚已添加")
 
@@ -120,7 +122,7 @@ public enum PDFWorkflowRunner {
                     .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
                 let meta = MetadataService.DocumentMetadata(title: title, author: author,
                                                            subject: subject, keywords: kw)
-                try MetadataService.write(meta, to: current, outputURL: out)
+                try MetadataService.write(meta, to: current, outputURL: out, password: password)
                 metadataToApply = meta
                 metadataAppliedStep = i
                 current = out
@@ -129,26 +131,26 @@ public enum PDFWorkflowRunner {
             case .grayscale:
                 let out = isLast ? outputURL : intermediate
                 try ColorService.convert(url: current, options: .init(mode: .grayscale),
-                                         outputURL: out, progress: stepProgress)
+                                         outputURL: out, password: password, progress: stepProgress)
                 current = out
                 log.append("已转为灰度")
 
             case .invert:
                 let out = isLast ? outputURL : intermediate
                 try ColorService.convert(url: current, options: .init(mode: .invert),
-                                         outputURL: out, progress: stepProgress)
+                                         outputURL: out, password: password, progress: stepProgress)
                 current = out
                 log.append("已反色")
 
             case .flatten:
                 let out = isLast ? outputURL : intermediate
-                try FlattenService.flatten(url: current, outputURL: out, progress: stepProgress)
+                try FlattenService.flatten(url: current, outputURL: out, password: password, progress: stepProgress)
                 current = out
                 log.append("已拍平批注与表单")
 
             case .ocr:
                 let out = isLast ? outputURL : intermediate
-                try OCRService.makeSearchablePDF(url: current, outputURL: out, progress: stepProgress)
+                try OCRService.makeSearchablePDF(url: current, outputURL: out, password: password, progress: stepProgress)
                 current = out
                 log.append("已生成可搜索文本层（OCR）")
 
@@ -159,6 +161,7 @@ public enum PDFWorkflowRunner {
                     url: current,
                     options: .init(outputDirectory: dir, dpi: dpi, format: format,
                                    fileNamePrefix: baseName),
+                    password: password,
                     progress: stepProgress)
                 produced.append(contentsOf: images.map { $0.url })
                 log.append("导出 \(images.count) 张图片到 \(dir.lastPathComponent)")
@@ -166,7 +169,7 @@ public enum PDFWorkflowRunner {
             case .exportWordEditable:
                 let out = outputURL.deletingLastPathComponent()
                     .appendingPathComponent(baseName + ".rtf")
-                try WordExporter.export(url: current, to: out, strategy: .editable, progress: stepProgress)
+                try WordExporter.export(url: current, to: out, strategy: .editable, password: password, progress: stepProgress)
                 produced.append(out)
                 log.append("导出可编辑 Word（RTF）：\(out.lastPathComponent)")
             }
@@ -187,7 +190,7 @@ public enum PDFWorkflowRunner {
             let tmpMeta = outputURL.deletingLastPathComponent()
                 .appendingPathComponent(".gerbee-meta-\(UUID().uuidString).pdf")
             do {
-                try MetadataService.write(meta, to: outputURL, outputURL: tmpMeta)
+                try MetadataService.write(meta, to: outputURL, outputURL: tmpMeta, password: password)
                 _ = try fm.replaceItemAt(outputURL, withItemAt: tmpMeta)
             } catch {
                 try? fm.removeItem(at: tmpMeta)

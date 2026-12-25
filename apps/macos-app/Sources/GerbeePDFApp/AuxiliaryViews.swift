@@ -63,6 +63,15 @@ struct AboutView: View {
 
     @ViewBuilder
     private var updateSection: some View {
+        UpdateStatusSectionView()
+    }
+}
+
+/// 检查更新状态展示（关于页与设置页「更新」标签页共用）：
+/// 覆盖检查中 / 已是最新 / 发现新版本 / 下载中 / 下载完成 / 失败 全部状态。
+struct UpdateStatusSectionView: View {
+    @EnvironmentObject var updater: UpdateChecker
+    var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             switch updater.state {
             case .idle:
@@ -232,6 +241,23 @@ struct ChangelogView: View {
             Text("更新日志").font(.title2.bold())
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    changelogEntry(version: "v0.3.0", date: "2026-12-25", items: [
+                        "「更多」文档工具面板恢复弹出，25 个子工具可正常切换打开",
+                        "加密 PDF 全链路修复：冷启动弹出密码框、解锁后各工具不再报缺密码、⌘S 不再误覆盖加密文件",
+                        "离线 OCR 修复：生成可搜索 PDF 真正执行识别并对齐不可见文本层；提取文本不再关闭弹窗丢结果，可复制/导出 TXT",
+                        "本地签章 / 手写签名直接合成进页面内容流（透明通道保留）；高亮批注坐标修正；批注支持自由文本",
+                        "修复逆序页码范围崩溃；拆分与导出图片防重名；旋转页 / EXIF 方向照片转 PDF 全部正确",
+                        "书签 / 修复保留页面旋转；水印真正旋转且不可一键删除；页眉页脚写入内容流",
+                        "缩略图切换文档后即时刷新；搜索自动跳转并可上下切换匹配；Finder 右键去重且多选全部处理",
+                        "无损压缩不再有损重编码；栅格化压缩保留文本层且逐页流式处理防 OOM；透明背景 PNG 真正生效",
+                        "导出 Word 保存类型随策略切换；修复已安装 LibreOffice 反报未安装的问题",
+                        "设置页「更新」显示完整检查/下载状态；CLI 支持全命令 --password、--landscape 生效、headerfooter 居中居右",
+                    ])
+                    changelogEntry(version: "v0.2.1", date: "2026-12-25", items: [
+                        "修复侧边栏旋转 90° 无可见效果：旋转/删页/提取后自动打开新文件",
+                        "新增 ⌘S 保存 / ⇧⌘S 另存为",
+                        "修复 Dock 点击不恢复窗口；修复系统打开方式不打开文件",
+                    ])
                     changelogEntry(version: "v0.2.0", date: "2026-12-25", items: [
                         "新增工具箱：提取内嵌图片、裁剪、修改页面尺寸、N 合 1、小册子、海报分块、一页拆两半",
                         "修复损坏 PDF（重建交叉引用表）、拍平批注与表单",
@@ -248,12 +274,12 @@ struct ChangelogView: View {
                         "Finder 右键菜单：打开 / 快速合并 / 压缩 / 导出图片",
                         "检查更新（GitHub Releases）+ 打赏占位槽位",
                     ])
-                    changelogEntry(version: "P1 计划", date: "规划中", items: [
-                        "轻量批注（高亮 / 便签）、水印 / 页眉页脚 / 书签",
+                    changelogEntry(version: "P1 能力（v0.1.0 起）", date: "已上线", items: [
+                        "轻量批注（高亮 / 便签 / 自由文本）、水印 / 页眉页脚 / 书签",
                         "加密 / 解密、清理元数据、真涂黑脱敏",
                         "基础填表与本地签章、元素体积分析",
                     ])
-                    changelogEntry(version: "P2 计划", date: "规划中", items: [
+                    changelogEntry(version: "P2 能力（v0.1.0 起）", date: "已上线", items: [
                         "离线 OCR（纠偏 / 去背景 / 识别）",
                         "导出 Word（保版面 / 可编辑双策略）",
                     ])
@@ -319,7 +345,7 @@ struct SettingsView: View {
                 Button("重新注册扩展") {
                     state.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: false)
                 }
-                Button("重启访达") { FinderExtensionManager.reregisterExtension(restartFinder: true) }
+                Button("重启访达") { state.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: true) }
             }
             if let note = state.extensionNote {
                 ScrollView { Text(note).font(.caption).monospaced() }.frame(maxHeight: 90)
@@ -337,9 +363,7 @@ struct SettingsView: View {
             }
             Text("更新来源：GitHub Releases（\(GerbeePDFInfo.githubOwner)/\(GerbeePDFInfo.githubRepo)）。离线或网络异常时会给出提示与手动地址。")
                 .font(.callout).foregroundStyle(.secondary)
-            if case .upToDate = updater.state {
-                Text("已是最新版本").foregroundStyle(.green)
-            }
+            UpdateStatusSectionView()
             Spacer()
         }.padding(8)
     }
@@ -364,7 +388,7 @@ struct FinderGuideSheet: View {
             HStack {
                 Button("打开系统设置引导") { FinderExtensionManager.openExtensionSettings() }
                 Button("重新注册扩展") { state.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: false) }
-                Button("重启访达") { _ = FinderExtensionManager.reregisterExtension(restartFinder: true) }
+                Button("重启访达") { state.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: true) }
                 Button("刷新状态") { state.extensionEnabled = FinderExtensionManager.isExtensionEnabled() }
             }
             Button("安装快速操作兜底（Finder 右键 → 快速操作）") {
@@ -403,19 +427,20 @@ struct AnnotationSheet: View {
     @State private var note = ""
     @State private var color: AnnotationColor = .yellow
     @State private var annotations: [String] = []
-    @State private var mode = 0   // 0 高亮 1 便签
+    @State private var mode = 0   // 0 高亮 1 便签 2 自由文本
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("轻量批注").font(.title2.bold())
-            Text("当前页：第 \(state.currentPageIndex + 1) 页。高亮添加在页面中部区域，便签放在页面右下。").font(.caption).foregroundStyle(.secondary)
+            Text("当前页：第 \(state.currentPageIndex + 1) 页。高亮添加在页面中部区域，便签放在页面右下，自由文本放在页面上方。")
+                .font(.caption).foregroundStyle(.secondary)
             Picker("类型", selection: $mode) {
-                Text("高亮").tag(0); Text("便签").tag(1)
+                Text("高亮").tag(0); Text("便签").tag(1); Text("自由文本").tag(2)
             }.pickerStyle(.segmented)
             Picker("颜色", selection: $color) {
                 ForEach(AnnotationColor.allCases, id: \.self) { Text($0.displayName).tag($0) }
             }
-            TextField("批注内容（可选）", text: $note).textFieldStyle(.roundedBorder)
+            TextField(mode == 2 ? "自由文本内容" : "批注内容（可选）", text: $note).textFieldStyle(.roundedBorder)
             List(annotations, id: \.self) { Text($0) }.frame(minHeight: 100)
             HStack {
                 Button("刷新列表") { refresh() }
@@ -437,20 +462,41 @@ struct AnnotationSheet: View {
     }
 
     private func add() {
-        guard let url = state.documentURL, let doc = state.document, let page = doc.page(at: state.currentPageIndex) else { return }
-        if mode == 0 {
-            let box = page.bounds(for: .mediaBox)
-            let rect = CGRect(x: box.minX + 50, y: box.midY, width: min(240, box.width - 100), height: 36)
-            _ = AnnotationService.addHighlight(page: page, rect: rect, color: color, note: note.isEmpty ? nil : note)
-        } else {
-            let box = page.bounds(for: .mediaBox)
-            _ = AnnotationService.addStickyNote(page: page, at: CGPoint(x: box.maxX - 60, y: box.maxY - 80), text: note.isEmpty ? "便签" : note, color: color)
+        guard let url = state.documentURL else { return }
+        let pageIndex = state.currentPageIndex
+        // 重新打开一份独立的 PDFDocument 写入新文件，不污染正在浏览的 state.document，也不跨线程共享同一个文档
+        guard let working = try? PDFDocumentService.open(url: url, password: state.currentPassword),
+              let page = working.page(at: pageIndex) else {
+            state.errorMessage = "无法打开当前文档以写入批注"
+            return
         }
+        let box = page.bounds(for: .mediaBox)
+        let currentMode = mode
+        let currentColor = color
+        let currentNote = note
         let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-批注")
-        let d = doc
         dismiss()
-        state.runTask("正在保存批注…") { progress in
-            try PDFDocumentService.write(doc: d, to: out)
+        state.runTask("正在保存批注…", onSuccess: { _ in
+            Task { @MainActor in
+                state.open(url: out, password: state.currentPassword)
+                state.currentPageIndex = pageIndex
+            }
+        }) { progress in
+            switch currentMode {
+            case 0:
+                let rect = CGRect(x: box.minX + 50, y: box.midY, width: min(240, box.width - 100), height: 36)
+                _ = AnnotationService.addHighlight(page: page, rect: rect, color: currentColor,
+                                                   note: currentNote.isEmpty ? nil : currentNote)
+            case 1:
+                _ = AnnotationService.addStickyNote(page: page, at: CGPoint(x: box.maxX - 60, y: box.maxY - 80),
+                                                    text: currentNote.isEmpty ? "便签" : currentNote, color: currentColor)
+            default:
+                let text = currentNote.isEmpty ? "自由文本" : currentNote
+                let rect = CGRect(x: box.minX + 50, y: box.maxY - 80, width: min(300, box.width - 100), height: 40)
+                _ = AnnotationService.addFreeText(page: page, rect: rect, text: text, fontSize: 14,
+                                                  color: currentColor.nsColor)
+            }
+            try PDFDocumentService.write(doc: working, to: out)
             progress(1)
             return "批注已保存：\(out.lastPathComponent)"
         }

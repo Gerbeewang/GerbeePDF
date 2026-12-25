@@ -5,6 +5,7 @@ import PDFCoreKit
 import PDFKit
 import Vision
 import CoreGraphics
+import CoreText
 import AppKit
 
 /// 离线 OCR 引擎（P2，可切换/扩展模块）：基于 Apple Vision，完全本地离线。
@@ -73,7 +74,6 @@ public enum OCRService {
             cg = cleaned
         }
         var lines: [PageResult.Line] = []
-        var fullText: [String] = []
         var detected: String?
 
         let request = VNRecognizeTextRequest()
@@ -87,17 +87,40 @@ public enum OCRService {
         } catch {
             throw PDFEngineError.unsupported("OCR 识别失败：\(error.localizedDescription)")
         }
-        for observation in request.results ?? [] {
-            guard let candidate = observation.topCandidates(1).first else { continue }
-            var line = PageResult.Line(text: candidate.string, confidence: candidate.confidence,
-                                       boundingBox: observation.boundingBox)
-            _ = line
-            lines.append(line)
-            fullText.append(candidate.string)
-            if detected == nil { detected = candidate.string.isEmpty ? nil : "auto" }
-            line.boundingBox = observation.boundingBox
+        var observations = request.results ?? []
+        // 纠偏：若当前方向几乎没识别出内容，尝试其它 3 个方向（90°/180°/270°）并取识别字符最多的方向
+        if options.correctOrientation, recognizedCharacterCount(observations) < 4 {
+            var best = observations
+            var bestCount = recognizedCharacterCount(observations)
+            for orientation: CGImagePropertyOrientation in [.right, .down, .left] {
+                let retry = VNRecognizeTextRequest()
+                retry.recognitionLevel = options.recognitionLevel
+                retry.usesLanguageCorrection = options.usesLanguageCorrection
+                retry.recognitionLanguages = options.languages
+                let h = VNImageRequestHandler(cgImage: cg, orientation: orientation, options: [:])
+                if (try? h.perform([retry])) != nil {
+                    let count = recognizedCharacterCount(retry.results ?? [])
+                    if count > bestCount {
+                        bestCount = count
+                        best = retry.results ?? []
+                    }
+                }
+            }
+            observations = best
         }
-        return PageResult(pageIndex: pageIndex, text: fullText.joined(separator: "\n"), lines: lines, detectedLanguage: detected)
+
+        for observation in observations {
+            guard let candidate = observation.topCandidates(1).first else { continue }
+            lines.append(PageResult.Line(text: candidate.string, confidence: candidate.confidence,
+                                         boundingBox: observation.boundingBox))
+            if detected == nil, !candidate.string.isEmpty { detected = "auto" }
+        }
+        let fullText = lines.map { $0.text }.joined(separator: "\n")
+        return PageResult(pageIndex: pageIndex, text: fullText, lines: lines, detectedLanguage: detected)
+    }
+
+    private static func recognizedCharacterCount(_ results: [VNRecognizedTextObservation]) -> Int {
+        results.reduce(0) { $0 + ($1.topCandidates(1).first?.string.count ?? 0) }
     }
 
     /// 去背景：把近白色背景压到纯白，文字/线条保留（简单灰度阈值增强）。
@@ -123,66 +146,70 @@ public enum OCRService {
         return ctx.makeImage()
     }
 
-    /// 生成“可搜索 PDF”：对每页栅格化后，把 OCR 文本作为不可见文本层叠加，输出新文件。
+    /// 生成“可搜索 PDF”：逐页栅格化后真正调用 Vision OCR，把识别结果作为不可见文本层
+    /// 按识别框位置精确叠加，输出新文件。
+    /// - 逐页流式处理（单次循环内渲染-识别-绘制-释放），不把整本 PDF 的位图缓存在内存里。
     public static func makeSearchablePDF(url: URL, outputURL: URL, pageIndices: [Int]? = nil,
                                          options: Options = Options(), password: String? = nil,
                                          progress: ProgressHandler? = nil) throws {
         let doc = try PDFDocumentService.open(url: url, password: password)
-        let indices = pageIndices ?? Array(0..<doc.pageCount)
+        let indices = (pageIndices ?? Array(0..<doc.pageCount)).filter { $0 >= 0 && $0 < doc.pageCount }
         guard !indices.isEmpty else { throw PDFEngineError.emptyDocument }
-
-        var boxes: [CGRect] = []
-        var images: [CGImage] = []
-        var texts: [String] = []
-        for (n, idx) in indices.enumerated() {
-            guard let page = doc.page(at: idx) else { continue }
-            let box = page.bounds(for: .mediaBox)
-            boxes.append(box)
-            guard let cg = Rasterizer.render(page: page, dpi: options.dpi) else {
-                throw PDFEngineError.writeFailed("第 \(idx + 1) 页渲染失败")
-            }
-            images.append(cg)
-            texts.append(page.string ?? "")
-            progress?(Double(n + 1) / Double(indices.count) * 0.5)
-        }
-
-        // 写出带隐藏文本的 PDF：逐页绘制图像，叠加不可见文本层
-        var firstBox = boxes.first ?? CGRect(x: 0, y: 0, width: 595, height: 842)
-        guard let ctx = CGContext(outputURL as CFURL, mediaBox: &firstBox, nil) else {
+        guard let firstPage = doc.page(at: indices[0]) else { throw PDFEngineError.emptyDocument }
+        let firstSize = firstPage.gerbeeDisplaySize
+        var defaultBox = CGRect(origin: .zero, size: firstSize)
+        guard let ctx = CGContext(outputURL as CFURL, mediaBox: &defaultBox, nil) else {
             throw PDFEngineError.writeFailed("无法创建输出 PDF")
         }
-        for (i, image) in images.enumerated() {
-            var box = boxes[i]
-            let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
-            ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData] as CFDictionary)
-            ctx.draw(image, in: box)
-            // 隐藏文本：来自原页面文本（若有）或 OCR（当前不重跑，仅保留可搜索层）
-            if !texts[i].isEmpty {
-                let text = texts[i]
-                // 用页面坐标近似放置：每行从底部向上排布
-                let lines = text.components(separatedBy: "\n").filter { !$0.isEmpty }
-                let lineHeight: CGFloat = 14
-                var y = box.minY + 24
-                for line in lines {
-                    if y > box.maxY - lineHeight { break }
-                    drawInvisibleText(ctx: ctx, text: line, at: CGPoint(x: box.minX + 24, y: y), fontSize: 12)
-                    y += lineHeight
+
+        for (n, idx) in indices.enumerated() {
+            autoreleasepool {
+                guard let page = doc.page(at: idx) else { return }
+                let disp = page.gerbeeDisplaySize
+                var box = CGRect(origin: .zero, size: disp)
+                let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
+                ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
+                                  kCGPDFContextCropBox as String: boxData] as CFDictionary)
+                // 1) 栅格化页面
+                let image = Rasterizer.render(page: page, dpi: options.dpi)
+                if let image {
+                    ctx.draw(image, in: box)
                 }
+                // 2) 真正执行 OCR 识别
+                if let result = try? recognize(page: page, pageIndex: idx, options: options) {
+                    for line in result.lines where !line.text.isEmpty {
+                        drawInvisibleLine(line, pageBox: box, in: ctx)
+                    }
+                }
+                ctx.endPDFPage()
             }
-            ctx.endPDFPage()
+            progress?(Double(n + 1) / Double(indices.count))
         }
         ctx.closePDF()
         progress?(1.0)
     }
 
-    private static func drawInvisibleText(ctx: CGContext, text: String, at point: CGPoint, fontSize: CGFloat) {
+    /// 把一条 OCR 识别结果按归一化边界框映射到页面坐标后以不可见文本模式绘制。
+    private static func drawInvisibleLine(_ line: PageResult.Line, pageBox: CGRect, in ctx: CGContext) {
+        let nb = line.boundingBox
+        let rect = CGRect(x: pageBox.minX + nb.minX * pageBox.width,
+                          y: pageBox.minY + nb.minY * pageBox.height,
+                          width: max(1, nb.width * pageBox.width),
+                          height: max(1, nb.height * pageBox.height))
+        let fontSize = max(4, rect.height * 0.82)
+        let font = NSFont.systemFont(ofSize: fontSize)
+        let attr = NSAttributedString(string: line.text, attributes: [.font: font])
+        let ctLine = CTLineCreateWithAttributedString(attr)
+        let naturalWidth = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+        guard naturalWidth > 0 else { return }
+        // 水平缩放让不可见文字宽度贴合识别框，搜索高亮框才能对得上
+        let scaleX = rect.width / naturalWidth
         ctx.saveGState()
         ctx.setTextDrawingMode(.invisible)
-        let font = CTFontCreateWithName("Helvetica" as CFString, fontSize, nil)
-        let attrs: [NSAttributedString.Key: Any] = [.font: font]
-        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attrs))
-        ctx.textPosition = point
-        CTLineDraw(line, ctx)
+        ctx.translateBy(x: rect.minX, y: rect.minY + rect.height * 0.18)
+        ctx.scaleBy(x: scaleX, y: 1)
+        ctx.textPosition = .zero
+        CTLineDraw(ctLine, ctx)
         ctx.restoreGState()
     }
 }
@@ -235,29 +262,47 @@ public enum WordExporter {
         progress?(1.0)
     }
 
-    /// 保版面：如果检测到 LibreOffice 则调用其 headless 转 docx；否则输出逐页图像型 PDF（提示用户）。
+    /// 保版面：如果检测到 LibreOffice 则调用其 headless 转 docx；否则报错提示。
+    /// 先用独立临时目录作为 --outdir，确认转换成功且产出 .docx 后再移动到目标路径；
+    /// 不再用 `produced != outputURL` 判断（默认同名导出时两者相等，会误报未安装 LibreOffice）。
     private static func exportLayoutPreserving(url: URL, to outputURL: URL, password: String?, progress: ProgressHandler?) throws {
-        if let lo = findLibreOffice() {
-            progress?(0.2)
-            let process = Process()
-            process.executableURL = lo
-            process.arguments = ["--headless", "--convert-to", "docx", "--outdir",
-                                 outputURL.deletingLastPathComponent().path, url.path]
-            process.standardOutput = Pipe()
-            process.standardError = Pipe()
-            try process.run()
-            process.waitUntilExit()
-            progress?(1.0)
-            let produced = outputURL.deletingLastPathComponent()
-                .appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".docx")
-            if process.terminationStatus == 0, produced != outputURL,
-               FileManager.default.fileExists(atPath: produced.path) {
-                try? FileManager.default.removeItem(at: outputURL)
-                try FileManager.default.moveItem(at: produced, to: outputURL)
-                return
+        guard let lo = findLibreOffice() else {
+            throw PDFEngineError.unsupported("保版面导出需要可选的 LibreOffice 扩展包；可在设置中配置 LibreOffice 路径，或改用“可编辑”策略")
+        }
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("gerbee-word-\(UUID().uuidString)")
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+        // 加密文档：先解密文本版/临时副本再交给 LibreOffice
+        var inputURL = url
+        if let password, !password.isEmpty {
+            if let doc = PDFDocument(url: url), doc.isLocked {
+                // 尝试解锁后写到临时副本（PDFKit 写回会丢书签，但 Word 转换不依赖书签）
+                if doc.unlock(withPassword: password) {
+                    let tmpInput = workDir.appendingPathComponent("input.pdf")
+                    if doc.write(to: tmpInput) { inputURL = tmpInput }
+                }
             }
         }
-        throw PDFEngineError.unsupported("保版面导出需要可选的 LibreOffice 扩展包；可在设置中配置 LibreOffice 路径，或改用“可编辑”策略")
+        progress?(0.2)
+        let process = Process()
+        process.executableURL = lo
+        process.arguments = ["--headless", "--convert-to", "docx", "--outdir", workDir.path, inputURL.path]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        try process.run()
+        process.waitUntilExit()
+        progress?(0.8)
+        let produced = workDir.appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".docx")
+        guard process.terminationStatus == 0, fm.fileExists(atPath: produced.path) else {
+            throw PDFEngineError.writeFailed("LibreOffice 转换失败（退出码 \(process.terminationStatus)）")
+        }
+        try fm.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if fm.fileExists(atPath: outputURL.path) {
+            try? fm.removeItem(at: outputURL)
+        }
+        try fm.moveItem(at: produced, to: outputURL)
+        progress?(1.0)
     }
 
     /// 检测 LibreOffice（可选外部依赖，不随主仓库分发）。
