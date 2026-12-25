@@ -5,6 +5,7 @@ import PDFCoreKit
 import PDFCompressKit
 import PDFConvertKit
 import PDFOCRKit
+import PDFExtrasKit
 import PDFKit
 import AppKit
 import UniformTypeIdentifiers
@@ -58,6 +59,20 @@ struct GerbeePDFApp: App {
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") { updater.check() }
             }
+            CommandGroup(replacing: .printItem) {
+                Button("打印…") { PrintService.Console.shared.printCurrentDocument(nil) }
+                    .keyboardShortcut("p", modifiers: .command)
+            }
+            CommandGroup(after: .pasteboard) {
+                Divider()
+                Button("导入文档并转为 PDF…") {
+                    if state.document != nil { state.showImportSheet = true }
+                    else { NotificationCenter.default.post(name: .gerbeeOpenImportSheet, object: nil) }
+                }
+                Button("批量工作流…") { state.showWorkflowSheet = true }
+                Button("对比两个 PDF…") { state.showCompareSheet = true }
+                Button("修复 PDF…") { state.showRepairSheet = true }
+            }
         }
         Settings {
             SettingsView()
@@ -97,6 +112,9 @@ struct ContentView: View {
             }
         }
         .toolbar { toolbarContent }
+        .onReceive(NotificationCenter.default.publisher(for: .gerbeeOpenImportSheet)) { _ in
+            state.showImportSheet = true
+        }
         .sheet(isPresented: $state.showAbout) { AboutView().environmentObject(updater) }
         .sheet(isPresented: $state.showSettings) { SettingsView().environmentObject(state).environmentObject(updater) }
         .sheet(isPresented: $state.showMergeSheet) { MergeSheet() }
@@ -115,6 +133,21 @@ struct ContentView: View {
         .sheet(isPresented: $state.showWordExportSheet) { WordExportSheet() }
         .sheet(isPresented: $state.showFinderGuide) { FinderGuideSheet() }
         .sheet(isPresented: $state.showAnnotationPanel) { AnnotationSheet() }
+        .sheet(isPresented: $state.showExtractImagesSheet) { ExtractImagesSheet() }
+        .sheet(isPresented: $state.showCropSheet) { CropSheet() }
+        .sheet(isPresented: $state.showPageSizeSheet) { PageSizeSheet() }
+        .sheet(isPresented: $state.showNUpSheet) { NUpSheet() }
+        .sheet(isPresented: $state.showBookletSheet) { BookletSheet() }
+        .sheet(isPresented: $state.showPosterSheet) { PosterSheet() }
+        .sheet(isPresented: $state.showHalveSheet) { HalveSheet() }
+        .sheet(isPresented: $state.showRepairSheet) { RepairSheet() }
+        .sheet(isPresented: $state.showFlattenSheet) { FlattenSheet() }
+        .sheet(isPresented: $state.showColorSheet) { ColorSheet() }
+        .sheet(isPresented: $state.showEditMetadataSheet) { EditMetadataSheet() }
+        .sheet(isPresented: $state.showCompareSheet) { CompareSheet() }
+        .sheet(isPresented: $state.showImportSheet) { ImportSheet() }
+        .sheet(isPresented: $state.showWorkflowSheet) { WorkflowSheet() }
+        .sheet(isPresented: $state.showPrintSheet) { PrintSheet() }
         .alert("提示", isPresented: Binding(get: { state.errorMessage != nil }, set: { if !$0 { state.errorMessage = nil } })) {
             Button("好") { state.errorMessage = nil }
         } message: { Text(state.errorMessage ?? "") }
@@ -145,6 +178,8 @@ struct ContentView: View {
                 .disabled(state.document == nil).help("导出页面为 PNG/JPG")
             Button { state.showCompressSheet = true } label: { Label("压缩", systemImage: "arrow.down.right.and.arrow.up.left") }
                 .disabled(state.document == nil).help("压缩 PDF 体积")
+            Button { state.showPrintSheet = true } label: { Label("打印", systemImage: "printer") }
+                .help("打印当前 PDF（⌘P）")
             Button { state.showFinderGuide = true } label: { Label("右键菜单", systemImage: "contextualmenu.and.cursorarrow") }
                 .help("Finder 右键菜单与系统扩展")
             Spacer()
@@ -435,6 +470,8 @@ struct PDFViewWrapper: NSViewRepresentable {
 
     func makeNSView(context: Context) -> PDFView {
         let view = PDFView()
+        PrintService.Console.shared.currentPDFView = view
+        PrintService.Console.shared.currentDocumentURL = state.documentURL
         view.autoScales = true
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
@@ -450,6 +487,8 @@ struct PDFViewWrapper: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: PDFView, context: Context) {
+        PrintService.Console.shared.currentPDFView = nsView
+        PrintService.Console.shared.currentDocumentURL = state.documentURL
         if nsView.document !== doc { nsView.document = doc }
         if let hit = state.activeSearchHit, let page = doc.page(at: hit.pageIndex) {
             if let sel = doc.findString(state.searchQuery, withOptions: [.caseInsensitive]).first(where: { $0.pages.first == page }) {
@@ -547,6 +586,7 @@ enum OutputNaming {
 
 extension Notification.Name {
     static let gerbeeJumpToPage = Notification.Name("com.gerbee.GerbeePDF.jumpToPage")
+    static let gerbeeOpenImportSheet = Notification.Name("com.gerbee.GerbeePDF.openImportSheet")
 }
 
 // MARK: - 从 Finder 扩展接收请求

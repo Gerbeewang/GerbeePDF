@@ -232,6 +232,14 @@ struct ChangelogView: View {
             Text("更新日志").font(.title2.bold())
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    changelogEntry(version: "v0.2.0", date: "2026-12-25", items: [
+                        "新增工具箱：提取内嵌图片、裁剪、修改页面尺寸、N 合 1、小册子、海报分块、一页拆两半",
+                        "修复损坏 PDF（重建交叉引用表）、拍平批注与表单",
+                        "颜色与色域：灰度 / 反色 / 调色 / CMYK；编辑文档属性",
+                        "文档对比（逐页像素 + 文本差异）",
+                        "导入转 PDF：HTML / Word / RTF / 纯文本 / Markdown",
+                        "批量工作流、打印（⌘P 与 N 合 1 拼版打印）",
+                    ])
                     changelogEntry(version: "v0.1.0", date: "2026-12-25", items: [
                         "P0 首发：本地查看 / 搜索 / 缩略图虚拟滚动",
                         "页面组织：合并、拆分、删页、旋转、提取、重排",

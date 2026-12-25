@@ -1,0 +1,851 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+import SwiftUI
+import PDFCoreKit
+import PDFCompressKit
+import PDFConvertKit
+import PDFOCRKit
+import PDFExtrasKit
+import PDFKit
+import AppKit
+import UniformTypeIdentifiers
+
+// MARK: - 提取内嵌图片
+
+struct ExtractImagesSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var format: ExportImageFormat = .png
+    @State private var quality: Double = 0.9
+    @State private var minSize = 16
+    @State private var deduplicate = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("提取 PDF 内嵌图片").font(.title2.bold())
+            Text("从当前文档中抽取嵌入的图片对象（JPEG 直接保留原图，其他以无损 PNG 导出），不会导出整页截图。").font(.callout).foregroundStyle(.secondary)
+            Picker("输出格式", selection: $format) {
+                Text("PNG（无损）").tag(ExportImageFormat.png)
+                Text("JPG（体积小）").tag(ExportImageFormat.jpeg)
+            }.pickerStyle(.segmented)
+            if format == .jpeg {
+                HStack { Text("JPEG 质量"); Slider(value: $quality, in: 0.3...1.0).frame(width: 200); Text("\(Int(quality * 100))%") }
+            }
+            HStack {
+                Text("过滤小于")
+                TextField("16", value: $minSize, format: .number).frame(width: 60)
+                Text("像素的装饰图")
+            }
+            Toggle("相同图片只保留一份（去重）", isOn: $deduplicate)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("选择输出目录并提取") { run() }.buttonStyle(.borderedProminent)
+                    .disabled(state.documentURL == nil)
+            }
+        }.padding(22).frame(width: 520)
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+        panel.prompt = "提取到此目录"
+        guard panel.runModal() == .OK, let dir = panel.url else { return }
+        let options = PDFImageExtractor.Options(format: format, jpegQuality: CGFloat(quality),
+                                                minPixelSize: max(1, minSize), deduplicate: deduplicate)
+        dismiss()
+        state.runTask("正在提取内嵌图片…") { progress in
+            let results = try PDFImageExtractor.extractImages(from: url, outputDirectory: dir, options: options, progress: progress)
+            let ok = results.filter { $0.fileURL != nil }
+            let skipped = results.count - ok.count
+            var msg = "已提取 \(ok.count) 张图片到 \(dir.lastPathComponent)"
+            if skipped > 0 { msg += "（跳过 \(skipped) 张）" }
+            return msg
+        }
+    }
+}
+
+// MARK: - 裁剪
+
+struct CropSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var xText = "0"; @State private var yText = "0"
+    @State private var wText = "200"; @State private var hText = "200"
+    @State private var scope = 2   // 0 当前页 1 选中页 2 全部
+
+    private var pageSize: CGSize {
+        guard let doc = state.document, let page = doc.page(at: state.currentPageIndex) else {
+            return CGSize(width: 595, height: 842)
+        }
+        return PDFExtrasSupport.displaySize(of: page)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("裁剪页面").font(.title2.bold())
+            Text("坐标以页面左下角为原点（pt，与 PDF 页面坐标一致）。当前页显示尺寸：\(Int(pageSize.width)) × \(Int(pageSize.height)) pt。").font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Text("左边距"); TextField("0", text: $xText).frame(width: 70)
+                Text("下边距"); TextField("0", text: $yText).frame(width: 70)
+            }
+            HStack {
+                Text("裁剪宽"); TextField("200", text: $wText).frame(width: 70)
+                Text("裁剪高"); TextField("200", text: $hText).frame(width: 70)
+            }
+            Button("使用当前页整页尺寸") {
+                xText = "0"; yText = "0"
+                wText = String(Int(pageSize.width)); hText = String(Int(pageSize.height))
+            }.controlSize(.small)
+            Picker("范围", selection: $scope) {
+                Text("当前页").tag(0); Text("选中页").tag(1); Text("全部页面").tag(2)
+            }.pickerStyle(.segmented)
+            Text("提示：裁剪只改变可见区域，矢量文字仍可搜索；未选中的页面保持原样（按显示尺寸重建）。")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("执行裁剪") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+            }
+        }.padding(22).frame(width: 520)
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let rect = CGRect(x: Double(xText) ?? 0, y: Double(yText) ?? 0,
+                          width: Double(wText) ?? 0, height: Double(hText) ?? 0)
+        guard rect.width > 1, rect.height > 1 else {
+            state.errorMessage = "裁剪宽高必须大于 1pt"; return
+        }
+        let pages: [Int]?
+        switch scope {
+        case 0: pages = [state.currentPageIndex]
+        case 1: pages = state.selectedPages.sorted().isEmpty ? [state.currentPageIndex] : state.selectedPages.sorted()
+        default: pages = nil
+        }
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-裁剪")
+        dismiss()
+        state.runTask("正在裁剪…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try PageLayoutService.crop(url: url, options: .init(rect: rect, pageIndices: pages), outputURL: out, progress: progress)
+            return "裁剪完成：\(out.lastPathComponent)"
+        }
+    }
+}
+
+// MARK: - 修改页面尺寸
+
+struct PageSizeSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var preset: PageLayoutService.PageSizePreset = .a4
+    @State private var scaleContent = true
+    @State private var keepOrientation = true
+    @State private var margin: Double = 0
+    @State private var customW = "595"
+    @State private var customH = "842"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("修改页面尺寸").font(.title2.bold())
+            Picker("目标纸张", selection: $preset) {
+                ForEach(PageLayoutService.PageSizePreset.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }
+            if preset == .custom {
+                HStack {
+                    Text("宽（pt）"); TextField("595", text: $customW).frame(width: 80)
+                    Text("高（pt）"); TextField("842", text: $customH).frame(width: 80)
+                }
+                Text("A4 ≈ 595 × 842，Letter ≈ 612 × 792，1 mm ≈ 2.835 pt").font(.caption).foregroundStyle(.secondary)
+            }
+            Toggle("内容等比缩放并居中（不缩放则可能裁切内容）", isOn: $scaleContent)
+            Toggle("保持每页原本的横/竖方向", isOn: $keepOrientation)
+            if scaleContent {
+                HStack { Text("页边距"); TextField("0", value: $margin, format: .number).frame(width: 60); Text("pt") }
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("应用") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+            }
+        }.padding(22).frame(width: 540)
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let custom = CGSize(width: Double(customW) ?? 595, height: Double(customH) ?? 842)
+        let options = PageLayoutService.ResizeOptions(targetPreset: preset, customSize: custom,
+                                                      scaleContent: scaleContent, margin: CGFloat(max(0, margin)),
+                                                      keepOrientation: keepOrientation)
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-改纸张")
+        dismiss()
+        state.runTask("正在调整页面尺寸…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try PageLayoutService.changePageSize(url: url, options: options, outputURL: out, progress: progress)
+            return "页面尺寸已调整：\(out.lastPathComponent)"
+        }
+    }
+}
+
+// MARK: - N 合 1
+
+struct NUpSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var columns = 2
+    @State private var rows = 2
+    @State private var landscape = false
+    @State private var gap: Double = 8
+    @State private var margin: Double = 24
+    @State private var drawBorder = true
+    @State private var showPageNumbers = false
+
+    private var perSheet: Int { max(1, columns * rows) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("N 合 1（每张纸多页）").font(.title2.bold())
+            Text("把多页缩排放到一张纸上，适合打印讲义、资料。").font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Text("每行"); TextField("2", value: $columns, format: .number).frame(width: 50)
+                Text("页 × 每列"); TextField("2", value: $rows, format: .number).frame(width: 50)
+                Text("页 = 每张 \(perSheet) 页").foregroundStyle(.secondary)
+            }
+            HStack {
+                Text("输出纸张"); Picker("", selection: $landscape) {
+                    Text("A4 纵向").tag(false); Text("A4 横向").tag(true)
+                }.labelsHidden()
+            }
+            HStack {
+                Text("页间距"); TextField("8", value: $gap, format: .number).frame(width: 60)
+                Text("外边距"); TextField("24", value: $margin, format: .number).frame(width: 60)
+                Text("pt")
+            }
+            Toggle("绘制页框", isOn: $drawBorder)
+            Toggle("显示每页页码", isOn: $showPageNumbers)
+            Text("快捷键：2×1 / 2×2（4 合 1）/ 3×2（6 合 1）常用组合。").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("生成 N 合 1 PDF") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+            }
+        }.padding(22).frame(width: 540)
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let options = PageLayoutService.NUpOptions(columns: columns, rows: rows, landscape: landscape,
+                                                   gap: CGFloat(gap), margin: CGFloat(margin),
+                                                   drawBorder: drawBorder, showPageNumbers: showPageNumbers)
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-N合1")
+        dismiss()
+        state.runTask("正在拼版…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try PageLayoutService.nUp(url: url, options: options, outputURL: out, progress: progress)
+            return "已生成 \(perSheet) 合 1 拼版：\(out.lastPathComponent)"
+        }
+    }
+}
+
+// MARK: - 小册子
+
+struct BookletSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var landscape = true
+    @State private var margin: Double = 0
+    @State private var gap: Double = 0
+    @State private var drawBorder = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("生成小册子（对折装订）").font(.title2.bold())
+            Text("按“对折骑马钉”顺序重排页面：每张纸左右各一页，双面打印后对折即可装订成册。页数会自动补足到 4 的倍数（补白页）。").font(.callout).foregroundStyle(.secondary)
+            Text("当前文档共 \(state.summary?.pageCount ?? 0) 页 → 补足为 \(((state.summary?.pageCount ?? 0) + 3) / 4 * 4) 页（\((state.summary?.pageCount ?? 0) + 3) / 4 * 4 / 4 * 4 / 4 张纸，双面）").font(.caption).foregroundStyle(.secondary)
+            Picker("输出纸张", selection: $landscape) {
+                Text("A4 横向（推荐，对折成 A5）").tag(true)
+                Text("A4 纵向").tag(false)
+            }.pickerStyle(.segmented)
+            HStack {
+                Text("页间距"); TextField("0", value: $gap, format: .number).frame(width: 60)
+                Text("外边距"); TextField("0", value: $margin, format: .number).frame(width: 60)
+            }
+            Toggle("绘制页框（打印对齐参考）", isOn: $drawBorder)
+            Text("提示：先用普通打印机双面（长边翻转）打印，再沿中线对折，按页码顺序装订。").font(.caption).foregroundStyle(.orange)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("生成小册子") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+            }
+        }.padding(22).frame(width: 560)
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let options = PageLayoutService.BookletOptions(landscape: landscape, gap: CGFloat(gap),
+                                                       margin: CGFloat(margin), drawBorder: drawBorder)
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-小册子")
+        dismiss()
+        state.runTask("正在生成小册子…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            let padded = try PageLayoutService.makeBooklet(url: url, options: options, outputURL: out, progress: progress)
+            return "小册子已生成（共 \(padded) 页 → \(padded / 4) 张纸双面）：\(out.lastPathComponent)"
+        }
+    }
+}
+
+// MARK: - 海报分块
+
+struct PosterSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var scale: Double = 2.0
+    @State private var autoGrid = true
+    @State private var columns = 2
+    @State private var rows = 2
+    @State private var overlap: Double = 0
+    @State private var drawBorder = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("海报分块（大图拼接打印）").font(.title2.bold())
+            Text("把每页放大后切成多块，每块打印到一张纸上，拼接成海报。").font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Text("放大倍数")
+                Slider(value: $scale, in: 1.5...6, step: 0.5).frame(width: 180)
+                Text(String(format: "%.1f×", scale)).monospacedDigit()
+            }
+            Toggle("按放大倍数自动计算行列", isOn: $autoGrid)
+            if !autoGrid {
+                HStack {
+                    Text("列"); TextField("2", value: $columns, format: .number).frame(width: 50)
+                    Text("行"); TextField("2", value: $rows, format: .number).frame(width: 50)
+                }
+            }
+            HStack {
+                Text("分块重叠"); TextField("0", value: $overlap, format: .number).frame(width: 60); Text("pt（便于拼接）")
+            }
+            Toggle("绘制分块边框", isOn: $drawBorder)
+            Text("提示：自动模式下，放大 2 倍通常得到 2×2 = 4 块（A4 原页 → 4 张 A4 拼成 A2）。").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("生成海报分块") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+            }
+        }.padding(22).frame(width: 540)
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let options = PageLayoutService.PosterOptions(scale: CGFloat(scale),
+                                                      columns: autoGrid ? nil : max(1, columns),
+                                                      rows: autoGrid ? nil : max(1, rows),
+                                                      overlap: CGFloat(overlap), drawBorder: drawBorder)
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-海报分块")
+        dismiss()
+        state.runTask("正在生成海报分块…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            let r = try PageLayoutService.makePoster(url: url, options: options, outputURL: out, progress: progress)
+            return "已生成 \(r.columns)×\(r.rows) = \(r.pageCount) 块：\(out.lastPathComponent)"
+        }
+    }
+}
+
+// MARK: - 一页拆两半
+
+struct HalveSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var vertical = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("一页拆两半").font(.title2.bold())
+            Text("把每页按中线拆成两页（适合把 A3 扫描件拆成两页 A4，或把长图切成两半）。").font(.callout).foregroundStyle(.secondary)
+            Picker("拆分方向", selection: $vertical) {
+                Text("左右对半（竖切）").tag(true)
+                Text("上下对半（横切）").tag(false)
+            }.pickerStyle(.segmented)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("拆分为两页/原页") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+            }
+        }.padding(22).frame(width: 480)
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-拆半")
+        let v = vertical
+        dismiss()
+        state.runTask("正在拆分页面…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try PageLayoutService.halvePages(url: url, vertical: v, outputURL: out, progress: progress)
+            return "已拆半：\(out.lastPathComponent)"
+        }
+    }
+}
+
+// MARK: - 修复 PDF
+
+struct RepairSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var inputCandidates = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("修复 PDF").font(.title2.bold())
+            Text("尝试修复打不开或结构损坏的 PDF：自动重建交叉引用表、清理损坏尾部并逐页重写。").font(.callout).foregroundStyle(.secondary)
+            if let url = state.documentURL {
+                Text("当前文档：\(url.lastPathComponent)").font(.caption).foregroundStyle(.secondary)
+            }
+            Text("也可以选择一个无法打开的 PDF 文件来修复。").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("修复当前文档") { repair(state.documentURL) }.disabled(state.documentURL == nil)
+                Button("选择损坏文件…") { pickAndRepair() }
+                Spacer()
+                Button("关闭") { dismiss() }
+            }
+        }.padding(22).frame(width: 520)
+    }
+
+    private func pickAndRepair() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.allowsMultipleSelection = false
+        panel.message = "选择需要修复的 PDF 文件"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        dismiss()
+        repair(url)
+    }
+
+    private func repair(_ url: URL?) {
+        guard let url else { return }
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-修复")
+        state.runTask("正在修复…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            let r = try PDFRepairService.repair(url: url, outputURL: out, progress: progress)
+            return "修复完成（\(r.method)，\(r.pageCount) 页）：\(out.lastPathComponent)"
+        }
+    }
+}
+
+// MARK: - 拍平
+
+struct FlattenSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("拍平批注与表单").font(.title2.bold())
+            Text("把所有批注、便签、高亮、签章和可填表单合并进页面内容，输出不可再编辑的文档。").font(.callout).foregroundStyle(.secondary)
+            Text("拍平后：批注外观保留、原文字仍可搜索；表单/链接等交互元素被移除，不再能填写。").font(.caption).foregroundStyle(.orange)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("开始拍平") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+            }
+        }.padding(22).frame(width: 500)
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-拍平")
+        dismiss()
+        state.runTask("正在拍平批注与表单…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try FlattenService.flatten(url: url, outputURL: out, progress: progress)
+            return "已拍平：\(out.lastPathComponent)"
+        }
+    }
+}
+
+// MARK: - 颜色转换
+
+struct ColorSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode: ColorService.Mode = .grayscale
+    @State private var brightness: Double = 0
+    @State private var contrast: Double = 1
+    @State private var saturation: Double = 1
+    @State private var dpi: Double = 150
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("颜色与色域").font(.title2.bold())
+            Picker("模式", selection: $mode) {
+                ForEach(ColorService.Mode.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }.pickerStyle(.radioGroup)
+            if mode == .adjust {
+                HStack { Text("亮度"); Slider(value: $brightness, in: -0.5...0.5).frame(width: 160); Text(String(format: "%.2f", brightness)) }
+                HStack { Text("对比度"); Slider(value: $contrast, in: 0.5...2.0).frame(width: 160); Text(String(format: "%.2f", contrast)) }
+                HStack { Text("饱和度"); Slider(value: $saturation, in: 0...2.0).frame(width: 160); Text(String(format: "%.2f", saturation)) }
+            }
+            HStack {
+                Text("输出 DPI")
+                Slider(value: $dpi, in: 72...300, step: 6).frame(width: 180)
+                Text("\(Int(dpi))").monospacedDigit()
+            }
+            Text("说明：颜色类处理会逐页栅格化（外观保留，文字变为图像）；需要可搜索文本可随后用 OCR。").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("开始转换") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+            }
+        }.padding(22).frame(width: 540)
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let options = ColorService.Options(mode: mode, brightness: CGFloat(brightness),
+                                           contrast: CGFloat(contrast), saturation: CGFloat(saturation),
+                                           dpi: CGFloat(dpi))
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-\(mode.displayName)")
+        dismiss()
+        state.runTask("正在进行颜色转换…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try ColorService.convert(url: url, options: options, outputURL: out, progress: progress)
+            return "\(mode.displayName)完成：\(out.lastPathComponent)"
+        }
+    }
+}
+
+// MARK: - 编辑文档属性
+
+struct EditMetadataSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var title = ""; @State private var author = ""
+    @State private var subject = ""; @State private var keywords = ""
+    @State private var creator = ""; @State private var producer = ""
+    @State private var loaded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("编辑文档属性").font(.title2.bold())
+            Text("修改 PDF 的元数据（标题、作者、主题、关键词等）。留空则清除对应属性。").font(.caption).foregroundStyle(.secondary)
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                GridRow { Text("标题"); TextField("", text: $title).textFieldStyle(.roundedBorder) }
+                GridRow { Text("作者"); TextField("", text: $author).textFieldStyle(.roundedBorder) }
+                GridRow { Text("主题"); TextField("", text: $subject).textFieldStyle(.roundedBorder) }
+                GridRow { Text("关键词"); TextField("逗号分隔，如 合同, 2026", text: $keywords).textFieldStyle(.roundedBorder) }
+                GridRow { Text("创建器"); TextField("", text: $creator).textFieldStyle(.roundedBorder) }
+                GridRow { Text("生成器"); TextField("", text: $producer).textFieldStyle(.roundedBorder) }
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("保存属性") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+            }
+        }.padding(22).frame(width: 560)
+        .onAppear { loadIfNeeded() }
+    }
+
+    private func loadIfNeeded() {
+        guard !loaded, let url = state.documentURL else { return }
+        loaded = true
+        if let m = try? MetadataService.read(from: url) {
+            title = m.title; author = m.author; subject = m.subject
+            keywords = m.keywords.joined(separator: ", ")
+            creator = m.creator; producer = m.producer
+        }
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let kws = keywords.split(whereSeparator: { ",;，；".contains($0) })
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let meta = MetadataService.DocumentMetadata(title: title, author: author, subject: subject,
+                                                    keywords: kws, creator: creator, producer: producer)
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-属性")
+        dismiss()
+        state.runTask("正在保存文档属性…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            try MetadataService.write(meta, to: url, outputURL: out)
+            progress(1)
+            return "文档属性已保存：\(out.lastPathComponent)"
+        }
+    }
+}
+
+// MARK: - 文档对比
+
+struct CompareSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var otherURL: URL?
+    @State private var threshold: Double = 0.01
+    @State private var result: PDFCompareService.CompareResult?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("对比两个 PDF").font(.title2.bold())
+            Text("以当前文档为基准，选择另一份 PDF 逐页比较差异（像素 + 文本）。").font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Text("基准：\(state.documentURL?.lastPathComponent ?? "未打开")").lineLimit(1)
+                Spacer()
+                Button("选择对比文件…") { pick() }
+            }
+            if let otherURL { Text("对比：\(otherURL.lastPathComponent)").font(.callout).lineLimit(1) }
+            HStack { Text("差异阈值"); Slider(value: $threshold, in: 0.001...0.05).frame(width: 160); Text(String(format: "%.1f%%", threshold * 100)) }
+            if let r = result {
+                Divider()
+                Text("共 \(r.totalPages) 页：一致 \(r.identicalPages) 页，有差异 \(r.changedPages) 页（左 \(r.leftPageCount) 页 / 右 \(r.rightPageCount) 页）").font(.headline)
+                List(r.differences) { d in
+                    HStack {
+                        Text("第 \(d.pageIndex + 1) 页").frame(width: 70, alignment: .leading)
+                        Text(d.status).frame(width: 130, alignment: .leading)
+                        Text(d.percentText).monospacedDigit().frame(width: 60, alignment: .trailing)
+                        Text(d.textSummary).foregroundStyle(.secondary).lineLimit(1)
+                    }.font(.caption)
+                }.frame(minHeight: 140)
+            }
+            HStack {
+                Spacer()
+                Button("关闭") { dismiss() }
+                Button("开始对比") { run() }.buttonStyle(.borderedProminent)
+                    .disabled(state.documentURL == nil || otherURL == nil)
+            }
+        }.padding(22).frame(width: 620, height: 440)
+    }
+
+    private func pick() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK { otherURL = panel.url }
+    }
+
+    private func run() {
+        guard let left = state.documentURL, let right = otherURL else { return }
+        let th = threshold
+        state.runTask("正在对比文档…", onSuccess: { _ in
+            if let r = PDFCompareService.lastResult { self.result = r }
+        }) { progress in
+            let r = try PDFCompareService.compare(left: left, right: right, threshold: th, progress: progress)
+            PDFCompareService.lastResult = r
+            return "对比完成：\(r.changedPages) 页有差异 / 共 \(r.totalPages) 页"
+        }
+    }
+}
+
+// MARK: - 导入转换（HTML / Word / 文本 / Markdown → PDF）
+
+struct ImportSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var inputURL: URL?
+    @State private var landscape = false
+    @State private var margin: Double = 56
+    @State private var fontSize: Double = 14
+    @State private var showPageNumbers = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("导入并转为 PDF").font(.title2.bold())
+            Text("支持 HTML、Word（.doc/.docx/.odt）、RTF、纯文本（.txt）与 Markdown（.md），使用系统排版引擎生成矢量 PDF。").font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Button("选择文件…") { pick() }
+                Text(inputURL?.lastPathComponent ?? "未选择文件").font(.callout).foregroundStyle(.secondary).lineLimit(1)
+            }
+            if let u = inputURL {
+                Text("识别类型：\(PDFImportService.kind(for: u).displayName)").font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                Text("纸张"); Picker("", selection: $landscape) {
+                    Text("A4 纵向").tag(false); Text("A4 横向").tag(true)
+                }.labelsHidden()
+            }
+            HStack {
+                Text("页边距"); TextField("56", value: $margin, format: .number).frame(width: 60); Text("pt")
+                Text("字号"); TextField("14", value: $fontSize, format: .number).frame(width: 60); Text("pt")
+            }
+            Toggle("页脚显示页码", isOn: $showPageNumbers)
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("转换并打开") { run() }.buttonStyle(.borderedProminent).disabled(inputURL == nil)
+            }
+        }.padding(22).frame(width: 560)
+    }
+
+    private func pick() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = [.html, .rtf, .plainText, .text]
+        if let docx = UTType(filenameExtension: "docx") { types.append(docx) }
+        if let doc = UTType(filenameExtension: "doc") { types.append(doc) }
+        if let odt = UTType(filenameExtension: "odt") { types.append(odt) }
+        if let md = UTType(filenameExtension: "md") { types.append(md) }
+        panel.allowedContentTypes = types
+        panel.message = "选择要转换为 PDF 的文档"
+        if panel.runModal() == .OK { inputURL = panel.url }
+    }
+
+    private func run() {
+        guard let input = inputURL else { return }
+        let out = OutputNaming.uniqueURL(basedOn: input, suffix: "-转换", directory: input.deletingLastPathComponent())
+        let options = PDFImportService.Options(landscape: landscape, margin: CGFloat(margin),
+                                               fontSize: CGFloat(fontSize), showPageNumbers: showPageNumbers)
+        dismiss()
+        state.runTask("正在转换文档为 PDF…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            let pages = try PDFImportService.importToPDF(inputURL: input, outputURL: out, options: options, progress: progress)
+            return "已转换 \(pages) 页：\(out.lastPathComponent)"
+        }
+    }
+}
+
+// MARK: - 批量工作流
+
+struct WorkflowSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var steps: [PDFWorkflowRunner.Step] = []
+    @State private var preset: CompressionPreset = .balanced
+    @State private var watermarkText = "机密 CONFIDENTIAL"
+    @State private var watermarkOpacity: Double = 0.25
+    @State private var headerText = ""
+    @State private var footerText = ""
+    @State private var title = ""; @State private var author = ""; @State private var subject = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("批量工作流").font(.title2.bold())
+            Text("把多个处理按顺序串成一条流水线，一次运行完成全部步骤。").font(.callout).foregroundStyle(.secondary)
+            if steps.isEmpty {
+                Text("还没有步骤，从下方添加。").font(.caption).foregroundStyle(.secondary)
+            } else {
+                List {
+                    ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
+                        HStack {
+                            Text("\(idx + 1).").foregroundStyle(.secondary).frame(width: 24, alignment: .trailing)
+                            Text(step.title)
+                            Spacer()
+                            Button { if idx > 0 { steps.swapAt(idx, idx - 1) } } label: { Image(systemName: "arrow.up") }.buttonStyle(.borderless)
+                            Button { if idx < steps.count - 1 { steps.swapAt(idx, idx + 1) } } label: { Image(systemName: "arrow.down") }.buttonStyle(.borderless)
+                            Button { steps.remove(at: idx) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                        }
+                    }
+                }.frame(minHeight: 130)
+            }
+            Divider()
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    Picker("压缩档位", selection: $preset) {
+                        ForEach(CompressionPreset.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                    }.frame(width: 220)
+                    Button("+ 压缩") { steps.append(.compress(preset: preset, targetBytes: nil)) }.controlSize(.small)
+                    Button("+ 水印") { steps.append(.watermark(text: watermarkText, opacity: watermarkOpacity, layout: .tiled)) }.controlSize(.small)
+                    Button("+ 页眉页脚") { steps.append(.headerFooter(header: headerText.isEmpty ? "|{title}|" : headerText, footer: footerText.isEmpty ? "|{page}/{pages}|" : footerText)) }.controlSize(.small)
+                    Button("+ 设置属性") { steps.append(.setMetadata(title: title, author: author, subject: subject, keywords: "")) }.controlSize(.small)
+                    Button("+ 灰度") { steps.append(.grayscale) }.controlSize(.small)
+                    Button("+ 反色") { steps.append(.invert) }.controlSize(.small)
+                    Button("+ 拍平") { steps.append(.flatten) }.controlSize(.small)
+                    Button("+ OCR") { steps.append(.ocr) }.controlSize(.small)
+                    Button("+ 导出图片") { steps.append(.exportImages(format: .png, dpi: 150)) }.controlSize(.small)
+                    Button("+ 导出 Word") { steps.append(.exportWordEditable) }.controlSize(.small)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("运行工作流") { run() }.buttonStyle(.borderedProminent)
+                    .disabled(state.documentURL == nil || steps.isEmpty)
+            }
+        }.padding(22).frame(width: 700, height: 460)
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-工作流")
+        let currentSteps = steps
+        dismiss()
+        state.runTask("正在运行工作流…", onSuccess: { _ in
+            Task { @MainActor in state.open(url: out) }
+        }) { progress in
+            let r = try PDFWorkflowRunner.run(inputURL: url, outputURL: out, steps: currentSteps, progress: progress)
+            return "工作流完成（\(currentSteps.count) 步）：\(r.finalURL.lastPathComponent)"
+        }
+    }
+}
+
+// MARK: - 打印面板
+
+struct PrintSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var mode = 0   // 0 直接打印 1 N 合 1 拼版后打印
+    @State private var columns = 2
+    @State private var rows = 1
+    @State private var landscape = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("打印").font(.title2.bold())
+            Text("使用系统打印对话框（⌘P 也可直接打印当前文档）。").font(.callout).foregroundStyle(.secondary)
+            Picker("打印方式", selection: $mode) {
+                Text("直接打印当前文档").tag(0)
+                Text("N 合 1 拼版后打印（省纸）").tag(1)
+            }.pickerStyle(.radioGroup)
+            if mode == 1 {
+                HStack {
+                    Text("每行"); TextField("2", value: $columns, format: .number).frame(width: 50)
+                    Text("页 × 每列"); TextField("1", value: $rows, format: .number).frame(width: 50)
+                    Text("页").foregroundStyle(.secondary)
+                }
+                Picker("纸张方向", selection: $landscape) {
+                    Text("纵向").tag(false); Text("横向").tag(true)
+                }.pickerStyle(.segmented).frame(width: 240)
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("打印…") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+            }
+        }.padding(22).frame(width: 480)
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let m = mode, c = max(1, columns), r = max(1, rows), land = landscape
+        dismiss()
+        if m == 0 {
+            Task { @MainActor in
+                if let view = PrintService.Console.shared.currentPDFView, let doc = view.document {
+                    view.print(with: NSPrintInfo.shared, autoRotate: true)
+                } else {
+                    PrintService.print(url: url)
+                }
+            }
+        } else {
+            // 生成拼版后打印（后台处理，避免阻塞 UI）
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-print-\(UUID().uuidString).pdf")
+            state.runTask("正在生成打印版…", onSuccess: { _ in
+                Task { @MainActor in
+                    PrintService.print(url: tmp)
+                }
+            }) { progress in
+                try PageLayoutService.nUp(url: url, options: .init(columns: c, rows: r, landscape: land,
+                                                                   drawBorder: true), outputURL: tmp, progress: progress)
+                return "已生成打印版"
+            }
+        }
+    }
+}

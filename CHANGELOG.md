@@ -2,6 +2,38 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v0.2.0 — 2026-12-25
+
+### 中文
+- **新增 PDF 工具箱（PDFExtrasKit，独立引擎模块）**：覆盖 PDF24 常见但原来缺失的 10+ 项能力，均为纯系统框架（PDFKit / CoreGraphics / CoreText / CoreImage）实现，不引入第三方引擎。
+- **提取内嵌图片**：解析 PDF 内嵌图像对象（XObject /Image，支持嵌套 Form 与 ICCBased 色彩空间），JPEG 原样导出、其余转 PNG，支持最小像素过滤与去重。
+- **页面裁剪 / 改纸张 / 拼版**：裁剪页面（矢量保留、文字可搜索）；修改页面尺寸（A4/A3/A5/Letter/Legal/自定义 + 等比缩放居中）；N 合 1（2×1、2×2、3×2…）；小册子（骑马钉双面顺序，自动补 4 的倍数）；海报分块（放大后切块拼接打印）；一页拆两半。
+- **修复损坏 PDF**：可读文件逐页重写；无法打开时纯字节扫描 `N G obj` 对象并重建经典 xref 表、重新生成 trailer。
+- **拍平批注与表单**：通过重绘把批注/表单外观烘焙进页面，输出不可再编辑文档（文字仍可搜索）。
+- **颜色与色域**：整本转灰度、反色（负片）、亮度/对比度/饱和度调整、CMYK 输出。
+- **编辑文档属性**：标题/作者/主题/关键词/创建器/生成器可读可写。
+- **文档对比**：逐页比较两个 PDF（像素差异 + 文本差异），列出差异页与差异比例。
+- **导入转 PDF**：HTML、Word（.doc/.docx/.odt）、RTF、纯文本、Markdown 转矢量 PDF（含轻量 Markdown 渲染与中文编码兜底）。
+- **批量工作流**：把压缩、水印、页眉页脚、置属性、灰度/反色、拍平、OCR、导出图片、导出 Word 串成流水线一次执行。
+- **打印**：⌘P 直接打印当前文档；工具栏「打印」面板支持直接打印或 N 合 1 拼版后打印；文件菜单新增「导入文档并转为 PDF… / 批量工作流… / 对比两个 PDF… / 修复 PDF…」。
+- **CLI 扩展**：新增 `extract-images`、`crop`、`pagesize`、`nup`、`booklet`、`poster`、`halve`、`repair`、`flatten`、`color`、`metadata`、`compare`、`import`、`workflow` 命令。
+- **测试**：新增 11 个 Extras 冒烟测试（共 17 个全部通过）。
+
+### English
+- **New PDF toolbox (`PDFExtrasKit`, standalone engine module)** covering 10+ capabilities PDF24 has that were previously missing; implemented entirely with system frameworks (PDFKit / CoreGraphics / CoreText / CoreImage), no third-party engines.
+- **Extract embedded images** from PDF image XObjects (nested forms + ICCBased color spaces supported); JPEGs exported as-is, others to PNG, with min-size filter and dedup.
+- **Crop / resize / imposition**: crop pages (vector preserved, text searchable); change page size (A4/A3/A5/Letter/Legal/custom, aspect-fit centered); N-up; booklet (saddle-stitch ordering, padded to multiple of 4); poster tiling; halve pages.
+- **Repair broken PDFs**: rewrite readable files page-by-page; for unopenable files, byte-scan `N G obj` objects, rebuild the classic xref table and trailer.
+- **Flatten annotations & forms** by redrawing pages into a fresh PDF; output is non-editable while text stays searchable.
+- **Color & gamut**: grayscale, invert, brightness/contrast/saturation, CMYK.
+- **Edit document metadata**: title/author/subject/keywords/creator/producer read & write.
+- **Compare PDFs**: page-by-page pixel + text diff with per-page ratio and status.
+- **Import to PDF**: HTML, Word (.doc/.docx/.odt), RTF, plain text, Markdown → vector PDF (lightweight Markdown renderer, Chinese encoding fallback).
+- **Batch workflow**: chain compress, watermark, header/footer, metadata, grayscale/invert, flatten, OCR, export images, export Word in one run.
+- **Printing**: ⌘P prints the current document; toolbar Print panel supports direct print or N-up print-then-print; File menu adds “Import document to PDF… / Batch workflow… / Compare PDFs… / Repair PDF…”.
+- **CLI extensions**: `extract-images`, `crop`, `pagesize`, `nup`, `booklet`, `poster`, `halve`, `repair`, `flatten`, `color`, `metadata`, `compare`, `import`, `workflow`.
+- **Tests**: 11 new extras smoke tests (17 total, all green).
+
 ## v0.1.0 — 2026-12-25
 
 ### 中文

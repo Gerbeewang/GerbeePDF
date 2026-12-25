@@ -536,6 +536,21 @@ struct MetadataSheet: View {
                 toolButton("元素体积分析", "chart.pie", .pink) { state.showVolumeSheet = true }
                 toolButton("离线 OCR", "text.viewfinder", .green) { state.showOCRCSheet = true }
                 toolButton("导出 Word", "doc.text", .blue) { state.showWordExportSheet = true }
+                toolButton("提取内嵌图片", "photo.on.rectangle.angled", .teal) { state.showExtractImagesSheet = true }
+                toolButton("裁剪页面", "crop", .brown) { state.showCropSheet = true }
+                toolButton("修改页面尺寸", "rectangle.portrait.and.arrow.right", .mint) { state.showPageSizeSheet = true }
+                toolButton("N 合 1", "square.grid.2x2.fill", .indigo) { state.showNUpSheet = true }
+                toolButton("小册子", "book.fill", .orange) { state.showBookletSheet = true }
+                toolButton("海报分块", "square.grid.3x3", .red) { state.showPosterSheet = true }
+                toolButton("一页拆两半", "rectangle.split.2x1", .green) { state.showHalveSheet = true }
+                toolButton("拍平批注表单", "square.on.square", .gray) { state.showFlattenSheet = true }
+                toolButton("颜色与色域", "paintpalette", .purple) { state.showColorSheet = true }
+                toolButton("编辑文档属性", "tag", .cyan) { state.showEditMetadataSheet = true }
+                toolButton("修复 PDF", "wrench.and.screwdriver", .yellow) { state.showRepairSheet = true }
+                toolButton("对比 PDF", "arrow.left.arrow.right", .blue) { state.showCompareSheet = true }
+                toolButton("导入转 PDF", "square.and.arrow.down", .pink) { state.showImportSheet = true }
+                toolButton("批量工作流", "gearshape.2", .indigo) { state.showWorkflowSheet = true }
+                toolButton("打印", "printer", .gray) { state.showPrintSheet = true }
             }
             HStack { Spacer(); Button("关闭") { dismiss() } }
         }.padding(22).frame(width: 620)

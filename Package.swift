@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "PDFCompressKit", targets: ["PDFCompressKit"]),
         .library(name: "PDFConvertKit", targets: ["PDFConvertKit"]),
         .library(name: "PDFOCRKit", targets: ["PDFOCRKit"]),
+        .library(name: "PDFExtrasKit", targets: ["PDFExtrasKit"]),
         .executable(name: "gerbeepdf", targets: ["GerbeePDFCLI"]),
         .executable(name: "GerbeePDFApp", targets: ["GerbeePDFApp"]),
         
@@ -41,10 +42,17 @@ let package = Package(
             path: "engines/ocr/Sources/PDFOCRKit",
             linkerSettings: [.linkedFramework("Vision"), .linkedFramework("CoreImage")]
         ),
+        // 扩展能力：提取内嵌图/裁剪/改纸张/N合1/小册子/海报/修复/拍平/色彩/元数据/对比/导入/工作流
+        .target(
+            name: "PDFExtrasKit",
+            dependencies: ["PDFCoreKit", "PDFCompressKit", "PDFConvertKit", "PDFOCRKit"],
+            path: "engines/extras/Sources/PDFExtrasKit",
+            linkerSettings: [.linkedFramework("CoreImage"), .linkedFramework("CoreText"), .linkedFramework("WebKit")]
+        ),
         // 命令行伴侣
         .executableTarget(
             name: "GerbeePDFCLI",
-            dependencies: ["PDFCoreKit", "PDFCompressKit", "PDFConvertKit", "PDFOCRKit"],
+            dependencies: ["PDFCoreKit", "PDFCompressKit", "PDFConvertKit", "PDFOCRKit", "PDFExtrasKit"],
             path: "apps/cli/Sources/GerbeePDFCLI"
         ),
         // 主 App（SwiftUI，无 sandbox，文件路径 + 书签流转）
@@ -62,13 +70,13 @@ let package = Package(
         ),
         .executableTarget(
             name: "GerbeePDFApp",
-            dependencies: ["PDFCoreKit", "PDFCompressKit", "PDFConvertKit", "PDFOCRKit"],
+            dependencies: ["PDFCoreKit", "PDFCompressKit", "PDFConvertKit", "PDFOCRKit", "PDFExtrasKit"],
             path: "apps/macos-app/Sources/GerbeePDFApp",
             linkerSettings: [.linkedFramework("SwiftUI"), .linkedFramework("AppKit"), .linkedFramework("UserNotifications")]
         ),
         .testTarget(
             name: "GerbeePDFTests",
-            dependencies: ["PDFCoreKit", "PDFCompressKit", "PDFConvertKit", "PDFOCRKit"],
+            dependencies: ["PDFCoreKit", "PDFCompressKit", "PDFConvertKit", "PDFOCRKit", "PDFExtrasKit"],
             path: "tests/GerbeePDFTests"
         ),
     ]

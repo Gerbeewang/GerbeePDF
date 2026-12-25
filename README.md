@@ -31,6 +31,19 @@
 
 > OCR 与 Word 保版面属于“可切换/扩展模块”：系统自带能力不可用或未安装可选扩展时，功能会给出手动引导，不影响主程序启动。
 
+### P3（v0.2.0 扩展工具箱，独立模块 PDFExtrasKit）
+- 提取 PDF 内嵌图片（XObject /Image，支持嵌套 Form、JPEG 原样导出与去重）
+- 页面裁剪、修改页面尺寸（A4/A3/A5/Letter/Legal/自定义，可等比缩放居中）
+- N 合 1（每张纸多页）、小册子（骑马钉双面顺序）、海报分块（放大切块拼接打印）、一页拆两半
+- 修复损坏 PDF（重建交叉引用表 / 重写文档结构）
+- 拍平批注与表单（输出不可再编辑，文字仍可搜索）
+- 颜色与色域：整本转灰度、反色、亮度/对比度/饱和度、CMYK
+- 编辑文档属性（标题/作者/主题/关键词/创建器/生成器）
+- 文档对比（逐页像素 + 文本差异）
+- 导入转 PDF：HTML、Word（.doc/.docx/.odt）、RTF、纯文本、Markdown
+- 批量工作流（压缩/水印/页眉页脚/属性/灰度/反色/拍平/OCR/导出图片/导出 Word）
+- 打印：⌘P 直接打印；打印面板支持 N 合 1 拼版后打印
+
 ## 目录结构
 
 ```
@@ -44,7 +57,8 @@ GerbeePDF/
 │   ├── pdf-core/                          # 核心模型、页面组织、栅格化、搜索（PDFCoreKit）
 │   ├── compress/                          # 压缩引擎（PDFCompressKit）
 │   ├── convert/                           # P1 批注/水印/加密/脱敏/表单/分析（PDFConvertKit）
-│   └── ocr/                               # P2 离线 OCR + Word 导出（PDFOCRKit）
+│   ├── ocr/                               # P2 离线 OCR + Word 导出（PDFOCRKit）
+│   └── extras/                            # P3 扩展工具箱（PDFExtrasKit：提取图片/裁剪/拼版/修复/拍平/色彩/属性/对比/导入/工作流）
 ├── packaging/macos/                       # 双架构打包脚本、Info.plist、entitlements、Quick Action 脚本
 ├── assets/donate-qr-placeholder/          # 打赏收款码（微信 / 支付宝）
 ├── tests/                                 # 测试目录
@@ -132,6 +146,22 @@ gerbeepdf encrypt file.pdf --password secret --out enc.pdf
 gerbeepdf decrypt enc.pdf --password secret --out dec.pdf
 gerbeepdf redact file.pdf --page 1 --rect 40,740,200,40 --out red.pdf
 gerbeepdf ocr scan.pdf --out searchable.pdf
+
+# 扩展工具（v0.2.0）
+gerbeepdf extract-images file.pdf --out ./imgs
+gerbeepdf crop file.pdf --rect 50,50,300,400 --out cropped.pdf
+gerbeepdf pagesize file.pdf --size a4 --out a4.pdf
+gerbeepdf nup file.pdf --out nup.pdf --cols 2 --rows 2
+gerbeepdf booklet file.pdf --out booklet.pdf
+gerbeepdf poster file.pdf --out poster.pdf --scale 2
+gerbeepdf halve file.pdf --out half.pdf --vertical
+gerbeepdf repair broken.pdf --out fixed.pdf
+gerbeepdf flatten file.pdf --out flat.pdf
+gerbeepdf color file.pdf --mode grayscale --out gray.pdf
+gerbeepdf metadata file.pdf --out meta.pdf --title "标题" --author "作者"
+gerbeepdf compare a.pdf b.pdf
+gerbeepdf import page.html --out page.pdf
+gerbeepdf workflow file.pdf --out out.pdf --steps "compress:balanced;watermark:机密;flatten"
 ```
 
 ## 架构与数据流
@@ -147,3 +177,5 @@ gerbeepdf ocr scan.pdf --out searchable.pdf
 - 栅格化压缩会移除可选中文本；可后续结合 OCR 生成可搜索文本层（`PDFOCRKit.makeSearchablePDF` 已提供）。
 - 未做代码签名证书的公开构建会触发 Gatekeeper 提示，正式发布请走 `SIGN_IDENTITY` + 公证。
 - 未实现 PDF 表单的完整外观生成、PDF/A、数字证书签名（PKI）等专业功能。
+- 颜色类处理（灰度/反色/调色/CMYK）会逐页栅格化，文字变为图像；可配合 OCR 重新生成可搜索文本层。
+- 导入转 PDF 使用系统文本解析（HTML/Word/RTF/纯文本/Markdown），复杂排版（分栏、图表）可能与原版有差异。

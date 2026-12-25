@@ -58,6 +58,22 @@ final class AppState: ObservableObject {
     @Published var showAbout = false
     @Published var showSettings = false
     @Published var showFinderGuide = false
+    // 新增能力面板
+    @Published var showExtractImagesSheet = false
+    @Published var showCropSheet = false
+    @Published var showPageSizeSheet = false
+    @Published var showNUpSheet = false
+    @Published var showBookletSheet = false
+    @Published var showPosterSheet = false
+    @Published var showHalveSheet = false
+    @Published var showRepairSheet = false
+    @Published var showFlattenSheet = false
+    @Published var showColorSheet = false
+    @Published var showEditMetadataSheet = false
+    @Published var showCompareSheet = false
+    @Published var showImportSheet = false
+    @Published var showWorkflowSheet = false
+    @Published var showPrintSheet = false
 
     // 检查更新
     @Published var updateState: UpdateChecker.State = .idle
