@@ -133,7 +133,10 @@ TXT
 hdiutil create -volname "${APP_NAME} ${VERSION}" -srcfolder "$DMG_STAGE" \
     -ov -format UDZO -imagekey zlib-level=9 "$DMG" >/dev/null
 
-# ---- 7. SHA256SUMS ----
+# ---- 7. 清理 DMG 暂存副本，避免系统出现两个同名 GerbeePDF.app ----
+rm -rf "$DMG_STAGE"
+
+# ---- 8. SHA256SUMS ----
 echo "==> 生成 SHA256SUMS.txt"
 ( cd "$DIST" && shasum -a 256 "$(basename "$DMG")" > SHA256SUMS.txt )
 cat "$DIST/SHA256SUMS.txt"
