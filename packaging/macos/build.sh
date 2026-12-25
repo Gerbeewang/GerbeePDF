@@ -76,6 +76,8 @@ ENT_APP="$ROOT/packaging/macos/entitlements/App.entitlements"
 ENT_EXT="$ROOT/packaging/macos/entitlements/FinderSync.entitlements"
 if [ -n "$SIGN_IDENTITY" ]; then
     echo "==> 使用 Developer ID 签名: $SIGN_IDENTITY"
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" \
+        "$APP/Contents/MacOS/gerbeepdf-cli"
     codesign --force --options runtime --timestamp \
         --entitlements "$ENT_EXT" --sign "$SIGN_IDENTITY" \
         "$APP/Contents/PlugIns/$APP_NAME-finder.appex"
@@ -83,10 +85,12 @@ if [ -n "$SIGN_IDENTITY" ]; then
         --entitlements "$ENT_APP" --sign "$SIGN_IDENTITY" "$APP"
 else
     echo "==> ad-hoc 签名（开发测试）"
+    # 内嵌 CLI 需单独签名（--deep 不适用于带 entitlements 的扩展）
+    codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/gerbeepdf-cli" 2>&1 || true
     codesign --force --sign - --timestamp=none \
-        --entitlements "$ENT_EXT" "$APP/Contents/PlugIns/$APP_NAME-finder.appex" 2>/dev/null || true
+        --entitlements "$ENT_EXT" "$APP/Contents/PlugIns/$APP_NAME-finder.appex" 2>&1 || true
     codesign --force --sign - --timestamp=none \
-        --entitlements "$ENT_APP" "$APP" 2>/dev/null || true
+        --entitlements "$ENT_APP" "$APP" 2>&1 || true
 fi
 
 # ---- 5. 公证钩子（预留）：设置 NOTARIZE=1 且提供凭证时执行 ----
