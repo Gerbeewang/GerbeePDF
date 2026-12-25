@@ -436,7 +436,9 @@ public enum WordExporter {
         try process.run()
         process.waitUntilExit()
         progress?(0.8)
-        let produced = workDir.appendingPathComponent(url.deletingPathExtension().lastPathComponent + ".docx")
+        // LibreOffice 按实际传入文件（inputURL）的主干名生成产物：加密输入被临时解密为 input.pdf 时，
+        // 产物是 input.docx；若仍按原始 url 查找，除原文件恰好叫 input.pdf 外都会误报转换失败。
+        let produced = WordExporter.producedDocxURL(workDir: workDir, inputURL: inputURL)
         guard process.terminationStatus == 0, fm.fileExists(atPath: produced.path) else {
             throw PDFEngineError.writeFailed("LibreOffice 转换失败（退出码 \(process.terminationStatus)）")
         }
@@ -446,6 +448,12 @@ public enum WordExporter {
         }
         try fm.moveItem(at: produced, to: outputURL)
         progress?(1.0)
+    }
+
+    /// LibreOffice 在 `--outdir` 中生成的 DOCX 路径：主干名跟随实际传入的文件（inputURL）。
+    /// 加密输入会先被临时解密为 `input.pdf`，因此产物是 `input.docx`，不能按原始文件名推算。
+    static func producedDocxURL(workDir: URL, inputURL: URL) -> URL {
+        workDir.appendingPathComponent(inputURL.deletingPathExtension().lastPathComponent + ".docx")
     }
 
     /// 检测 LibreOffice（可选外部依赖，不随主仓库分发）。

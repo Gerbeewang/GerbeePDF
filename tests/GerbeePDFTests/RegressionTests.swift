@@ -724,4 +724,70 @@ final class RegressionTests: XCTestCase {
         let c = try XCTUnwrap(rep.colorAt(x: x, y: y), "取色失败 (\(x), \(y))")
         return Double(c.redComponent + c.greenComponent + c.blueComponent) / 3
     }
+
+
+    // MARK: - R3-01 Word 导出（加密 PDF 可编辑 / 保版面产物路径）
+
+    func testWordExportEditableEncryptedAndProducedPath() throws {
+        let enc = tmp.appendingPathComponent("word-enc.pdf")
+        try DocumentEnhancement.encrypt(url: src, userPassword: "pw", ownerPassword: nil, outputURL: enc)
+
+        // 可编辑策略：加密输入必须带密码，输出 RTF 含原文
+        let rtf = tmp.appendingPathComponent("word-enc-out.rtf")
+        XCTAssertThrowsError(try WordExporter.export(url: enc, to: rtf, strategy: .editable))
+        try WordExporter.export(url: enc, to: rtf, strategy: .editable, password: "pw")
+        let rtfText = try String(contentsOf: rtf, encoding: .utf8)
+        XCTAssertTrue(rtfText.contains("Gerbee"), "可编辑导出应包含页面文本")
+
+        // 保版面：临时解密后的输入名为 input.pdf，产物应为 input.docx（按 inputURL 主干，而非原始文件名）
+        let workDir = tmp.appendingPathComponent("lo-work")
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        let decryptedInput = workDir.appendingPathComponent("input.pdf")
+        XCTAssertEqual(WordExporter.producedDocxURL(workDir: workDir, inputURL: decryptedInput).lastPathComponent, "input.docx")
+        let normalInput = workDir.appendingPathComponent("report.pdf")
+        XCTAssertEqual(WordExporter.producedDocxURL(workDir: workDir, inputURL: normalInput).lastPathComponent, "report.docx")
+    }
+
+    func testWordExportLayoutPreservingEncryptedWithStubConverter() throws {
+        // 用桩脚本模拟 LibreOffice：按 --outdir 与「实际传入的文件名主干」生成 .docx，
+        // 完整复现加密 PDF 先解密为 input.pdf 再转换的链路（旧代码按原文件名查找产物会失败）
+        let stubDir = tmp.appendingPathComponent("lo-stub")
+        try FileManager.default.createDirectory(at: stubDir, withIntermediateDirectories: true)
+        let stub = stubDir.appendingPathComponent("soffice-stub.sh")
+        let script = """
+        #!/bin/bash
+        set -e
+        OUTDIR=""
+        INPUT=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --outdir) OUTDIR="$2"; shift 2 ;;
+            *.pdf) INPUT="$1"; shift ;;
+            *) shift ;;
+          esac
+        done
+        STEM="$(basename "$INPUT" .pdf)"
+        printf 'PK fake docx' > "$OUTDIR/$STEM.docx"
+        """
+        try script.write(to: stub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+        let defaults = UserDefaults.standard
+        let old = defaults.string(forKey: "GerbeePDFLibreOfficePath")
+        defaults.set(stub.path, forKey: "GerbeePDFLibreOfficePath")
+        defer {
+            if let old { defaults.set(old, forKey: "GerbeePDFLibreOfficePath") }
+            else { defaults.removeObject(forKey: "GerbeePDFLibreOfficePath") }
+        }
+        // 若本机装了真实 LibreOffice，findLibreOffice 会优先返回真实路径，此时跳过桩脚本测试
+        guard let found = WordExporter.findLibreOffice(), found.path == stub.path else {
+            throw XCTSkip("本机已安装真实 LibreOffice，跳过桩脚本测试")
+        }
+
+        let enc = tmp.appendingPathComponent("lo-enc.pdf")
+        try DocumentEnhancement.encrypt(url: src, userPassword: "pw", ownerPassword: nil, outputURL: enc)
+        let out = tmp.appendingPathComponent("lo-layout.docx")
+        try WordExporter.export(url: enc, to: out, strategy: .layoutPreserving, password: "pw")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: out.path), "加密 PDF 保版面导出应产出 DOCX")
+        XCTAssertEqual(try Data(contentsOf: out), Data("PK fake docx".utf8))
+    }
 }

@@ -241,6 +241,10 @@ struct ChangelogView: View {
             Text("更新日志").font(.title2.bold())
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    changelogEntry(version: "v0.3.2", date: "2026-12-26", items: [
+                        "修复加密 PDF 以「保版面」策略导出 Word 时误报 LibreOffice 未能生成 DOCX 文件",
+                        "新增加密 PDF Word 导出回归测试（可编辑与保版面全链路）",
+                    ])
                     changelogEntry(version: "v0.3.1", date: "2026-12-25", items: [
                         "修复「导出 Word」完成后误把 RTF/DOCX 当 PDF 打开报错",
                         "修复栅格化压缩保留文本层在旋转页/非零原点页文字丢失，文字位置与原页对齐",

@@ -2,6 +2,18 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v0.3.2 — 2026-12-26
+
+### 中文
+- **修复加密 PDF 保版面导出 Word 必报「LibreOffice 未能生成 DOCX 文件」**：加密输入会先临时解密为 `input.pdf` 再交给 LibreOffice，产物实际名为 `input.docx`；查找产物改为按实际传入的文件名（`inputURL`）推算，不再误用原始文件名。
+- **新增回归测试**：`WordExporter.producedDocxURL` 路径校验、加密 PDF 可编辑导出、以及用桩脚本模拟 LibreOffice 的加密 PDF 保版面导出全链路测试。
+- 版本号 `v0.3.2`（Build 6），主 App 与 Finder 扩展同步。
+
+### English
+- **Fixed layout-preserving Word export failing with “LibreOffice did not produce a DOCX” for encrypted PDFs**: an encrypted input is temporarily decrypted to `input.pdf` before conversion, so LibreOffice actually writes `input.docx`; the produced file is now resolved from the actual input passed to LibreOffice (`inputURL`) instead of the original file name.
+- **Added regression tests**: `WordExporter.producedDocxURL` path check, encrypted editable export, and a stub-converter full-pipeline test for layout-preserving export of encrypted PDFs.
+- Version bumped to `v0.3.2` (Build 6), main App and Finder extension stay in sync.
+
 ## v0.3.1 — 2026-12-25
 
 ### 中文
