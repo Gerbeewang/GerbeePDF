@@ -125,14 +125,24 @@ struct CropSheet: View {
         case 1: pages = state.selectedPages.sorted().isEmpty ? [state.currentPageIndex] : state.selectedPages.sorted()
         default: pages = nil
         }
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-裁剪")
+        let out = state.makeWorkingSnapshotURL(prefix: "crop")
         let password = state.currentPassword
+        let page = state.currentPageIndex
         dismiss()
         state.runTask("正在裁剪…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out, password: password) }
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "裁剪页面",
+                    keepingPage: page,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
         }) { progress in
             try PageLayoutService.crop(url: url, options: .init(rect: rect, pageIndices: pages), outputURL: out, password: password, progress: progress)
-            return "裁剪完成：\(out.lastPathComponent)"
+            return "裁剪完成（⌘Z 撤销，⌘S 保存）"
         }
     }
 }
@@ -181,14 +191,24 @@ struct PageSizeSheet: View {
         let options = PageLayoutService.ResizeOptions(targetPreset: preset, customSize: custom,
                                                       scaleContent: scaleContent, margin: CGFloat(max(0, margin)),
                                                       keepOrientation: keepOrientation)
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-改纸张")
+        let out = state.makeWorkingSnapshotURL(prefix: "pagesize")
         let password = state.currentPassword
+        let page = state.currentPageIndex
         dismiss()
         state.runTask("正在调整页面尺寸…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out, password: password) }
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "修改页面尺寸",
+                    keepingPage: page,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
         }) { progress in
             try PageLayoutService.changePageSize(url: url, options: options, outputURL: out, password: password, progress: progress)
-            return "页面尺寸已调整：\(out.lastPathComponent)"
+            return "页面尺寸已调整（⌘Z 撤销，⌘S 保存）"
         }
     }
 }
@@ -243,15 +263,24 @@ struct NUpSheet: View {
         let options = PageLayoutService.NUpOptions(columns: columns, rows: rows, landscape: landscape,
                                                    gap: CGFloat(gap), margin: CGFloat(margin),
                                                    drawBorder: drawBorder, showPageNumbers: showPageNumbers)
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-N合1")
+        let out = state.makeWorkingSnapshotURL(prefix: "nup")
         let password = state.currentPassword
         let sheetCount = perSheet   // 后台闭包只读局部常量（主线程隔离的视图状态不能跨并发域引用）
         dismiss()
         state.runTask("正在拼版…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out, password: password) }
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "\(sheetCount) 合 1 拼版",
+                    keepingPage: 0,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
         }) { progress in
             try PageLayoutService.nUp(url: url, options: options, outputURL: out, password: password, progress: progress)
-            return "已生成 \(sheetCount) 合 1 拼版：\(out.lastPathComponent)"
+            return "已生成 \(sheetCount) 合 1 拼版（⌘Z 撤销，⌘S 保存）"
         }
     }
 }
@@ -293,14 +322,23 @@ struct BookletSheet: View {
         guard let url = state.documentURL else { return }
         let options = PageLayoutService.BookletOptions(landscape: landscape, gap: CGFloat(gap),
                                                        margin: CGFloat(margin), drawBorder: drawBorder)
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-小册子")
+        let out = state.makeWorkingSnapshotURL(prefix: "booklet")
         let password = state.currentPassword
         dismiss()
         state.runTask("正在生成小册子…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out, password: password) }
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "生成小册子",
+                    keepingPage: 0,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
         }) { progress in
             let padded = try PageLayoutService.makeBooklet(url: url, options: options, outputURL: out, password: password, progress: progress)
-            return "小册子已生成（共 \(padded) 页 → \(padded / 4) 张纸双面）：\(out.lastPathComponent)"
+            return "小册子已生成（共 \(padded) 页 → \(padded / 4) 张纸双面，⌘Z 撤销，⌘S 保存）"
         }
     }
 }
@@ -352,14 +390,23 @@ struct PosterSheet: View {
                                                       columns: autoGrid ? nil : max(1, columns),
                                                       rows: autoGrid ? nil : max(1, rows),
                                                       overlap: CGFloat(overlap), drawBorder: drawBorder)
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-海报分块")
+        let out = state.makeWorkingSnapshotURL(prefix: "poster")
         let password = state.currentPassword
         dismiss()
         state.runTask("正在生成海报分块…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out, password: password) }
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "海报分块",
+                    keepingPage: 0,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
         }) { progress in
             let r = try PageLayoutService.makePoster(url: url, options: options, outputURL: out, password: password, progress: progress)
-            return "已生成 \(r.columns)×\(r.rows) = \(r.pageCount) 块：\(out.lastPathComponent)"
+            return "已生成 \(r.columns)×\(r.rows) = \(r.pageCount) 块（⌘Z 撤销，⌘S 保存）"
         }
     }
 }
@@ -389,15 +436,24 @@ struct HalveSheet: View {
 
     private func run() {
         guard let url = state.documentURL else { return }
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-拆半")
+        let out = state.makeWorkingSnapshotURL(prefix: "halve")
         let v = vertical
         let password = state.currentPassword
         dismiss()
         state.runTask("正在拆分页面…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out, password: password) }
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "一页拆两半",
+                    keepingPage: 0,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
         }) { progress in
             try PageLayoutService.halvePages(url: url, vertical: v, outputURL: out, password: password, progress: progress)
-            return "已拆半：\(out.lastPathComponent)"
+            return "已拆半（⌘Z 撤销，⌘S 保存）"
         }
     }
 }
@@ -414,8 +470,8 @@ struct RepairSheet: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("修复 PDF").font(.title2.bold())
             Text("尝试修复打不开或结构损坏的 PDF：自动重建交叉引用表、清理损坏尾部并逐页重写。").font(.callout).foregroundStyle(.secondary)
-            if let url = state.documentURL {
-                Text("当前文档：\(url.lastPathComponent)").font(.caption).foregroundStyle(.secondary)
+            if state.documentURL != nil {
+                Text("当前文档：\(state.displayFileName)").font(.caption).foregroundStyle(.secondary)
             }
             Text("也可以选择一个无法打开的 PDF 文件来修复。").font(.caption).foregroundStyle(.secondary)
             SecureField("加密 PDF 的打开密码（若加密则填）", text: $repairPassword).textFieldStyle(.roundedBorder).frame(width: 280)
@@ -440,14 +496,40 @@ struct RepairSheet: View {
 
     private func repair(_ url: URL?) {
         guard let url else { return }
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-修复")
         let isCurrentDoc = (url == state.documentURL)
         let password = isCurrentDoc ? state.currentPassword : (repairPassword.isEmpty ? nil : repairPassword)
-        state.runTask("正在修复…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out, password: password) }
-        }) { progress in
-            let r = try PDFRepairService.repair(url: url, outputURL: out, password: password, progress: progress)
-            return "修复完成（\(r.method)，\(r.pageCount) 页）：\(out.lastPathComponent)"
+        let page = state.currentPageIndex
+        if isCurrentDoc {
+            let out = state.makeWorkingSnapshotURL(prefix: "repair")
+            dismiss()
+            state.runTask("正在修复…", onSuccess: { _ in
+                Task { @MainActor in
+                    state.openEditedResult(
+                        url: out,
+                        password: password,
+                        actionName: "修复 PDF",
+                        keepingPage: page,
+                        keepSaveTarget: true,
+                        markUnsaved: true
+                    )
+                }
+            }) { progress in
+                let r = try PDFRepairService.repair(url: url, outputURL: out, password: password, progress: progress)
+                return "修复完成（\(r.method)，\(r.pageCount) 页，⌘Z 撤销，⌘S 保存）"
+            }
+        } else {
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.pdf]
+            panel.canCreateDirectories = true
+            panel.directoryURL = url.deletingLastPathComponent()
+            panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "-修复.pdf"
+            guard panel.runModal() == .OK, let out = panel.url else { return }
+            state.runTask("正在修复…", onSuccess: { _ in
+                Task { @MainActor in state.open(url: out, password: password) }
+            }) { progress in
+                let r = try PDFRepairService.repair(url: url, outputURL: out, password: password, progress: progress)
+                return "修复完成（\(r.method)，\(r.pageCount) 页）：\(out.lastPathComponent)"
+            }
         }
     }
 }
@@ -473,14 +555,24 @@ struct FlattenSheet: View {
 
     private func run() {
         guard let url = state.documentURL else { return }
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-拍平")
+        let out = state.makeWorkingSnapshotURL(prefix: "flatten")
         let password = state.currentPassword
+        let page = state.currentPageIndex
         dismiss()
         state.runTask("正在拍平批注与表单…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out, password: password) }
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "拍平批注与表单",
+                    keepingPage: page,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
         }) { progress in
             try FlattenService.flatten(url: url, outputURL: out, password: password, progress: progress)
-            return "已拍平：\(out.lastPathComponent)"
+            return "已拍平（⌘Z 撤销，⌘S 保存）"
         }
     }
 }
@@ -527,14 +619,24 @@ struct ColorSheet: View {
                                            contrast: CGFloat(contrast), saturation: CGFloat(saturation),
                                            dpi: CGFloat(dpi))
         let modeName = mode.displayName   // 后台闭包只读局部常量（主线程隔离的视图状态不能跨并发域引用）
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-\(modeName)")
+        let out = state.makeWorkingSnapshotURL(prefix: "color")
         let password = state.currentPassword
+        let page = state.currentPageIndex
         dismiss()
         state.runTask("正在进行颜色转换…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out, password: password) }
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "颜色转换（\(modeName)）",
+                    keepingPage: page,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
         }) { progress in
             try ColorService.convert(url: url, options: options, outputURL: out, password: password, progress: progress)
-            return "\(modeName)完成：\(out.lastPathComponent)"
+            return "\(modeName)完成（⌘Z 撤销，⌘S 保存）"
         }
     }
 }
@@ -586,15 +688,25 @@ struct EditMetadataSheet: View {
             .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         let meta = MetadataService.DocumentMetadata(title: title, author: author, subject: subject,
                                                     keywords: kws, creator: creator, producer: producer)
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-属性")
+        let out = state.makeWorkingSnapshotURL(prefix: "metadata")
         let password = state.currentPassword
+        let page = state.currentPageIndex
         dismiss()
         state.runTask("正在保存文档属性…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out, password: password) }
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "编辑文档属性",
+                    keepingPage: page,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
         }) { progress in
             try MetadataService.write(meta, to: url, outputURL: out, password: password)
             progress(1)
-            return "文档属性已保存：\(out.lastPathComponent)"
+            return "文档属性已更新（⌘Z 撤销，⌘S 保存）"
         }
     }
 }
@@ -626,7 +738,7 @@ struct CompareSheet: View {
             Text("对比两个 PDF").font(.title2.bold())
             Text("以当前文档为基准，选择另一份 PDF 逐页比较差异（像素 + 文本）。").font(.callout).foregroundStyle(.secondary)
             HStack {
-                Text("基准：\(state.documentURL?.lastPathComponent ?? "未打开")").lineLimit(1)
+                Text("基准：\(state.documentURL == nil ? "未打开" : state.displayFileName)").lineLimit(1)
                 Spacer()
                 Button("选择对比文件…") { pick() }
             }
@@ -738,16 +850,16 @@ struct ImportSheet: View {
 
     private func run() {
         guard let input = inputURL else { return }
-        let out = OutputNaming.uniqueURL(basedOn: input, suffix: "-转换", directory: input.deletingLastPathComponent())
+        let out = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gerbee-import-\(UUID().uuidString)-\(input.deletingPathExtension().lastPathComponent).pdf")
         let options = PDFImportService.Options(landscape: landscape, margin: CGFloat(margin),
                                                fontSize: CGFloat(fontSize), showPageNumbers: showPageNumbers)
-        let password = state.currentPassword
         dismiss()
         state.runTask("正在转换文档为 PDF…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out, password: password) }
+            Task { @MainActor in state.open(url: out) }
         }) { progress in
             let pages = try PDFImportService.importToPDF(inputURL: input, outputURL: out, options: options, progress: progress)
-            return "已转换 \(pages) 页：\(out.lastPathComponent)"
+            return "已转换 \(pages) 页（预览满意后按 ⌘S 另存为）"
         }
     }
 }
@@ -814,15 +926,62 @@ struct WorkflowSheet: View {
 
     private func run() {
         guard let url = state.documentURL else { return }
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-工作流")
         let currentSteps = steps
         let password = state.currentPassword
+        let page = state.currentPageIndex
+        let hasExternalExport = currentSteps.contains { step in
+            switch step {
+            case .exportImages, .exportWordEditable: return true
+            default: return false
+            }
+        }
+        if hasExternalExport {
+            let anchor = state.outputAnchorURL ?? url
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.canCreateDirectories = true
+            panel.directoryURL = anchor.deletingLastPathComponent()
+            panel.message = "工作流包含图片/Word 导出步骤，请选择输出文件夹"
+            panel.prompt = "导出到此目录"
+            guard panel.runModal() == .OK, let dir = panel.url else { return }
+            let out = OutputNaming.uniqueURL(basedOn: anchor, suffix: "-工作流", directory: dir)
+            dismiss()
+            state.runTask("正在运行工作流…", onSuccess: { _ in
+                NSWorkspace.shared.open(dir)
+                Task { @MainActor in
+                    state.openEditedResult(
+                        url: out,
+                        password: password,
+                        actionName: "批量工作流（\(currentSteps.count) 步）",
+                        keepingPage: page,
+                        keepSaveTarget: false,
+                        markUnsaved: false
+                    )
+                }
+            }) { progress in
+                let r = try PDFWorkflowRunner.run(inputURL: url, outputURL: out, steps: currentSteps, password: password, progress: progress)
+                return "工作流完成（\(currentSteps.count) 步）：已输出到 \(dir.lastPathComponent)（\(r.finalURL.lastPathComponent)）"
+            }
+            return
+        }
+
+        let out = state.makeWorkingSnapshotURL(prefix: "workflow")
         dismiss()
         state.runTask("正在运行工作流…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out, password: password) }
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "批量工作流（\(currentSteps.count) 步）",
+                    keepingPage: page,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
         }) { progress in
-            let r = try PDFWorkflowRunner.run(inputURL: url, outputURL: out, steps: currentSteps, password: password, progress: progress)
-            return "工作流完成（\(currentSteps.count) 步）：\(r.finalURL.lastPathComponent)"
+            _ = try PDFWorkflowRunner.run(inputURL: url, outputURL: out, steps: currentSteps, password: password, progress: progress)
+            return "工作流完成（\(currentSteps.count) 步，⌘Z 撤销，⌘S 保存）"
         }
     }
 }

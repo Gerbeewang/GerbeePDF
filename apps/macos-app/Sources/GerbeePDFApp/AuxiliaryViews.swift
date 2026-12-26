@@ -498,12 +498,19 @@ struct AnnotationSheet: View {
         let currentMode = mode
         let currentColor = color
         let currentNote = note
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-批注")
+        let out = state.makeWorkingSnapshotURL(prefix: "annotate")
+        let password = state.currentPassword
         dismiss()
-        state.runTask("正在保存批注…", onSuccess: { _ in
+        state.runTask("正在添加批注…", onSuccess: { _ in
             Task { @MainActor in
-                state.open(url: out, password: state.currentPassword)
-                state.currentPageIndex = pageIndex
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "添加批注",
+                    keepingPage: pageIndex,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
             }
         }) { progress in
             switch currentMode {
@@ -522,7 +529,7 @@ struct AnnotationSheet: View {
             }
             try PDFDocumentService.write(doc: working, to: out)
             progress(1)
-            return "批注已保存：\(out.lastPathComponent)"
+            return "批注已添加（⌘Z 撤销，⌘S 保存）"
         }
     }
 }

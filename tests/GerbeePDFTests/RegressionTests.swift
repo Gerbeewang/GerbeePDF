@@ -947,4 +947,64 @@ final class RegressionTests: XCTestCase {
         let reopened = try PDFDocumentService.open(url: bmOut)
         XCTAssertEqual(DocumentEnhancement.readBookmarks(from: reopened).first?.title, "第一章")
     }
+
+    func testPageDimensionInfoStandardPapersAndRotation() throws {
+        // 1) A4 纵向 (595.28 x 841.89 pt = 210.0 x 297.0 mm)
+        let a4 = PageDimensionInfo(widthPt: 595.28, heightPt: 841.89)
+        XCTAssertEqual(a4.paperLabel, "A4")
+        XCTAssertEqual(a4.orientationLabel, "纵向")
+        XCTAssertEqual(a4.badgeText, "A4 纵向")
+        XCTAssertEqual(a4.mmText, "210.0 × 297.0 mm")
+
+        // 2) Letter 横向 (792 x 612 pt)
+        let letterLandscape = PageDimensionInfo(widthPt: 792, heightPt: 612)
+        XCTAssertEqual(letterLandscape.paperLabel, "Letter")
+        XCTAssertEqual(letterLandscape.orientationLabel, "横向")
+
+        // 3) 旋转 90° 的 A4 页面应自动互换宽高，并优先使用 CropBox
+        let doc = try PDFDocumentService.open(url: src)
+        let page = try XCTUnwrap(doc.page(at: 0))
+        page.setBounds(CGRect(x: 0, y: 0, width: 595.28, height: 841.89), for: .mediaBox)
+        page.setBounds(CGRect(x: 0, y: 0, width: 595.28, height: 841.89), for: .cropBox)
+        page.rotation = 90
+        let rotatedDim = PageDimensionInfo.from(page: page)
+        XCTAssertEqual(rotatedDim.paperLabel, "A4")
+        XCTAssertEqual(rotatedDim.orientationLabel, "横向")
+        XCTAssertGreaterThan(rotatedDim.widthMm, rotatedDim.heightMm)
+
+        // 4) 非标准自定义尺寸不应误识别为纸型
+        let custom = PageDimensionInfo(widthPt: 300, heightPt: 300)
+        XCTAssertNil(custom.paperLabel)
+        XCTAssertEqual(custom.orientationLabel, "方形")
+    }
+
+    func testReorderPagesMoveSequencePreservesContentOrder() throws {
+        // 构造 4 页带独立标记的 PDF，将第 4 页（索引 3）拖到第 2 页（索引 1）
+        let fourPage = tmp.appendingPathComponent("four-pages.pdf")
+        var box = CGRect(x: 0, y: 0, width: 400, height: 400)
+        let ctx = CGContext(fourPage as CFURL, mediaBox: &box, nil)!
+        let markers = ["PageOneAlpha", "PageTwoBeta", "PageThreeGamma", "PageFourDelta"]
+        for m in markers {
+            ctx.beginPDFPage(nil)
+            let attr = NSAttributedString(string: m, attributes: [.font: NSFont.systemFont(ofSize: 24)])
+            let line = CTLineCreateWithAttributedString(attr)
+            ctx.textPosition = CGPoint(x: 40, y: 200)
+            CTLineDraw(line, ctx)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+
+        var newOrder = Array(0..<4)
+        let moved = newOrder.remove(at: 3)
+        newOrder.insert(moved, at: 1) // 期望: [0, 3, 1, 2]
+        let out = tmp.appendingPathComponent("reordered.pdf")
+        try PDFDocumentService.reorder(url: fourPage, newOrder: newOrder, outputURL: out)
+
+        let reopened = try PDFDocumentService.open(url: out)
+        XCTAssertEqual(reopened.pageCount, 4)
+        XCTAssertTrue((reopened.page(at: 0)?.string ?? "").contains("PageOneAlpha"))
+        XCTAssertTrue((reopened.page(at: 1)?.string ?? "").contains("PageFourDelta"))
+        XCTAssertTrue((reopened.page(at: 2)?.string ?? "").contains("PageTwoBeta"))
+        XCTAssertTrue((reopened.page(at: 3)?.string ?? "").contains("PageThreeGamma"))
+    }
 }

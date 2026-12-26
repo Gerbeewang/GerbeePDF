@@ -53,6 +53,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let canClose = MainActor.assumeIsolated {
+            AppState.shared.confirmSaveOrDiscardIfNeeded(promptTitle: "退出前是否保存修改？")
+        }
+        return canClose ? .terminateNow : .terminateCancel
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            AppState.shared.cleanupTemporaryHistory()
+        }
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // Dock 点击 / 重新激活时：把最小化或隐藏的窗口恢复出来；
         // 没有任何窗口时交给 SwiftUI 的 Window 重新创建窗口。
@@ -66,6 +79,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// 在 macOS 15+ 显式启用 SwiftUI `Window` 单例场景的原生全屏能力（否则 `Window` 默认禁用绿灯全屏）。
+private struct EnableFullScreenModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.windowFullScreenBehavior(.enabled)
+        } else {
+            content
+        }
+    }
+}
+
 @main
 struct GerbeePDFApp: App {
     @StateObject private var state = AppState.shared
@@ -75,15 +99,15 @@ struct GerbeePDFApp: App {
     var body: some Scene {
         // 单窗口应用：必须用 Window 而不是 WindowGroup。WindowGroup 会把每次「打开方式 / open -a 文件」
         // 当成新的窗口请求，导致每打开一个文件就多出一个窗口（多选文件时窗口成倍增加）；
-        // 文件打开统一走 AppDelegate.application(_:open:) 这一个入口，onOpenURL 只处理 gerbeepdf:// 扩展回调。
+        // 文件打开统一走 AppDelegate.application(_:open:) 这一个入口，同时显式启用原生全屏。
         Window("GerbeePDF", id: "main") {
             ContentView()
                 .environmentObject(state)
                 .environmentObject(updater)
                 .frame(minWidth: 1080, minHeight: 700)
+                .modifier(EnableFullScreenModifier())
                 .background(WindowAccessor { window in
-                    // 窗口重新出现/恢复时把窗口拉回可见屏幕范围，避免 App 像“没弹出来”
-                    window.centerIfOffscreen()
+                    window.configureForGerbeeMainWindow()
                 })
                 .onAppear { FinderRequestBridge.start() }
         }
@@ -99,6 +123,12 @@ struct GerbeePDFApp: App {
                 Button("另存为…") { state.saveDocumentAs() }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
                     .disabled(state.document == nil || state.needsPassword)
+            }
+            CommandGroup(replacing: .undoRedo) {
+                Button(state.undoMenuTitle) { state.performUndoCommand() }
+                    .keyboardShortcut("z", modifiers: .command)
+                Button(state.redoMenuTitle) { state.performRedoCommand() }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
             }
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") { updater.check() }
@@ -140,34 +170,62 @@ struct GerbeePDFApp: App {
 
 // MARK: - 主内容
 
-/// 拿到 SwiftUI 宿主窗口，便于修正窗口位置/在 Dock 点击恢复时确保窗口可见。
+/// 拿到 SwiftUI 宿主窗口，首次挂载时配置全屏支持与可见屏幕居中（避免每次状态刷新干扰全屏过渡）。
 struct WindowAccessor: NSViewRepresentable {
     let onWindow: (NSWindow) -> Void
+
+    final class Coordinator {
+        var configuredWindowID: ObjectIdentifier?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         DispatchQueue.main.async {
-            if let window = view.window {
-                window.centerIfOffscreen()
-                onWindow(window)
-            }
+            attachIfNeeded(view.window, coordinator: context.coordinator)
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
         DispatchQueue.main.async {
-            if let window = nsView.window {
-                window.centerIfOffscreen()
-                onWindow(window)
-            }
+            attachIfNeeded(nsView.window, coordinator: context.coordinator)
+        }
+    }
+
+    private func attachIfNeeded(_ window: NSWindow?, coordinator: Coordinator) {
+        guard let window else { return }
+        let wid = ObjectIdentifier(window)
+        if coordinator.configuredWindowID != wid {
+            coordinator.configuredWindowID = wid
+            window.configureForGerbeeMainWindow()
+            window.centerIfOffscreen()
+            onWindow(window)
+        } else {
+            // 仅保持全屏标志位不丢失，绝不在全屏态或每次刷新时重设 frame
+            window.ensureFullScreenEnabled()
         }
     }
 }
 
 extension NSWindow {
-    /// 若窗口完全不在任何屏幕可见范围内（或尺寸异常），把它挪回主屏并给一个合理尺寸。
+    /// 启用原生全屏能力（绿灯按钮与 ⌃⌘F）并取消最大尺寸限制。
+    func ensureFullScreenEnabled() {
+        styleMask.insert(.resizable)
+        collectionBehavior.remove(.fullScreenNone)
+        collectionBehavior.remove(.fullScreenAuxiliary)
+        collectionBehavior.insert(.fullScreenPrimary)
+        maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    }
+
+    func configureForGerbeeMainWindow() {
+        ensureFullScreenEnabled()
+    }
+
+    /// 若窗口完全不在任何屏幕可见范围内（或尺寸异常），把它挪回主屏并给一个合理尺寸（全屏态不干涉）。
     func centerIfOffscreen() {
+        guard !styleMask.contains(.fullScreen) else { return }
         let visible = NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame
         guard let visible else { return }
         let screen = NSScreen.screens.first(where: { $0.frame.intersects(frame) }) ?? NSScreen.main
@@ -269,7 +327,16 @@ struct ContentView: View {
     var toolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .navigation) {
             Button { OpenPanel.openDocument(state: state) } label: { Label("打开", systemImage: "folder") }
-                .help("打开 PDF / 图片")
+                .help("打开 PDF / 图片（⌘O）")
+            Button { state.undo() } label: { Label("撤销", systemImage: "arrow.uturn.backward") }
+                .disabled(!state.canUndo)
+                .help("\(state.undoMenuTitle)（⌘Z）")
+            Button { state.redo() } label: { Label("重做", systemImage: "arrow.uturn.forward") }
+                .disabled(!state.canRedo)
+                .help("\(state.redoMenuTitle)（⇧⌘Z）")
+            Button { state.saveDocument() } label: { Label("保存", systemImage: "square.and.arrow.down") }
+                .disabled(state.document == nil || state.needsPassword)
+                .help(state.hasUnsavedChanges ? "保存未保存的修改（⌘S）" : "保存当前文档（⌘S）")
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Button { state.showMergeSheet = true } label: { Label("合并", systemImage: "square.stack.3d.up") }
@@ -344,6 +411,7 @@ struct ToastView: View {
 enum OpenPanel {
     @MainActor
     static func openDocument(state: AppState) {
+        guard state.confirmSaveOrDiscardIfNeeded(promptTitle: "打开新文件前是否保存当前修改？") else { return }
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.pdf, .png, .jpeg]
         panel.allowsMultipleSelection = false
@@ -371,8 +439,28 @@ struct MainWorkspace: View {
                     VStack(spacing: 0) {
                         DocumentHeaderBar()
                         Divider()
-                        PDFViewWrapper(doc: doc)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if state.isSelectionMode {
+                            PageOrganizerGridView(doc: doc)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            ZStack(alignment: .bottomLeading) {
+                                PDFViewWrapper(doc: doc)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                if state.shouldShowPageSizeHUD, let dim = state.currentPageDimension {
+                                    PageDimensionHUDView(
+                                        dimension: dim,
+                                        pageIndex: state.currentPageIndex,
+                                        pageCount: doc.pageCount,
+                                        zoomScale: state.currentZoomScale
+                                    )
+                                    .padding(.leading, 14)
+                                    .padding(.bottom, 14)
+                                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                                    .allowsHitTesting(false)
+                                }
+                            }
+                            .animation(.easeOut(duration: 0.16), value: state.shouldShowPageSizeHUD)
+                        }
                     }
                 }
             }
@@ -381,12 +469,51 @@ struct MainWorkspace: View {
         .onSubmit(of: .search) { state.performSearch() }
         .onChange(of: state.searchQuery) { _, _ in state.performSearch() }
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
-            // 已打开文档时也能拖入：按拖入顺序还原 URL，多文件弹出合并面板，单文件直接打开
+            // 已打开文档时也能拖入外部文件：按拖入顺序还原 URL，多文件弹出合并面板，单文件直接打开
             DropLoader.loadURLs(providers) { urls in
                 OpenExternalFiles.open(urls, state: state)
             }
             return true
         }
+    }
+}
+
+/// 阅读区左下角尺寸浮层（仿 Adobe Acrobat：鼠标移至左下角自动弹出，翻页时亦短暂展示）。
+struct PageDimensionHUDView: View {
+    let dimension: PageDimensionInfo
+    let pageIndex: Int
+    let pageCount: Int
+    let zoomScale: CGFloat
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: "ruler")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(dimension.mmText)
+                    .font(.system(.callout, design: .rounded).weight(.semibold))
+                    .monospacedDigit()
+                Text(dimension.badgeText)
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+            }
+            Text("\(dimension.ptText) · \(dimension.inchText) · 第 \(pageIndex + 1) / \(pageCount) 页 · \(Int(round(zoomScale * 100)))%")
+                .font(.caption2)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.primary.opacity(0.12), lineWidth: 0.5)
+        )
+        .shadow(color: Color.black.opacity(0.14), radius: 8, y: 3)
     }
 }
 
@@ -415,10 +542,26 @@ struct DocumentHeaderBar: View {
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(state.documentURL?.lastPathComponent ?? "未命名")
-                    .font(.headline).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(state.displayFileName)
+                        .font(.headline).lineLimit(1)
+                    if state.hasUnsavedChanges {
+                        Text("未保存")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.orange)
+                            .help("按 ⌘S 保存到原文件，或按 ⌘Z 撤销")
+                        Button("保存") { state.saveDocument() }
+                            .controlSize(.mini)
+                            .buttonStyle(.borderedProminent)
+                            .help("保存当前修改（⌘S）")
+                    }
+                }
                 if let s = state.summary {
-                    Text("\(s.pageCount) 页 · \(PDFCompressor.formatBytes(s.fileSizeBytes))" + (s.title.map { " · \($0)" } ?? ""))
+                    let dimSuffix = state.currentPageDimension.map { " · \($0.mmText)（\($0.badgeText)）" } ?? ""
+                    Text("\(s.pageCount) 页 · \(PDFCompressor.formatBytes(s.fileSizeBytes))\(dimSuffix)" + (s.title.map { " · \($0)" } ?? ""))
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -456,10 +599,68 @@ struct DocumentHeaderBar: View {
     }
 }
 
-// MARK: - 侧边栏（缩略图虚拟滚动）
+// MARK: - 拖拽重排协调器
+
+/// 左侧缩略图栏与「组织」网格共用的页面拖拽重排 DropDelegate（使用 plainText 前缀，不与外部文件 fileURL 冲突）。
+private struct PageReorderDropDelegate: DropDelegate {
+    let targetPageIndex: Int
+    @Binding var draggingPageIndex: Int?
+    @Binding var dropTargetPageIndex: Int?
+    let state: AppState
+
+    static let payloadPrefix = "gerbee-page:"
+
+    func dropEntered(info: DropInfo) {
+        guard draggingPageIndex != targetPageIndex else { return }
+        dropTargetPageIndex = targetPageIndex
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        if draggingPageIndex != targetPageIndex {
+            dropTargetPageIndex = targetPageIndex
+        }
+        return DropProposal(operation: .move)
+    }
+
+    func dropExited(info: DropInfo) {
+        if dropTargetPageIndex == targetPageIndex {
+            dropTargetPageIndex = nil
+        }
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let target = targetPageIndex
+        dropTargetPageIndex = nil
+        if let source = draggingPageIndex {
+            draggingPageIndex = nil
+            guard source != target else { return false }
+            Task { @MainActor in
+                PageOrganizer.reorder(from: source, to: target, state: state)
+            }
+            return true
+        }
+        // 兜底：从 NSItemProvider 解码页索引
+        let providers = info.itemProviders(for: [.plainText])
+        guard let provider = providers.first else { return false }
+        provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let str = object as? String,
+                  str.hasPrefix(Self.payloadPrefix),
+                  let source = Int(str.dropFirst(Self.payloadPrefix.count)),
+                  source != target else { return }
+            Task { @MainActor in
+                PageOrganizer.reorder(from: source, to: target, state: state)
+            }
+        }
+        return true
+    }
+}
+
+// MARK: - 侧边栏（缩略图虚拟滚动 + 拖拽调序）
 
 struct SidebarView: View {
     @EnvironmentObject var state: AppState
+    @State private var draggingPageIndex: Int?
+    @State private var dropTargetPageIndex: Int?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -471,32 +672,88 @@ struct SidebarView: View {
                     Text("已选 \(state.selectedPages.count) 页").font(.caption).foregroundStyle(.secondary)
                 }.padding(.horizontal, 8).padding(.vertical, 6)
                 Divider()
+            } else if let doc = state.document, doc.pageCount > 1 {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text("拖动缩略图调整页序")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                Divider()
             }
             if let doc = state.document {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 10) {
-                            ForEach(Array(state.pageOrder.enumerated()), id: \.offset) { orderIndex, pageIndex in
+                            ForEach(Array(state.pageOrder.enumerated()), id: \.offset) { _, pageIndex in
                                 let cellKey = cellID(doc: doc, pageIndex: pageIndex)
-                                ThumbnailCell(pageIndex: pageIndex, doc: doc)
-                                    .id(cellKey)
-                                    .onTapGesture {
-                                        if state.isSelectionMode {
-                                            state.toggleSelection(pageIndex)
-                                        } else {
-                                            state.currentPageIndex = pageIndex
-                                            NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
-                                        }
+                                let isDropTarget = dropTargetPageIndex == pageIndex && draggingPageIndex != pageIndex
+                                let insertAbove = isDropTarget && (draggingPageIndex ?? pageIndex) > pageIndex
+                                let insertBelow = isDropTarget && (draggingPageIndex ?? pageIndex) < pageIndex
+
+                                VStack(spacing: 4) {
+                                    if insertAbove {
+                                        Capsule()
+                                            .fill(Color.accentColor)
+                                            .frame(height: 3)
+                                            .padding(.horizontal, 8)
                                     }
-                                    .contextMenu {
-                                        Button("跳转到此页") {
-                                            state.currentPageIndex = pageIndex
-                                            NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                                    ThumbnailCell(pageIndex: pageIndex, doc: doc, maxCardWidth: 190, maxCardHeight: 200)
+                                        .opacity(draggingPageIndex == pageIndex ? 0.45 : 1.0)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .stroke(isDropTarget ? Color.accentColor : .clear, lineWidth: 2)
+                                        )
+                                        .id(cellKey)
+                                        .onTapGesture {
+                                            if state.isSelectionMode {
+                                                state.toggleSelection(pageIndex)
+                                            } else {
+                                                state.currentPageIndex = pageIndex
+                                                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                                            }
                                         }
-                                        Button("选中该页") { state.selectedPages = [pageIndex] }
-                                        Button("删除此页", role: .destructive) { PageOrganizer.delete(pages: [pageIndex], state: state) }
-                                        Button("旋转 90°") { PageOrganizer.rotate(pages: [pageIndex], degrees: 90, state: state) }
+                                        .onDrag {
+                                            draggingPageIndex = pageIndex
+                                            return NSItemProvider(object: "\(PageReorderDropDelegate.payloadPrefix)\(pageIndex)" as NSString)
+                                        }
+                                        .onDrop(of: [.plainText], delegate: PageReorderDropDelegate(
+                                            targetPageIndex: pageIndex,
+                                            draggingPageIndex: $draggingPageIndex,
+                                            dropTargetPageIndex: $dropTargetPageIndex,
+                                            state: state
+                                        ))
+                                        .contextMenu {
+                                            Button("跳转到此页") {
+                                                state.isSelectionMode = false
+                                                state.currentPageIndex = pageIndex
+                                                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                                            }
+                                            Button("选中该页") { state.selectedPages = [pageIndex] }
+                                            Divider()
+                                            Button("上移一页") {
+                                                PageOrganizer.reorder(from: pageIndex, to: pageIndex - 1, state: state)
+                                            }.disabled(pageIndex <= 0)
+                                            Button("下移一页") {
+                                                PageOrganizer.reorder(from: pageIndex, to: pageIndex + 1, state: state)
+                                            }.disabled(pageIndex >= doc.pageCount - 1)
+                                            Divider()
+                                            Button("旋转 90°") { PageOrganizer.rotate(pages: [pageIndex], degrees: 90, state: state) }
+                                            Button("提取此页") { PageOrganizer.extract(pages: [pageIndex], state: state) }
+                                            Button("删除此页", role: .destructive) { PageOrganizer.delete(pages: [pageIndex], state: state) }
+                                        }
+                                    if insertBelow {
+                                        Capsule()
+                                            .fill(Color.accentColor)
+                                            .frame(height: 3)
+                                            .padding(.horizontal, 8)
                                     }
+                                }
                             }
                         }
                         .padding(8)
@@ -505,6 +762,10 @@ struct SidebarView: View {
                         if let doc = state.document {
                             withAnimation { proxy.scrollTo(cellID(doc: doc, pageIndex: new), anchor: .center) }
                         }
+                    }
+                    .onChange(of: state.documentURL) { _, _ in
+                        draggingPageIndex = nil
+                        dropTargetPageIndex = nil
                     }
                 }
             } else {
@@ -519,9 +780,119 @@ struct SidebarView: View {
     }
 }
 
+// MARK: - 主工作区「组织」多列网格视图（拖拽调序 + 批量操作）
+
+struct PageOrganizerGridView: View {
+    let doc: PDFDocument
+    @EnvironmentObject var state: AppState
+    @State private var draggingPageIndex: Int?
+    @State private var dropTargetPageIndex: Int?
+
+    private let columns = [GridItem(.adaptive(minimum: 175, maximum: 220), spacing: 18)]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // 组织快捷栏
+            HStack(spacing: 10) {
+                Button("全选") { state.selectAllPages() }
+                Button("清空") { state.clearSelection() }
+                    .disabled(state.selectedPages.isEmpty)
+                Divider().frame(height: 16)
+                Button {
+                    PageOrganizer.rotate(pages: state.effectiveSelection, degrees: 90, state: state)
+                } label: {
+                    Label("旋转 90°", systemImage: "rotate.right")
+                }
+                Button {
+                    PageOrganizer.extract(pages: state.effectiveSelection, state: state)
+                } label: {
+                    Label("提取选中", systemImage: "doc.on.doc")
+                }
+                Button(role: .destructive) {
+                    PageOrganizer.delete(pages: state.effectiveSelection, state: state)
+                } label: {
+                    Label("删除选中", systemImage: "trash")
+                }
+                .disabled(doc.pageCount <= 1 || state.effectiveSelection.count >= doc.pageCount)
+                Spacer()
+                Text("直接拖动页面卡片调整顺序 · 双击返回阅读")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color(nsColor: .controlBackgroundColor))
+
+            Divider()
+
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 20) {
+                    ForEach(Array(state.pageOrder.enumerated()), id: \.offset) { _, pageIndex in
+                        let isDropTarget = dropTargetPageIndex == pageIndex && draggingPageIndex != pageIndex
+                        ThumbnailCell(pageIndex: pageIndex, doc: doc, maxCardWidth: 185, maxCardHeight: 220)
+                            .padding(8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .fill(isDropTarget ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor).opacity(0.55))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(isDropTarget ? Color.accentColor : Color.primary.opacity(0.08), lineWidth: isDropTarget ? 2.5 : 1)
+                            )
+                            .opacity(draggingPageIndex == pageIndex ? 0.45 : 1.0)
+                            .onTapGesture(count: 2) {
+                                state.currentPageIndex = pageIndex
+                                state.isSelectionMode = false
+                                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                            }
+                            .onTapGesture {
+                                state.toggleSelection(pageIndex)
+                            }
+                            .onDrag {
+                                draggingPageIndex = pageIndex
+                                return NSItemProvider(object: "\(PageReorderDropDelegate.payloadPrefix)\(pageIndex)" as NSString)
+                            }
+                            .onDrop(of: [.plainText], delegate: PageReorderDropDelegate(
+                                targetPageIndex: pageIndex,
+                                draggingPageIndex: $draggingPageIndex,
+                                dropTargetPageIndex: $dropTargetPageIndex,
+                                state: state
+                            ))
+                            .contextMenu {
+                                Button("在阅读模式打开此页") {
+                                    state.currentPageIndex = pageIndex
+                                    state.isSelectionMode = false
+                                    NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                                }
+                                Divider()
+                                Button("前移一页") {
+                                    PageOrganizer.reorder(from: pageIndex, to: pageIndex - 1, state: state)
+                                }.disabled(pageIndex <= 0)
+                                Button("后移一页") {
+                                    PageOrganizer.reorder(from: pageIndex, to: pageIndex + 1, state: state)
+                                }.disabled(pageIndex >= doc.pageCount - 1)
+                                Divider()
+                                Button("旋转 90°") { PageOrganizer.rotate(pages: [pageIndex], degrees: 90, state: state) }
+                                Button("提取此页") { PageOrganizer.extract(pages: [pageIndex], state: state) }
+                                Button("删除此页", role: .destructive) { PageOrganizer.delete(pages: [pageIndex], state: state) }
+                            }
+                    }
+                }
+                .padding(20)
+            }
+            .onChange(of: state.documentURL) { _, _ in
+                draggingPageIndex = nil
+                dropTargetPageIndex = nil
+            }
+        }
+    }
+}
+
 struct ThumbnailCell: View {
     let pageIndex: Int
     let doc: PDFDocument
+    var maxCardWidth: CGFloat = 190
+    var maxCardHeight: CGFloat = 200
     @EnvironmentObject var state: AppState
     @State private var image: NSImage?
 
@@ -536,12 +907,12 @@ struct ThumbnailCell: View {
                     if let image {
                         Image(nsImage: image)
                             .resizable().aspectRatio(contentMode: .fit)
-                            .frame(maxWidth: 190, maxHeight: 200)
+                            .frame(maxWidth: maxCardWidth, maxHeight: maxCardHeight)
                             .background(Color.white)
                     } else {
                         RoundedRectangle(cornerRadius: 6)
                             .fill(Color(nsColor: .controlBackgroundColor))
-                            .frame(width: 190, height: 200)
+                            .frame(width: maxCardWidth, height: maxCardHeight)
                             .overlay(ProgressView())
                     }
                 }
@@ -586,7 +957,57 @@ struct ThumbnailCell: View {
     }
 }
 
-// MARK: - PDFView 包装
+// MARK: - PDFView 包装（含无侵入左下角悬停尺寸追踪）
+
+/// 自定义 PDFView 子类：被动监听鼠标是否悬停在阅读区左下角，不拦截点击、选字或滚动。
+final class GerbeePDFView: PDFView {
+    var onBottomLeftHoverChanged: ((Bool) -> Void)?
+    private var cornerTrackingArea: NSTrackingArea?
+    private var isInCorner = false
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = cornerTrackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        cornerTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        updateCornerState(for: event)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        updateCornerState(for: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        if isInCorner {
+            isInCorner = false
+            onBottomLeftHoverChanged?(false)
+        }
+    }
+
+    private func updateCornerState(for event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let distFromBottom = isFlipped ? (bounds.height - pt.y) : pt.y
+        let inside = pt.x >= 0 && pt.x <= 260 && distFromBottom >= 0 && distFromBottom <= 110
+        if inside != isInCorner {
+            isInCorner = inside
+            onBottomLeftHoverChanged?(inside)
+        }
+    }
+}
 
 struct PDFViewWrapper: NSViewRepresentable {
     let doc: PDFDocument
@@ -594,8 +1015,8 @@ struct PDFViewWrapper: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(state: state) }
 
-    func makeNSView(context: Context) -> PDFView {
-        let view = PDFView()
+    func makeNSView(context: Context) -> GerbeePDFView {
+        let view = GerbeePDFView()
         PrintService.Console.shared.currentPDFView = view
         PrintService.Console.shared.currentDocumentURL = state.documentURL
         view.autoScales = true
@@ -604,18 +1025,43 @@ struct PDFViewWrapper: NSViewRepresentable {
         view.displaysPageBreaks = true
         view.backgroundColor = NSColor.windowBackgroundColor
         view.document = doc
+        view.onBottomLeftHoverChanged = { [weak state = self.state] hovering in
+            Task { @MainActor in
+                state?.isHoveringBottomLeftCorner = hovering
+            }
+        }
         context.coordinator.pdfView = view
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.jump(_:)),
                                                name: .gerbeeJumpToPage, object: nil)
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.pageChanged(_:)),
                                                name: .PDFViewPageChanged, object: view)
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.scaleChanged(_:)),
+                                               name: .PDFViewScaleChanged, object: view)
+        let initialPage = state.currentPageIndex
+        if initialPage > 0, let page = doc.page(at: initialPage) {
+            view.go(to: page)
+        }
+        Task { @MainActor in
+            state.currentZoomScale = view.scaleFactor
+            state.flashPageSizeHUD()
+        }
         return view
     }
 
-    func updateNSView(_ nsView: PDFView, context: Context) {
+    func updateNSView(_ nsView: GerbeePDFView, context: Context) {
         PrintService.Console.shared.currentPDFView = nsView
         PrintService.Console.shared.currentDocumentURL = state.documentURL
-        if nsView.document !== doc { nsView.document = doc }
+        if nsView.document !== doc {
+            nsView.document = doc
+            let targetIdx = min(max(0, state.currentPageIndex), max(0, doc.pageCount - 1))
+            if let page = doc.page(at: targetIdx) {
+                nsView.go(to: page)
+            }
+            Task { @MainActor in
+                state.currentZoomScale = nsView.scaleFactor
+                state.flashPageSizeHUD()
+            }
+        }
         // 仅当活动命中变化时才在 PDFView 中定位（避免任何视图刷新都在主线程重跑整本 findString）
         let hitKey = state.activeSearchHit.map { "\($0.pageIndex)-\($0.characterOffset)-\($0.occurrenceIndex)" } ?? ""
         if context.coordinator.lastHitKey != hitKey, let hit = state.activeSearchHit {
@@ -624,6 +1070,11 @@ struct PDFViewWrapper: NSViewRepresentable {
         } else if hitKey.isEmpty {
             context.coordinator.lastHitKey = ""
         }
+    }
+
+    static func dismantleNSView(_ nsView: GerbeePDFView, coordinator: Coordinator) {
+        NotificationCenter.default.removeObserver(coordinator)
+        nsView.onBottomLeftHoverChanged = nil
     }
 
     final class Coordinator: NSObject {
@@ -640,8 +1091,20 @@ struct PDFViewWrapper: NSViewRepresentable {
         @objc func pageChanged(_ note: Notification) {
             guard let page = pdfView?.currentPage, let doc = pdfView?.document else { return }
             let idx = doc.index(for: page)
+            let scale = pdfView?.scaleFactor ?? 1.0
             Task { @MainActor in
-                if state.currentPageIndex != idx { state.currentPageIndex = idx }
+                state.currentZoomScale = scale
+                if state.currentPageIndex != idx {
+                    state.currentPageIndex = idx
+                    state.flashPageSizeHUD()
+                }
+            }
+        }
+
+        @objc func scaleChanged(_ note: Notification) {
+            guard let scale = pdfView?.scaleFactor else { return }
+            Task { @MainActor in
+                state.currentZoomScale = scale
             }
         }
 
@@ -664,62 +1127,130 @@ struct PDFViewWrapper: NSViewRepresentable {
     }
 }
 
-// MARK: - 页面组织操作
+// MARK: - 页面组织操作（接入会话暂存 + ⌘Z 撤销栈）
 
 enum PageOrganizer {
-    /// 输出后自动打开新文件并保持当前页位置。
     @MainActor
-    private static func reopen(_ out: URL, keepingPage page: Int, state: AppState) {
-        Task { @MainActor in
-            state.open(url: out, password: state.currentPassword)
-            if let doc = state.document, doc.pageCount > 0 {
-                state.currentPageIndex = min(max(0, page), doc.pageCount - 1)
-                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: state.currentPageIndex)
+    static func reorder(from sourceIndex: Int, to destinationIndex: Int, state: AppState) {
+        guard let url = state.documentURL, let doc = state.document else { return }
+        let total = doc.pageCount
+        guard total > 1,
+              sourceIndex >= 0, sourceIndex < total,
+              destinationIndex >= 0, destinationIndex < total,
+              sourceIndex != destinationIndex else { return }
+
+        var newOrder = Array(0..<total)
+        let moved = newOrder.remove(at: sourceIndex)
+        newOrder.insert(moved, at: destinationIndex)
+
+        // 把原选中集合映射到重排后的新页码
+        let newSelection: Set<Int> = Set(state.selectedPages.compactMap { oldIdx in
+            newOrder.firstIndex(of: oldIdx)
+        })
+
+        let out = state.makeWorkingSnapshotURL(prefix: "reorder")
+        let password = state.currentPassword
+        let orderCopy = newOrder
+        state.runTask("正在调整页面顺序…", onSuccess: { _ in
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "调整页面顺序",
+                    keepingPage: destinationIndex,
+                    selectedPages: newSelection,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
             }
+        }) { progress in
+            try PDFDocumentService.reorder(url: url, newOrder: orderCopy, outputURL: out, password: password)
+            progress(1)
+            return "已将第 \(sourceIndex + 1) 页移动到第 \(destinationIndex + 1) 页（⌘Z 撤销，⌘S 保存）"
         }
     }
 
     @MainActor
     static func delete(pages: [Int], state: AppState) {
         guard let url = state.documentURL, !pages.isEmpty else { return }
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-已删页")
+        let out = state.makeWorkingSnapshotURL(prefix: "delete")
         let page = state.currentPageIndex
         let password = state.currentPassword
+        let count = pages.count
         state.runTask("正在删除页面…", onSuccess: { _ in
-            reopen(out, keepingPage: page, state: state)
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "删除 \(count) 页",
+                    keepingPage: page,
+                    selectedPages: [],
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
         }) { progress in
             try PDFDocumentService.deletePages(url: url, pageIndices: pages, outputURL: out, password: password)
             progress(1)
-            return "已删除 \(pages.count) 页"
+            return "已删除 \(count) 页（⌘Z 撤销，⌘S 保存）"
         }
     }
 
     @MainActor
     static func rotate(pages: [Int], degrees: Int, state: AppState) {
-        guard let url = state.documentURL else { return }
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-已旋转")
+        guard let url = state.documentURL, !pages.isEmpty else { return }
+        let out = state.makeWorkingSnapshotURL(prefix: "rotate")
         let page = state.currentPageIndex
+        let prevSelection = state.selectedPages
         let password = state.currentPassword
+        let count = pages.count
         state.runTask("正在旋转页面…", onSuccess: { _ in
-            reopen(out, keepingPage: page, state: state)
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "旋转 \(count) 页",
+                    keepingPage: page,
+                    selectedPages: prevSelection,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
         }) { progress in
             try PDFDocumentService.rotatePages(url: url, pageIndices: pages, rotation: degrees, outputURL: out, password: password)
             progress(1)
-            return "已旋转 \(pages.count) 页"
+            return "已旋转 \(count) 页（⌘Z 撤销，⌘S 保存）"
         }
     }
 
     @MainActor
     static func extract(pages: [Int], state: AppState) {
         guard let url = state.documentURL, !pages.isEmpty else { return }
-        let out = OutputNaming.uniqueURL(basedOn: url, suffix: "-提取")
+        let anchor = state.outputAnchorURL ?? url
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.canCreateDirectories = true
+        panel.directoryURL = anchor.deletingLastPathComponent()
+        panel.nameFieldStringValue = anchor.deletingPathExtension().lastPathComponent + "-提取.pdf"
+        panel.message = "选择提取页面的保存位置"
+        guard panel.runModal() == .OK, let out = panel.url else { return }
         let password = state.currentPassword
+        let count = pages.count
         state.runTask("正在提取页面…", onSuccess: { _ in
-            reopen(out, keepingPage: 0, state: state)
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "提取 \(count) 页",
+                    keepingPage: 0,
+                    keepSaveTarget: false,
+                    markUnsaved: false
+                )
+            }
         }) { progress in
             try PDFDocumentService.extractPages(url: url, pageIndices: pages, outputURL: out, password: password)
             progress(1)
-            return "已提取 \(pages.count) 页"
+            return "已提取 \(count) 页到 \(out.lastPathComponent)"
         }
     }
 }
@@ -737,7 +1268,7 @@ enum OutputNaming {
         return candidate
     }
 
-    /// 不冲突的输出目录（name → name-2 → name-3 …）。Finder 右键「导出图片」等批量输出用，
+    /// 不冲突的输出目录（name → name-2 → name-3 …）。Finder 右键「导出图片」/「拆分 PDF」等批量输出用，
     /// 重复执行不会与上一次的结果混在同一目录（目录内单张图片的防重名由导出引擎逐文件处理）。
     static func uniqueDirectory(in dir: URL, name: String) -> URL {
         var candidate = dir.appendingPathComponent(name, isDirectory: true)

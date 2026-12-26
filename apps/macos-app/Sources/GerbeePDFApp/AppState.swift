@@ -12,6 +12,18 @@ import SwiftUI
 final class AppState: ObservableObject {
     static let shared = AppState()
 
+    /// 文档撤销/重做快照：指向会话历史目录中的不可变 PDF 文件，避免 ⌘S 写回原文件后污染撤销记录。
+    struct DocumentHistoryEntry {
+        let fileURL: URL
+        let saveTargetURL: URL?
+        let sourceWasEncrypted: Bool
+        let password: String?
+        let currentPageIndex: Int
+        let selectedPages: Set<Int>
+        let hasUnsavedChanges: Bool
+        let actionName: String
+    }
+
     // 文档
     @Published var documentURL: URL?
     @Published var document: PDFDocument?
@@ -25,11 +37,31 @@ final class AppState: ObservableObject {
     /// 当前已解锁文档的打开密码（加密文档的后续工具操作都需要它；切换到未加密文档时清空）。
     @Published var currentPassword: String?
 
+    /// ⌘S 写回的目标文件路径（交互式页面重排/删页/旋转在会话暂存文件上操作时保留原始文件目标）。
+    @Published private(set) var saveTargetURL: URL?
+    /// 原始打开的文档是否加密（加密文档的 ⌘S 始终走「另存为」保护原文件）。
+    private(set) var sourceWasEncrypted: Bool = false
+    /// 是否有尚未按 ⌘S 写回原文件的交互式页面编辑（如拖拽重排、删页、旋转）。
+    @Published var hasUnsavedChanges: Bool = false
+
+    // 文档级撤销 / 重做历史栈
+    @Published private(set) var undoStack: [DocumentHistoryEntry] = []
+    @Published private(set) var redoStack: [DocumentHistoryEntry] = []
+    private var historySessionDir: URL?
+    private var historyStepCounter: Int = 0
+    private let maxHistoryDepth: Int = 25
+
     // 选择与页面组织
     @Published var selectedPages: Set<Int> = []
     @Published var isSelectionMode = false
     @Published var currentPageIndex: Int = 0
     @Published var pageOrder: [Int] = []   // 当前页序（重排后替换）
+
+    // 阅读区左下角页面尺寸浮层（仿 Adobe Acrobat 悬停弹出）
+    @Published var isHoveringBottomLeftCorner: Bool = false
+    @Published var pageSizeFlashVisible: Bool = false
+    @Published var currentZoomScale: CGFloat = 1.0
+    private var pageSizeFlashTask: Task<Void, Never>?
 
     // 拖放多文件时预填到合并面板的文件列表与默认输出锚点（原文件目录，防止临时转换文档落入系统临时目录）
     @Published var pendingMergeFiles: [URL] = []
@@ -98,30 +130,76 @@ final class AppState: ObservableObject {
     @Published var extensionEnabled: Bool = FinderExtensionManager.isExtensionEnabled()
     @Published var extensionNote: String?
 
-    // 请求文件打开（从 Finder 拖入/打开方式）
+    // MARK: - 计算属性
+
+    /// 工具默认输出目录与命名的锚点 URL（优先使用用户原始文档路径，避免编辑暂存文件落入系统临时目录）。
+    var outputAnchorURL: URL? {
+        saveTargetURL ?? documentURL
+    }
+
+    /// 标题栏与弹窗中展示的友好文件名。
+    var displayFileName: String {
+        outputAnchorURL?.lastPathComponent ?? "未命名"
+    }
+
+    /// 当前正在阅读页的精确页面尺寸（含 CropBox 与旋转角）。
+    var currentPageDimension: PageDimensionInfo? {
+        guard let doc = document, currentPageIndex >= 0, currentPageIndex < doc.pageCount,
+              let page = doc.page(at: currentPageIndex) else { return nil }
+        return PageDimensionInfo.from(page: page)
+    }
+
+    var shouldShowPageSizeHUD: Bool {
+        document != nil && !needsPassword && !isSelectionMode && (isHoveringBottomLeftCorner || pageSizeFlashVisible)
+    }
+
+    var canUndo: Bool { !undoStack.isEmpty }
+    var canRedo: Bool { !redoStack.isEmpty }
+
+    var undoMenuTitle: String {
+        if let last = undoStack.last { return "撤销「\(last.actionName)」" }
+        return "撤销"
+    }
+
+    var redoMenuTitle: String {
+        if let last = redoStack.last { return "重做「\(last.actionName)」" }
+        return "重做"
+    }
+
+    /// 切换页面时短暂展示一次左下角尺寸浮层（若鼠标不在左下角则 1.8 秒后淡出）。
+    func flashPageSizeHUD() {
+        pageSizeFlashTask?.cancel()
+        pageSizeFlashVisible = true
+        pageSizeFlashTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self?.pageSizeFlashVisible = false
+            }
+        }
+    }
+
+    // MARK: - 打开与历史管理
+
+    /// 请求打开全新文件（从 Finder 拖入 / 打开方式 / ⌘O），重置撤销历史会话。
     func open(url: URL, password: String? = nil) {
-        // 打开前验证
         do {
             let doc = try PDFDocumentService.open(url: url, password: password)
             let sum = try PDFDocumentService.summary(url: url, password: password)
-            document = doc
-            summary = sum
-            documentURL = url
-            PrintService.Console.shared.currentDocument = doc
-            PrintService.Console.shared.currentDocumentURL = url
-            // 记录已解锁密码（加密文档后续所有工具操作都需要）；未加密文档不保留密码
-            currentPassword = doc.isEncrypted ? password : nil
-            pendingOpenURL = nil
-            selectedPages = []
-            currentPageIndex = 0
-            pageOrder = Array(0..<doc.pageCount)
-            searchQuery = ""
-            searchHits = []
-            activeSearchHit = nil
-            openError = nil
-            needsPassword = false
-            pendingPassword = ""
-            NSDocumentController.shared.noteNewRecentDocumentURL(url)
+            resetHistorySession()
+            let isTemp = isTemporaryURL(url)
+            applyLoadedDocument(
+                doc: doc,
+                summary: sum,
+                fileURL: url,
+                saveTargetURL: isTemp ? nil : url,
+                sourceWasEncrypted: doc.isEncrypted,
+                password: doc.isEncrypted ? password : nil,
+                pageIndex: 0,
+                selectedPages: [],
+                hasUnsavedChanges: false,
+                noteRecent: !isTemp
+            )
         } catch PDFEngineError.passwordRequired {
             // 绝不修改当前已打开的文档/路径（否则 ⌘S 会把旧文档写进新路径，毁掉加密文件）
             pendingOpenURL = url
@@ -134,11 +212,270 @@ final class AppState: ObservableObject {
             openError = "密码错误，请重试"
         } catch {
             openError = error.localizedDescription
-            // 已打开其他文档时 EmptyStateView 不可见，需用 alert 明确告知失败原因
             if document != nil {
                 errorMessage = error.localizedDescription
             }
         }
+    }
+
+    /// 为本次编辑操作生成一个位于会话临时目录内的暂存 PDF 路径（不污染用户目录，支持多次撤销/重做）。
+    func makeWorkingSnapshotURL(prefix: String = "step") -> URL {
+        let dir = ensureHistorySessionDir()
+        historyStepCounter += 1
+        return dir.appendingPathComponent("\(prefix)-\(historyStepCounter)-\(UUID().uuidString.prefix(8)).pdf")
+    }
+
+    /// 打开编辑/工具产生的结果 PDF，并把编辑前的文档状态压入 Undo 栈（按 ⌘Z 可随时撤回）。
+    /// - Parameters:
+    ///   - keepSaveTarget: `true` 表示交互式原位编辑（如拖拽重排/删页/旋转），保留原保存路径并标为未保存，按 ⌘S 写回原文件；
+    ///                     `false` 表示工具已另生成新文件（如水印/压缩/裁剪），切换到新文件且按 ⌘Z 可直接退回旧文件。
+    func openEditedResult(url: URL,
+                          password: String? = nil,
+                          actionName: String,
+                          keepingPage: Int? = nil,
+                          selectedPages newSelection: Set<Int> = [],
+                          keepSaveTarget: Bool = false,
+                          markUnsaved: Bool = false) {
+        // 先记录撤销点（若当前已有打开文档）
+        if let prevURL = documentURL, document != nil, let frozenPrevURL = freezeFileForHistory(prevURL) {
+            let snapshot = DocumentHistoryEntry(
+                fileURL: frozenPrevURL,
+                saveTargetURL: saveTargetURL,
+                sourceWasEncrypted: sourceWasEncrypted,
+                password: currentPassword,
+                currentPageIndex: currentPageIndex,
+                selectedPages: selectedPages,
+                hasUnsavedChanges: hasUnsavedChanges,
+                actionName: actionName
+            )
+            undoStack.append(snapshot)
+            if undoStack.count > maxHistoryDepth {
+                undoStack.removeFirst(undoStack.count - maxHistoryDepth)
+            }
+            redoStack.removeAll()
+        }
+
+        do {
+            let doc = try PDFDocumentService.open(url: url, password: password)
+            let sum = try PDFDocumentService.summary(url: url, password: password)
+            let isTemp = isTemporaryURL(url)
+            let nextSaveTarget: URL? = keepSaveTarget ? saveTargetURL : (isTemp ? nil : url)
+            let nextEncrypted: Bool = keepSaveTarget ? (sourceWasEncrypted || doc.isEncrypted) : doc.isEncrypted
+            let rawPage = keepingPage ?? currentPageIndex
+            let clampedPage = doc.pageCount > 0 ? min(max(0, rawPage), doc.pageCount - 1) : 0
+            let validSelection = newSelection.filter { $0 >= 0 && $0 < doc.pageCount }
+
+            applyLoadedDocument(
+                doc: doc,
+                summary: sum,
+                fileURL: url,
+                saveTargetURL: nextSaveTarget,
+                sourceWasEncrypted: nextEncrypted,
+                password: doc.isEncrypted ? password : (keepSaveTarget ? currentPassword : nil),
+                pageIndex: clampedPage,
+                selectedPages: validSelection,
+                hasUnsavedChanges: markUnsaved,
+                noteRecent: !isTemp && !keepSaveTarget
+            )
+            NotificationCenter.default.post(name: .gerbeeJumpToPage, object: clampedPage)
+        } catch {
+            // 若新文件加载失败，回滚刚压入的撤销点
+            if !undoStack.isEmpty { undoStack.removeLast() }
+            errorMessage = "打开处理结果失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 文档级撤销（⌘Z）。
+    func undo() {
+        guard let target = undoStack.popLast() else { return }
+        if let curURL = documentURL, document != nil, let frozenCurURL = freezeFileForHistory(curURL) {
+            let redoEntry = DocumentHistoryEntry(
+                fileURL: frozenCurURL,
+                saveTargetURL: saveTargetURL,
+                sourceWasEncrypted: sourceWasEncrypted,
+                password: currentPassword,
+                currentPageIndex: currentPageIndex,
+                selectedPages: selectedPages,
+                hasUnsavedChanges: hasUnsavedChanges,
+                actionName: target.actionName
+            )
+            redoStack.append(redoEntry)
+            if redoStack.count > maxHistoryDepth {
+                redoStack.removeFirst(redoStack.count - maxHistoryDepth)
+            }
+        }
+        if restoreHistoryEntry(target) {
+            showToast("已撤销：\(target.actionName)")
+        }
+    }
+
+    /// 文档级重做（⇧⌘Z）。
+    func redo() {
+        guard let target = redoStack.popLast() else { return }
+        if let curURL = documentURL, document != nil, let frozenCurURL = freezeFileForHistory(curURL) {
+            let undoEntry = DocumentHistoryEntry(
+                fileURL: frozenCurURL,
+                saveTargetURL: saveTargetURL,
+                sourceWasEncrypted: sourceWasEncrypted,
+                password: currentPassword,
+                currentPageIndex: currentPageIndex,
+                selectedPages: selectedPages,
+                hasUnsavedChanges: hasUnsavedChanges,
+                actionName: target.actionName
+            )
+            undoStack.append(undoEntry)
+            if undoStack.count > maxHistoryDepth {
+                undoStack.removeFirst(undoStack.count - maxHistoryDepth)
+            }
+        }
+        if restoreHistoryEntry(target) {
+            showToast("已重做：\(target.actionName)")
+        }
+    }
+
+    /// 响应菜单栏 ⌘Z：焦点在文本输入框且输入框可撤销时走文本撤销，否则执行文档撤销。
+    func performUndoCommand() {
+        if let tv = NSApp.keyWindow?.firstResponder as? NSTextView,
+           let um = tv.undoManager, um.canUndo {
+            um.undo()
+            return
+        }
+        undo()
+    }
+
+    /// 响应菜单栏 ⇧⌘Z：焦点在文本输入框且输入框可重做时走文本重做，否则执行文档重做。
+    func performRedoCommand() {
+        if let tv = NSApp.keyWindow?.firstResponder as? NSTextView,
+           let um = tv.undoManager, um.canRedo {
+            um.redo()
+            return
+        }
+        redo()
+    }
+
+    private func restoreHistoryEntry(_ entry: DocumentHistoryEntry) -> Bool {
+        do {
+            let doc = try PDFDocumentService.open(url: entry.fileURL, password: entry.password)
+            let sum = try PDFDocumentService.summary(url: entry.fileURL, password: entry.password)
+            let clampedPage = doc.pageCount > 0 ? min(max(0, entry.currentPageIndex), doc.pageCount - 1) : 0
+            let validSel = entry.selectedPages.filter { $0 >= 0 && $0 < doc.pageCount }
+            applyLoadedDocument(
+                doc: doc,
+                summary: sum,
+                fileURL: entry.fileURL,
+                saveTargetURL: entry.saveTargetURL,
+                sourceWasEncrypted: entry.sourceWasEncrypted,
+                password: entry.password,
+                pageIndex: clampedPage,
+                selectedPages: validSel,
+                hasUnsavedChanges: entry.hasUnsavedChanges,
+                noteRecent: false
+            )
+            NotificationCenter.default.post(name: .gerbeeJumpToPage, object: clampedPage)
+            return true
+        } catch {
+            errorMessage = "恢复历史状态失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    private func applyLoadedDocument(doc: PDFDocument,
+                                     summary sum: DocumentSummary,
+                                     fileURL: URL,
+                                     saveTargetURL target: URL?,
+                                     sourceWasEncrypted encrypted: Bool,
+                                     password: String?,
+                                     pageIndex: Int,
+                                     selectedPages selection: Set<Int>,
+                                     hasUnsavedChanges unsaved: Bool,
+                                     noteRecent: Bool) {
+        document = doc
+        summary = sum
+        documentURL = fileURL
+        saveTargetURL = target
+        sourceWasEncrypted = encrypted
+        hasUnsavedChanges = unsaved
+        PrintService.Console.shared.currentDocument = doc
+        PrintService.Console.shared.currentDocumentURL = fileURL
+        currentPassword = password
+        pendingOpenURL = nil
+        selectedPages = selection
+        currentPageIndex = pageIndex
+        pageOrder = Array(0..<doc.pageCount)
+        searchQuery = ""
+        searchHits = []
+        activeSearchHit = nil
+        openError = nil
+        needsPassword = false
+        pendingPassword = ""
+        if noteRecent {
+            NSDocumentController.shared.noteNewRecentDocumentURL(fileURL)
+        }
+    }
+
+    private func ensureHistorySessionDir() -> URL {
+        if let dir = historySessionDir, FileManager.default.fileExists(atPath: dir.path) {
+            return dir
+        }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gerbee-history-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        historySessionDir = dir
+        historyStepCounter = 0
+        return dir
+    }
+
+    /// 若文件尚未在会话历史目录中，复制一份不可变快照副本，防止后续 ⌘S 覆写原文件破坏历史节点。
+    private func freezeFileForHistory(_ url: URL) -> URL? {
+        let dir = ensureHistorySessionDir()
+        let stdPath = url.standardizedFileURL.path
+        let dirPath = dir.standardizedFileURL.path
+        if stdPath.hasPrefix(dirPath) {
+            return url
+        }
+        let dest = makeWorkingSnapshotURL(prefix: "snap")
+        do {
+            try FileManager.default.copyItem(at: url, to: dest)
+            return dest
+        } catch {
+            return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        }
+    }
+
+    /// 应用退出时清理会话历史临时目录（不残留任何暂存 PDF，包括解密后的编辑副本）。
+    func cleanupTemporaryHistory() {
+        resetHistorySession()
+    }
+
+    /// 当存在未保存修改时，弹出三选一确认框：保存 / 放弃修改 / 取消。返回 true 表示可以继续后续操作。
+    func confirmSaveOrDiscardIfNeeded(promptTitle: String = "当前文档有未保存的修改") -> Bool {
+        guard hasUnsavedChanges, document != nil else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = promptTitle
+        alert.informativeText = "你对「\(displayFileName)」进行了编辑但尚未保存。是否先保存更改？"
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "放弃修改")
+        alert.addButton(withTitle: "取消")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            saveDocument()
+            return !hasUnsavedChanges
+        case .alertSecondButtonReturn:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func resetHistorySession() {
+        undoStack.removeAll()
+        redoStack.removeAll()
+        if let dir = historySessionDir {
+            try? FileManager.default.removeItem(at: dir)
+            historySessionDir = nil
+        }
+        historyStepCounter = 0
     }
 
     func submitPassword() {
@@ -155,9 +492,13 @@ final class AppState: ObservableObject {
     }
 
     func closeDocument() {
+        resetHistorySession()
         document = nil
         summary = nil
         documentURL = nil
+        saveTargetURL = nil
+        sourceWasEncrypted = false
+        hasUnsavedChanges = false
         PrintService.Console.shared.currentDocument = nil
         PrintService.Console.shared.currentDocumentURL = nil
         currentPassword = nil
@@ -223,8 +564,6 @@ final class AppState: ObservableObject {
             // 防抖：输入停顿 180ms 后才真正搜索，旧任务会被取消
             try? await Task.sleep(nanoseconds: 180_000_000)
             if Task.isCancelled { return }
-            // 用独立打开的 PDFDocument 在后台线程搜索，避免与主线程 PDFView 共享非线程安全的同一个 PDFDocument
-            // 局部常量，避免 captured var 跨并发域读写
             let hits: [SearchHit]
             if let doc = try? PDFDocumentService.open(url: url, password: password) {
                 hits = PDFDocumentService.search(in: doc, query: query)
@@ -303,26 +642,36 @@ final class AppState: ObservableObject {
 
     // MARK: - 保存 / 另存为
 
-    /// ⌘S：把当前内存中的文档写回当前文件。
-    /// - 加密文档（解锁后直接写回会丢失密码保护）与临时转换文档（图片临时转成 PDF）自动转为「另存为」。
+    /// ⌘S：把当前文档写回目标文件（含已拖拽重排/旋转/删页后的内容）。
+    /// - 加密文档（解锁后直接写回会丢失密码保护）与无原始保存路径的临时转换文档自动转为「另存为」。
     func saveDocument() {
         guard !needsPassword else { return }
-        guard let url = documentURL, let doc = document else { return }
-        if doc.isEncrypted || isTemporaryURL(url) {
+        guard let doc = document else { return }
+        guard let target = saveTargetURL, !sourceWasEncrypted, !doc.isEncrypted, !isTemporaryURL(target) else {
             saveDocumentAs()
             return
         }
-        let dir = url.deletingLastPathComponent()
+        let dir = target.deletingLastPathComponent()
         let tmp = dir.appendingPathComponent(".gerbee-save-\(UUID().uuidString).pdf")
         do {
-            guard doc.write(to: tmp) else { throw PDFEngineError.writeFailed(url.lastPathComponent) }
-            if FileManager.default.fileExists(atPath: url.path) {
-                _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+            // 若当前 documentURL 已经是最新磁盘快照文件，直接原子复制能保留 PDFOutline/原流；否则回退 PDFDocument.write
+            if let currentFile = documentURL,
+               currentFile.standardizedFileURL != target.standardizedFileURL,
+               FileManager.default.fileExists(atPath: currentFile.path) {
+                try FileManager.default.copyItem(at: currentFile, to: tmp)
             } else {
-                try FileManager.default.moveItem(at: tmp, to: url)
+                guard doc.write(to: tmp) else { throw PDFEngineError.writeFailed(target.lastPathComponent) }
             }
-            summary = try? PDFDocumentService.summary(url: url)
-            showToast("已保存：\(url.lastPathComponent)")
+            if FileManager.default.fileExists(atPath: target.path) {
+                _ = try FileManager.default.replaceItemAt(target, withItemAt: tmp)
+            } else {
+                try FileManager.default.moveItem(at: tmp, to: target)
+            }
+            documentURL = target
+            PrintService.Console.shared.currentDocumentURL = target
+            hasUnsavedChanges = false
+            summary = try? PDFDocumentService.summary(url: target)
+            showToast("已保存：\(target.lastPathComponent)")
         } catch {
             try? FileManager.default.removeItem(at: tmp)
             errorMessage = "保存失败：\(error.localizedDescription)"
@@ -334,12 +683,34 @@ final class AppState: ObservableObject {
         guard let doc = document else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
-        panel.nameFieldStringValue = documentURL?.lastPathComponent ?? "未命名.pdf"
+        panel.nameFieldStringValue = displayFileName
+        if let anchorDir = outputAnchorURL?.deletingLastPathComponent(), !isTemporaryURL(anchorDir) {
+            panel.directoryURL = anchorDir
+        }
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let out = panel.url else { return }
         do {
-            guard doc.write(to: out) else { throw PDFEngineError.writeFailed(out.lastPathComponent) }
-            open(url: out, password: currentPassword)
+            if let currentFile = documentURL,
+               !doc.isEncrypted,
+               FileManager.default.fileExists(atPath: currentFile.path),
+               currentFile.standardizedFileURL != out.standardizedFileURL {
+                if FileManager.default.fileExists(atPath: out.path) {
+                    let tmp = out.deletingLastPathComponent().appendingPathComponent(".gerbee-saveas-\(UUID().uuidString).pdf")
+                    try FileManager.default.copyItem(at: currentFile, to: tmp)
+                    _ = try FileManager.default.replaceItemAt(out, withItemAt: tmp)
+                } else {
+                    try FileManager.default.copyItem(at: currentFile, to: out)
+                }
+            } else {
+                guard doc.write(to: out) else { throw PDFEngineError.writeFailed(out.lastPathComponent) }
+            }
+            saveTargetURL = out
+            documentURL = out
+            sourceWasEncrypted = false
+            hasUnsavedChanges = false
+            PrintService.Console.shared.currentDocumentURL = out
+            summary = try? PDFDocumentService.summary(url: out)
+            NSDocumentController.shared.noteNewRecentDocumentURL(out)
             showToast("已另存为：\(out.lastPathComponent)")
         } catch {
             errorMessage = "另存为失败：\(error.localizedDescription)"
