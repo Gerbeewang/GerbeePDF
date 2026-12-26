@@ -1,0 +1,107 @@
+name: CI Check (Guardrails + Dual-Platform Tests)
+
+on:
+  push:
+    branches:
+      - 'main'
+  pull_request:
+    branches:
+      - 'main'
+
+concurrency:
+  group: ci-check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guardrails:
+    name: Guardrails (Version, License, CRLF & Path Filter)
+    runs-on: ubuntu-latest
+    outputs:
+      run_macos: ${{ steps.filter.outputs.run_macos }}
+      run_windows: ${{ steps.filter.outputs.run_windows }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run version sync, license redline & CRLF gate
+        run: |
+          chmod +x scripts/check-version-sync.sh
+          bash scripts/check-version-sync.sh
+
+      - name: Detect affected platforms
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          RUN_MACOS="false"
+          RUN_WINDOWS="false"
+
+          CHANGED_FILES=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ] && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            CHANGED_FILES="$(git diff --name-only "${PR_BASE_SHA}...${HEAD_SHA}")"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+            CHANGED_FILES="$(git diff --name-only "${PUSH_BEFORE_SHA}..${HEAD_SHA}")"
+          else
+            echo "无法确定精确基线提交（首次推送或强推），安全回退为同时运行双平台测试。"
+            RUN_MACOS="true"
+            RUN_WINDOWS="true"
+          fi
+
+          if [ -n "$CHANGED_FILES" ]; then
+            echo "变更文件列表："
+            echo "$CHANGED_FILES"
+
+            if echo "$CHANGED_FILES" | grep -qE '^(Package\.swift|engines/|apps/macos-app/|apps/cli/|packaging/macos/|tests/|VERSION|assets/|scripts/|\.github/workflows/|\.gitattributes)'; then
+              RUN_MACOS="true"
+            fi
+            if echo "$CHANGED_FILES" | grep -qE '^(apps/windows-app/|packaging/windows/|VERSION|assets/|scripts/|\.github/workflows/|\.gitattributes)'; then
+              RUN_WINDOWS="true"
+            fi
+          fi
+
+          echo "判定结果: run_macos=${RUN_MACOS}, run_windows=${RUN_WINDOWS}"
+          echo "run_macos=${RUN_MACOS}" >> "$GITHUB_OUTPUT"
+          echo "run_windows=${RUN_WINDOWS}" >> "$GITHUB_OUTPUT"
+
+  test-macos:
+    name: Test macOS (swift test)
+    needs: guardrails
+    if: needs.guardrails.outputs.run_macos == 'true'
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_16.app || true
+
+      - name: Show toolchain
+        run: swift --version && xcodebuild -version || true
+
+      - name: Run macOS swift test
+        run: swift test
+
+  test-windows:
+    name: Test Windows (dotnet test)
+    needs: guardrails
+    if: needs.guardrails.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Run Windows dotnet test
+        shell: pwsh
+        run: |
+          dotnet test apps/windows-app/GerbeePDF.Windows.sln -c Release

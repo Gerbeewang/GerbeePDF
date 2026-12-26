@@ -1,6 +1,6 @@
 # GerbeePDF
 
-本地离线、无云端的 macOS PDF 桌面工作台（体验对标 Adobe Acrobat DC 的本地能力）。
+本地离线、无云端的桌面 PDF 工作台（体验对标 Adobe Acrobat DC 的本地能力）：当前正式提供 **macOS Universal（arm64 + x86_64）** 版本，并已在同仓独立目录规划建设 **Windows x64** 客户端（见 [apps/windows-app/README.md](apps/windows-app/README.md)）。
 **彻底不做**：云存储、分享链接、多人协作批注、云端 AI 摘要。所有处理在本机完成，大文件以文件路径流转。
 
 - 授权：主仓库为 **MITNC-1.1**（Source-Available，非 OSI 开源），见 [LICENSE](LICENSE)
@@ -44,26 +44,37 @@
 - 批量工作流（压缩/水印/页眉页脚/属性/灰度/反色/拍平/OCR/导出图片/导出 Word）
 - 打印：⌘P 直接打印；打印面板支持 N 合 1 拼版后打印
 
-## 目录结构
+## 目录结构（双平台物理隔离）
+
+macOS 与 Windows 源码、工程与打包目录严格隔离、互不串扰；双端共用静态资源统一放在 `assets/`，版本号与许可/换行符门禁统一由根目录 `VERSION` 与 `scripts/check-version-sync.sh` 校验。
 
 ```
 GerbeePDF/
 ├── apps/
-│   ├── macos-app/
-│   │   ├── Sources/GerbeePDFApp/          # SwiftUI 主 App（查看/组织/导出/压缩/更新/打赏/设置）
+│   ├── macos-app/                         # [macOS 专属] SwiftUI 主 App + Finder Sync 扩展
+│   │   ├── Sources/GerbeePDFApp/          # 查看/组织/导出/压缩/更新/打赏/设置
 │   │   └── Sources/GerbeePDFFinderSync/   # Finder Sync Extension（右键菜单）
-│   └── cli/                               # 命令行伴侣 gerbeepdf（发布包内名 gerbeepdf-cli）
-├── engines/
+│   ├── cli/                               # [macOS 专属] 命令行伴侣 gerbeepdf（发布包内名 gerbeepdf-cli）
+│   └── windows-app/                       # [Windows 专属] .NET 8 WPF 客户端、CLI(gerbeepdf-cli.exe) 与 xUnit 测试
+├── engines/                               # [macOS 专属] Swift 引擎库（PDFCoreKit/Compress/Convert/OCR/Extras）
 │   ├── pdf-core/                          # 核心模型、页面组织、栅格化、搜索（PDFCoreKit）
 │   ├── compress/                          # 压缩引擎（PDFCompressKit）
 │   ├── convert/                           # P1 批注/水印/加密/脱敏/表单/分析（PDFConvertKit）
 │   ├── ocr/                               # P2 离线 OCR + Word 导出（PDFOCRKit）
-│   └── extras/                            # P3 扩展工具箱（PDFExtrasKit：提取图片/裁剪/拼版/修复/拍平/色彩/属性/对比/导入/工作流）
-├── packaging/macos/                       # 双架构打包脚本、Info.plist、entitlements、Quick Action 脚本
-├── assets/donate-qr-placeholder/          # 打赏收款码（微信 / 支付宝）
-├── tests/                                 # 测试目录
-├── .github/workflows/build-release.yml    # GitHub Actions 自动构建 Release
-├── Package.swift                          # SPM 工程（一次构建双架构）
+│   └── extras/                            # P3 扩展工具箱（PDFExtrasKit）
+├── tests/                                 # [macOS 专属] SwiftPM 单元测试与回归测试
+├── Package.swift                          # [macOS 专属] SPM 工程（一次构建双架构）
+├── packaging/
+│   ├── macos/                             # [macOS 专属] 双架构打包脚本、Info.plist、entitlements、Quick Action
+│   └── windows/                           # [Windows 专属] PowerShell 构建脚本、Inno Setup 6 脚本与 AppIcon.ico
+├── assets/donate-qr-placeholder/          # [双端共享] 打赏收款码（微信 / 支付宝，运行时读取）
+├── scripts/check-version-sync.sh          # [双端门禁] 版本一致、PDFsharp 许可红线与 CRLF 换行符校验
+├── .github/workflows/
+│   ├── ci-check.yml                       # push / PR 常驻保护（门禁 + 按路径触发 macOS/Windows 测试）
+│   └── build-release.yml                  # 统一 Tag (v*) 双平台并行打包并汇总发布到同一 GitHub Release
+├── VERSION                                # 双端统一版本号基准（X.Y.Z）
+├── AGENTS.md                              # 唯一权威工程规则（CLAUDE.md / Copilot / Cursor 均指向此处）
+├── FEATURES_GUIDE.md                      # 唯一功能使用教程与功能索引
 ├── LICENSE                                # MITNC-1.1
 ├── THIRD_PARTY_NOTICES.md
 └── CHANGELOG.md

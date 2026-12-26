@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# GerbeePDF 双平台版本一致性 & 合规红线校验门禁
+# GerbeePDF 双平台版本一致性、合规红线 & 换行符校验门禁
 # 检查项：
 #   1. 根目录 VERSION 格式合法（X.Y.Z）
 #   2. 根目录 VERSION 与 macOS GerbeePDFInfo.swift 一致
 #   3. 若传入 --tag vX.Y.Z（或 GITHUB_REF=refs/tags/vX.Y.Z），校验 Tag 与 VERSION 一致
 #   4. 校验 Windows Directory.Packages.props 存在且 PDFsharp* 版本严格 < 6.5.0（MIT 红线）
 #   5. 校验 Windows 依赖中不含禁用 AGPL/GPL/商业受限包（MuPDF/Ghostscript/Poppler/iText/ImageSharp）
+#   6. 校验根目录 VERSION 与仓库内所有 .sh 脚本不含 CRLF（\r），防止跨平台污染
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -106,4 +107,30 @@ if grep -qiE "$FORBIDDEN_REGEX" "$WIN_PKGS"; then
     exit 1
 fi
 
-echo "OK: 版本一致性与许可红线校验全部通过（VERSION=${ROOT_VERSION}，macOS=${MAC_VERSION}${REF_TAG:+，Tag=${REF_TAG}}）"
+# 6. 换行符安全校验：根目录 VERSION 与所有 .sh 脚本禁止包含 CRLF（\r）
+CRLF_FOUND=0
+check_no_cr() {
+    local target="$1"
+    local cr_count
+    cr_count="$(LC_ALL=C tr -d -c '\r' < "$target" | wc -c | tr -d '[:space:]')"
+    if [ "${cr_count:-0}" -gt 0 ]; then
+        echo "ERROR: 检测到 CRLF（\\r）换行符污染: ${target}" >&2
+        CRLF_FOUND=1
+    fi
+}
+
+check_no_cr "$ROOT/VERSION"
+while IFS= read -r sh_file; do
+    [ -n "$sh_file" ] || continue
+    check_no_cr "$sh_file"
+done < <(find "$ROOT" \
+    \( -path "$ROOT/.git" -o -path "$ROOT/.build" -o -path "$ROOT/build" -o -path "$ROOT/dist" -o -name "bin" -o -name "obj" \) -prune \
+    -o -type f -name "*.sh" -print | sort)
+
+if [ "$CRLF_FOUND" -ne 0 ]; then
+    echo "ERROR: 换行符门禁拦截！请将上述文件转换为 LF（Unix）换行符后重试。" >&2
+    exit 1
+fi
+echo "OK: CRLF 换行符巡检通过（VERSION 与全部 .sh 均为纯 LF）"
+
+echo "OK: 版本一致性、许可红线与换行符校验全部通过（VERSION=${ROOT_VERSION}，macOS=${MAC_VERSION}${REF_TAG:+，Tag=${REF_TAG}}）"

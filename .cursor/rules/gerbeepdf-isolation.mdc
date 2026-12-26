@@ -1,0 +1,21 @@
+---
+description: GerbeePDF 双平台目录硬隔离、许可红线与唯一规则源引导
+alwaysApply: true
+---
+
+# GerbeePDF 规则引导（唯一权威源：`AGENTS.md`）
+
+动手修改任何代码前，**必须先完整阅读**：
+1. 根目录 `AGENTS.md`（唯一权威规则与踩坑记录）
+2. 根目录 `FEATURES_GUIDE.md`（功能索引，新增功能前必查重）
+3. 涉及 Windows 客户端时，同步阅读 `apps/windows-app/README.md`
+
+## 硬性隔离与合规红线（禁止绕过）
+
+- **双平台物理隔离**：
+  - macOS 专属：`Package.swift`、`engines/`、`apps/macos-app/`、`apps/cli/`、`packaging/macos/`、`tests/`
+  - Windows 专属：`apps/windows-app/`、`packaging/windows/`
+  - 双端共享资源：`assets/`（打赏二维码运行时读取，不硬编码）
+  - 改动一端不得破坏另一端构建与测试；非明确要求严禁跨目录修改另一端代码。
+- **统一版本与换行符门禁**：根目录 `VERSION`、`GerbeePDFInfo.swift` 与 Git Tag 保持严格一致；`.sh` / `.swift` / `.yml` / `.md` / `VERSION` 必须保持纯 LF，改动后必跑 `bash scripts/check-version-sync.sh`。
+- **许可证红线**：`PDFsharp-WPF` 严格锁定 `6.2.4`（严禁升至 `>= 6.5.0` AGPL-3.0）；严禁引入 Poppler、Ghostscript、MuPDF、iText、`SixLabors.ImageSharp`。

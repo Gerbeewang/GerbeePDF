@@ -1,0 +1,34 @@
+# GerbeePDF 跨操作系统 / 跨编辑器统一编码与换行符规范
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+# Shell / Swift / YAML / Markdown / VERSION 强制 LF
+[*.{sh,swift,yml,yaml,md}]
+charset = utf-8
+end_of_line = lf
+
+[VERSION]
+charset = utf-8
+end_of_line = lf
+
+[*.md]
+trim_trailing_whitespace = false
+
+# 缩进约定
+[*.{swift,cs,ps1,sh}]
+indent_style = space
+indent_size = 4
+
+[*.{yml,yaml,json,xml,csproj,props,xaml,plist,entitlements}]
+indent_style = space
+indent_size = 2
+
+# Windows 专属批处理、Inno Setup 脚本与 Visual Studio 解决方案锁定 CRLF
+[*.{bat,cmd,iss,sln}]
+charset = utf-8
+end_of_line = crlf

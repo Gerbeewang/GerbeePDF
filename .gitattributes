@@ -1,0 +1,57 @@
+# GerbeePDF 跨平台（macOS / Windows / Linux CI）换行符与二进制防污染配置
+# 统一策略：源码默认 UTF-8 + LF，仅 Windows 原生批处理/安装脚本锁定 CRLF，所有二进制文件禁止文本转换。
+
+* text=auto eol=lf
+
+# 强约束 LF：防止 Windows 侧编辑破坏 macOS/Linux Shell、Swift、CI YAML、文档与版本号文件
+*.sh text eol=lf
+*.swift text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+VERSION text eol=lf
+
+# 跨平台配置与 .NET / macOS 文本源码（统一 LF）
+*.cs text eol=lf
+*.csproj text eol=lf
+*.props text eol=lf
+*.xaml text eol=lf
+*.xml text eol=lf
+*.json text eol=lf
+*.ps1 text eol=lf
+*.plist text eol=lf
+*.entitlements text eol=lf
+*.xcconfig text eol=lf
+*.txt text eol=lf
+.gitattributes text eol=lf
+.editorconfig text eol=lf
+.gitignore text eol=lf
+
+# Windows 专属批处理与安装/解决方案文件安全策略（锁定 CRLF）
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.iss text eol=crlf
+*.sln text eol=crlf
+
+# 图片、图标、PDF、安装包与二进制资源（严禁 Git 自动转换换行符）
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.bmp binary
+*.tif binary
+*.tiff binary
+*.ico binary
+*.icns binary
+*.pdf binary
+*.zip binary
+*.dmg binary
+*.pkg binary
+*.exe binary
+*.msi binary
+*.dll binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
