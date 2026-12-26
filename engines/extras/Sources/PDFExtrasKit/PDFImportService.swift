@@ -273,9 +273,9 @@ enum MarkdownRenderer {
             para.lineSpacing = fontSize * 0.35
             para.paragraphSpacing = fontSize * 0.45
             let line = NSMutableAttributedString(attributedString: inline(text, base: attributes))
-            line.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: line.length))
-            // 每段末尾必须补换行符，否则连续非空行（列表、标题、引用等）会全部粘连到同一行
+            // 每段末尾先补换行符再统一加 paragraphStyle，确保终止符 \n 完整继承段落间距
             line.append(NSAttributedString(string: "\n", attributes: attributes))
+            line.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: line.length))
             output.append(line)
         }
 
@@ -324,13 +324,15 @@ enum MarkdownRenderer {
                 para.headIndent = 16
                 para.firstLineHeadIndent = 16
                 para.lineSpacing = fontSize * 0.3
+                para.paragraphSpacing = fontSize * 0.45
                 let body = String(trimmed.dropFirst(2))
-                let line = NSMutableAttributedString(attributedString: inline(body, base: [
+                let quoteAttrs: [NSAttributedString.Key: Any] = [
                     .font: NSFont.systemFont(ofSize: fontSize),
                     .foregroundColor: NSColor.darkGray,
-                ]))
+                ]
+                let line = NSMutableAttributedString(attributedString: inline(body, base: quoteAttrs))
+                line.append(NSAttributedString(string: "\n", attributes: quoteAttrs))
                 line.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: line.length))
-                line.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: fontSize), .foregroundColor: NSColor.darkGray]))
                 output.append(line)
                 continue
             }

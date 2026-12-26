@@ -317,11 +317,22 @@ final class RegressionTests: XCTestCase {
         try "# 标题\n正文行\n- 列表一\n- 列表二\n> 引用一\n> 引用二\n".write(to: md, atomically: true, encoding: .utf8)
         let out = tmp.appendingPathComponent("lines.pdf")
         _ = try PDFImportService.importToPDF(inputURL: md, outputURL: out)
-        let text = try PDFDocumentService.open(url: out).page(at: 0)?.string ?? ""
+        let doc = try PDFDocumentService.open(url: out)
+        let page = try XCTUnwrap(doc.page(at: 0))
+        let text = page.string ?? ""
         XCTAssertTrue(text.contains("标题"), "\(text)")
-        // 若粘连成一行，标题/正文/列表/引用之间不会有换行分隔；修复后应为独立行
-        let nonEmptyLines = text.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        XCTAssertGreaterThanOrEqual(nonEmptyLines.count, 6, "各段应分行：\(text)")
+        // 直接按 PDF 页面渲染几何位置验证 6 个段落处于自上而下严格递减的独立行
+        // （避免依赖 macOS 15 vs 26+ 之间 PDFPage.string 启发式段落合并行为差异）
+        let expectedOrder = ["标题", "正文行", "列表一", "列表二", "引用一", "引用二"]
+        var prevMidY = CGFloat.greatestFiniteMagnitude
+        for token in expectedOrder {
+            let hits = doc.findString(token, withOptions: [])
+            let hit = try XCTUnwrap(hits.first, "未找到段落文本「\(token)」，全文：\(text)")
+            let rect = hit.bounds(for: page)
+            XCTAssertLessThan(rect.midY, prevMidY - 10,
+                              "段落「\(token)」未独立换行（midY=\(rect.midY)，前一段 midY=\(prevMidY)），全文：\(text)")
+            prevMidY = rect.midY
+        }
     }
 
     // MARK: - BUG-16 水印旋转分支
