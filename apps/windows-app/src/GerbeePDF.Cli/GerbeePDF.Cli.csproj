@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <!-- 避免与主 App GerbeePDF.exe 在大小写不敏感 NTFS 下同名冲突，固定命名为 gerbeepdf-cli -->
+    <AssemblyName>gerbeepdf-cli</AssemblyName>
+    <RootNamespace>GerbeePDF.Cli</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GerbeePDF.Core\GerbeePDF.Core.csproj" />
+    <ProjectReference Include="..\GerbeePDF.Ocr\GerbeePDF.Ocr.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>GerbeePDF</AssemblyName>
+    <RootNamespace>GerbeePDF.Desktop</RootNamespace>
+    <ApplicationIcon>$(RepoRoot)/packaging/windows/AppIcon.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GerbeePDF.Core\GerbeePDF.Core.csproj" />
+    <ProjectReference Include="..\GerbeePDF.Ocr\GerbeePDF.Ocr.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="WPF-UI" />
+    <PackageReference Include="CommunityToolkit.Mvvm" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="$(RepoRoot)/assets/donate-qr-placeholder/donate-wechat.png"
+             Link="assets/donate-qr-placeholder/donate-wechat.png"
+             CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(RepoRoot)/assets/donate-qr-placeholder/donate-alipay.jpg"
+             Link="assets/donate-qr-placeholder/donate-alipay.jpg"
+             CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

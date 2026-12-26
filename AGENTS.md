@@ -37,5 +37,9 @@
 - **本地验证习惯**：`swift test` 应保持全绿（17 个冒烟测试，含 OCR）；出包后用 `open dist/GerbeePDF.app` 实机启动并打开 PDF 截图确认，CLI 用 `gerbeepdf-cli info` 验证。
 - **功能清单表格（唯一功能索引）**：根目录 `FEATURES_GUIDE.md` 是用户维护的「功能 → 怎么使用（使用教程）」两列表格。**以后每增加一个新功能，必须在 `FEATURES_GUIDE.md` 对应分类下继续向下补充一行（功能 + 操作教程）**；**用户提出想加新功能时，先读 `FEATURES_GUIDE.md` 查重**，已有相同/近似的功能就沿用或增强，不要重复造入口，确认无重复再开发。
 - **代码审计报告约定**：本地代码审计专用文件夹为根目录下的 `audit/`，主报告文件为 `audit/BUG_AUDIT_REPORT.md`（已在 `.gitignore` 中配置忽略，普通可见文件夹、不放进 `.git/` 隐藏目录，也绝不提交或上传到 GitHub）。**以后只要用户提到「审计一下代码」（或复审代码、检查源码 Bug），必须在完成源码审计与验证后自动创建/更新 `audit/BUG_AUDIT_REPORT.md`**（核销已修好项，写清未修完或新引入的 Bug 位置、原因与解决方法）；若用户要求只审计不修代码，则仅更新该审计文档，不动业务源码。
+- **双平台目录绝对隔离**：macOS 现有工程（`Package.swift`、`engines/`、`apps/macos-app/`、`apps/cli/`、`packaging/macos/`、`tests/`）与 Windows 工程（`apps/windows-app/`、`packaging/windows/`）严格隔离、互不串扰；双端共享静态资源统一放 `assets/`（如打赏收款码 `assets/donate-qr-placeholder/`，运行时读取不硬编码）。改动 Windows 时不得破坏 macOS 的 `swift test` 与 `packaging/macos/build.sh`。
+- **双平台统一版本号与门禁校验**：根目录 `VERSION` 为统一版本基准（`X.Y.Z`）；Windows 工程（`apps/windows-app/Directory.Build.props`）与打包脚本（`packaging/windows/build.ps1`）直接读取 `VERSION`，macOS 仍由 `engines/pdf-core/Sources/PDFCoreKit/GerbeePDFInfo.swift` 驱动。每次升版必须保持根目录 `VERSION`、`GerbeePDFInfo.swift` 与 Git Tag（`vX.Y.Z`）严格一致，本地与 CI 均通过 `bash scripts/check-version-sync.sh` 强校验；同一个 GitHub Release 同时发布 `GerbeePDF-macOS-Universal.dmg`、`GerbeePDF-Windows-x64-Setup.exe`、`GerbeePDF-Windows-x64-Portable.zip` 与统一 `SHA256SUMS.txt`。
+- **Windows 依赖合规与命名红线**：`apps/windows-app/Directory.Packages.props` 中 `PDFsharp-WPF` 必须严格锁定 `6.2.4`（最终 MIT 版本），**严禁升至 `>= 6.5.0`**（6.5+ 已改为 AGPL-3.0 / 商业双许可）；禁止引入 `SixLabors.ImageSharp`（商业分割许可）及任何 GPL/AGPL 风险包（Poppler / Ghostscript / MuPDF / iText 等），由 `scripts/check-version-sync.sh` 自动拦截。受 Windows NTFS 大小写不敏感限制，Windows CLI 固定命名为 `gerbeepdf-cli.exe`，避免与 `GerbeePDF.exe` 冲突；便携版目录内置 `.portable` 标记，Windows `UpdateChecker` 严格只匹配对应形态的 Windows x64 资产，绝不回退下载 `.dmg`。
+
 
 

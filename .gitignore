@@ -21,7 +21,17 @@ Config/Local.xcconfig
 *.pkg
 *.app
 *.zip
+*.exe
+*.msi
+*.nupkg
+*.snupkg
 *.log
+
+# Windows / .NET 构建缓存
+apps/windows-app/**/bin/
+apps/windows-app/**/obj/
+apps/windows-app/.vs/
+*.user
 
 # 本地代码审计报告（仅本地留存，不上传 GitHub）
 audit/

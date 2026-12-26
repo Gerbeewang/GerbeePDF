@@ -1,0 +1,24 @@
+<Project>
+  <PropertyGroup>
+    <RepoRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../..'))</RepoRoot>
+    <GerbeeVersionRaw>$([System.IO.File]::ReadAllText('$(RepoRoot)/VERSION').Trim())</GerbeeVersionRaw>
+
+    <Version>$(GerbeeVersionRaw)</Version>
+    <VersionPrefix>$(GerbeeVersionRaw)</VersionPrefix>
+    <AssemblyVersion>$(GerbeeVersionRaw).0</AssemblyVersion>
+    <FileVersion>$(GerbeeVersionRaw).0</FileVersion>
+    <InformationalVersion>$(GerbeeVersionRaw)</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+
+    <LangVersion>12.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+
+    <Product>GerbeePDF</Product>
+    <Company>Gerbee Wang</Company>
+    <Authors>Gerbee Wang</Authors>
+    <Copyright>Copyright (c) 2026 Gerbee Wang</Copyright>
+    <PackageLicenseExpression>LicenseRef-MITNC-1.1</PackageLicenseExpression>
+  </PropertyGroup>
+</Project>

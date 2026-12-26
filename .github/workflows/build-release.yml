@@ -1,4 +1,4 @@
-name: Build & Release (macOS Universal)
+name: Build & Release (macOS Universal + Windows x64)
 
 on:
   push:
@@ -10,7 +10,21 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  verify-sync:
+    name: Verify Version Sync & License Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run version sync & license compliance gate
+        run: |
+          chmod +x scripts/check-version-sync.sh
+          bash scripts/check-version-sync.sh
+
+  build-macos:
+    name: Build macOS Universal (.dmg)
+    needs: verify-sync
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -21,6 +35,9 @@ jobs:
 
       - name: Show toolchain
         run: swift --version && xcodebuild -version || true
+
+      - name: Run macOS tests
+        run: swift test
 
       - name: Build Universal DMG (ad-hoc signed when no secrets)
         env:
@@ -40,19 +57,140 @@ jobs:
           lipo -archs dist/GerbeePDF.app/Contents/MacOS/gerbeepdf-cli
           lipo -archs dist/GerbeePDF.app/Contents/PlugIns/GerbeePDF-finder.appex/Contents/MacOS/GerbeePDFFinderSync
 
-      - name: Upload artifacts
+      - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: GerbeePDF-macOS-Universal
-          path: |
-            dist/GerbeePDF-macOS-Universal.dmg
-            dist/SHA256SUMS.txt
+          path: dist/GerbeePDF-macOS-Universal.dmg
+          if-no-files-found: error
 
-      - name: Create GitHub Release (tag push)
+  build-windows:
+    name: Build Windows x64 (.exe + Portable .zip)
+    needs: verify-sync
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Show toolchain
+        shell: pwsh
+        run: |
+          dotnet --info
+          Get-Command iscc.exe -ErrorAction SilentlyContinue | Format-List
+
+      - name: Build, test, and package Windows x64
+        shell: pwsh
+        env:
+          WIN_SIGN_CERT_BASE64: ${{ secrets.WIN_SIGN_CERT_BASE64 }}
+          WIN_SIGN_CERT_PASSWORD: ${{ secrets.WIN_SIGN_CERT_PASSWORD }}
+          WIN_SIGN_TIMESTAMP_URL: ${{ secrets.WIN_SIGN_TIMESTAMP_URL }}
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build.ps1
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: GerbeePDF-Windows-x64
+          path: |
+            dist/GerbeePDF-Windows-x64-Setup.exe
+            dist/GerbeePDF-Windows-x64-Portable.zip
+          if-no-files-found: error
+
+  release:
+    name: Assemble Unified Checksums & Publish Release
+    needs: [verify-sync, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: GerbeePDF-macOS-Universal
+          path: release-assets
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: GerbeePDF-Windows-x64
+          path: release-assets
+
+      - name: Verify dual-platform assets & generate unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          for f in \
+            GerbeePDF-macOS-Universal.dmg \
+            GerbeePDF-Windows-x64-Setup.exe \
+            GerbeePDF-Windows-x64-Portable.zip; do
+            if [ ! -s "$f" ]; then
+              echo "ERROR: 缺少或为空的发布产物: $f" >&2
+              ls -la >&2
+              exit 1
+            fi
+          done
+          sha256sum \
+            GerbeePDF-macOS-Universal.dmg \
+            GerbeePDF-Windows-x64-Setup.exe \
+            GerbeePDF-Windows-x64-Portable.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload unified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GerbeePDF-Release-Bundle
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Extract bilingual release notes from CHANGELOG.md (tag push)
         if: startsWith(github.ref, 'refs/tags/v')
+        id: notes
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          python3 - "$TAG" <<'PY'
+          import re, sys
+          tag = sys.argv[1]
+          with open("CHANGELOG.md", encoding="utf-8") as f:
+              text = f.read()
+          pattern = re.compile(rf"^##\s+{re.escape(tag)}\b.*?(?=^##\s+v|\Z)", re.M | re.S)
+          m = pattern.search(text)
+          if m:
+              with open("release-notes.md", "w", encoding="utf-8") as out:
+                  out.write(m.group(0).strip() + "\n")
+              print("Extracted release notes for", tag)
+          else:
+              print("No matching CHANGELOG section for", tag)
+          PY
+          if [ -s release-notes.md ]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release with bilingual notes (tag push)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.has_notes == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release-notes.md
           files: |
-            dist/GerbeePDF-macOS-Universal.dmg
-            dist/SHA256SUMS.txt
+            release-assets/GerbeePDF-macOS-Universal.dmg
+            release-assets/GerbeePDF-Windows-x64-Setup.exe
+            release-assets/GerbeePDF-Windows-x64-Portable.zip
+            release-assets/SHA256SUMS.txt
+
+      - name: Create GitHub Release with auto notes fallback (tag push)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.has_notes != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
           generate_release_notes: true
+          files: |
+            release-assets/GerbeePDF-macOS-Universal.dmg
+            release-assets/GerbeePDF-Windows-x64-Setup.exe
+            release-assets/GerbeePDF-Windows-x64-Portable.zip
+            release-assets/SHA256SUMS.txt

@@ -1,0 +1,25 @@
+<Project>
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 合规红线：PDFsharp 从 6.5.0 起已改为 AGPL-3.0 / 商业双许可，必须严格锁定 6.2.4（最终 MIT 版本）！ -->
+    <PackageVersion Include="PDFsharp-WPF" Version="6.2.4" />
+
+    <!-- Apache-2.0：文本定位、内嵌图片提取、对象体积分析 -->
+    <PackageVersion Include="PdfPig" Version="0.1.12" />
+
+    <!-- Apache-2.0 / BSD-3-Clause：PDFium 原生渲染与拍平引擎 -->
+    <PackageVersion Include="PDFiumCore" Version="157.0.8100" />
+
+    <!-- MIT：Fluent Design 主题与 MVVM -->
+    <PackageVersion Include="WPF-UI" Version="4.3.0" />
+    <PackageVersion Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+
+    <!-- MIT / Apache-2.0：单元测试 -->
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
+    <PackageVersion Include="xunit" Version="2.9.3" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+</Project>
