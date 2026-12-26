@@ -166,12 +166,12 @@ final class AppState: ObservableObject {
         return "重做"
     }
 
-    /// 切换页面时短暂展示一次左下角尺寸浮层（若鼠标不在左下角则 1.8 秒后淡出）。
+    /// 切换页面时短暂展示一次左下角尺寸浮层（若鼠标不在左下角则 2.5 秒后淡出）。
     func flashPageSizeHUD() {
         pageSizeFlashTask?.cancel()
         pageSizeFlashVisible = true
         pageSizeFlashTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 self?.pageSizeFlashVisible = false

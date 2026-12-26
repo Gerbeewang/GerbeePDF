@@ -104,7 +104,7 @@ struct GerbeePDFApp: App {
             ContentView()
                 .environmentObject(state)
                 .environmentObject(updater)
-                .frame(minWidth: 1080, minHeight: 700)
+                .frame(minWidth: 900, minHeight: 620)
                 .modifier(EnableFullScreenModifier())
                 .background(WindowAccessor { window in
                     window.configureForGerbeeMainWindow()
@@ -223,7 +223,7 @@ extension NSWindow {
         ensureFullScreenEnabled()
     }
 
-    /// 若窗口完全不在任何屏幕可见范围内（或尺寸异常），把它挪回主屏并给一个合理尺寸（全屏态不干涉）。
+    /// 若窗口超出屏幕可见范围（如台前调度下右边缘溢出）或尺寸异常，将其收回并适配到可见区内（全屏态不干涉）。
     func centerIfOffscreen() {
         guard !styleMask.contains(.fullScreen) else { return }
         let visible = NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame
@@ -232,9 +232,18 @@ extension NSWindow {
         let screenFrame = screen?.visibleFrame ?? visible
         let isOffscreen = !screenFrame.intersects(frame.insetBy(dx: 4, dy: 4))
         let suspiciouslySmall = frame.width < 300 || frame.height < 200
-        if isOffscreen || suspiciouslySmall {
-            let size = suspiciouslySmall ? NSSize(width: 1080, height: 720) : frame.size
-            let origin = NSPoint(x: screenFrame.midX - size.width / 2, y: screenFrame.midY - size.height / 2)
+        let overflowsRightOrBottom = frame.maxX > screenFrame.maxX + 4 || frame.minY < screenFrame.minY - 4
+        if isOffscreen || suspiciouslySmall || overflowsRightOrBottom {
+            let maxW = max(900, screenFrame.width - 24)
+            let maxH = max(620, screenFrame.height - 24)
+            let targetW = suspiciouslySmall ? min(1040, maxW) : min(frame.width, maxW)
+            let targetH = suspiciouslySmall ? min(720, maxH) : min(frame.height, maxH)
+            let size = NSSize(width: targetW, height: targetH)
+            let originX = min(max(screenFrame.minX + 8, frame.minX), screenFrame.maxX - size.width - 8)
+            let originY = min(max(screenFrame.minY + 8, frame.minY), screenFrame.maxY - size.height - 8)
+            let origin = (isOffscreen || suspiciouslySmall)
+                ? NSPoint(x: screenFrame.midX - size.width / 2, y: screenFrame.midY - size.height / 2)
+                : NSPoint(x: originX, y: originY)
             setFrame(NSRect(origin: origin, size: size), display: true)
         }
     }
@@ -490,30 +499,31 @@ struct PageDimensionHUDView: View {
             HStack(spacing: 6) {
                 Image(systemName: "ruler")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.white.opacity(0.8))
                 Text(dimension.mmText)
                     .font(.system(.callout, design: .rounded).weight(.semibold))
+                    .foregroundStyle(Color.white)
                     .monospacedDigit()
                 Text(dimension.badgeText)
-                    .font(.caption2.weight(.medium))
+                    .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
+                    .background(Color.accentColor.opacity(0.9), in: Capsule())
+                    .foregroundStyle(Color.white)
             }
             Text("\(dimension.ptText) · \(dimension.inchText) · 第 \(pageIndex + 1) / \(pageCount) 页 · \(Int(round(zoomScale * 100)))%")
                 .font(.caption2)
                 .monospacedDigit()
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.white.opacity(0.84))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.primary.opacity(0.12), lineWidth: 0.5)
+                .stroke(Color.white.opacity(0.18), lineWidth: 0.75)
         )
-        .shadow(color: Color.black.opacity(0.14), radius: 8, y: 3)
+        .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
     }
 }
 
@@ -610,6 +620,10 @@ private struct PageReorderDropDelegate: DropDelegate {
 
     static let payloadPrefix = "gerbee-page:"
 
+    func validateDrop(info: DropInfo) -> Bool {
+        draggingPageIndex != nil || info.hasItemsConforming(to: [.utf8PlainText, .plainText])
+    }
+
     func dropEntered(info: DropInfo) {
         guard draggingPageIndex != targetPageIndex else { return }
         dropTargetPageIndex = targetPageIndex
@@ -689,7 +703,7 @@ struct SidebarView: View {
             if let doc = state.document {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 10) {
+                        LazyVStack(spacing: 0) {
                             ForEach(Array(state.pageOrder.enumerated()), id: \.offset) { _, pageIndex in
                                 let cellKey = cellID(doc: doc, pageIndex: pageIndex)
                                 let isDropTarget = dropTargetPageIndex == pageIndex && draggingPageIndex != pageIndex
@@ -710,49 +724,54 @@ struct SidebarView: View {
                                                 .stroke(isDropTarget ? Color.accentColor : .clear, lineWidth: 2)
                                         )
                                         .id(cellKey)
-                                        .onTapGesture {
-                                            if state.isSelectionMode {
-                                                state.toggleSelection(pageIndex)
-                                            } else {
-                                                state.currentPageIndex = pageIndex
-                                                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
-                                            }
-                                        }
-                                        .onDrag {
-                                            draggingPageIndex = pageIndex
-                                            return NSItemProvider(object: "\(PageReorderDropDelegate.payloadPrefix)\(pageIndex)" as NSString)
-                                        }
-                                        .onDrop(of: [.plainText], delegate: PageReorderDropDelegate(
-                                            targetPageIndex: pageIndex,
-                                            draggingPageIndex: $draggingPageIndex,
-                                            dropTargetPageIndex: $dropTargetPageIndex,
-                                            state: state
-                                        ))
-                                        .contextMenu {
-                                            Button("跳转到此页") {
-                                                state.isSelectionMode = false
-                                                state.currentPageIndex = pageIndex
-                                                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
-                                            }
-                                            Button("选中该页") { state.selectedPages = [pageIndex] }
-                                            Divider()
-                                            Button("上移一页") {
-                                                PageOrganizer.reorder(from: pageIndex, to: pageIndex - 1, state: state)
-                                            }.disabled(pageIndex <= 0)
-                                            Button("下移一页") {
-                                                PageOrganizer.reorder(from: pageIndex, to: pageIndex + 1, state: state)
-                                            }.disabled(pageIndex >= doc.pageCount - 1)
-                                            Divider()
-                                            Button("旋转 90°") { PageOrganizer.rotate(pages: [pageIndex], degrees: 90, state: state) }
-                                            Button("提取此页") { PageOrganizer.extract(pages: [pageIndex], state: state) }
-                                            Button("删除此页", role: .destructive) { PageOrganizer.delete(pages: [pageIndex], state: state) }
-                                        }
                                     if insertBelow {
                                         Capsule()
                                             .fill(Color.accentColor)
                                             .frame(height: 3)
                                             .padding(.horizontal, 8)
                                     }
+                                }
+                                .padding(.vertical, 5)
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    draggingPageIndex = nil
+                                    dropTargetPageIndex = nil
+                                    if state.isSelectionMode {
+                                        state.toggleSelection(pageIndex)
+                                    } else {
+                                        state.currentPageIndex = pageIndex
+                                        NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                                    }
+                                }
+                                .onDrag {
+                                    draggingPageIndex = pageIndex
+                                    return NSItemProvider(object: "\(PageReorderDropDelegate.payloadPrefix)\(pageIndex)" as NSString)
+                                }
+                                .onDrop(of: [.utf8PlainText, .plainText], delegate: PageReorderDropDelegate(
+                                    targetPageIndex: pageIndex,
+                                    draggingPageIndex: $draggingPageIndex,
+                                    dropTargetPageIndex: $dropTargetPageIndex,
+                                    state: state
+                                ))
+                                .contextMenu {
+                                    Button("跳转到此页") {
+                                        state.isSelectionMode = false
+                                        state.currentPageIndex = pageIndex
+                                        NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                                    }
+                                    Button("选中该页") { state.selectedPages = [pageIndex] }
+                                    Divider()
+                                    Button("上移一页") {
+                                        PageOrganizer.reorder(from: pageIndex, to: pageIndex - 1, state: state)
+                                    }.disabled(pageIndex <= 0)
+                                    Button("下移一页") {
+                                        PageOrganizer.reorder(from: pageIndex, to: pageIndex + 1, state: state)
+                                    }.disabled(pageIndex >= doc.pageCount - 1)
+                                    Divider()
+                                    Button("旋转 90°") { PageOrganizer.rotate(pages: [pageIndex], degrees: 90, state: state) }
+                                    Button("提取此页") { PageOrganizer.extract(pages: [pageIndex], state: state) }
+                                    Button("删除此页", role: .destructive) { PageOrganizer.delete(pages: [pageIndex], state: state) }
                                 }
                             }
                         }
@@ -840,19 +859,24 @@ struct PageOrganizerGridView: View {
                                     .stroke(isDropTarget ? Color.accentColor : Color.primary.opacity(0.08), lineWidth: isDropTarget ? 2.5 : 1)
                             )
                             .opacity(draggingPageIndex == pageIndex ? 0.45 : 1.0)
+                            .contentShape(Rectangle())
                             .onTapGesture(count: 2) {
+                                draggingPageIndex = nil
+                                dropTargetPageIndex = nil
                                 state.currentPageIndex = pageIndex
                                 state.isSelectionMode = false
                                 NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
                             }
                             .onTapGesture {
+                                draggingPageIndex = nil
+                                dropTargetPageIndex = nil
                                 state.toggleSelection(pageIndex)
                             }
                             .onDrag {
                                 draggingPageIndex = pageIndex
                                 return NSItemProvider(object: "\(PageReorderDropDelegate.payloadPrefix)\(pageIndex)" as NSString)
                             }
-                            .onDrop(of: [.plainText], delegate: PageReorderDropDelegate(
+                            .onDrop(of: [.utf8PlainText, .plainText], delegate: PageReorderDropDelegate(
                                 targetPageIndex: pageIndex,
                                 draggingPageIndex: $draggingPageIndex,
                                 dropTargetPageIndex: $dropTargetPageIndex,
@@ -959,53 +983,69 @@ struct ThumbnailCell: View {
 
 // MARK: - PDFView 包装（含无侵入左下角悬停尺寸追踪）
 
-/// 自定义 PDFView 子类：被动监听鼠标是否悬停在阅读区左下角，不拦截点击、选字或滚动。
+/// 自定义 PDFView 子类：通过窗口级本地事件监听器被动追踪鼠标是否位于阅读区左下角，
+/// 彻底绕开 PDFView 内部 NSScrollView/PDFDocumentView 吞噬 mouseMoved 的问题，且不拦截点击/选字/滚动。
 final class GerbeePDFView: PDFView {
     var onBottomLeftHoverChanged: ((Bool) -> Void)?
-    private var cornerTrackingArea: NSTrackingArea?
+    private var eventMonitor: Any?
     private var isInCorner = false
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = cornerTrackingArea {
-            removeTrackingArea(existing)
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeEventMonitor()
+        guard let window else {
+            setCornerState(false)
+            return
         }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        cornerTrackingArea = area
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        super.mouseMoved(with: event)
-        updateCornerState(for: event)
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        super.mouseEntered(with: event)
-        updateCornerState(for: event)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        super.mouseExited(with: event)
-        if isInCorner {
-            isInCorner = false
-            onBottomLeftHoverChanged?(false)
+        window.acceptsMouseMovedEvents = true
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .mouseExited]) { [weak self] event in
+            self?.handlePointerEvent(event)
+            return event
         }
     }
 
-    private func updateCornerState(for event: NSEvent) {
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            removeEventMonitor()
+            setCornerState(false)
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    deinit {
+        removeEventMonitor()
+    }
+
+    private func removeEventMonitor() {
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
+        }
+    }
+
+    private func handlePointerEvent(_ event: NSEvent) {
+        guard let win = window, event.window === win else {
+            setCornerState(false)
+            return
+        }
+        if event.type == .mouseExited {
+            setCornerState(false)
+            return
+        }
         let pt = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(pt) else {
+            setCornerState(false)
+            return
+        }
         let distFromBottom = isFlipped ? (bounds.height - pt.y) : pt.y
         let inside = pt.x >= 0 && pt.x <= 260 && distFromBottom >= 0 && distFromBottom <= 110
-        if inside != isInCorner {
-            isInCorner = inside
-            onBottomLeftHoverChanged?(inside)
-        }
+        setCornerState(inside)
+    }
+
+    private func setCornerState(_ inside: Bool) {
+        guard inside != isInCorner else { return }
+        isInCorner = inside
+        onBottomLeftHoverChanged?(inside)
     }
 }
 
