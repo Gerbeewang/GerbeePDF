@@ -41,6 +41,10 @@
 - **双平台统一版本号与门禁校验**：根目录 `VERSION` 为统一版本基准（`X.Y.Z`）；Windows 工程（`apps/windows-app/Directory.Build.props`）与打包脚本（`packaging/windows/build.ps1`）直接读取 `VERSION`，macOS 仍由 `engines/pdf-core/Sources/PDFCoreKit/GerbeePDFInfo.swift` 驱动。每次升版必须保持根目录 `VERSION`、`GerbeePDFInfo.swift` 与 Git Tag（`vX.Y.Z`）严格一致，本地与 CI 均通过 `bash scripts/check-version-sync.sh` 强校验；同一个 GitHub Release 同时发布 `GerbeePDF-macOS-Universal.dmg`、`GerbeePDF-Windows-x64-Setup.exe`、`GerbeePDF-Windows-x64-Portable.zip` 与统一 `SHA256SUMS.txt`。
 - **Windows 依赖合规与命名红线**：`apps/windows-app/Directory.Packages.props` 中 `PDFsharp-WPF` 必须严格锁定 `6.2.4`（最终 MIT 版本），**严禁升至 `>= 6.5.0`**（6.5+ 已改为 AGPL-3.0 / 商业双许可）；禁止引入 `SixLabors.ImageSharp`（商业分割许可）及任何 GPL/AGPL 风险包（Poppler / Ghostscript / MuPDF / iText 等），由 `scripts/check-version-sync.sh` 自动拦截。受 Windows NTFS 大小写不敏感限制，Windows CLI 固定命名为 `gerbeepdf-cli.exe`，避免与 `GerbeePDF.exe` 冲突；便携版目录内置 `.portable` 标记，Windows `UpdateChecker` 严格只匹配对应形态的 Windows x64 资产，绝不回退下载 `.dmg`。
 - **双端开发与发版节奏**：以后新增功能默认**先只做 macOS 版**，待用户在本机实机验收通过后，再对照 macOS 行为一比一实现 Windows 版（期间互不串改对方目录）；双端功能齐平后再统一升版本号（同步更新 `VERSION`、`GerbeePDFInfo.swift`、`CHANGELOG.md`、`FEATURES_GUIDE.md`）并打单 Tag 同步发布双平台 Release。
+- **双端版本号语义与单端微调规则**：
+  - `X.Y`（大/中版本号）代表双端核心功能基线对齐（以 `FEATURES_GUIDE.md` 能力清单为准；平台原生交互/布局允许按系统习惯差异化，不强求像素一致）。
+  - 正式发版前的反复 UI/交互调优不升版本号、不打 Tag，通过 `workflow_dispatch` 出包实机打磨满意后再统一发版。
+  - 正式发版后若仅修改了某一端（例如仅调整 Windows 按钮位置/UI 或修单端 Bug），也保持双端统一版本号，末位补丁号 `+1`（如 `v0.4.0` → `v0.4.1`），同步更新 `VERSION` 与 `GerbeePDFInfo.swift` 并打单 Tag 发布同一个双平台 Release（保证双端 `/releases/latest` 更新检查不串台）；同时在 `CHANGELOG.md` 开头明确标注平台标签（如 `[仅 Windows]` / `[仅 macOS]` / `[双端]`），无变更的一端注明“用户可跳过本版”，零散 UI 微调优先攒成一次 `.Z` 补丁发布。
 - **跨平台编码、换行符与常驻 CI 护栏**：源码统一 UTF-8，`.gitattributes` 与 `.editorconfig` 锁定 `.sh` / `.swift` / `.yml` / `.md` / `VERSION` 为纯 LF、`.bat` / `.cmd` / `.iss` / `.sln` 为 CRLF、图片/图标/PDF 为 `binary`；`scripts/check-version-sync.sh` 与 `.github/workflows/ci-check.yml`（push / PR 常驻）自动拦截版本漂移、许可红线与 CRLF 污染。`CLAUDE.md`、`.github/copilot-instructions.md`、`.cursor/rules/gerbeepdf-isolation.mdc` 仅作极简跳转入口，唯一权威规则源始终是本文件 `AGENTS.md`。
 
 
