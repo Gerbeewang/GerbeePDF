@@ -435,6 +435,20 @@ struct PDFTextEditorWorkspaceView: View {
 
                     ForEach(currentBlocks) { block in
                         if !block.isDeleted {
+                            // 仅在被选中/已修改原文字块的「原始位置」覆盖精确尺寸的背景色块，绝不铺满整页
+                            if !block.isNewBlock && (selectedBlockID == block.id || block.isModified),
+                               let bg = block.backgroundColorRGBA {
+                                let z = editorZoom
+                                let origX = max(0, block.originalBoundsDisplay.minX * z - 2)
+                                let origTopY = max(0, (dispSize.height - block.originalBoundsDisplay.maxY) * z - 1.5)
+                                let origW = max(24, block.originalBoundsDisplay.width * z + 4)
+                                let origH = max(14, block.originalBoundsDisplay.height * z + 3)
+                                Rectangle()
+                                    .fill(Color(red: bg[0], green: bg[1], blue: bg[2], opacity: bg.count >= 4 ? bg[3] : 1))
+                                    .frame(width: origW, height: origH)
+                                    .offset(x: origX, y: origTopY)
+                                    .allowsHitTesting(false)
+                            }
                             blockOverlay(block: block, pageSize: dispSize)
                         }
                     }
@@ -474,12 +488,6 @@ struct PDFTextEditorWorkspaceView: View {
             ?? NSFont.systemFont(ofSize: max(4, block.fontSize * z))
 
         ZStack(alignment: .topLeading) {
-            if (isSelected || block.isModified) && block.backgroundColorRGBA != nil {
-                Rectangle()
-                    .fill(bgColor)
-                    .frame(minWidth: boxW + 4, minHeight: boxH + 2)
-            }
-
             if isSelected, let binding = selectedBinding {
                 InlineEditableNSTextView(
                     text: binding.editedText,
@@ -552,6 +560,7 @@ struct PDFTextEditorWorkspaceView: View {
                     .lineSpacing(1)
                     .frame(width: boxW + 6, alignment: .topLeading)
                     .fixedSize(horizontal: false, vertical: true)
+                    .background(block.backgroundColorRGBA == nil ? Color.clear : bgColor)
                     .overlay(
                         RoundedRectangle(cornerRadius: 2)
                             .stroke(Color.green.opacity(0.75), style: StrokeStyle(lineWidth: 1, dash: [4, 2]))
@@ -749,6 +758,11 @@ private struct VectorPDFPageBackdrop: NSViewRepresentable {
         var page: PDFPage?
 
         override var isOpaque: Bool { true }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            needsDisplay = true
+        }
 
         override func draw(_ dirtyRect: NSRect) {
             guard let ctx = NSGraphicsContext.current?.cgContext else { return }
