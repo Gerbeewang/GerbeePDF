@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 using System.IO;
-using PDFiumCore;
-using PdfPigDocument = UglyToad.PdfPig.PdfDocument;
-using PdfSharpDocument = PdfSharp.Pdf.PdfDocument;
-using PdfSharpReader = PdfSharp.Pdf.IO.PdfReader;
-using PdfSharpOpenMode = PdfSharp.Pdf.IO.PdfDocumentOpenMode;
+using PdfSharp.Pdf;
 
 namespace GerbeePDF.Core;
 
@@ -22,50 +18,10 @@ public sealed record PdfInspectionResult(
 /// </summary>
 public static class PdfEngineFacade
 {
-    private static readonly object PdfiumSync = new();
-    private static bool _pdfiumInitialized;
+    public static void EnsurePdfiumInitialized() => PdfRenderService.EnsureInitialized();
 
-    public static void EnsurePdfiumInitialized()
-    {
-        lock (PdfiumSync)
-        {
-            if (_pdfiumInitialized)
-            {
-                return;
-            }
-
-            fpdfview.FPDF_InitLibrary();
-            _pdfiumInitialized = true;
-        }
-    }
-
-    public static int GetPageCountWithPdfium(string filePath, string? password = null)
-    {
-        if (!File.Exists(filePath))
-        {
-            throw new FileNotFoundException("未找到指定的 PDF 文件。", filePath);
-        }
-
-        EnsurePdfiumInitialized();
-        lock (PdfiumSync)
-        {
-            var doc = fpdfview.FPDF_LoadDocument(filePath, password);
-            if (doc is null)
-            {
-                var err = fpdfview.FPDF_GetLastError();
-                throw new InvalidOperationException($"PDFium 无法打开文档（错误码：{err}）。");
-            }
-
-            try
-            {
-                return fpdfview.FPDF_GetPageCount(doc);
-            }
-            finally
-            {
-                fpdfview.FPDF_CloseDocument(doc);
-            }
-        }
-    }
+    public static int GetPageCountWithPdfium(string filePath, string? password = null) =>
+        PdfRenderService.GetPageCount(filePath, password);
 
     public static PdfInspectionResult InspectDocument(string filePath, string? password = null)
     {
@@ -75,13 +31,14 @@ public static class PdfEngineFacade
         }
 
         var fileInfo = new FileInfo(filePath);
-        var pdfiumPages = GetPageCountWithPdfium(filePath, password);
+        var bytes = File.ReadAllBytes(filePath);
+        var pdfiumPages = PdfRenderService.GetPageCount(filePath, password);
 
         var openOptions = string.IsNullOrEmpty(password)
             ? new UglyToad.PdfPig.ParsingOptions()
             : new UglyToad.PdfPig.ParsingOptions { Password = password };
 
-        using var pigDoc = PdfPigDocument.Open(filePath, openOptions);
+        using var pigDoc = UglyToad.PdfPig.PdfDocument.Open(bytes, openOptions);
         return new PdfInspectionResult(
             FilePath: filePath,
             FileSizeBytes: fileInfo.Length,
@@ -98,7 +55,7 @@ public static class PdfEngineFacade
             throw new ArgumentOutOfRangeException(nameof(pageCount), "页数必须大于 0。");
         }
 
-        using var doc = new PdfSharpDocument();
+        using var doc = new PdfDocument();
         if (!string.IsNullOrWhiteSpace(title))
         {
             doc.Info.Title = title;
@@ -109,39 +66,9 @@ public static class PdfEngineFacade
             doc.AddPage();
         }
 
-        var dir = Path.GetDirectoryName(outputPath);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
-
-        doc.Save(outputPath);
+        PdfDocumentOperations.SaveAtomically(doc, outputPath);
     }
 
-    public static void MergePdfs(IEnumerable<string> inputPaths, string outputPath)
-    {
-        var inputs = inputPaths.ToList();
-        if (inputs.Count == 0)
-        {
-            throw new ArgumentException("至少需要提供一个输入 PDF 文件。", nameof(inputPaths));
-        }
-
-        using var output = new PdfSharpDocument();
-        foreach (var path in inputs)
-        {
-            using var input = PdfSharpReader.Open(path, PdfSharpOpenMode.Import);
-            for (var i = 0; i < input.PageCount; i++)
-            {
-                output.AddPage(input.Pages[i]);
-            }
-        }
-
-        var dir = Path.GetDirectoryName(outputPath);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
-
-        output.Save(outputPath);
-    }
+    public static void MergePdfs(IEnumerable<string> inputPaths, string outputPath) =>
+        PdfDocumentOperations.Merge(inputPaths.ToList(), outputPath);
 }

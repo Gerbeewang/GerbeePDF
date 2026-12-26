@@ -50,7 +50,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "contextmenu"; Description: "Add 'Open with GerbeePDF' to Windows Explorer PDF context menu"; GroupDescription: "Windows Explorer Integration"
+Name: "contextmenu"; Description: "Add GerbeePDF actions to Windows Explorer right-click menu (Open / Merge / Compress / Export Images)"; GroupDescription: "Windows Explorer Integration"
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -62,10 +62,22 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
-; 当前用户范围（HKCU），免 UAC 权限即可注册/干净卸载资源管理器右键菜单
+; 当前用户范围（HKCU），免 UAC 权限即可注册/干净卸载资源管理器右键菜单（4 项完整操作）
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\GerbeePDFOpen"; ValueType: string; ValueName: ""; ValueData: "Open with GerbeePDF"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\GerbeePDFOpen"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\GerbeePDFOpen\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu; Flags: uninsdeletekey
+
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\GerbeePDFMerge"; ValueType: string; ValueName: ""; ValueData: "GerbeePDF: Quick Merge to PDF"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\GerbeePDFMerge"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\GerbeePDFMerge\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --action merge ""%1"""; Tasks: contextmenu; Flags: uninsdeletekey
+
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\GerbeePDFCompress"; ValueType: string; ValueName: ""; ValueData: "GerbeePDF: Compress PDF"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\GerbeePDFCompress"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\GerbeePDFCompress\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --action compress ""%1"""; Tasks: contextmenu; Flags: uninsdeletekey
+
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\GerbeePDFImages"; ValueType: string; ValueName: ""; ValueData: "GerbeePDF: Export to Images"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\GerbeePDFImages"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\GerbeePDFImages\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --action images ""%1"""; Tasks: contextmenu; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

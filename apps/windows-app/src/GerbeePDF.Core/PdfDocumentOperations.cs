@@ -1,0 +1,577 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+using System.IO;
+using System.Windows.Media.Imaging;
+using PdfSharp.Drawing;
+using PdfSharp.Pdf;
+using PdfSharp.Pdf.IO;
+using PdfPigDocument = UglyToad.PdfPig.PdfDocument;
+using PdfPigParsingOptions = UglyToad.PdfPig.ParsingOptions;
+
+namespace GerbeePDF.Core;
+
+/// <summary>
+/// 页面组织与压缩服务：合并（PDF/图片混排）、拆分、删页、旋转、提取、重排、5 档压缩（含目标体积与不膨胀兜底）。
+/// 严格使用 PDFsharp-WPF 6.2.4 (MIT) + PDFiumCore + PdfPig + Windows WIC。
+/// </summary>
+public static class PdfDocumentOperations
+{
+    internal static PdfDocument OpenPdfSharp(string filePath, PdfDocumentOpenMode mode, string? password = null)
+    {
+        if (!File.Exists(filePath))
+        {
+            throw new FileNotFoundException("未找到指定的 PDF 文件。", filePath);
+        }
+
+        // 先读入 MemoryStream，避免 PDFsharp 持有磁盘文件锁
+        var bytes = File.ReadAllBytes(filePath);
+        var ms = new MemoryStream(bytes);
+        try
+        {
+            return string.IsNullOrEmpty(password)
+                ? PdfReader.Open(ms, mode)
+                : PdfReader.Open(ms, password, mode);
+        }
+        catch (PdfReaderException ex) when (ex.Message.Contains("password", StringComparison.OrdinalIgnoreCase))
+        {
+            ms.Dispose();
+            if (string.IsNullOrEmpty(password))
+            {
+                throw new PdfPasswordRequiredException();
+            }
+            throw new PdfWrongPasswordException();
+        }
+        catch
+        {
+            ms.Dispose();
+            throw;
+        }
+    }
+
+    internal static void SaveAtomically(PdfDocument doc, string outputPath)
+    {
+        var dir = Path.GetDirectoryName(outputPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        var temp = Path.Combine(
+            string.IsNullOrEmpty(dir) ? Path.GetTempPath() : dir,
+            $".gerbee-tmp-{Guid.NewGuid():N}.pdf");
+        try
+        {
+            doc.Save(temp);
+            File.Move(temp, outputPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temp))
+            {
+                try { File.Delete(temp); } catch { }
+            }
+        }
+    }
+
+    /// <summary>合并多个 PDF / 图片（JPG/PNG/BMP/GIF/TIFF/WebP）为一个 PDF。</summary>
+    public static void Merge(
+        IReadOnlyList<string> inputPaths,
+        string outputPath,
+        string? password = null,
+        Action<double>? progress = null)
+    {
+        if (inputPaths.Count == 0)
+        {
+            throw new PdfEngineException("至少需要提供一个输入文件。");
+        }
+
+        WindowsCjkFontResolver.EnsureRegistered();
+        using var output = new PdfDocument();
+        var streamsToDispose = new List<MemoryStream>();
+
+        try
+        {
+            for (var i = 0; i < inputPaths.Count; i++)
+            {
+                var path = inputPaths[i];
+                if (!File.Exists(path))
+                {
+                    throw new FileNotFoundException($"找不到输入文件：{path}", path);
+                }
+
+                if (OutputNaming.IsSupportedImage(path))
+                {
+                    AddImageAsPage(output, path, streamsToDispose);
+                }
+                else
+                {
+                    using var src = OpenPdfSharp(path, PdfDocumentOpenMode.Import, password);
+                    for (var p = 0; p < src.PageCount; p++)
+                    {
+                        output.AddPage(src.Pages[p]);
+                    }
+                }
+
+                progress?.Invoke((double)(i + 1) / inputPaths.Count);
+            }
+
+            if (output.PageCount == 0)
+            {
+                throw new PdfEngineException("合并结果没有任何页面。");
+            }
+
+            SaveAtomically(output, outputPath);
+        }
+        finally
+        {
+            foreach (var s in streamsToDispose)
+            {
+                s.Dispose();
+            }
+        }
+    }
+
+    public static void ConvertImageToPdf(string imagePath, string outputPath) =>
+        Merge([imagePath], outputPath);
+
+    private static void AddImageAsPage(PdfDocument doc, string imagePath, List<MemoryStream> streams)
+    {
+        var raw = File.ReadAllBytes(imagePath);
+        using var decodeStream = new MemoryStream(raw);
+        var decoder = BitmapDecoder.Create(decodeStream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+        var frame = decoder.Frames[0];
+        var dpiX = frame.DpiX > 10 ? frame.DpiX : 96.0;
+        var dpiY = frame.DpiY > 10 ? frame.DpiY : 96.0;
+        var widthPt = frame.PixelWidth * 72.0 / dpiX;
+        var heightPt = frame.PixelHeight * 72.0 / dpiY;
+
+        // 统一转为标准 PNG/JPEG 内存流供 PDFsharp 嵌入（兼容 WebP/TIFF/BMP 等所有 WIC 格式）
+        var ext = Path.GetExtension(imagePath).ToLowerInvariant();
+        MemoryStream embedStream;
+        if (ext is ".jpg" or ".jpeg")
+        {
+            embedStream = new MemoryStream(raw);
+        }
+        else
+        {
+            embedStream = new MemoryStream();
+            var png = new PngBitmapEncoder();
+            png.Frames.Add(BitmapFrame.Create(frame));
+            png.Save(embedStream);
+            embedStream.Position = 0;
+        }
+        streams.Add(embedStream);
+
+        var page = doc.AddPage();
+        page.Width = XUnit.FromPoint(Math.Max(36, widthPt));
+        page.Height = XUnit.FromPoint(Math.Max(36, heightPt));
+        using var gfx = XGraphics.FromPdfPage(page);
+        using var ximg = XImage.FromStream(embedStream);
+        gfx.DrawImage(ximg, 0, 0, page.Width.Point, page.Height.Point);
+    }
+
+    /// <summary>拆分 PDF（每页 / 每 N 页 / 自定义页范围分组），支持新建独立子文件夹。</summary>
+    public static IReadOnlyList<string> Split(
+        string inputPath,
+        SplitOptions options,
+        string? password = null,
+        Action<double>? progress = null)
+    {
+        using var src = OpenPdfSharp(inputPath, PdfDocumentOpenMode.Import, password);
+        var total = src.PageCount;
+        if (total <= 0)
+        {
+            throw new PdfEngineException("文档没有任何页面。");
+        }
+
+        List<IReadOnlyList<int>> groups = options.Mode switch
+        {
+            SplitMode.EachPage => Enumerable.Range(0, total).Select(i => (IReadOnlyList<int>)[i]).ToList(),
+            SplitMode.EveryN => BuildChunkGroups(total, Math.Max(1, options.EveryN)),
+            SplitMode.Ranges => options.Ranges is { Count: > 0 }
+                ? options.Ranges.ToList()
+                : throw new PdfEngineException("请提供有效的页码范围分组。"),
+            _ => throw new PdfEngineException("不支持的拆分模式。")
+        };
+
+        var targetDir = options.CreateSubfolder
+            ? OutputNaming.UniqueDirectory(
+                options.OutputDirectory,
+                string.IsNullOrWhiteSpace(options.SubfolderName)
+                    ? Path.GetFileNameWithoutExtension(inputPath) + "-拆分"
+                    : options.SubfolderName!)
+            : options.OutputDirectory;
+        Directory.CreateDirectory(targetDir);
+
+        var prefix = string.IsNullOrWhiteSpace(options.FileNamePrefix)
+            ? Path.GetFileNameWithoutExtension(inputPath) + "-split"
+            : options.FileNamePrefix!;
+        var digits = Math.Max(3, groups.Count.ToString().Length);
+
+        var outputs = new List<string>(groups.Count);
+        for (var gi = 0; gi < groups.Count; gi++)
+        {
+            var group = groups[gi].Where(p => p >= 0 && p < total).ToList();
+            if (group.Count == 0) continue;
+
+            using var outDoc = new PdfDocument();
+            foreach (var p in group)
+            {
+                outDoc.AddPage(src.Pages[p]);
+            }
+
+            var outPath = Path.Combine(targetDir, $"{prefix}-{(gi + 1).ToString().PadLeft(digits, '0')}.pdf");
+            SaveAtomically(outDoc, outPath);
+            outputs.Add(outPath);
+            progress?.Invoke((double)(gi + 1) / groups.Count);
+        }
+
+        if (outputs.Count == 0)
+        {
+            throw new PdfEngineException("拆分未产生任何有效文件。");
+        }
+
+        return outputs;
+    }
+
+    private static List<IReadOnlyList<int>> BuildChunkGroups(int total, int n)
+    {
+        var groups = new List<IReadOnlyList<int>>();
+        for (var start = 0; start < total; start += n)
+        {
+            var g = new List<int>();
+            for (var p = start; p < Math.Min(total, start + n); p++)
+            {
+                g.Add(p);
+            }
+            groups.Add(g);
+        }
+        return groups;
+    }
+
+    public static void DeletePages(string inputPath, IReadOnlyList<int> pageIndices, string outputPath, string? password = null)
+    {
+        using var src = OpenPdfSharp(inputPath, PdfDocumentOpenMode.Import, password);
+        var removeSet = new HashSet<int>(pageIndices);
+        using var outDoc = new PdfDocument();
+        for (var i = 0; i < src.PageCount; i++)
+        {
+            if (!removeSet.Contains(i))
+            {
+                outDoc.AddPage(src.Pages[i]);
+            }
+        }
+
+        if (outDoc.PageCount == 0)
+        {
+            throw new PdfEngineException("不能删除所有页面，文档至少需保留 1 页。");
+        }
+
+        SaveAtomically(outDoc, outputPath);
+    }
+
+    public static void RotatePages(string inputPath, IReadOnlyList<int> pageIndices, int deltaDegrees, string outputPath, string? password = null)
+    {
+        using var src = OpenPdfSharp(inputPath, PdfDocumentOpenMode.Import, password);
+        var targetSet = new HashSet<int>(pageIndices);
+        if (targetSet.Count == 0)
+        {
+            throw new PdfEngineException("未选择要旋转的页面。");
+        }
+
+        using var outDoc = new PdfDocument();
+        for (var i = 0; i < src.PageCount; i++)
+        {
+            var added = outDoc.AddPage(src.Pages[i]);
+            if (targetSet.Contains(i))
+            {
+                added.Rotate = ((added.Rotate + deltaDegrees) % 360 + 360) % 360;
+            }
+        }
+
+        SaveAtomically(outDoc, outputPath);
+    }
+
+    public static void ExtractPages(string inputPath, IReadOnlyList<int> pageIndices, string outputPath, string? password = null)
+    {
+        using var src = OpenPdfSharp(inputPath, PdfDocumentOpenMode.Import, password);
+        var valid = pageIndices.Where(i => i >= 0 && i < src.PageCount).ToList();
+        if (valid.Count == 0)
+        {
+            throw new PdfEngineException("未选择有效的提取页面。");
+        }
+
+        using var outDoc = new PdfDocument();
+        foreach (var i in valid)
+        {
+            outDoc.AddPage(src.Pages[i]);
+        }
+
+        SaveAtomically(outDoc, outputPath);
+    }
+
+    public static void ReorderPages(string inputPath, IReadOnlyList<int> newOrder, string outputPath, string? password = null)
+    {
+        using var src = OpenPdfSharp(inputPath, PdfDocumentOpenMode.Import, password);
+        var valid = newOrder.Where(i => i >= 0 && i < src.PageCount).ToList();
+        if (valid.Count == 0)
+        {
+            throw new PdfEngineException("新的页码顺序为空或无效。");
+        }
+
+        using var outDoc = new PdfDocument();
+        foreach (var i in valid)
+        {
+            outDoc.AddPage(src.Pages[i]);
+        }
+
+        SaveAtomically(outDoc, outputPath);
+    }
+
+    /// <summary>
+    /// 压缩 PDF：支持 5 档位 + 目标体积自动降档 + 保留可搜索隐藏文本层 + 体积不膨胀保护。
+    /// </summary>
+    public static CompressionResult Compress(CompressionRequest request, Action<double>? progress = null)
+    {
+        if (!File.Exists(request.InputPath))
+        {
+            throw new FileNotFoundException("未找到输入 PDF 文件。", request.InputPath);
+        }
+
+        var originalBytes = new FileInfo(request.InputPath).Length;
+        var pdfBytes = File.ReadAllBytes(request.InputPath);
+        var pageCount = PdfRenderService.WithPdfiumDocument(pdfBytes, request.Password, PDFiumCore.fpdfview.FPDF_GetPageCount);
+        if (pageCount <= 0)
+        {
+            throw new PdfEngineException("文档没有任何页面。");
+        }
+
+        var outDir = Path.GetDirectoryName(request.OutputPath);
+        if (!string.IsNullOrEmpty(outDir))
+        {
+            Directory.CreateDirectory(outDir);
+        }
+
+        var tmpDir = Path.Combine(Path.GetTempPath(), $"gerbee-compress-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+
+        try
+        {
+            var candidates = new List<CompressionPreset> { request.Preset };
+            if (request.TargetBytes.HasValue)
+            {
+                CompressionPreset[] order =
+                [
+                    CompressionPreset.Lossless,
+                    CompressionPreset.Light,
+                    CompressionPreset.Balanced,
+                    CompressionPreset.Strong,
+                    CompressionPreset.Extreme
+                ];
+                var startIdx = Array.IndexOf(order, request.Preset);
+                if (startIdx >= 0)
+                {
+                    candidates = order[startIdx..].ToList();
+                }
+            }
+
+            if (!request.AllowRasterize)
+            {
+                candidates = [CompressionPreset.Lossless];
+            }
+
+            string? bestPath = null;
+            var bestBytes = long.MaxValue;
+            var bestPreset = request.Preset;
+            var reached = true;
+            var note = string.Empty;
+
+            for (var ci = 0; ci < candidates.Count; ci++)
+            {
+                var preset = candidates[ci];
+                var attemptPath = Path.Combine(tmpDir, $"attempt-{preset}.pdf");
+                var seg = 1.0 / candidates.Count;
+                var segBase = ci * seg;
+
+                var bytes = CompressOnce(pdfBytes, request, preset, attemptPath, p => progress?.Invoke(segBase + p * seg));
+                if (bytes < bestBytes)
+                {
+                    bestBytes = bytes;
+                    bestPreset = preset;
+                    bestPath = attemptPath;
+                }
+
+                if (request.TargetBytes.HasValue && bytes <= request.TargetBytes.Value)
+                {
+                    bestPath = attemptPath;
+                    bestBytes = bytes;
+                    bestPreset = preset;
+                    reached = true;
+                    break;
+                }
+
+                if (!request.TargetBytes.HasValue)
+                {
+                    break;
+                }
+            }
+
+            if (request.TargetBytes.HasValue && bestBytes > request.TargetBytes.Value)
+            {
+                reached = false;
+                note = $"已用最小体积档位，仍无法达到目标（当前 {ByteSizeFormatter.Format(bestBytes)}，目标 {ByteSizeFormatter.Format(request.TargetBytes.Value)}）";
+            }
+
+            if (bestPath is null || !File.Exists(bestPath))
+            {
+                throw new PdfEngineException("压缩未产出文件。");
+            }
+
+            // 不膨胀保护：如果压缩结果不小于原文件，保留原文件并给出提示
+            var finalBytes = bestBytes;
+            if (bestBytes >= originalBytes && originalBytes > 0)
+            {
+                if (!Path.GetFullPath(request.InputPath).Equals(Path.GetFullPath(request.OutputPath), StringComparison.OrdinalIgnoreCase))
+                {
+                    File.Copy(request.InputPath, request.OutputPath, overwrite: true);
+                }
+                finalBytes = originalBytes;
+                bestPreset = request.Preset;
+                if (string.IsNullOrEmpty(note))
+                {
+                    note = "原文件已是较小的矢量/压缩形态，栅格化无法进一步减小体积，已保留原文件";
+                }
+            }
+            else
+            {
+                File.Copy(bestPath, request.OutputPath, overwrite: true);
+            }
+
+            progress?.Invoke(1.0);
+            return new CompressionResult(request.OutputPath, originalBytes, finalBytes, bestPreset, pageCount, reached, note);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); } catch { }
+        }
+    }
+
+    private static long CompressOnce(
+        byte[] pdfBytes,
+        CompressionRequest request,
+        CompressionPreset preset,
+        string attemptPath,
+        Action<double> progress)
+    {
+        if (preset == CompressionPreset.Lossless)
+        {
+            using var ms = new MemoryStream(pdfBytes);
+            using var src = string.IsNullOrEmpty(request.Password)
+                ? PdfReader.Open(ms, PdfDocumentOpenMode.Import)
+                : PdfReader.Open(ms, request.Password, PdfDocumentOpenMode.Import);
+            using var outDoc = new PdfDocument();
+            outDoc.Options.FlateEncodeMode = PdfFlateEncodeMode.BestCompression;
+            outDoc.Options.CompressContentStreams = true;
+            outDoc.Options.EnableCcittCompressionForBilevelImages = true;
+            outDoc.Options.NoCompression = false;
+            for (var i = 0; i < src.PageCount; i++)
+            {
+                outDoc.AddPage(src.Pages[i]);
+            }
+            outDoc.Save(attemptPath);
+            progress(1.0);
+            return new FileInfo(attemptPath).Length;
+        }
+
+        var dpi = preset.RasterDpi() ?? 120.0;
+        var quality = preset.JpegQuality();
+        RasterizeCompress(pdfBytes, dpi, quality, attemptPath, request.KeepTextLayer, request.Password, progress);
+        return new FileInfo(attemptPath).Length;
+    }
+
+    public static void RasterizeCompress(
+        byte[] pdfBytes,
+        double dpi,
+        double jpegQuality,
+        string outputPath,
+        bool keepTextLayer,
+        string? password,
+        Action<double>? progress = null)
+    {
+        WindowsCjkFontResolver.EnsureRegistered();
+        var pageCount = PdfRenderService.WithPdfiumDocument(pdfBytes, password, PDFiumCore.fpdfview.FPDF_GetPageCount);
+        UglyToad.PdfPig.PdfDocument? pigDoc = null;
+        if (keepTextLayer)
+        {
+            try
+            {
+                var opt = string.IsNullOrEmpty(password)
+                    ? new PdfPigParsingOptions()
+                    : new PdfPigParsingOptions { Password = password };
+                pigDoc = PdfPigDocument.Open(pdfBytes, opt);
+            }
+            catch
+            {
+                pigDoc = null;
+            }
+        }
+
+        using var outDoc = new PdfDocument();
+        outDoc.Options.FlateEncodeMode = PdfFlateEncodeMode.BestCompression;
+        outDoc.Options.CompressContentStreams = true;
+        var streams = new List<MemoryStream>();
+
+        try
+        {
+            for (var i = 0; i < pageCount; i++)
+            {
+                var dim = PdfRenderService.GetPageDimensions(pdfBytes, i, password);
+                var rendered = PdfRenderService.RenderPageToBgra(pdfBytes, i, dpi, false, false, null, password);
+                var jpeg = PdfRenderService.EncodeImageBytes(rendered, ExportImageFormat.Jpeg, jpegQuality);
+                var imgStream = new MemoryStream(jpeg);
+                streams.Add(imgStream);
+
+                var page = outDoc.AddPage();
+                page.Width = XUnit.FromPoint(Math.Max(36, dim.WidthPt));
+                page.Height = XUnit.FromPoint(Math.Max(36, dim.HeightPt));
+
+                using var gfx = XGraphics.FromPdfPage(page);
+                using var ximg = XImage.FromStream(imgStream);
+                gfx.DrawImage(ximg, 0, 0, page.Width.Point, page.Height.Point);
+
+                if (keepTextLayer && pigDoc is not null && i < pigDoc.NumberOfPages)
+                {
+                    OverlayInvisibleText(pigDoc.GetPage(i + 1), page.Width.Point, page.Height.Point, gfx);
+                }
+
+                progress?.Invoke((double)(i + 1) / pageCount);
+            }
+
+            SaveAtomically(outDoc, outputPath);
+        }
+        finally
+        {
+            pigDoc?.Dispose();
+            foreach (var s in streams) s.Dispose();
+        }
+    }
+
+    internal static void OverlayInvisibleText(UglyToad.PdfPig.Content.Page pigPage, double pageWidthPt, double pageHeightPt, XGraphics gfx)
+    {
+        var words = pigPage.GetWords();
+        // 使用近乎完全透明的文字画刷写入标准 PDF 文本操作符，保证 PdfPig / PDFium 均可检索提取且视觉完全不可见
+        var brush = new XSolidBrush(XColor.FromArgb(1, 255, 255, 255));
+        var fontOpt = new XPdfFontOptions(PdfFontEncoding.Unicode);
+        foreach (var word in words)
+        {
+            if (string.IsNullOrWhiteSpace(word.Text)) continue;
+            var bb = word.BoundingBox;
+            if (bb.Width <= 0.5 || bb.Height <= 0.5) continue;
+            var fontSize = Math.Clamp(bb.Height * 0.85, 4.0, 72.0);
+            var font = new XFont(WindowsCjkFontResolver.SansFamily, fontSize, XFontStyleEx.Regular, fontOpt);
+            var x = Math.Clamp(bb.Left, 0, pageWidthPt);
+            var y = Math.Clamp(pageHeightPt - bb.Top, 0, pageHeightPt);
+            gfx.DrawString(word.Text, font, brush, new XPoint(x, y + fontSize * 0.85));
+        }
+    }
+}
