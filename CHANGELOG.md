@@ -2,6 +2,30 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v0.3.5 — 2026-12-26
+
+### 中文（`[macOS 体验升级]` · `[Windows Phase 0 骨架预览]`）
+- **支持拖拽调换页面顺序与「组织」多列网格视图**：左侧缩略图栏与「组织」主工作区均支持直接按住页面拖动调整顺序（带蓝色插入线提示），右键同步支持「上移一页 / 下移一页 / 提取此页」，「组织」网格支持多选批量旋转、提取、删除与双击返回阅读。
+- **全面改为「会话暂存编辑 + 25 步 `⌘Z` 撤销 / `⇧⌘Z` 重做」工作流**：拖拽调序、删页、旋转、压缩、水印、页眉页脚、书签、批注、裁剪、改页面尺寸、N 合 1、小册子、海报分块、拆半、涂黑、填表盖章、拍平、色彩、编辑属性、OCR 与纯 PDF 工作流均先暂存于会话快照，不再在原目录散落一堆中间文件；随时 `⌘Z` 撤销 / `⇧⌘Z` 重做，编辑完毕后按 `⌘S` 保存或 `⇧⌘S` 另存为；关闭或退出前若有未保存更改会弹窗提醒。
+- **修复原生全屏显示与台前调度适配**：显式启用 macOS 15+ SwiftUI 单例 `Window` 的原生全屏能力与 `NSWindow` 全屏标志，点击绿灯按钮或按 `⌃⌘F` 均可正常进入/退出全屏；优化最小窗口尺寸并自动收回溢出边缘。
+- **修复「更多」面板底部功能被遮挡**：重构为固定顶/底栏 + 4 列分组可滚动面板，完整展示全部 25 项工具与「关闭」按钮。
+- **新增左下角当前页尺寸浮层（仿 Adobe Acrobat）**：鼠标移至阅读区左下角自动弹出高对比度尺寸浮层，显示毫米（mm）、纸型方向徽标（如 `A4 纵向`）、点（pt）、英寸（in）、页码与缩放比例，支持旋转页与 CropBox。
+- **「拆分 PDF」改为自选输出目录**：点击后弹出目录选择器，默认勾选在所选目录下新建独立子文件夹防止文件散落，完成后自动在访达打开结果目录；提取页面、加密/解密同步改为弹出保存面板自选去向。
+- **修复 Markdown 导入段落样式范围与 macOS 15 兼容**：修复引用段距与 `paragraphStyle` 覆盖换行符问题。
+- **双平台同仓隔离与自动发布通道上线（Windows Phase 0 骨架预览）**：随本版同屏发布 `GerbeePDF-Windows-x64-Setup.exe` 与 `GerbeePDF-Windows-x64-Portable.zip` 预览骨架包（含 PDFsharp 6.2.4 MIT / PdfPig / PDFiumCore / Windows.Media.Ocr 引擎与更新白名单校验；完整 Windows 阅读编辑 MVP 将在 `v0.4.0` 交付）。
+- 统一版本号 `v0.3.5`（macOS Build 9），附统一双端 `SHA256SUMS.txt`。
+
+### English (`[macOS UX Upgrade]` · `[Windows Phase 0 Preview Skeleton]`)
+- **Drag-and-drop page reordering & multi-column Organizer grid**: drag pages directly in both the thumbnail sidebar and the new Organizer grid view (with live drop indicator), plus context-menu move up/down/extract, batch rotate/extract/delete, and double-click to return to Reader mode.
+- **Session-staged editing with 25-step Undo (`⌘Z`) / Redo (`⇧⌘Z`)**: in-place editing actions (reorder, delete, rotate, compress, watermark, header/footer, bookmarks, annotations, crop, resize, N-up, booklet, poster, halve, redact, forms/stamps, flatten, color, metadata, OCR, and PDF workflows) now stage into immutable session snapshots instead of cluttering the source folder with intermediate files. Undo (`⌘Z`) and Redo (`⇧⌘Z`) work across every step (while preserving text-field undo), save explicitly with `⌘S` / `⇧⌘S`, and prompt on unsaved changes before quitting or switching files.
+- **Fixed native Full Screen & Stage Manager window fit**: explicitly enabled `.windowFullScreenBehavior(.enabled)` (macOS 15+) and `.fullScreenPrimary` on the singleton main `Window` so both the green traffic-light button and `⌃⌘F` enter/exit full screen reliably; clamped right/bottom overflow under Stage Manager.
+- **Fixed clipped bottom tools in “More” sheet**: redesigned as a scrollable 4-column categorized grid (`700 × 560`) with pinned header and Close button so all 25 tools remain accessible on every screen height.
+- **Added Adobe-style bottom-left page dimensions HUD**: hovering the bottom-left corner of the PDF canvas reveals a high-contrast floating badge showing mm, standard paper & orientation (e.g., `A4 纵向`), pt, inches, page number, and zoom scale (respecting CropBox and page rotation).
+- **Folder picker for “Split PDF”**: splitting now prompts for an output directory (with an optional dedicated subfolder checked by default to prevent scattered files) and opens the folder upon completion; Extract Pages and Encrypt/Decrypt now prompt for save locations as well.
+- **Fixed Markdown import paragraph spacing & macOS 15 compatibility**: ensured `NSParagraphStyle` covers trailing newlines and added blockquote paragraph spacing.
+- **Dual-platform monorepo isolation & unified release pipeline (Windows Phase 0 preview)**: this release publishes `GerbeePDF-Windows-x64-Setup.exe` and `GerbeePDF-Windows-x64-Portable.zip` as a Phase 0 engine/updater preview alongside macOS Universal DMG (full Windows MVP arrives in `v0.4.0`).
+- Unified version `v0.3.5` (macOS Build 9) with a combined dual-platform `SHA256SUMS.txt`.
+
 ## v0.3.4 — 2026-12-26
 
 ### 中文
