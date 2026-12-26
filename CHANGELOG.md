@@ -2,6 +2,18 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v0.3.6 — 2026-12-26
+
+### 中文（`[仅 macOS]` · Windows 用户可跳过本版）
+- **新增拖入外部 PDF 或图片插入页面（仿 Adobe Acrobat）**：把 PDF、JPG、PNG 等文件拖到左侧缩略图栏的某页上半区/下半区或列表底部，按落点插入整份文件（多页 PDF 按页展开、图片自动转为一页）；拖到第 1 页缩略图下半区即在第 1 页之后插入新页，拖到第 2 页上半区则插到第 2 页之前，蓝色插入线实时提示落点。插入走会话暂存 + `⌘Z` 撤销 + `⌘S` 保存，与重排/删页/旋转一致。
+- **新增页面多选快捷键（⌘ 点击 / ⇧ 点击）**：在左侧缩略图栏与「组织」网格中按住 `⌘` 点击可逐个加选/减选，按住 `⇧` 点击可从锚点页连续选中到当前页（如点第 1 页再 `⇧` 点第 5 页即选中 1–5 页）；同时修复仅改页码时阅读区不同步滚动的问题。
+- 版本号 `v0.3.6`（Build 10），仅 macOS 变更。
+
+### English (`[macOS only]` · Windows users can skip)
+- **Drag external PDFs or images into the thumbnail sidebar to insert pages (Adobe Acrobat style)**: drop a PDF, JPG, PNG, etc. onto the upper/lower half of a thumbnail or at the end of the list to insert the whole file at that position (multi-page PDFs expand page by page; images become a single page). Dropping on the lower half of page 1 inserts right after page 1; dropping on the upper half of page 2 inserts before page 2, with a live blue insertion line showing the target slot. Insertions use the session-staged workflow with `⌘Z` undo and `⌘S` save.
+- **Page multi-selection modifiers (`⌘`-click / `⇧`-click)**: in both the thumbnail sidebar and the Organizer grid, hold `⌘` to toggle individual pages, or hold `⇧` to select a contiguous range from the last clicked anchor page (click page 1 then `⇧`-click page 5 selects pages 1–5). Also fixed the reader not scrolling when the page index is changed programmatically.
+- Version `v0.3.6` (Build 10); macOS-only changes.
+
 ## v0.3.5 — 2026-12-26
 
 ### 中文（`[双端功能齐平]` · macOS + Windows x64 同步发布）

@@ -1008,3 +1008,111 @@ final class RegressionTests: XCTestCase {
         XCTAssertTrue((reopened.page(at: 3)?.string ?? "").contains("PageThreeGamma"))
     }
 }
+
+// MARK: - v0.3.6：侧栏拖入外部 PDF/图片插入页面 & ⌘/⇧ 多选页逻辑
+
+extension RegressionTests {
+    private func makeMarkerPDF(_ url: URL, markers: [String]) throws {
+        var box = CGRect(x: 0, y: 0, width: 400, height: 400)
+        guard let ctx = CGContext(url as CFURL, mediaBox: &box, nil) else { throw PDFEngineError.writeFailed("ctx") }
+        for m in markers {
+            ctx.beginPDFPage(nil)
+            let attr = NSAttributedString(string: m, attributes: [.font: NSFont.systemFont(ofSize: 24)])
+            ctx.textPosition = CGPoint(x: 40, y: 200)
+            CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+    }
+
+    private func makeTestPNG(_ url: URL, width: Int = 300, height: Int = 200) throws {
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
+            throw PDFEngineError.writeFailed("bitmap")
+        }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.systemBlue.setFill()
+        NSRect(x: 0, y: 0, width: width, height: height).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        guard let data = rep.representation(using: .png, properties: [:]) else {
+            throw PDFEngineError.writeFailed("png")
+        }
+        try data.write(to: url)
+    }
+
+    private func pageTexts(_ url: URL) throws -> [String] {
+        let doc = try PDFDocumentService.open(url: url)
+        return (0..<doc.pageCount).map { doc.page(at: $0)?.string ?? "" }
+    }
+
+    func testInsertExternalPDFAtEndAndMiddle() throws {
+        let base = tmp.appendingPathComponent("base-insert.pdf")
+        let other = tmp.appendingPathComponent("other-insert.pdf")
+        try makeMarkerPDF(base, markers: ["BaseOne", "BaseTwo"])
+        try makeMarkerPDF(other, markers: ["ExtraOne", "ExtraTwo"])
+
+        // 插到末尾（insertIndex == pageCount，对应拖到第 1 页缩略图下方→第 2 页）
+        let appended = tmp.appendingPathComponent("appended.pdf")
+        try PDFDocumentService.insertPages(baseURL: base, insertIndex: 2, sources: [other], outputURL: appended)
+        XCTAssertEqual(try PDFDocumentService.summary(url: appended).pageCount, 4)
+        let appendedTexts = try pageTexts(appended)
+        XCTAssertTrue(appendedTexts[0].contains("BaseOne"))
+        XCTAssertTrue(appendedTexts[1].contains("BaseTwo"))
+        XCTAssertTrue(appendedTexts[2].contains("ExtraOne"))
+        XCTAssertTrue(appendedTexts[3].contains("ExtraTwo"))
+
+        // 插到第 1 页之前（insertIndex == 0）
+        let prepended = tmp.appendingPathComponent("prepended.pdf")
+        try PDFDocumentService.insertPages(baseURL: base, insertIndex: 0, sources: [other], outputURL: prepended)
+        let prependedTexts = try pageTexts(prepended)
+        XCTAssertEqual(prependedTexts.count, 4)
+        XCTAssertTrue(prependedTexts[0].contains("ExtraOne"))
+        XCTAssertTrue(prependedTexts[1].contains("ExtraTwo"))
+        XCTAssertTrue(prependedTexts[2].contains("BaseOne"))
+        XCTAssertTrue(prependedTexts[3].contains("BaseTwo"))
+    }
+
+    func testInsertExternalImageAsPage() throws {
+        let base = tmp.appendingPathComponent("base-img.pdf")
+        try makeMarkerPDF(base, markers: ["BaseOnly"])
+        let img = tmp.appendingPathComponent("extra.png")
+        try makeTestPNG(img)
+
+        let out = tmp.appendingPathComponent("base-with-img.pdf")
+        try PDFDocumentService.insertPages(baseURL: base, insertIndex: 1, sources: [img], outputURL: out)
+        let doc = try PDFDocumentService.open(url: out)
+        XCTAssertEqual(doc.pageCount, 2)
+        XCTAssertTrue((doc.page(at: 0)?.string ?? "").contains("BaseOnly"))
+        let insertedPage = try XCTUnwrap(doc.page(at: 1))
+        XCTAssertEqual(insertedPage.bounds(for: .mediaBox).width, 300, accuracy: 2)
+        XCTAssertEqual(insertedPage.bounds(for: .mediaBox).height, 200, accuracy: 2)
+    }
+
+    func testInsertExternalPDFSupportsRotationAndEncryptedBase() throws {
+        let base = tmp.appendingPathComponent("base-rot.pdf")
+        try makeMarkerPDF(base, markers: ["BaseA", "BaseB"])
+        // 给当前文档第 1 页加旋转，插入后应保留旋转
+        let rotated = tmp.appendingPathComponent("base-rotated.pdf")
+        try PDFDocumentService.rotatePages(url: base, pageIndices: [0], rotation: 90, outputURL: rotated)
+        let other = tmp.appendingPathComponent("other-insert2.pdf")
+        try makeMarkerPDF(other, markers: ["OtherX"])
+        let out = tmp.appendingPathComponent("rot-insert.pdf")
+        try PDFDocumentService.insertPages(baseURL: rotated, insertIndex: 1, sources: [other], outputURL: out)
+        let doc = try PDFDocumentService.open(url: out)
+        XCTAssertEqual(doc.pageCount, 3)
+        XCTAssertEqual(doc.page(at: 0)?.rotation, 90)
+        XCTAssertTrue((doc.page(at: 1)?.string ?? "").contains("OtherX"))
+        XCTAssertEqual(doc.page(at: 2)?.rotation, 0)
+
+        // 加密当前文档 + 加密待插入文档
+        let encBase = tmp.appendingPathComponent("base-enc.pdf")
+        try DocumentEnhancement.encrypt(url: base, userPassword: "bpw", ownerPassword: nil, outputURL: encBase)
+        let encOther = tmp.appendingPathComponent("other-enc.pdf")
+        try DocumentEnhancement.encrypt(url: other, userPassword: "x", ownerPassword: nil, outputURL: encOther)
+        let out2 = tmp.appendingPathComponent("enc-insert.pdf")
+        XCTAssertThrowsError(try PDFDocumentService.insertPages(baseURL: encBase, insertIndex: 1,
+                                                                sources: [encOther], outputURL: out2))
+    }
+}

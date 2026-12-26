@@ -473,17 +473,17 @@ struct MainWorkspace: View {
                     }
                 }
             }
+            .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
+                // 已打开文档时拖到阅读区 / 组织区：仍按打开 / 合并处理
+                DropLoader.loadURLs(providers) { urls in
+                    OpenExternalFiles.open(urls, state: state)
+                }
+                return true
+            }
         }
         .searchable(text: $state.searchQuery, placement: .toolbar, prompt: "搜索文档内容")
         .onSubmit(of: .search) { state.performSearch() }
         .onChange(of: state.searchQuery) { _, _ in state.performSearch() }
-        .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
-            // 已打开文档时也能拖入外部文件：按拖入顺序还原 URL，多文件弹出合并面板，单文件直接打开
-            DropLoader.loadURLs(providers) { urls in
-                OpenExternalFiles.open(urls, state: state)
-            }
-            return true
-        }
     }
 }
 
@@ -669,12 +669,14 @@ private struct PageReorderDropDelegate: DropDelegate {
     }
 }
 
-// MARK: - 侧边栏（缩略图虚拟滚动 + 拖拽调序）
+// MARK: - 侧边栏（缩略图虚拟滚动 + 拖拽调序 + 外部文件插入）
 
 struct SidebarView: View {
     @EnvironmentObject var state: AppState
     @State private var draggingPageIndex: Int?
     @State private var dropTargetPageIndex: Int?
+    /// 当前正在拖动的页面缩略图 / 行的纵向布局，用于按指针 y 坐标计算「插到哪一页之前」。
+    @State private var pageRowFrames: [Int: CGRect] = [:]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -691,9 +693,10 @@ struct SidebarView: View {
                     Image(systemName: "arrow.up.arrow.down")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text("拖动缩略图调整页序")
+                    Text("拖动缩略图调整页序 · 可拖入 PDF / 图片插入")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     Spacer()
                 }
                 .padding(.horizontal, 10)
@@ -707,8 +710,10 @@ struct SidebarView: View {
                             ForEach(Array(state.pageOrder.enumerated()), id: \.offset) { _, pageIndex in
                                 let cellKey = cellID(doc: doc, pageIndex: pageIndex)
                                 let isDropTarget = dropTargetPageIndex == pageIndex && draggingPageIndex != pageIndex
-                                let insertAbove = isDropTarget && (draggingPageIndex ?? pageIndex) > pageIndex
-                                let insertBelow = isDropTarget && (draggingPageIndex ?? pageIndex) < pageIndex
+                                let extAbove = state.externalDropInsertIndex == pageIndex
+                                let extBelow = state.externalDropInsertIndex == pageIndex + 1
+                                let insertAbove = (isDropTarget && (draggingPageIndex ?? pageIndex) > pageIndex) || extAbove
+                                let insertBelow = (isDropTarget && (draggingPageIndex ?? pageIndex) < pageIndex) || extBelow
 
                                 VStack(spacing: 4) {
                                     if insertAbove {
@@ -734,15 +739,16 @@ struct SidebarView: View {
                                 .padding(.vertical, 5)
                                 .frame(maxWidth: .infinity)
                                 .contentShape(Rectangle())
+                                .background(
+                                    GeometryReader { geo in
+                                        Color.clear.preference(key: PageRowFramePreferenceKey.self,
+                                                               value: [pageIndex: geo.frame(in: .named("sidebarCoord"))])
+                                    }
+                                )
                                 .onTapGesture {
                                     draggingPageIndex = nil
                                     dropTargetPageIndex = nil
-                                    if state.isSelectionMode {
-                                        state.toggleSelection(pageIndex)
-                                    } else {
-                                        state.currentPageIndex = pageIndex
-                                        NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
-                                    }
+                                    state.handlePageClick(pageIndex)
                                 }
                                 .onDrag {
                                     draggingPageIndex = pageIndex
@@ -760,7 +766,10 @@ struct SidebarView: View {
                                         state.currentPageIndex = pageIndex
                                         NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
                                     }
-                                    Button("选中该页") { state.selectedPages = [pageIndex] }
+                                    Button("选中该页") {
+                                        state.selectedPages = [pageIndex]
+                                        state.selectionAnchor = pageIndex
+                                    }
                                     Divider()
                                     Button("上移一页") {
                                         PageOrganizer.reorder(from: pageIndex, to: pageIndex - 1, state: state)
@@ -774,9 +783,25 @@ struct SidebarView: View {
                                     Button("删除此页", role: .destructive) { PageOrganizer.delete(pages: [pageIndex], state: state) }
                                 }
                             }
+                            // 列表末尾追加区（拖到最后一页下方 → 插入到文档末尾）
+                            Color.clear
+                                .frame(height: 28)
+                                .overlay(
+                                    Capsule()
+                                        .fill(state.externalDropInsertIndex == doc.pageCount ? Color.accentColor : Color.clear)
+                                        .frame(height: 3)
+                                        .padding(.horizontal, 8)
+                                )
                         }
                         .padding(8)
+                        .onPreferenceChange(PageRowFramePreferenceKey.self) { frames in
+                            pageRowFrames = frames
+                        }
                     }
+                    .coordinateSpace(name: "sidebarCoord")
+                    // 侧栏整体作为外部文件落点：按指针 y 坐标判定插入到哪一页之前
+                    .onDrop(of: [UTType.fileURL.identifier],
+                            delegate: SidebarExternalDropDelegate(state: state, pageRowFrames: pageRowFrames, pageCount: doc.pageCount))
                     .onChange(of: state.currentPageIndex) { _, new in
                         if let doc = state.document {
                             withAnimation { proxy.scrollTo(cellID(doc: doc, pageIndex: new), anchor: .center) }
@@ -785,6 +810,7 @@ struct SidebarView: View {
                     .onChange(of: state.documentURL) { _, _ in
                         draggingPageIndex = nil
                         dropTargetPageIndex = nil
+                        state.externalDropInsertIndex = nil
                     }
                 }
             } else {
@@ -796,6 +822,66 @@ struct SidebarView: View {
     /// 缩略图唯一键：包含文档实例身份、页码与页面旋转角，切换文档/旋转/删页后强制刷新。
     private func cellID(doc: PDFDocument, pageIndex: Int) -> String {
         "\(ObjectIdentifier(doc).hashValue)-\(pageIndex)-\(doc.page(at: pageIndex)?.rotation ?? 0)"
+    }
+}
+
+/// 记录每一页缩略图行在侧栏坐标系中的位置，供外部文件拖入时按鼠标 y 坐标计算插入落点。
+private struct PageRowFramePreferenceKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// 侧栏外部文件拖入委托：按指针 y 坐标找到最近的页行分隔位置（页上半区=插到该页前，下半区=插到该页后）。
+private struct SidebarExternalDropDelegate: DropDelegate {
+    let state: AppState
+    let pageRowFrames: [Int: CGRect]
+    let pageCount: Int
+
+    func validateDrop(info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [.fileURL])
+    }
+
+    func dropEntered(info: DropInfo) {
+        state.externalDropInsertIndex = insertIndex(for: info)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        state.externalDropInsertIndex = insertIndex(for: info)
+        return DropProposal(operation: .copy)
+    }
+
+    func dropExited(info: DropInfo) {
+        state.externalDropInsertIndex = nil
+    }
+
+    /// 按指针 y 坐标在缩略图行分隔位置中找落点：页上半区=插到该页之前，下半区=插到该页之后。
+    private func insertIndex(for info: DropInfo) -> Int? {
+        let y = info.location.y
+        let sorted = pageRowFrames.sorted { $0.value.minY < $1.value.minY }
+        guard let first = sorted.first, let last = sorted.last else { return nil }
+        // 在首行上方 / 末行下方留出半行容差，空白区域不显示插入线
+        guard y >= first.value.minY - 12, y <= last.value.maxY + 12 else { return nil }
+        for (pageIndex, frame) in sorted where y < frame.midY {
+            return pageIndex
+        }
+        return pageCount
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        let insertIndex = state.externalDropInsertIndex ?? 0
+        state.externalDropInsertIndex = nil
+        let providers = info.itemProviders(for: [UTType.fileURL.identifier])
+        DropLoader.loadURLs(providers) { urls in
+            let supported = urls.filter { $0.pathExtension.lowercased() == "pdf" || ImageSupport.isSupportedImage($0) }
+            guard !supported.isEmpty else {
+                state.errorMessage = "只能拖入 PDF 或图片（JPG / PNG / HEIC / TIFF / BMP / GIF / WebP）。"
+                return
+            }
+            PageOrganizer.insertExternalFiles(supported, at: insertIndex, state: state)
+        }
+        return true
     }
 }
 
@@ -834,7 +920,7 @@ struct PageOrganizerGridView: View {
                 }
                 .disabled(doc.pageCount <= 1 || state.effectiveSelection.count >= doc.pageCount)
                 Spacer()
-                Text("直接拖动页面卡片调整顺序 · 双击返回阅读")
+                Text("⌘ 点击多选 · ⇧ 点击连选 · 直接拖动页面卡片调整顺序 · 双击返回阅读")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -870,7 +956,7 @@ struct PageOrganizerGridView: View {
                             .onTapGesture {
                                 draggingPageIndex = nil
                                 dropTargetPageIndex = nil
-                                state.toggleSelection(pageIndex)
+                                state.handlePageClick(pageIndex)
                             }
                             .onDrag {
                                 draggingPageIndex = pageIndex
@@ -1081,6 +1167,7 @@ struct PDFViewWrapper: NSViewRepresentable {
         if initialPage > 0, let page = doc.page(at: initialPage) {
             view.go(to: page)
         }
+        context.coordinator.lastSyncedPage = initialPage
         Task { @MainActor in
             state.currentZoomScale = view.scaleFactor
             state.flashPageSizeHUD()
@@ -1097,6 +1184,7 @@ struct PDFViewWrapper: NSViewRepresentable {
             if let page = doc.page(at: targetIdx) {
                 nsView.go(to: page)
             }
+            context.coordinator.lastSyncedPage = targetIdx
             Task { @MainActor in
                 state.currentZoomScale = nsView.scaleFactor
                 state.flashPageSizeHUD()
@@ -1110,6 +1198,17 @@ struct PDFViewWrapper: NSViewRepresentable {
         } else if hitKey.isEmpty {
             context.coordinator.lastHitKey = ""
         }
+        // 在缩略图栏按住 ⌘ / ⇧ 点击翻页时（不发送 jump 通知），
+        // 同步把阅读区滚动到 state.currentPageIndex 对应页。
+        if context.coordinator.lastSyncedPage != state.currentPageIndex {
+            if context.coordinator.lastSyncedPage != nil {
+                let targetIdx = min(max(0, state.currentPageIndex), max(0, doc.pageCount - 1))
+                if let page = doc.page(at: targetIdx) {
+                    nsView.go(to: page)
+                }
+            }
+            context.coordinator.lastSyncedPage = state.currentPageIndex
+        }
     }
 
     static func dismantleNSView(_ nsView: GerbeePDFView, coordinator: Coordinator) {
@@ -1120,18 +1219,22 @@ struct PDFViewWrapper: NSViewRepresentable {
     final class Coordinator: NSObject {
         weak var pdfView: PDFView?
         let state: AppState
+        /// 最近一次同步到 PDFView 的页码（用来捕捉「只改 state.currentPageIndex、未发 jump 通知」的翻页）。
+        var lastSyncedPage: Int?
         var lastHitKey: String = ""
         init(state: AppState) { self.state = state }
 
         @objc func jump(_ note: Notification) {
             guard let idx = note.object as? Int, let page = pdfView?.document?.page(at: idx) else { return }
             pdfView?.go(to: page)
+            lastSyncedPage = idx
         }
 
         @objc func pageChanged(_ note: Notification) {
             guard let page = pdfView?.currentPage, let doc = pdfView?.document else { return }
             let idx = doc.index(for: page)
             let scale = pdfView?.scaleFactor ?? 1.0
+            lastSyncedPage = idx
             Task { @MainActor in
                 state.currentZoomScale = scale
                 if state.currentPageIndex != idx {
@@ -1170,6 +1273,48 @@ struct PDFViewWrapper: NSViewRepresentable {
 // MARK: - 页面组织操作（接入会话暂存 + ⌘Z 撤销栈）
 
 enum PageOrganizer {
+    /// 把外部文件（PDF / 图片）插入到当前文档的指定位置（0-based，等于页数时追加到末尾）。
+    /// 走「会话暂存 + ⌘Z 撤销」流程，与拖拽重排 / 删页 / 旋转保持一致。
+    @MainActor
+    static func insertExternalFiles(_ files: [URL], at insertIndex: Int, state: AppState) {
+        guard let url = state.documentURL, let doc = state.document, !files.isEmpty else { return }
+        let total = doc.pageCount
+        let pos = min(max(0, insertIndex), total)
+        let password = state.currentPassword
+        let sources = files
+        var insertedCount = 0
+        for f in sources {
+            if ImageSupport.isSupportedImage(f) {
+                insertedCount += 1
+            } else if let sum = try? PDFDocumentService.summary(url: f), sum.pageCount > 0 {
+                insertedCount += sum.pageCount
+            } else {
+                state.errorMessage = "无法读取要插入的文件：\(f.lastPathComponent)"
+                return
+            }
+        }
+        guard insertedCount > 0 else { return }
+        let out = state.makeWorkingSnapshotURL(prefix: "insert")
+        let count = insertedCount
+        state.runTask("正在插入 \(count) 页…", onSuccess: { _ in
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "插入 \(count) 页",
+                    keepingPage: pos,
+                    selectedPages: [],
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
+        }) { progress in
+            try PDFDocumentService.insertPages(baseURL: url, insertIndex: pos, sources: sources,
+                                               outputURL: out, password: password, progress: progress)
+            return "已插入 \(count) 页到第 \(pos + 1) 页位置（⌘Z 撤销，⌘S 保存）"
+        }
+    }
+
     @MainActor
     static func reorder(from sourceIndex: Int, to destinationIndex: Int, state: AppState) {
         guard let url = state.documentURL, let doc = state.document else { return }

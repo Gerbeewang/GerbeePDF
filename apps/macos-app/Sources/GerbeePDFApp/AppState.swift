@@ -53,7 +53,11 @@ final class AppState: ObservableObject {
 
     // 选择与页面组织
     @Published var selectedPages: Set<Int> = []
+    /// 区间选择的锚点（Shift 点击以它为起点，与 selectedPages 一起维护）。
+    @Published var selectionAnchor: Int?
     @Published var isSelectionMode = false
+    /// 正在把外部 PDF / 图片拖到侧栏或阅读区时，显示插入提示位置（0...pageCount，插入到该页之前）。
+    @Published var externalDropInsertIndex: Int?
     @Published var currentPageIndex: Int = 0
     @Published var pageOrder: [Int] = []   // 当前页序（重排后替换）
 
@@ -400,6 +404,7 @@ final class AppState: ObservableObject {
         currentPassword = password
         pendingOpenURL = nil
         selectedPages = selection
+        selectionAnchor = selection.sorted().first
         currentPageIndex = pageIndex
         pageOrder = Array(0..<doc.pageCount)
         searchQuery = ""
@@ -506,6 +511,8 @@ final class AppState: ObservableObject {
         needsPassword = false
         pendingPassword = ""
         selectedPages = []
+        selectionAnchor = nil
+        externalDropInsertIndex = nil
         searchHits = []
         activeSearchHit = nil
         pageOrder = []
@@ -525,15 +532,46 @@ final class AppState: ObservableObject {
 
     func toggleSelection(_ index: Int) {
         if selectedPages.contains(index) { selectedPages.remove(index) } else { selectedPages.insert(index) }
+        selectionAnchor = index
+    }
+
+    /// 点击页面：普通点击按原行为处理；⌘ 点击切换该页选中；⇧ 点击从锚点（或当前页）连续选中到该页。
+    func handlePageClick(_ index: Int) {
+        let mods = NSEvent.modifierFlags
+        if mods.contains(.command) {
+            isSelectionMode = true
+            toggleSelection(index)
+            return
+        }
+        if mods.contains(.shift) {
+            isSelectionMode = true
+            let anchor = selectionAnchor ?? currentPageIndex
+            let lower = min(anchor, index)
+            let upper = max(anchor, index)
+            selectedPages = Set(lower...upper)
+            selectionAnchor = anchor
+            currentPageIndex = index
+            return
+        }
+        if isSelectionMode {
+            toggleSelection(index)
+        } else {
+            selectionAnchor = index
+            selectedPages = []
+            currentPageIndex = index
+            NotificationCenter.default.post(name: .gerbeeJumpToPage, object: index)
+        }
     }
 
     func selectAllPages() {
         guard let doc = document else { return }
         selectedPages = Set(0..<doc.pageCount)
+        selectionAnchor = 0
     }
 
     func clearSelection() {
         selectedPages = []
+        selectionAnchor = nil
     }
 
     var selectedIndicesSorted: [Int] {

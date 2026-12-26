@@ -452,6 +452,39 @@ public final class PDFDocumentService: @unchecked Sendable {
         try compose(pages: refs, options: MergeOptions(outputURL: outputURL))
     }
 
+    /// 在指定位置插入外部文件（PDF 或图片）的页面。
+    /// - Parameters:
+    ///   - baseURL: 当前文档路径
+    ///   - insertIndex: 插入位置（0-based；等于当前页数时追加到末尾）
+    ///   - sources: 要插入的 PDF / 图片路径，按顺序展开放入
+    ///   - password: 当前文档密码
+    public static func insertPages(baseURL: URL, insertIndex: Int, sources: [URL],
+                                   outputURL: URL, password: String? = nil,
+                                   progress: ProgressHandler? = nil) throws {
+        guard !sources.isEmpty else { throw PDFEngineError.emptyDocument }
+        let baseDoc = try open(url: baseURL, password: password)
+        let total = baseDoc.pageCount
+        let pos = min(max(0, insertIndex), total)
+
+        var refs: [PDFPageRef] = (0..<total).map {
+            PDFPageRef(source: baseURL, pageIndex: $0, password: password)
+        }
+        var incoming: [PDFPageRef] = []
+        for source in sources {
+            if ImageSupport.isSupportedImage(source) {
+                incoming.append(PDFPageRef(source: source, pageIndex: 0))
+            } else {
+                let srcDoc = try open(url: source)
+                for i in 0..<srcDoc.pageCount {
+                    incoming.append(PDFPageRef(source: source, pageIndex: i))
+                }
+            }
+        }
+        guard !incoming.isEmpty else { throw PDFEngineError.emptyDocument }
+        refs.insert(contentsOf: incoming, at: pos)
+        try compose(pages: refs, options: MergeOptions(outputURL: outputURL), progress: progress)
+    }
+
     /// 提取指定页到新文档。
     public static func extractPages(url: URL, pageIndices: [Int], outputURL: URL, password: String? = nil) throws {
         let doc = try open(url: url, password: password)
