@@ -5,13 +5,15 @@
 ## v0.3.6 — 2026-12-26
 
 ### 中文（`[仅 macOS]` · Windows 用户可跳过本版）
-- **新增拖入外部 PDF 或图片插入页面（仿 Adobe Acrobat）**：把 PDF、JPG、PNG 等文件拖到左侧缩略图栏的某页上半区/下半区或列表底部，按落点插入整份文件（多页 PDF 按页展开、图片自动转为一页）；拖到第 1 页缩略图下半区即在第 1 页之后插入新页，拖到第 2 页上半区则插到第 2 页之前，蓝色插入线实时提示落点。插入走会话暂存 + `⌘Z` 撤销 + `⌘S` 保存，与重排/删页/旋转一致。
-- **新增页面多选快捷键（⌘ 点击 / ⇧ 点击）**：在左侧缩略图栏与「组织」网格中按住 `⌘` 点击可逐个加选/减选，按住 `⇧` 点击可从锚点页连续选中到当前页（如点第 1 页再 `⇧` 点第 5 页即选中 1–5 页）；同时修复仅改页码时阅读区不同步滚动的问题。
+- **新增仿 Adobe Acrobat 页间横线与拖入 PDF / 图片插入页面**：左侧缩略图栏每两页之间常驻清晰横线分隔；将外部 PDF 或图片（JPG / PNG / HEIC / TIFF / BMP / GIF / WebP）直接拖入左侧缩略图栏或「组织」网格任意位置（含第 1/2 页间横线、某页下半区或底部空白区），高亮蓝色插入线精准指示落点并在该位置展开插入页面（支持 `⌘Z` 撤销与 `⌘S` 保存）。
+- **新增拖出页面到任意位置快捷提取 PDF**：从左侧缩略图栏或「组织」网格直接把单页或多选页面拖到桌面、访达文件夹、邮件、微信、浏览器或其它应用中，松手即按页码生成并提取为独立 PDF（如 `文档-第2页.pdf` / `文档-第1,3-5页.pdf`），不影响原文档。
+- **优化页面多选与右键批量操作（⌘ / ⇧）**：在左侧缩略图栏按住 `⌘` 加选/减选或 `⇧` 连续选中时保持当前阅读视图不被强制切走，并实时同步滚动；缩略图与组织网格右键菜单（旋转、提取、删除）与拖拽调序/拖出自动作用于全部已选页面。
 - 版本号 `v0.3.6`（Build 10），仅 macOS 变更。
 
 ### English (`[macOS only]` · Windows users can skip)
-- **Drag external PDFs or images into the thumbnail sidebar to insert pages (Adobe Acrobat style)**: drop a PDF, JPG, PNG, etc. onto the upper/lower half of a thumbnail or at the end of the list to insert the whole file at that position (multi-page PDFs expand page by page; images become a single page). Dropping on the lower half of page 1 inserts right after page 1; dropping on the upper half of page 2 inserts before page 2, with a live blue insertion line showing the target slot. Insertions use the session-staged workflow with `⌘Z` undo and `⌘S` save.
-- **Page multi-selection modifiers (`⌘`-click / `⇧`-click)**: in both the thumbnail sidebar and the Organizer grid, hold `⌘` to toggle individual pages, or hold `⇧` to select a contiguous range from the last clicked anchor page (click page 1 then `⇧`-click page 5 selects pages 1–5). Also fixed the reader not scrolling when the page index is changed programmatically.
+- **Adobe Acrobat-style inter-page dividers & drag-in PDF/image insertion**: thumbnail rows now display horizontal divider lines between pages (e.g. between pages 1 and 2); drag external PDFs or images into any slot in the thumbnail sidebar or Organizer grid (including below the last page) with a live blue insertion bar and full `⌘Z` undo / `⌘S` save support.
+- **Drag pages out anywhere to extract PDFs**: drag single or multi-selected pages from the thumbnail sidebar or Organizer grid directly onto the Desktop, Finder folders, Mail, browsers, or any other app to instantly extract those pages as a standalone PDF (`name-第2页.pdf` / `name-第1,3-5页.pdf`) without modifying the open document.
+- **Refined `⌘`-click / `⇧`-click multi-selection & batch actions**: multi-selecting in the thumbnail sidebar keeps Reading mode intact while syncing scroll position; context menus and drag-reorder/drag-extract act on all selected pages together.
 - Version `v0.3.6` (Build 10); macOS-only changes.
 
 ## v0.3.5 — 2026-12-26

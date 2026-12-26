@@ -473,13 +473,7 @@ struct MainWorkspace: View {
                     }
                 }
             }
-            .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
-                // 已打开文档时拖到阅读区 / 组织区：仍按打开 / 合并处理
-                DropLoader.loadURLs(providers) { urls in
-                    OpenExternalFiles.open(urls, state: state)
-                }
-                return true
-            }
+            .onDrop(of: [UTType.fileURL], delegate: MainWorkspaceExternalDropDelegate(state: state))
         }
         .searchable(text: $state.searchQuery, placement: .toolbar, prompt: "搜索文档内容")
         .onSubmit(of: .search) { state.performSearch() }
@@ -609,91 +603,34 @@ struct DocumentHeaderBar: View {
     }
 }
 
-// MARK: - 拖拽重排协调器
-
-/// 左侧缩略图栏与「组织」网格共用的页面拖拽重排 DropDelegate（使用 plainText 前缀，不与外部文件 fileURL 冲突）。
-private struct PageReorderDropDelegate: DropDelegate {
-    let targetPageIndex: Int
-    @Binding var draggingPageIndex: Int?
-    @Binding var dropTargetPageIndex: Int?
-    let state: AppState
-
-    static let payloadPrefix = "gerbee-page:"
-
-    func validateDrop(info: DropInfo) -> Bool {
-        draggingPageIndex != nil || info.hasItemsConforming(to: [.utf8PlainText, .plainText])
-    }
-
-    func dropEntered(info: DropInfo) {
-        guard draggingPageIndex != targetPageIndex else { return }
-        dropTargetPageIndex = targetPageIndex
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        if draggingPageIndex != targetPageIndex {
-            dropTargetPageIndex = targetPageIndex
-        }
-        return DropProposal(operation: .move)
-    }
-
-    func dropExited(info: DropInfo) {
-        if dropTargetPageIndex == targetPageIndex {
-            dropTargetPageIndex = nil
-        }
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        let target = targetPageIndex
-        dropTargetPageIndex = nil
-        if let source = draggingPageIndex {
-            draggingPageIndex = nil
-            guard source != target else { return false }
-            Task { @MainActor in
-                PageOrganizer.reorder(from: source, to: target, state: state)
-            }
-            return true
-        }
-        // 兜底：从 NSItemProvider 解码页索引
-        let providers = info.itemProviders(for: [.plainText])
-        guard let provider = providers.first else { return false }
-        provider.loadObject(ofClass: NSString.self) { object, _ in
-            guard let str = object as? String,
-                  str.hasPrefix(Self.payloadPrefix),
-                  let source = Int(str.dropFirst(Self.payloadPrefix.count)),
-                  source != target else { return }
-            Task { @MainActor in
-                PageOrganizer.reorder(from: source, to: target, state: state)
-            }
-        }
-        return true
-    }
-}
-
-// MARK: - 侧边栏（缩略图虚拟滚动 + 拖拽调序 + 外部文件插入）
+// MARK: - 侧边栏（缩略图虚拟滚动 + 页间横线 + 拖入插入 + 拖出提取 + ⌘/⇧ 多选）
 
 struct SidebarView: View {
     @EnvironmentObject var state: AppState
-    @State private var draggingPageIndex: Int?
-    @State private var dropTargetPageIndex: Int?
-    /// 当前正在拖动的页面缩略图 / 行的纵向布局，用于按指针 y 坐标计算「插到哪一页之前」。
-    @State private var pageRowFrames: [Int: CGRect] = [:]
+    @State private var activeInsertSlot: Int?
+    @State private var frameStore = DropFrameStore()
 
     var body: some View {
         VStack(spacing: 0) {
-            if state.isSelectionMode {
-                HStack {
+            if state.isSelectionMode || !state.selectedPages.isEmpty {
+                HStack(spacing: 6) {
                     Button("全选") { state.selectAllPages() }
                     Button("清空") { state.clearSelection() }
+                        .disabled(state.selectedPages.isEmpty)
                     Spacer()
-                    Text("已选 \(state.selectedPages.count) 页").font(.caption).foregroundStyle(.secondary)
-                }.padding(.horizontal, 8).padding(.vertical, 6)
+                    Text("已选 \(state.selectedPages.count) 页")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
                 Divider()
-            } else if let doc = state.document, doc.pageCount > 1 {
+            } else if state.document != nil {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.up.arrow.down")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text("拖动缩略图调整页序 · 可拖入 PDF / 图片插入")
+                    Text("拖动调序/拖出提取 · 拖入 PDF 插入")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -707,110 +644,97 @@ struct SidebarView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 0) {
-                            ForEach(Array(state.pageOrder.enumerated()), id: \.offset) { _, pageIndex in
-                                let cellKey = cellID(doc: doc, pageIndex: pageIndex)
-                                let isDropTarget = dropTargetPageIndex == pageIndex && draggingPageIndex != pageIndex
-                                let extAbove = state.externalDropInsertIndex == pageIndex
-                                let extBelow = state.externalDropInsertIndex == pageIndex + 1
-                                let insertAbove = (isDropTarget && (draggingPageIndex ?? pageIndex) > pageIndex) || extAbove
-                                let insertBelow = (isDropTarget && (draggingPageIndex ?? pageIndex) < pageIndex) || extBelow
+                            AdobeInsertionLine(active: activeInsertSlot == 0, axis: .horizontal)
 
-                                VStack(spacing: 4) {
-                                    if insertAbove {
-                                        Capsule()
-                                            .fill(Color.accentColor)
-                                            .frame(height: 3)
-                                            .padding(.horizontal, 8)
-                                    }
-                                    ThumbnailCell(pageIndex: pageIndex, doc: doc, maxCardWidth: 190, maxCardHeight: 200)
-                                        .opacity(draggingPageIndex == pageIndex ? 0.45 : 1.0)
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 8)
-                                                .stroke(isDropTarget ? Color.accentColor : .clear, lineWidth: 2)
+                            ForEach(Array(state.pageOrder.enumerated()), id: \.offset) { displayIdx, pageIndex in
+                                let cellKey = cellID(doc: doc, pageIndex: pageIndex)
+                                let isDragging = state.activeInternalDragPages?.contains(pageIndex) ?? false
+                                let actionTargets = state.actionPages(for: pageIndex)
+                                let multiCount = actionTargets.count
+
+                                ThumbnailCell(pageIndex: pageIndex, doc: doc, maxCardWidth: 190, maxCardHeight: 200)
+                                    .padding(.vertical, 4)
+                                    .frame(maxWidth: .infinity)
+                                    .contentShape(Rectangle())
+                                    .opacity(isDragging ? 0.42 : 1.0)
+                                    .overlay(
+                                        PageThumbnailInteractionOverlay(
+                                            pageIndex: pageIndex,
+                                            doc: doc,
+                                            state: state,
+                                            onDoubleClick: nil
                                         )
-                                        .id(cellKey)
-                                    if insertBelow {
-                                        Capsule()
-                                            .fill(Color.accentColor)
-                                            .frame(height: 3)
-                                            .padding(.horizontal, 8)
+                                    )
+                                    .background(
+                                        GeometryReader { geo in
+                                            Color.clear.preference(
+                                                key: SidebarRowFramePreferenceKey.self,
+                                                value: [displayIdx: geo.frame(in: .named("sidebarCoord"))]
+                                            )
+                                        }
+                                    )
+                                    .id(cellKey)
+                                    .contextMenu {
+                                        Button("跳转到此页") {
+                                            state.isSelectionMode = false
+                                            state.currentPageIndex = pageIndex
+                                            NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                                        }
+                                        Button("选中该页") {
+                                            state.selectedPages = [pageIndex]
+                                            state.selectionAnchor = pageIndex
+                                        }
+                                        Divider()
+                                        Button("上移一页") {
+                                            PageOrganizer.reorder(from: pageIndex, to: pageIndex - 1, state: state)
+                                        }.disabled(pageIndex <= 0)
+                                        Button("下移一页") {
+                                            PageOrganizer.reorder(from: pageIndex, to: pageIndex + 1, state: state)
+                                        }.disabled(pageIndex >= doc.pageCount - 1)
+                                        Divider()
+                                        Button(multiCount > 1 ? "旋转所选 \(multiCount) 页 90°" : "旋转 90°") {
+                                            PageOrganizer.rotate(pages: actionTargets, degrees: 90, state: state)
+                                        }
+                                        Button(multiCount > 1 ? "提取所选 \(multiCount) 页" : "提取此页") {
+                                            PageOrganizer.extract(pages: actionTargets, state: state)
+                                        }
+                                        Button(multiCount > 1 ? "删除所选 \(multiCount) 页" : "删除此页", role: .destructive) {
+                                            PageOrganizer.delete(pages: actionTargets, state: state)
+                                        }
+                                        .disabled(doc.pageCount <= 1 || actionTargets.count >= doc.pageCount)
                                     }
-                                }
-                                .padding(.vertical, 5)
-                                .frame(maxWidth: .infinity)
-                                .contentShape(Rectangle())
-                                .background(
-                                    GeometryReader { geo in
-                                        Color.clear.preference(key: PageRowFramePreferenceKey.self,
-                                                               value: [pageIndex: geo.frame(in: .named("sidebarCoord"))])
-                                    }
-                                )
-                                .onTapGesture {
-                                    draggingPageIndex = nil
-                                    dropTargetPageIndex = nil
-                                    state.handlePageClick(pageIndex)
-                                }
-                                .onDrag {
-                                    draggingPageIndex = pageIndex
-                                    return NSItemProvider(object: "\(PageReorderDropDelegate.payloadPrefix)\(pageIndex)" as NSString)
-                                }
-                                .onDrop(of: [.utf8PlainText, .plainText], delegate: PageReorderDropDelegate(
-                                    targetPageIndex: pageIndex,
-                                    draggingPageIndex: $draggingPageIndex,
-                                    dropTargetPageIndex: $dropTargetPageIndex,
-                                    state: state
-                                ))
-                                .contextMenu {
-                                    Button("跳转到此页") {
-                                        state.isSelectionMode = false
-                                        state.currentPageIndex = pageIndex
-                                        NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
-                                    }
-                                    Button("选中该页") {
-                                        state.selectedPages = [pageIndex]
-                                        state.selectionAnchor = pageIndex
-                                    }
-                                    Divider()
-                                    Button("上移一页") {
-                                        PageOrganizer.reorder(from: pageIndex, to: pageIndex - 1, state: state)
-                                    }.disabled(pageIndex <= 0)
-                                    Button("下移一页") {
-                                        PageOrganizer.reorder(from: pageIndex, to: pageIndex + 1, state: state)
-                                    }.disabled(pageIndex >= doc.pageCount - 1)
-                                    Divider()
-                                    Button("旋转 90°") { PageOrganizer.rotate(pages: [pageIndex], degrees: 90, state: state) }
-                                    Button("提取此页") { PageOrganizer.extract(pages: [pageIndex], state: state) }
-                                    Button("删除此页", role: .destructive) { PageOrganizer.delete(pages: [pageIndex], state: state) }
-                                }
+
+                                // 第 1 页与第 2 页等相邻页之间的横线，同时作为插入落点指示线
+                                AdobeInsertionLine(active: activeInsertSlot == displayIdx + 1, axis: .horizontal)
                             }
-                            // 列表末尾追加区（拖到最后一页下方 → 插入到文档末尾）
+
+                            // 列表末尾空白托底区：即使只有 1~2 页，拖入底部空白处也稳定追加到最后一页下方
                             Color.clear
-                                .frame(height: 28)
-                                .overlay(
-                                    Capsule()
-                                        .fill(state.externalDropInsertIndex == doc.pageCount ? Color.accentColor : Color.clear)
-                                        .frame(height: 3)
-                                        .padding(.horizontal, 8)
-                                )
+                                .frame(maxWidth: .infinity)
+                                .frame(minHeight: 80)
                         }
                         .padding(8)
-                        .onPreferenceChange(PageRowFramePreferenceKey.self) { frames in
-                            pageRowFrames = frames
+                        .onPreferenceChange(SidebarRowFramePreferenceKey.self) { frames in
+                            frameStore.frames = frames
                         }
                     }
                     .coordinateSpace(name: "sidebarCoord")
-                    // 侧栏整体作为外部文件落点：按指针 y 坐标判定插入到哪一页之前
-                    .onDrop(of: [UTType.fileURL.identifier],
-                            delegate: SidebarExternalDropDelegate(state: state, pageRowFrames: pageRowFrames, pageCount: doc.pageCount))
+                    .onDrop(of: [.gerbeePageDrag, .fileURL],
+                            delegate: UnifiedPageDropDelegate(
+                                mode: .sidebar,
+                                state: state,
+                                frameStore: frameStore,
+                                pageCount: doc.pageCount,
+                                activeInsertSlot: $activeInsertSlot
+                            ))
                     .onChange(of: state.currentPageIndex) { _, new in
                         if let doc = state.document {
                             withAnimation { proxy.scrollTo(cellID(doc: doc, pageIndex: new), anchor: .center) }
                         }
                     }
                     .onChange(of: state.documentURL) { _, _ in
-                        draggingPageIndex = nil
-                        dropTargetPageIndex = nil
-                        state.externalDropInsertIndex = nil
+                        activeInsertSlot = nil
+                        frameStore.frames.removeAll()
                     }
                 }
             } else {
@@ -825,73 +749,27 @@ struct SidebarView: View {
     }
 }
 
-/// 记录每一页缩略图行在侧栏坐标系中的位置，供外部文件拖入时按鼠标 y 坐标计算插入落点。
-private struct PageRowFramePreferenceKey: PreferenceKey {
+private struct SidebarRowFramePreferenceKey: PreferenceKey {
     static var defaultValue: [Int: CGRect] = [:]
     static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
         value.merge(nextValue(), uniquingKeysWith: { _, new in new })
     }
 }
 
-/// 侧栏外部文件拖入委托：按指针 y 坐标找到最近的页行分隔位置（页上半区=插到该页前，下半区=插到该页后）。
-private struct SidebarExternalDropDelegate: DropDelegate {
-    let state: AppState
-    let pageRowFrames: [Int: CGRect]
-    let pageCount: Int
-
-    func validateDrop(info: DropInfo) -> Bool {
-        info.hasItemsConforming(to: [.fileURL])
-    }
-
-    func dropEntered(info: DropInfo) {
-        state.externalDropInsertIndex = insertIndex(for: info)
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        state.externalDropInsertIndex = insertIndex(for: info)
-        return DropProposal(operation: .copy)
-    }
-
-    func dropExited(info: DropInfo) {
-        state.externalDropInsertIndex = nil
-    }
-
-    /// 按指针 y 坐标在缩略图行分隔位置中找落点：页上半区=插到该页之前，下半区=插到该页之后。
-    private func insertIndex(for info: DropInfo) -> Int? {
-        let y = info.location.y
-        let sorted = pageRowFrames.sorted { $0.value.minY < $1.value.minY }
-        guard let first = sorted.first, let last = sorted.last else { return nil }
-        // 在首行上方 / 末行下方留出半行容差，空白区域不显示插入线
-        guard y >= first.value.minY - 12, y <= last.value.maxY + 12 else { return nil }
-        for (pageIndex, frame) in sorted where y < frame.midY {
-            return pageIndex
-        }
-        return pageCount
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        let insertIndex = state.externalDropInsertIndex ?? 0
-        state.externalDropInsertIndex = nil
-        let providers = info.itemProviders(for: [UTType.fileURL.identifier])
-        DropLoader.loadURLs(providers) { urls in
-            let supported = urls.filter { $0.pathExtension.lowercased() == "pdf" || ImageSupport.isSupportedImage($0) }
-            guard !supported.isEmpty else {
-                state.errorMessage = "只能拖入 PDF 或图片（JPG / PNG / HEIC / TIFF / BMP / GIF / WebP）。"
-                return
-            }
-            PageOrganizer.insertExternalFiles(supported, at: insertIndex, state: state)
-        }
-        return true
+private struct GridCardFramePreferenceKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
     }
 }
 
-// MARK: - 主工作区「组织」多列网格视图（拖拽调序 + 批量操作）
+// MARK: - 主工作区「组织」多列网格视图（拖拽调序 + 拖入插入 + 拖出提取 + 批量操作）
 
 struct PageOrganizerGridView: View {
     let doc: PDFDocument
     @EnvironmentObject var state: AppState
-    @State private var draggingPageIndex: Int?
-    @State private var dropTargetPageIndex: Int?
+    @State private var activeInsertSlot: Int?
+    @State private var frameStore = DropFrameStore()
 
     private let columns = [GridItem(.adaptive(minimum: 175, maximum: 220), spacing: 18)]
 
@@ -920,9 +798,10 @@ struct PageOrganizerGridView: View {
                 }
                 .disabled(doc.pageCount <= 1 || state.effectiveSelection.count >= doc.pageCount)
                 Spacer()
-                Text("⌘ 点击多选 · ⇧ 点击连选 · 直接拖动页面卡片调整顺序 · 双击返回阅读")
+                Text("⌘ 多选 · ⇧ 连选 · 拖动调序 / 拖出提取 · 可拖入 PDF 插入 · 双击返回阅读")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
@@ -931,43 +810,57 @@ struct PageOrganizerGridView: View {
             Divider()
 
             ScrollView {
-                LazyVGrid(columns: columns, spacing: 20) {
-                    ForEach(Array(state.pageOrder.enumerated()), id: \.offset) { _, pageIndex in
-                        let isDropTarget = dropTargetPageIndex == pageIndex && draggingPageIndex != pageIndex
+                VStack(spacing: 0) {
+                    LazyVGrid(columns: columns, spacing: 20) {
+                    ForEach(Array(state.pageOrder.enumerated()), id: \.offset) { displayIdx, pageIndex in
+                        let isDragging = state.activeInternalDragPages?.contains(pageIndex) ?? false
+                        let actionTargets = state.actionPages(for: pageIndex)
+                        let multiCount = actionTargets.count
+
                         ThumbnailCell(pageIndex: pageIndex, doc: doc, maxCardWidth: 185, maxCardHeight: 220)
                             .padding(8)
                             .background(
                                 RoundedRectangle(cornerRadius: 10)
-                                    .fill(isDropTarget ? Color.accentColor.opacity(0.12) : Color(nsColor: .controlBackgroundColor).opacity(0.55))
+                                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.55))
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10)
-                                    .stroke(isDropTarget ? Color.accentColor : Color.primary.opacity(0.08), lineWidth: isDropTarget ? 2.5 : 1)
+                                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
                             )
-                            .opacity(draggingPageIndex == pageIndex ? 0.45 : 1.0)
+                            .opacity(isDragging ? 0.42 : 1.0)
                             .contentShape(Rectangle())
-                            .onTapGesture(count: 2) {
-                                draggingPageIndex = nil
-                                dropTargetPageIndex = nil
-                                state.currentPageIndex = pageIndex
-                                state.isSelectionMode = false
-                                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                            .overlay(
+                                PageThumbnailInteractionOverlay(
+                                    pageIndex: pageIndex,
+                                    doc: doc,
+                                    state: state,
+                                    onDoubleClick: {
+                                        state.currentPageIndex = pageIndex
+                                        state.isSelectionMode = false
+                                        NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                                    }
+                                )
+                            )
+                            .overlay(alignment: .leading) {
+                                if activeInsertSlot == displayIdx {
+                                    AdobeInsertionLine(active: true, axis: .vertical)
+                                        .offset(x: -13)
+                                }
                             }
-                            .onTapGesture {
-                                draggingPageIndex = nil
-                                dropTargetPageIndex = nil
-                                state.handlePageClick(pageIndex)
+                            .overlay(alignment: .trailing) {
+                                if displayIdx == doc.pageCount - 1, activeInsertSlot == doc.pageCount {
+                                    AdobeInsertionLine(active: true, axis: .vertical)
+                                        .offset(x: 13)
+                                }
                             }
-                            .onDrag {
-                                draggingPageIndex = pageIndex
-                                return NSItemProvider(object: "\(PageReorderDropDelegate.payloadPrefix)\(pageIndex)" as NSString)
-                            }
-                            .onDrop(of: [.utf8PlainText, .plainText], delegate: PageReorderDropDelegate(
-                                targetPageIndex: pageIndex,
-                                draggingPageIndex: $draggingPageIndex,
-                                dropTargetPageIndex: $dropTargetPageIndex,
-                                state: state
-                            ))
+                            .background(
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: GridCardFramePreferenceKey.self,
+                                        value: [displayIdx: geo.frame(in: .named("gridCoord"))]
+                                    )
+                                }
+                            )
                             .contextMenu {
                                 Button("在阅读模式打开此页") {
                                     state.currentPageIndex = pageIndex
@@ -982,17 +875,40 @@ struct PageOrganizerGridView: View {
                                     PageOrganizer.reorder(from: pageIndex, to: pageIndex + 1, state: state)
                                 }.disabled(pageIndex >= doc.pageCount - 1)
                                 Divider()
-                                Button("旋转 90°") { PageOrganizer.rotate(pages: [pageIndex], degrees: 90, state: state) }
-                                Button("提取此页") { PageOrganizer.extract(pages: [pageIndex], state: state) }
-                                Button("删除此页", role: .destructive) { PageOrganizer.delete(pages: [pageIndex], state: state) }
+                                Button(multiCount > 1 ? "旋转所选 \(multiCount) 页 90°" : "旋转 90°") {
+                                    PageOrganizer.rotate(pages: actionTargets, degrees: 90, state: state)
+                                }
+                                Button(multiCount > 1 ? "提取所选 \(multiCount) 页" : "提取此页") {
+                                    PageOrganizer.extract(pages: actionTargets, state: state)
+                                }
+                                Button(multiCount > 1 ? "删除所选 \(multiCount) 页" : "删除此页", role: .destructive) {
+                                    PageOrganizer.delete(pages: actionTargets, state: state)
+                                }
+                                .disabled(doc.pageCount <= 1 || actionTargets.count >= doc.pageCount)
                             }
                     }
                 }
                 .padding(20)
+                .onPreferenceChange(GridCardFramePreferenceKey.self) { frames in
+                    frameStore.frames = frames
+                }
+                    Color.clear
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 80)
+                }
             }
+            .coordinateSpace(name: "gridCoord")
+            .onDrop(of: [.gerbeePageDrag, .fileURL],
+                    delegate: UnifiedPageDropDelegate(
+                        mode: .grid,
+                        state: state,
+                        frameStore: frameStore,
+                        pageCount: doc.pageCount,
+                        activeInsertSlot: $activeInsertSlot
+                    ))
             .onChange(of: state.documentURL) { _, _ in
-                draggingPageIndex = nil
-                dropTargetPageIndex = nil
+                activeInsertSlot = nil
+                frameStore.frames.removeAll()
             }
         }
     }
@@ -1030,7 +946,7 @@ struct ThumbnailCell: View {
                     RoundedRectangle(cornerRadius: 6)
                         .stroke(selectionBorderColor, lineWidth: borderWidth)
                 )
-                if state.isSelectionMode {
+                if state.isSelectionMode || !state.selectedPages.isEmpty {
                     Image(systemName: state.selectedPages.contains(pageIndex) ? "checkmark.circle.fill" : "circle")
                         .font(.system(size: 20))
                         .foregroundStyle(state.selectedPages.contains(pageIndex) ? Color.accentColor : Color.white)
@@ -1079,6 +995,7 @@ final class GerbeePDFView: PDFView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         removeEventMonitor()
+        configureDropHandling()
         guard let window else {
             setCornerState(false)
             return
@@ -1087,6 +1004,18 @@ final class GerbeePDFView: PDFView {
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .mouseExited]) { [weak self] event in
             self?.handlePointerEvent(event)
             return event
+        }
+    }
+
+    func configureDropHandling() {
+        unregisterDraggedTypesRecursively(in: self)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    private func unregisterDraggedTypesRecursively(in view: NSView) {
+        view.unregisterDraggedTypes()
+        for sub in view.subviews {
+            unregisterDraggedTypesRecursively(in: sub)
         }
     }
 
@@ -1133,6 +1062,41 @@ final class GerbeePDFView: PDFView {
         isInCorner = inside
         onBottomLeftHoverChanged?(inside)
     }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if isInternalPageDrag(sender) { return [] }
+        return hasExternalFileURLs(sender) ? .copy : []
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if isInternalPageDrag(sender) { return [] }
+        return hasExternalFileURLs(sender) ? .copy : []
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if isInternalPageDrag(sender) { return false }
+        let urls = (sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL]) ?? []
+        guard !urls.isEmpty else { return false }
+        Task { @MainActor in
+            OpenExternalFiles.open(urls, state: AppState.shared)
+        }
+        return true
+    }
+
+    private func isInternalPageDrag(_ sender: NSDraggingInfo) -> Bool {
+        if sender.draggingPasteboard.types?.contains(.gerbeePageDrag) == true { return true }
+        return MainActor.assumeIsolated { AppState.shared.activeInternalDragPages != nil }
+    }
+
+    private func hasExternalFileURLs(_ sender: NSDraggingInfo) -> Bool {
+        sender.draggingPasteboard.canReadObject(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        )
+    }
 }
 
 struct PDFViewWrapper: NSViewRepresentable {
@@ -1151,6 +1115,7 @@ struct PDFViewWrapper: NSViewRepresentable {
         view.displaysPageBreaks = true
         view.backgroundColor = NSColor.windowBackgroundColor
         view.document = doc
+        view.configureDropHandling()
         view.onBottomLeftHoverChanged = { [weak state = self.state] hovering in
             Task { @MainActor in
                 state?.isHoveringBottomLeftCorner = hovering
@@ -1180,6 +1145,7 @@ struct PDFViewWrapper: NSViewRepresentable {
         PrintService.Console.shared.currentDocumentURL = state.documentURL
         if nsView.document !== doc {
             nsView.document = doc
+            nsView.configureDropHandling()
             let targetIdx = min(max(0, state.currentPageIndex), max(0, doc.pageCount - 1))
             if let page = doc.page(at: targetIdx) {
                 nsView.go(to: page)
@@ -1312,6 +1278,44 @@ enum PageOrganizer {
             try PDFDocumentService.insertPages(baseURL: url, insertIndex: pos, sources: sources,
                                                outputURL: out, password: password, progress: progress)
             return "已插入 \(count) 页到第 \(pos + 1) 页位置（⌘Z 撤销，⌘S 保存）"
+        }
+    }
+
+    @MainActor
+    static func reorderMultiple(moving: [Int], insertSlot: Int, state: AppState) {
+        guard let url = state.documentURL, let doc = state.document else { return }
+        let total = doc.pageCount
+        guard total > 1 else { return }
+        let newOrder = PDFDocumentService.reorderedOrder(totalCount: total, moving: moving, insertSlot: insertSlot)
+        guard newOrder != Array(0..<total) else { return }
+
+        let newSelection: Set<Int> = Set(state.selectedPages.compactMap { oldIdx in
+            newOrder.firstIndex(of: oldIdx)
+        })
+        let focusOld = moving.sorted().first ?? 0
+        let destinationIndex = newOrder.firstIndex(of: focusOld) ?? 0
+        let out = state.makeWorkingSnapshotURL(prefix: "reorder")
+        let password = state.currentPassword
+        let movedCount = Set(moving.filter { $0 >= 0 && $0 < total }).count
+        state.runTask("正在调整页面顺序…", onSuccess: { _ in
+            Task { @MainActor in
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: movedCount > 1 ? "移动 \(movedCount) 页" : "调整页面顺序",
+                    keepingPage: destinationIndex,
+                    selectedPages: newSelection,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
+        }) { progress in
+            try PDFDocumentService.reorder(url: url, newOrder: newOrder, outputURL: out, password: password)
+            progress(1)
+            if movedCount > 1 {
+                return "已移动 \(movedCount) 页（⌘Z 撤销，⌘S 保存）"
+            }
+            return "已将第 \(focusOld + 1) 页移动到第 \(destinationIndex + 1) 页（⌘Z 撤销，⌘S 保存）"
         }
     }
 
@@ -1721,7 +1725,7 @@ enum MergeInputPreparation {
     }
 }
 
-/// 拖放回调解析：按拖入顺序还原文件 URL（loadItem 并发完成，需按索引回填）。
+/// 拖放回调解析：按拖入顺序还原文件 URL（兼容 Data / URL / String 三种 loadItem 返回形态）。
 enum DropLoader {
     static func loadURLs(_ providers: [NSItemProvider], completion: @escaping @MainActor ([URL]) -> Void) {
         let group = DispatchGroup()
@@ -1730,14 +1734,33 @@ enum DropLoader {
         for (i, p) in providers.enumerated() {
             group.enter()
             p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                defer { group.leave() }
-                guard let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                lock.lock(); slots[i] = url; lock.unlock()
+                if let url = extractURL(from: item) {
+                    lock.lock(); slots[i] = url; lock.unlock()
+                    group.leave()
+                } else if p.canLoadObject(ofClass: URL.self) {
+                    _ = p.loadObject(ofClass: URL.self) { obj, _ in
+                        if let url = obj {
+                            lock.lock(); slots[i] = url; lock.unlock()
+                        }
+                        group.leave()
+                    }
+                } else {
+                    group.leave()
+                }
             }
         }
         group.notify(queue: .main) {
             let ordered = slots.keys.sorted().compactMap { slots[$0] }
             Task { @MainActor in completion(ordered) }
         }
+    }
+
+    private static func extractURL(from item: NSSecureCoding?) -> URL? {
+        if let url = item as? URL { return url }
+        if let data = item as? Data { return URL(dataRepresentation: data, relativeTo: nil) }
+        if let str = item as? String {
+            return URL(string: str) ?? URL(fileURLWithPath: str)
+        }
+        return nil
     }
 }

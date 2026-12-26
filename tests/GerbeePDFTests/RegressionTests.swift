@@ -1115,4 +1115,44 @@ extension RegressionTests {
         XCTAssertThrowsError(try PDFDocumentService.insertPages(baseURL: encBase, insertIndex: 1,
                                                                 sources: [encOther], outputURL: out2))
     }
+
+    func testReorderedOrderSingleAndMultiPage() {
+        // 单页向前 / 向后 / 原位不动
+        XCTAssertEqual(PDFDocumentService.reorderedOrder(totalCount: 5, moving: [0], insertSlot: 0), [0, 1, 2, 3, 4])
+        XCTAssertEqual(PDFDocumentService.reorderedOrder(totalCount: 5, moving: [0], insertSlot: 1), [0, 1, 2, 3, 4])
+        XCTAssertEqual(PDFDocumentService.reorderedOrder(totalCount: 5, moving: [0], insertSlot: 2), [1, 0, 2, 3, 4])
+        XCTAssertEqual(PDFDocumentService.reorderedOrder(totalCount: 5, moving: [3], insertSlot: 1), [0, 3, 1, 2, 4])
+
+        // 多页非连续拖拽到末尾或中间
+        XCTAssertEqual(PDFDocumentService.reorderedOrder(totalCount: 6, moving: [0, 2, 4], insertSlot: 6), [1, 3, 5, 0, 2, 4])
+        XCTAssertEqual(PDFDocumentService.reorderedOrder(totalCount: 6, moving: [4, 2, 2], insertSlot: 1), [0, 2, 4, 1, 3, 5])
+        XCTAssertEqual(PDFDocumentService.reorderedOrder(totalCount: 4, moving: [-1, 99], insertSlot: 2), [0, 1, 2, 3])
+    }
+
+    func testReorderMultiplePDFPagesEndToEnd() throws {
+        let src = tmp.appendingPathComponent("multi-reorder-src.pdf")
+        try makeMarkerPDF(src, markers: ["M1", "M2", "M3", "M4"])
+        let rotated = tmp.appendingPathComponent("multi-reorder-rot.pdf")
+        try PDFDocumentService.rotatePages(url: src, pageIndices: [0], rotation: 90, outputURL: rotated)
+
+        let out = tmp.appendingPathComponent("multi-reorder-out.pdf")
+        try PDFDocumentService.reorderMultiple(url: rotated, moving: [0, 2], insertSlot: 4, outputURL: out)
+        let texts = try pageTexts(out)
+        XCTAssertEqual(texts.count, 4)
+        XCTAssertTrue(texts[0].contains("M2"))
+        XCTAssertTrue(texts[1].contains("M4"))
+        XCTAssertTrue(texts[2].contains("M1"))
+        XCTAssertTrue(texts[3].contains("M3"))
+
+        let doc = try PDFDocumentService.open(url: out)
+        XCTAssertEqual(doc.page(at: 2)?.rotation, 90)
+    }
+
+    func testSuggestedExtractFileName() {
+        XCTAssertEqual(PDFDocumentService.suggestedExtractFileName(baseName: "合同", pageIndices: [1]), "合同-第2页.pdf")
+        XCTAssertEqual(PDFDocumentService.suggestedExtractFileName(baseName: "合同", pageIndices: [1, 2, 3]), "合同-第2-4页.pdf")
+        XCTAssertEqual(PDFDocumentService.suggestedExtractFileName(baseName: "合同", pageIndices: [4, 0, 2, 3]), "合同-第1,3-5页.pdf")
+        XCTAssertEqual(PDFDocumentService.suggestedExtractFileName(baseName: "a/b:c", pageIndices: Array(stride(from: 0, to: 30, by: 2))),
+                       "a-b-c-提取15页.pdf")
+    }
 }

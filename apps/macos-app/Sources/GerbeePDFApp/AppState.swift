@@ -56,8 +56,14 @@ final class AppState: ObservableObject {
     /// 区间选择的锚点（Shift 点击以它为起点，与 selectedPages 一起维护）。
     @Published var selectionAnchor: Int?
     @Published var isSelectionMode = false
-    /// 正在把外部 PDF / 图片拖到侧栏或阅读区时，显示插入提示位置（0...pageCount，插入到该页之前）。
-    @Published var externalDropInsertIndex: Int?
+    /// 当前内部拖拽会话涉及的页面索引（0-based，支持单页或多选批量拖拽重排/拖出）。
+    @Published var activeInternalDragPages: [Int]?
+    /// 标记本次拖拽会话是否在应用内部完成了页面重排（用于区分拖出提取提示）。
+    var didCompleteInternalDrop: Bool = false
+    /// 保持活动 AppKit 拖拽控制器引用直到 draggingSession(_:endedAt:) 结束，防止懒加载视图销毁引发野指针。
+    var activeDragSession: AnyObject?
+    /// 拖出提取产生的临时目录，应用退出时统一清理。
+    private var temporaryDragDirectories: [URL] = []
     @Published var currentPageIndex: Int = 0
     @Published var pageOrder: [Int] = []   // 当前页序（重排后替换）
 
@@ -447,9 +453,17 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 应用退出时清理会话历史临时目录（不残留任何暂存 PDF，包括解密后的编辑副本）。
+    /// 应用退出时清理会话历史临时目录与拖出提取的临时目录。
     func cleanupTemporaryHistory() {
         resetHistorySession()
+        for dir in temporaryDragDirectories {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        temporaryDragDirectories.removeAll()
+    }
+
+    func registerTemporaryDragDirectory(_ dir: URL) {
+        temporaryDragDirectories.append(dir)
     }
 
     /// 当存在未保存修改时，弹出三选一确认框：保存 / 放弃修改 / 取消。返回 true 表示可以继续后续操作。
@@ -512,7 +526,8 @@ final class AppState: ObservableObject {
         pendingPassword = ""
         selectedPages = []
         selectionAnchor = nil
-        externalDropInsertIndex = nil
+        activeInternalDragPages = nil
+        activeDragSession = nil
         searchHits = []
         activeSearchHit = nil
         pageOrder = []
@@ -535,22 +550,40 @@ final class AppState: ObservableObject {
         selectionAnchor = index
     }
 
-    /// 点击页面：普通点击按原行为处理；⌘ 点击切换该页选中；⇧ 点击从锚点（或当前页）连续选中到该页。
-    func handlePageClick(_ index: Int) {
-        let mods = NSEvent.modifierFlags
-        if mods.contains(.command) {
-            isSelectionMode = true
+    /// 点击页面：
+    /// - `⌘` 点击：逐个切换选中，不强制切走当前阅读/组织视图；
+    /// - `⇧` 点击（或 `⌘+⇧`）：从锚点（或当前页）连续选中到目标页；
+    /// - 普通点击：在阅读模式下跳转并清空多选；在组织网格模式下切换该页选中。
+    func handlePageClick(_ index: Int, modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
+        let isCmd = modifiers.contains(.command)
+        let isShift = modifiers.contains(.shift)
+
+        if isCmd && isShift {
+            let anchor = selectionAnchor ?? currentPageIndex
+            let lower = min(anchor, index)
+            let upper = max(anchor, index)
+            selectedPages.formUnion(lower...upper)
+            selectionAnchor = anchor
+            currentPageIndex = index
+            if !isSelectionMode {
+                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: index)
+            }
+            return
+        }
+        if isCmd {
             toggleSelection(index)
             return
         }
-        if mods.contains(.shift) {
-            isSelectionMode = true
+        if isShift {
             let anchor = selectionAnchor ?? currentPageIndex
             let lower = min(anchor, index)
             let upper = max(anchor, index)
             selectedPages = Set(lower...upper)
             selectionAnchor = anchor
             currentPageIndex = index
+            if !isSelectionMode {
+                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: index)
+            }
             return
         }
         if isSelectionMode {
@@ -561,6 +594,14 @@ final class AppState: ObservableObject {
             currentPageIndex = index
             NotificationCenter.default.post(name: .gerbeeJumpToPage, object: index)
         }
+    }
+
+    /// 右键菜单 / 拖出操作的目标页列表：如果目标页已在多选中，作用于全部选中页；否则只作用于该页。
+    func actionPages(for pageIndex: Int) -> [Int] {
+        if selectedPages.contains(pageIndex), !selectedPages.isEmpty {
+            return selectedIndicesSorted
+        }
+        return [pageIndex]
     }
 
     func selectAllPages() {

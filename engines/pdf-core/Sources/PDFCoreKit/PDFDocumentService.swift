@@ -495,6 +495,61 @@ public final class PDFDocumentService: @unchecked Sendable {
         try compose(pages: refs, options: MergeOptions(outputURL: outputURL))
     }
 
+    /// 计算把若干页（`moving`）移动到插入槽位 `insertSlot`（`0...totalCount`）后的新页序。
+    public static func reorderedOrder(totalCount: Int, moving: [Int], insertSlot: Int) -> [Int] {
+        guard totalCount > 0 else { return [] }
+        let validMoving = Array(Set(moving.filter { $0 >= 0 && $0 < totalCount })).sorted()
+        guard !validMoving.isEmpty else { return Array(0..<totalCount) }
+        let clampedSlot = min(max(0, insertSlot), totalCount)
+        let movingSet = Set(validMoving)
+        var remaining = (0..<totalCount).filter { !movingSet.contains($0) }
+        let removedBeforeSlot = validMoving.filter { $0 < clampedSlot }.count
+        let adjustedIndex = min(max(0, clampedSlot - removedBeforeSlot), remaining.count)
+        remaining.insert(contentsOf: validMoving, at: adjustedIndex)
+        return remaining
+    }
+
+    /// 批量重排页面（支持将单页或多页同时移动到目标插入槽位）。
+    public static func reorderMultiple(url: URL, moving: [Int], insertSlot: Int, outputURL: URL,
+                                       password: String? = nil) throws {
+        let doc = try open(url: url, password: password)
+        let newOrder = reorderedOrder(totalCount: doc.pageCount, moving: moving, insertSlot: insertSlot)
+        try reorder(url: url, newOrder: newOrder, outputURL: outputURL, password: password)
+    }
+
+    /// 为拖出提取的 PDF 生成清晰且文件系统安全的文件名（如 `合同-第2页.pdf`、`合同-第1,3-5页.pdf`）。
+    public static func suggestedExtractFileName(baseName: String, pageIndices: [Int]) -> String {
+        let sanitizedBase = baseName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = sanitizedBase.isEmpty ? "提取页面" : sanitizedBase
+        let sorted = Array(Set(pageIndices.filter { $0 >= 0 })).sorted()
+        guard !sorted.isEmpty else { return "\(prefix)-提取.pdf" }
+        if sorted.count == 1 {
+            return "\(prefix)-第\(sorted[0] + 1)页.pdf"
+        }
+        // 把连续页码合并成区间（如 [0,1,2,4] -> "1-3,5"）
+        var segments: [String] = []
+        var start = sorted[0]
+        var end = sorted[0]
+        for idx in sorted.dropFirst() {
+            if idx == end + 1 {
+                end = idx
+            } else {
+                segments.append(start == end ? "\(start + 1)" : "\(start + 1)-\(end + 1)")
+                start = idx
+                end = idx
+            }
+        }
+        segments.append(start == end ? "\(start + 1)" : "\(start + 1)-\(end + 1)")
+        let joined = segments.joined(separator: ",")
+        if joined.count <= 24 {
+            return "\(prefix)-第\(joined)页.pdf"
+        }
+        return "\(prefix)-提取\(sorted.count)页.pdf"
+    }
+
     /// 重排页面（输出新的页序；可配合旋转）。
     public static func reorder(url: URL, newOrder: [Int], outputURL: URL, rotationPerPage: [Int: Int] = [:],
                                password: String? = nil) throws {
