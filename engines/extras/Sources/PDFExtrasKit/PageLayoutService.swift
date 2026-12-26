@@ -30,7 +30,14 @@ public enum PageLayoutService {
         let doc = try PDFDocumentService.open(url: url, password: password)
         let total = doc.pageCount
         guard total > 0 else { throw PDFEngineError.emptyDocument }
-        let targetPages = Set(options.pageIndices ?? Array(0..<total))
+        let targetPages: Set<Int>
+        if let indices = options.pageIndices {
+            let valid = indices.filter { $0 >= 0 && $0 < total }
+            guard !valid.isEmpty else { throw PDFEngineError.invalidSelection("未选择有效页面") }
+            targetPages = Set(valid)
+        } else {
+            targetPages = Set(0..<total)
+        }
         guard options.rect.width > 1, options.rect.height > 1 else {
             throw PDFEngineError.invalidSelection("裁剪区域宽高必须大于 1pt")
         }
@@ -139,34 +146,48 @@ public enum PageLayoutService {
         let doc = try PDFDocumentService.open(url: url, password: password)
         let total = doc.pageCount
         guard total > 0 else { throw PDFEngineError.emptyDocument }
-        let baseSize: CGSize
-        if options.targetPreset == .custom, let custom = options.customSize, custom.width > 1, custom.height > 1 {
-            baseSize = custom
+        let fixedBaseSize: CGSize?
+        if options.targetPreset == .original {
+            fixedBaseSize = nil
+        } else if options.targetPreset == .custom, let custom = options.customSize, custom.width > 1, custom.height > 1 {
+            fixedBaseSize = custom
         } else if let s = options.targetPreset.portraitSize {
-            baseSize = s
+            fixedBaseSize = s
         } else {
             throw PDFEngineError.invalidSelection("请选择有效的目标页面尺寸")
         }
 
-        let firstDisp = doc.page(at: 0).map { PDFExtrasSupport.displaySize(of: $0) } ?? baseSize
+        let firstDisp = doc.page(at: 0).map { PDFExtrasSupport.displaySize(of: $0) } ?? (fixedBaseSize ?? CGSize(width: 595.28, height: 841.89))
         let defaultLandscape = firstDisp.width > firstDisp.height
 
-        guard let ctx = PDFExtrasSupport.beginPDFContext(at: outputURL, pageSize: baseSize) else {
+        guard let ctx = PDFExtrasSupport.beginPDFContext(at: outputURL, pageSize: fixedBaseSize ?? firstDisp) else {
             throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
         }
         for i in 0..<total {
             guard let page = doc.page(at: i) else { continue }
             let disp = PDFExtrasSupport.displaySize(of: page)
-            var target = baseSize
+            let baseSize = fixedBaseSize ?? disp
+            let shortSide = min(baseSize.width, baseSize.height)
+            let longSide = max(baseSize.width, baseSize.height)
+            let target: CGSize
             if let explicit = options.orientation {
-                if explicit == .landscape {
-                    target = CGSize(width: baseSize.height, height: baseSize.width)
-                }
+                target = explicit == .landscape
+                    ? CGSize(width: longSide, height: shortSide)
+                    : CGSize(width: shortSide, height: longSide)
+            } else if options.targetPreset == .original {
+                target = disp
             } else if options.keepOrientation {
                 let isLandscape = disp.width > disp.height
-                if isLandscape { target = CGSize(width: baseSize.height, height: baseSize.width) }
+                target = isLandscape
+                    ? CGSize(width: longSide, height: shortSide)
+                    : CGSize(width: shortSide, height: longSide)
+            } else if options.targetPreset == .custom {
+                // 自定义尺寸且未要求跟随原方向时，精确尊重用户输入的宽×高
+                target = baseSize
             } else if defaultLandscape {
-                target = CGSize(width: baseSize.height, height: baseSize.width)
+                target = CGSize(width: longSide, height: shortSide)
+            } else {
+                target = CGSize(width: shortSide, height: longSide)
             }
             var box = CGRect(origin: .zero, size: target)
             let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
@@ -445,8 +466,8 @@ public enum PageLayoutService {
             // 分块步进 = 块尺寸 - 重叠
             let stepX = max(1, tileSize.width - options.overlap)
             let stepY = max(1, tileSize.height - options.overlap)
-            let cols = options.columns ?? Int(ceil(max(0, scaledW - options.overlap) / stepX))
-            let rows = options.rows ?? Int(ceil(max(0, scaledH - options.overlap) / stepY))
+            let cols = options.columns ?? max(1, Int(ceil(max(0, scaledW - options.overlap) / stepX)))
+            let rows = options.rows ?? max(1, Int(ceil(max(0, scaledH - options.overlap) / stepY)))
             guard cols >= 1, rows >= 1 else { throw PDFEngineError.invalidSelection("分块数无效") }
             lastCols = cols
             lastRows = rows
@@ -516,9 +537,9 @@ public enum PageLayoutService {
                 rects = [CGRect(x: 0, y: 0, width: disp.width / 2, height: disp.height),
                          CGRect(x: disp.width / 2, y: 0, width: disp.width / 2, height: disp.height)]
             } else {
-                // PDF y 向上：先下半，再上半
-                rects = [CGRect(x: 0, y: 0, width: disp.width, height: disp.height / 2),
-                         CGRect(x: 0, y: disp.height / 2, width: disp.width, height: disp.height / 2)]
+                // PDF y 向上：阅读顺序从上到下，先输出上半页（y = h/2），再输出下半页（y = 0）
+                rects = [CGRect(x: 0, y: disp.height / 2, width: disp.width, height: disp.height / 2),
+                         CGRect(x: 0, y: 0, width: disp.width, height: disp.height / 2)]
             }
             for r in rects {
                 var box = CGRect(origin: .zero, size: r.size)

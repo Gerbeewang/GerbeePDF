@@ -167,8 +167,10 @@ public enum PDFWorkflowRunner {
                 log.append("导出 \(images.count) 张图片到 \(dir.lastPathComponent)")
 
             case .exportWordEditable:
-                let out = outputURL.deletingLastPathComponent()
-                    .appendingPathComponent(baseName + ".rtf")
+                let out = PDFDocumentService.uniqueFileURL(
+                    directory: outputURL.deletingLastPathComponent(),
+                    baseName: baseName,
+                    ext: "rtf")
                 try WordExporter.export(url: current, to: out, strategy: .editable, password: password, progress: stepProgress)
                 produced.append(out)
                 log.append("导出可编辑 Word（RTF）：\(out.lastPathComponent)")

@@ -2,6 +2,26 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v0.3.4 — 2026-12-26
+
+### 中文
+- **修复水印透明度被双重叠加衰减**：此前颜色 Alpha 与绘制上下文 Alpha 相乘导致实际透明度变成设定值的平方（25% 仅剩 6.25%），现统一由绘制上下文控制透明度，效果与滑块一致。
+- **修复「修改页面尺寸」选「保持当前尺寸」必报错及自定义横向尺寸被翻转**：支持 `.original` 按每页原尺寸处理，显式横/纵向按长短边归一化不再盲目交换宽高。
+- **修复「一页拆两半」上下横切页序颠倒**：横切改为先输出上半页、再输出下半页，符合正常阅读顺序。
+- **修复混拖 Markdown/Word 合并时默认落进系统临时目录**：记录原始源文件所在目录，默认合并产物直接保存在原文件旁，不再埋进临时目录。
+- **修复检查更新下载流程与 CLI 参数解析**：更新下载新增 HTTP 2xx 校验、取消下载不再误报失败并释放会话；CLI `images` 补齐 `--transparent` / `--grayscale` 布尔开关白名单，不再误吞 `--out`。
+- **补齐加密与体验边界**：仅所有者密码加密 PDF 可直接写书签；损坏加密 PDF 重建 xref 时先校验密码；非阅读态打印直接复用已解锁文档；修复导入分页 UTF-16 越界、工作流导出 RTF 防重名、拖放保序、主窗口最小化后打开文件自动恢复等细节。
+- 版本号 `v0.3.4`（Build 8），主 App 与 Finder 扩展同步。
+
+### English
+- **Fixed watermark opacity being applied twice (squared)**: previously both the text color alpha and graphics context alpha were set to `opacity`, reducing 25% opacity to 6.25%; opacity is now applied once via the graphics context.
+- **Fixed “Change Page Size” failing on “Keep Current Size” and flipping custom landscape dimensions**: `.original` now preserves each page's own size, and explicit portrait/landscape orientation normalizes by short/long sides instead of blindly swapping width and height.
+- **Fixed horizontal “Halve Pages” outputting bottom half before top half**: horizontal halving now outputs the top half as page 1 and the bottom half as page 2 in natural reading order.
+- **Fixed merged output landing in the system temporary folder when merging converted Markdown/Word files first**: the original source directory is preserved as the default output directory.
+- **Fixed update downloader and CLI flag parsing**: update downloads now verify HTTP 2xx responses, ignore user-initiated cancellations instead of showing an error, and invalidate finished sessions; CLI `images` adds `--transparent` and `--grayscale` to `booleanSwitches` so `--out` is no longer consumed.
+- **Hardened encryption and edge cases**: owner-password-only PDFs can now write bookmarks without prompting for a user password; xref-rebuilt repair unlocks encrypted PDFs before redrawing; printing falls back to the unlocked document; fixed UTF-16 fallback slicing in import pagination, unique naming for workflow RTF exports, ordered drag-and-drop, and restoring minimized windows on file open.
+- Version bumped to `v0.3.4` (Build 8), main App and Finder extension stay in sync.
+
 ## v0.3.3 — 2026-12-26
 
 ### 中文

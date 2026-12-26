@@ -790,4 +790,150 @@ final class RegressionTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: out.path), "加密 PDF 保版面导出应产出 DOCX")
         XCTAssertEqual(try Data(contentsOf: out), Data("PK fake docx".utf8))
     }
+
+    // MARK: - R4-01~R4-08 四轮审计回归测试
+
+    func testWatermarkOpacityNotDoubleApplied() throws {
+        // 白底单页 PDF 上叠加 50% 不透明度纯红水印：
+        // 若正确只乘一次 alpha，红字区域绿通道约 0.50；旧代码双重叠加（0.5^2=0.25）会让绿通道高达 ~0.75。
+        let blank = tmp.appendingPathComponent("wm-blank.pdf")
+        var box = CGRect(x: 0, y: 0, width: 400, height: 300)
+        guard let ctx = CGContext(blank as CFURL, mediaBox: &box, nil) else {
+            return XCTFail("创建测试 PDF 失败")
+        }
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(box)
+        ctx.endPDFPage()
+        ctx.closePDF()
+
+        let out = tmp.appendingPathComponent("wm-out.pdf")
+        let opts = WatermarkOptions(text: "MMMM", fontSize: 100,
+                                    color: NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1),
+                                    opacity: 0.5, rotationDegrees: 0, layout: .center)
+        try DocumentEnhancement.addWatermark(url: blank, options: opts, outputURL: out)
+
+        let doc = try PDFDocumentService.open(url: out)
+        let page = try XCTUnwrap(doc.page(at: 0))
+        let img = try XCTUnwrap(PDFExtrasSupport.renderRGB(page: page, dpi: 72))
+        let rep = NSBitmapImageRep(cgImage: img)
+        var minGreen = 1.0
+        for y in 0..<img.height {
+            for x in 0..<img.width {
+                if let c = rep.colorAt(x: x, y: y), c.redComponent > 0.85, c.greenComponent < minGreen {
+                    minGreen = Double(c.greenComponent)
+                }
+            }
+        }
+        XCTAssertLessThan(minGreen, 0.62, "50% 红色水印绿通道应约 0.5（实测 \(minGreen)），不应被双重透明衰减到 0.75")
+    }
+
+    func testChangePageSizeOriginalAndCustomLandscape() throws {
+        // 1) .original（「保持当前尺寸」）应成功保留原尺寸而非抛错
+        let keepOut = tmp.appendingPathComponent("size-original.pdf")
+        try PageLayoutService.changePageSize(url: src, options: .init(targetPreset: .original), outputURL: keepOut)
+        let keepDoc = try PDFDocumentService.open(url: keepOut)
+        let keepSize = try XCTUnwrap(keepDoc.page(at: 0)).bounds(for: .mediaBox).size
+        XCTAssertEqual(keepSize.width, 595, accuracy: 1)
+        XCTAssertEqual(keepSize.height, 842, accuracy: 1)
+
+        // 2) 自定义横向尺寸 800×400 显式指定 .landscape 时不应被反向翻转为 400×800
+        let landOut = tmp.appendingPathComponent("size-custom-land.pdf")
+        try PageLayoutService.changePageSize(
+            url: src,
+            options: .init(targetPreset: .custom, customSize: CGSize(width: 800, height: 400), orientation: .landscape),
+            outputURL: landOut)
+        let landDoc = try PDFDocumentService.open(url: landOut)
+        let landSize = try XCTUnwrap(landDoc.page(at: 0)).bounds(for: .mediaBox).size
+        XCTAssertEqual(landSize.width, 800, accuracy: 1)
+        XCTAssertEqual(landSize.height, 400, accuracy: 1)
+
+        // 3) 自定义横向尺寸显式指定 .portrait 时应归一化为 400×800
+        let portOut = tmp.appendingPathComponent("size-custom-port.pdf")
+        try PageLayoutService.changePageSize(
+            url: src,
+            options: .init(targetPreset: .custom, customSize: CGSize(width: 800, height: 400), orientation: .portrait),
+            outputURL: portOut)
+        let portDoc = try PDFDocumentService.open(url: portOut)
+        let portSize = try XCTUnwrap(portDoc.page(at: 0)).bounds(for: .mediaBox).size
+        XCTAssertEqual(portSize.width, 400, accuracy: 1)
+        XCTAssertEqual(portSize.height, 800, accuracy: 1)
+    }
+
+    func testHalveHorizontalPreservesTopThenBottomOrder() throws {
+        let onePage = tmp.appendingPathComponent("halve-src.pdf")
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        guard let ctx = CGContext(onePage as CFURL, mediaBox: &box, nil) else {
+            return XCTFail("创建测试 PDF 失败")
+        }
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(box)
+        let top = NSAttributedString(string: "TopSectionAlpha", attributes: [.font: NSFont.systemFont(ofSize: 22)])
+        ctx.textPosition = CGPoint(x: 60, y: 700)
+        CTLineDraw(CTLineCreateWithAttributedString(top), ctx)
+        let bot = NSAttributedString(string: "BottomSectionBeta", attributes: [.font: NSFont.systemFont(ofSize: 22)])
+        ctx.textPosition = CGPoint(x: 60, y: 120)
+        CTLineDraw(CTLineCreateWithAttributedString(bot), ctx)
+        ctx.endPDFPage()
+        ctx.closePDF()
+
+        let out = tmp.appendingPathComponent("halve-horiz.pdf")
+        try PageLayoutService.halvePages(url: onePage, vertical: false, outputURL: out)
+        let doc = try PDFDocumentService.open(url: out)
+        XCTAssertEqual(doc.pageCount, 2)
+        let p0 = doc.page(at: 0)?.string ?? ""
+        let p1 = doc.page(at: 1)?.string ?? ""
+        XCTAssertTrue(p0.contains("TopSectionAlpha"), "横切第 1 页应为上半页，实际：\(p0)")
+        XCTAssertFalse(p0.contains("BottomSectionBeta"))
+        XCTAssertTrue(p1.contains("BottomSectionBeta"), "横切第 2 页应为下半页，实际：\(p1)")
+        XCTAssertFalse(p1.contains("TopSectionAlpha"))
+    }
+
+    func testWorkflowExportWordDoesNotOverwriteAndEdgeGuards() throws {
+        // 1) 工作流连续两次导出 Word（RTF）不应互相覆盖
+        let dir = tmp.appendingPathComponent("wf-word")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let out1 = dir.appendingPathComponent("run1.pdf")
+        let out2 = dir.appendingPathComponent("run2.pdf")
+        let r1 = try PDFWorkflowRunner.run(inputURL: src, outputURL: out1, steps: [.exportWordEditable])
+        let r2 = try PDFWorkflowRunner.run(inputURL: src, outputURL: out2, steps: [.exportWordEditable])
+        let rtf1 = try XCTUnwrap(r1.producedFiles.first(where: { $0.pathExtension == "rtf" }))
+        let rtf2 = try XCTUnwrap(r2.producedFiles.first(where: { $0.pathExtension == "rtf" }))
+        XCTAssertNotEqual(rtf1.path, rtf2.path, "两次工作流导出的 RTF 不应覆盖同一路径")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rtf1.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rtf2.path))
+
+        // 2) crop 传入全部越界页码应抛 invalidSelection
+        XCTAssertThrowsError(try PageLayoutService.crop(
+            url: src,
+            options: .init(rect: CGRect(x: 0, y: 0, width: 200, height: 200), pageIndices: [99]),
+            outputURL: tmp.appendingPathComponent("crop-bad.pdf")))
+
+        // 3) poster 在缩放后尺寸小于重叠量时仍至少产出 1×1 块而非报错
+        let posterOut = tmp.appendingPathComponent("poster-small.pdf")
+        let grid = try PageLayoutService.makePoster(url: src, options: .init(scale: 0.1, overlap: 100), outputURL: posterOut)
+        XCTAssertGreaterThanOrEqual(grid.columns, 1)
+        XCTAssertGreaterThanOrEqual(grid.rows, 1)
+
+        // 4) writeImagePDF 全部图片解码失败时不应留下空壳文件
+        let fakeImg = tmp.appendingPathComponent("corrupt.png")
+        try Data("not an image".utf8).write(to: fakeImg)
+        let badPDF = tmp.appendingPathComponent("should-not-exist.pdf")
+        XCTAssertThrowsError(try PDFPageBuilder.writeImagePDF(images: [fakeImg], outputURL: badPDF))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badPDF.path), "全部图片失败时不应遗留空壳 PDF")
+    }
+
+    func testOwnerOnlyEncryptedPDFBookmarksWithoutPassword() throws {
+        // 仅设置所有者密码（空打开密码）：PDFKit 无需密码即可打开，写书签也不应误报需要密码
+        let doc = try PDFDocumentService.open(url: src)
+        let ownerOnly = tmp.appendingPathComponent("owner-only.pdf")
+        XCTAssertTrue(doc.write(to: ownerOnly, withOptions: [
+            .ownerPasswordOption: "owner123",
+        ]))
+        let bmOut = tmp.appendingPathComponent("owner-only-bm.pdf")
+        try DocumentEnhancement.writeBookmarks([BookmarkItem(title: "第一章", pageIndex: 0)], to: ownerOnly, outputURL: bmOut)
+        let reopened = try PDFDocumentService.open(url: bmOut)
+        XCTAssertEqual(DocumentEnhancement.readBookmarks(from: reopened).first?.title, "第一章")
+    }
 }

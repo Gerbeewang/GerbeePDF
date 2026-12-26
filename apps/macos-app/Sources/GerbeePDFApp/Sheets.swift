@@ -16,6 +16,7 @@ struct MergeSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var files: [URL] = []
     @State private var outputURL: URL?
+    @State private var defaultAnchorURL: URL?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -58,10 +59,14 @@ struct MergeSheet: View {
         .padding(22)
         .frame(width: 620, height: 460)
         .onAppear {
-            // 拖入多文件时预填文件列表
+            // 拖入多文件时预填文件列表与原始目录锚点
             if !state.pendingMergeFiles.isEmpty {
                 files = state.pendingMergeFiles
                 state.pendingMergeFiles = []
+            }
+            if defaultAnchorURL == nil, let anchor = state.pendingMergeSourceURL {
+                defaultAnchorURL = anchor
+                state.pendingMergeSourceURL = nil
             }
         }
         // 面板已打开时再拖入 / 再从访达发送多文件：不会重新触发 onAppear，这里直接追加到列表
@@ -69,6 +74,10 @@ struct MergeSheet: View {
             guard !pending.isEmpty else { return }
             files.append(contentsOf: pending)
             state.pendingMergeFiles = []
+            if defaultAnchorURL == nil, let anchor = state.pendingMergeSourceURL {
+                defaultAnchorURL = anchor
+                state.pendingMergeSourceURL = nil
+            }
         }
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
             DropLoader.loadURLs(providers) { urls in
@@ -100,7 +109,22 @@ struct MergeSheet: View {
 
     private func runMerge() {
         let inputs = files
-        let output = outputURL ?? OutputNaming.uniqueURL(basedOn: inputs[0], suffix: "-合并")
+        let defaultOutput: URL = {
+            let tmpPath = FileManager.default.temporaryDirectory.standardizedFileURL.path
+            func isTemp(_ u: URL) -> Bool {
+                let p = u.standardizedFileURL.path
+                return p.hasPrefix(tmpPath) || p.hasPrefix("/private/tmp/") || p.hasPrefix("/tmp/")
+            }
+            if !isTemp(inputs[0]) {
+                return OutputNaming.uniqueURL(basedOn: inputs[0], suffix: "-合并")
+            }
+            // 首位输入为转换生成的临时 PDF（如 Markdown/Word 混拖）：默认落到原始文件所在目录，避免埋进系统临时目录
+            let dir = defaultAnchorURL?.deletingLastPathComponent()
+                ?? inputs.first(where: { !isTemp($0) })?.deletingLastPathComponent()
+                ?? FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+            return OutputNaming.uniqueURL(basedOn: inputs[0], suffix: "-合并", directory: dir)
+        }()
+        let output = outputURL ?? defaultOutput
         let password = state.currentPassword
         dismiss()
         state.runTask("正在合并 \(inputs.count) 个文件…", onSuccess: { _ in

@@ -38,10 +38,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.openCoalesceWork = nil
             guard !batch.isEmpty else { return }
             OpenExternalFiles.open(batch, state: AppState.shared)
-            NSApp.activate(ignoringOtherApps: true)
+            AppDelegate.restoreMainWindowIfNeeded()
         }
         openCoalesceWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    @MainActor
+    static func restoreMainWindowIfNeeded() {
+        NSApp.activate(ignoringOtherApps: true)
+        for window in NSApp.windows where window.canBecomeKey {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -314,18 +323,7 @@ struct EmptyStateView: View {
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) {
-        let group = DispatchGroup()
-        let lock = NSLock()
-        var urls: [URL] = []
-        for p in providers {
-            group.enter()
-            p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                defer { group.leave() }
-                guard let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                lock.lock(); urls.append(url); lock.unlock()
-            }
-        }
-        group.notify(queue: .main) {
+        DropLoader.loadURLs(providers) { urls in
             OpenExternalFiles.open(urls, state: state)
         }
     }
@@ -383,19 +381,8 @@ struct MainWorkspace: View {
         .onSubmit(of: .search) { state.performSearch() }
         .onChange(of: state.searchQuery) { _, _ in state.performSearch() }
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
-            // 已打开文档时也能拖入：多文件弹出合并面板，单文件直接打开
-            let group = DispatchGroup()
-            let lock = NSLock()
-            var urls: [URL] = []
-            for p in providers {
-                group.enter()
-                p.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    defer { group.leave() }
-                    guard let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-                    lock.lock(); urls.append(url); lock.unlock()
-                }
-            }
-            group.notify(queue: .main) {
+            // 已打开文档时也能拖入：按拖入顺序还原 URL，多文件弹出合并面板，单文件直接打开
+            DropLoader.loadURLs(providers) { urls in
                 OpenExternalFiles.open(urls, state: state)
             }
             return true
@@ -835,11 +822,11 @@ enum FinderRequestBridge {
         let state = AppState.shared
         let urls = paths.compactMap { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
         guard !urls.isEmpty else { return }
-        NSApp.activate(ignoringOtherApps: true)
+        AppDelegate.restoreMainWindowIfNeeded()
         switch action {
         case .open:
-            OpenExternalFiles.open([urls[0]], state: state)
-            NSApp.activate(ignoringOtherApps: true)
+            OpenExternalFiles.open(urls, state: state)
+            AppDelegate.restoreMainWindowIfNeeded()
         case .quickMerge:
             let out = OutputNaming.uniqueURL(basedOn: urls[0], suffix: "-合并", directory: urls[0].deletingLastPathComponent())
             state.runTask("正在合并 \(urls.count) 个文件…", onSuccess: { _ in
@@ -955,6 +942,9 @@ enum MergeInputPreparation {
     /// 面板首次出现由 onAppear 读取，已打开时由 onChange 追加。
     @MainActor
     static func prepare(_ urls: [URL], state: AppState) {
+        if state.pendingMergeSourceURL == nil, let firstSource = urls.first {
+            state.pendingMergeSourceURL = firstSource
+        }
         // 分类结果为局部常量：后台闭包只捕获 let，避免 captured var 跨并发域读写
         let (direct, toConvert, skipped): (Set<URL>, [URL], [String]) = {
             var direct: Set<URL> = []

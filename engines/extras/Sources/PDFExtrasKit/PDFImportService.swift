@@ -210,15 +210,17 @@ public enum PDFImportService {
             var frame = CTFramesetterCreateFrame(framesetter, CFRange(location: start, length: 0), path, nil)
             var visible = CTFrameGetVisibleStringRange(frame)
             if visible.length == 0 {
-                // 页面放不下任何字符（例如单字超大）：开新页后至少绘制 1 个字符并前进，避免死循环或空文档报错
-                let oneChar = String(attributed.string.dropFirst(start).prefix(1))
+                // 页面放不下任何字符（例如单字超大）：按 UTF-16 安全取一个完整字符并前进，避免死循环或劈裂代理对
+                let ns = attributed.string as NSString
+                let charRange = ns.rangeOfComposedCharacterSequence(at: start)
+                let oneChar = ns.substring(with: charRange)
                 let attr = NSAttributedString(string: oneChar, attributes: [
                     .font: NSFont.systemFont(ofSize: min(options.fontSize, 8)),
                     .foregroundColor: NSColor.black,
                 ])
                 frame = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(attr as CFAttributedString),
                                                  CFRange(location: 0, length: 0), path, nil)
-                visible = CFRange(location: start, length: max(1, oneChar.utf16.count))
+                visible = CFRange(location: start, length: max(1, charRange.length))
                 ctx.beginPDFPage(nil)
                 ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
                 ctx.fill(box)

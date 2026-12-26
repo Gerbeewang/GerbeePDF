@@ -4,8 +4,8 @@ import Foundation
 
 /// GerbeePDF 版本与仓库信息（唯一事实来源，打包脚本会读取校验）。
 public enum GerbeePDFInfo {
-    public static let version = "0.3.3"
-    public static let build = 7
+    public static let version = "0.3.4"
+    public static let build = 8
     public static let appName = "GerbeePDF"
     public static let bundleIdentifier = "com.gerbee.GerbeePDF"
     public static let finderExtensionBundleIdentifier = "com.gerbee.GerbeePDF.FinderSync"

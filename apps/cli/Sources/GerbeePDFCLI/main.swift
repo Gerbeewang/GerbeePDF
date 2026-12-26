@@ -33,7 +33,7 @@ func printUsage() {
       reorder <pdf> --order 3,1,2 --out <pdf>
 
     导出/压缩:
-      images <pdf> --out <目录> [--format png|jpg] [--dpi 150] [--pages 1-3]
+      images <pdf> --out <目录> [--format png|jpg] [--dpi 150] [--pages 1-3] [--transparent] [--grayscale]
       compress <pdf> --out <pdf> [--preset lossless|light|balanced|strong|extreme] [--target 2MB]
 
     P1:
@@ -71,7 +71,7 @@ func printUsage() {
 /// 从根本上避免 `--watermark --text "--机密--"` 这样的文本被误吞。
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
-    "no-border", "page-numbers", "border", "vertical", "help",
+    "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {

@@ -134,10 +134,10 @@ final class GerbeePDFFinderSync: FIFinderSync {
     }
 
     static func mainAppURL() -> URL? {
-        // 扩展位于 GerbeePDF.app/Contents/PlugIns/GerbeePDFFinderSync.appex
-        // 向上 4 级到 GerbeePDF.app
+        // 扩展位于 GerbeePDF.app/Contents/PlugIns/GerbeePDF-finder.appex
+        // 向上 3 级到 GerbeePDF.app（appex -> PlugIns -> Contents -> GerbeePDF.app）
         var url = Bundle.main.bundleURL
-        for _ in 0..<4 { url = url.deletingLastPathComponent() }
+        for _ in 0..<3 { url = url.deletingLastPathComponent() }
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 

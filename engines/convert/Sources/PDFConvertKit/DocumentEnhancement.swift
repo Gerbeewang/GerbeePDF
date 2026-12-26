@@ -236,7 +236,9 @@ public enum DocumentEnhancement {
         guard !options.text.isEmpty else { throw PDFEngineError.invalidSelection("水印文字不能为空") }
 
         let font = NSFont.boldSystemFont(ofSize: options.fontSize)
-        let color = options.color.withAlphaComponent(options.opacity)
+        // 透明度仅由 ctx.setAlpha 统一控制，避免 color.withAlphaComponent + ctx.setAlpha 双重叠加（opacity²）
+        let color = options.color.withAlphaComponent(1.0)
+        let alpha = max(0, min(1, options.opacity))
 
         guard let first = doc.page(at: 0) else { throw PDFEngineError.emptyDocument }
         let firstSize = first.gerbeeDisplaySize
@@ -256,7 +258,7 @@ public enum DocumentEnhancement {
             ctx.restoreGState()
             if targets.contains(idx) {
                 ctx.saveGState()
-                ctx.setAlpha(options.opacity)
+                ctx.setAlpha(alpha)
                 drawWatermark(in: box, text: options.text, font: font, color: color,
                               options: options, context: ctx)
                 ctx.restoreGState()
@@ -425,7 +427,7 @@ public enum DocumentEnhancement {
             guard let cg = CGPDFDocument(source as CFURL) else {
                 throw PDFEngineError.cannotOpen(source.lastPathComponent)
             }
-            if cg.isEncrypted {
+            if cg.isEncrypted && !cg.isUnlocked {
                 guard let password, !password.isEmpty else { throw PDFEngineError.passwordRequired }
                 guard cg.unlockWithPassword(password) else { throw PDFEngineError.wrongPassword }
             }

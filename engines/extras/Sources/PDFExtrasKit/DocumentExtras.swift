@@ -29,9 +29,8 @@ public enum PDFRepairService {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw PDFEngineError.fileNotFound(url.path)
         }
-        let data = try Data(contentsOf: url)
 
-        // 方式 1：原文件可读取
+        // 方式 1：原文件可读取（无需把整文件先读进内存）
         if let doc = PDFDocument(url: url), doc.pageCount > 0 {
             // 加密文档必须先解锁：未解锁直接复制页面会产出内容全空的锁定空壳
             if doc.isLocked {
@@ -48,13 +47,22 @@ public enum PDFRepairService {
             }
         }
 
-        // 方式 2：重建 xref 表
+        // 方式 2：重建 xref 表（仅在方式 1 失败时读取原始字节）
+        let data = try Data(contentsOf: url)
         if let rebuilt = PDFRepairService.rebuildClassicXRef(from: data) {
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("gerbee-repair-\(UUID().uuidString).pdf")
             defer { try? FileManager.default.removeItem(at: tmp) }
             try rebuilt.write(to: tmp)
             if let cg = CGPDFDocument(tmp as CFURL), cg.numberOfPages > 0 {
+                if cg.isEncrypted && !cg.isUnlocked {
+                    guard let password, !password.isEmpty else {
+                        throw PDFEngineError.passwordRequired
+                    }
+                    guard cg.unlockWithPassword(password) else {
+                        throw PDFEngineError.wrongPassword
+                    }
+                }
                 let count = cg.numberOfPages
                 try rewritePagesViaCG(cgDoc: cg, to: outputURL, progress: progress)
                 return RepairResult(outputURL: outputURL, pageCount: count,
@@ -376,17 +384,19 @@ public enum ColorService {
 
         let ciContext = CIContext(options: [.workingColorSpace: NSNull()])
         for i in 0..<total {
-            guard let page = doc.page(at: i) else { continue }
-            let disp = PDFExtrasSupport.displaySize(of: page)
-            var box = CGRect(origin: .zero, size: disp)
-            let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
-            ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
-                              kCGPDFContextCropBox as String: boxData] as CFDictionary)
+            try autoreleasepool {
+                guard let page = doc.page(at: i) else { return }
+                let disp = PDFExtrasSupport.displaySize(of: page)
+                var box = CGRect(origin: .zero, size: disp)
+                let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
+                ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
+                                  kCGPDFContextCropBox as String: boxData] as CFDictionary)
 
-            let image = try processedImage(page: page, options: options, ciContext: ciContext)
-            ctx.draw(image, in: box)
-            ctx.endPDFPage()
-            progress?(Double(i + 1) / Double(total))
+                let image = try processedImage(page: page, options: options, ciContext: ciContext)
+                ctx.draw(image, in: box)
+                ctx.endPDFPage()
+                progress?(Double(i + 1) / Double(total))
+            }
         }
         ctx.closePDF()
     }

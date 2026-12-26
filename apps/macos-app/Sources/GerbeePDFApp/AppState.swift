@@ -31,8 +31,9 @@ final class AppState: ObservableObject {
     @Published var currentPageIndex: Int = 0
     @Published var pageOrder: [Int] = []   // 当前页序（重排后替换）
 
-    // 拖放多文件时预填到合并面板的文件列表
+    // 拖放多文件时预填到合并面板的文件列表与默认输出锚点（原文件目录，防止临时转换文档落入系统临时目录）
     @Published var pendingMergeFiles: [URL] = []
+    @Published var pendingMergeSourceURL: URL?
 
     // 搜索
     @Published var searchQuery = ""
@@ -106,6 +107,8 @@ final class AppState: ObservableObject {
             document = doc
             summary = sum
             documentURL = url
+            PrintService.Console.shared.currentDocument = doc
+            PrintService.Console.shared.currentDocumentURL = url
             // 记录已解锁密码（加密文档后续所有工具操作都需要）；未加密文档不保留密码
             currentPassword = doc.isEncrypted ? password : nil
             pendingOpenURL = nil
@@ -131,6 +134,10 @@ final class AppState: ObservableObject {
             openError = "密码错误，请重试"
         } catch {
             openError = error.localizedDescription
+            // 已打开其他文档时 EmptyStateView 不可见，需用 alert 明确告知失败原因
+            if document != nil {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -151,6 +158,8 @@ final class AppState: ObservableObject {
         document = nil
         summary = nil
         documentURL = nil
+        PrintService.Console.shared.currentDocument = nil
+        PrintService.Console.shared.currentDocumentURL = nil
         currentPassword = nil
         pendingOpenURL = nil
         needsPassword = false
@@ -303,9 +312,9 @@ final class AppState: ObservableObject {
             saveDocumentAs()
             return
         }
+        let dir = url.deletingLastPathComponent()
+        let tmp = dir.appendingPathComponent(".gerbee-save-\(UUID().uuidString).pdf")
         do {
-            let dir = url.deletingLastPathComponent()
-            let tmp = dir.appendingPathComponent(".gerbee-save-\(UUID().uuidString).pdf")
             guard doc.write(to: tmp) else { throw PDFEngineError.writeFailed(url.lastPathComponent) }
             if FileManager.default.fileExists(atPath: url.path) {
                 _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
@@ -315,6 +324,7 @@ final class AppState: ObservableObject {
             summary = try? PDFDocumentService.summary(url: url)
             showToast("已保存：\(url.lastPathComponent)")
         } catch {
+            try? FileManager.default.removeItem(at: tmp)
             errorMessage = "保存失败：\(error.localizedDescription)"
         }
     }

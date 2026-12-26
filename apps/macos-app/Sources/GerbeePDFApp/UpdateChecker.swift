@@ -125,6 +125,8 @@ final class UpdateChecker: ObservableObject {
             state = .failed(message: "该 Release 没有可下载的安装包", manualURL: info.htmlURL)
             return
         }
+        downloadTask?.cancel()
+        session?.invalidateAndCancel()
         state = .downloading(info, progress: 0)
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
@@ -139,6 +141,15 @@ final class UpdateChecker: ObservableObject {
         }
         downloadDelegate.onFinish = { [weak self] result in
             Task { @MainActor in
+                guard let self else { return }
+                self.session?.finishTasksAndInvalidate()
+                self.session = nil
+                self.downloadTask = nil
+                // 若用户已取消下载，不覆写 .idle 状态并清理临时文件
+                guard case .downloading = self.state else {
+                    if case .success(let tmp) = result { try? FileManager.default.removeItem(at: tmp) }
+                    return
+                }
                 switch result {
                 case .success(let url):
                     // 移到下载目录
@@ -147,12 +158,13 @@ final class UpdateChecker: ObservableObject {
                     try? FileManager.default.removeItem(at: dest)
                     do {
                         try FileManager.default.moveItem(at: url, to: dest)
-                        self?.state = .downloaded(info, fileURL: dest)
+                        self.state = .downloaded(info, fileURL: dest)
                     } catch {
-                        self?.state = .downloaded(info, fileURL: url)
+                        self.state = .downloaded(info, fileURL: url)
                     }
                 case .failure(let error):
-                    self?.state = .failed(message: "下载失败：\(error.localizedDescription)", manualURL: info.htmlURL)
+                    if (error as? URLError)?.code == .cancelled { return }
+                    self.state = .failed(message: "下载失败：\(error.localizedDescription)", manualURL: info.htmlURL)
                 }
             }
         }
@@ -187,6 +199,12 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unc
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
+        // 校验 HTTP 状态码：避免 404/500 错误页被当作有效 DMG 保存
+        if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            onFinish?(.failure(NSError(domain: "GerbeePDFUpdate", code: http.statusCode,
+                                       userInfo: [NSLocalizedDescriptionKey: "下载返回异常状态码 HTTP \(http.statusCode)"])))
+            return
+        }
         // 移到临时目录防止系统回收
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-download-\(UUID().uuidString).dmg")
         do {
@@ -198,6 +216,9 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unc
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error { onFinish?(.failure(error)) }
+        if let error {
+            if (error as? URLError)?.code == .cancelled { return }
+            onFinish?(.failure(error))
+        }
     }
 }

@@ -241,6 +241,13 @@ struct ChangelogView: View {
             Text("更新日志").font(.title2.bold())
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    changelogEntry(version: "v0.3.4", date: "2026-12-26", items: [
+                        "修复水印透明度被双重叠加导致过淡的问题，与滑块数值保持一致",
+                        "修复「修改页面尺寸」选择「保持当前尺寸」必报错，以及自定义横向尺寸被错误翻转的问题",
+                        "修复「一页拆两半」上下横切页序颠倒（改为先上半页、后下半页）",
+                        "修复混拖 Markdown/Word 合并时默认输出落入系统临时目录的问题",
+                        "修复检查更新 HTTP 错误页误当安装包、取消下载误报失败，以及 CLI --transparent/--grayscale 吞参数等问题",
+                    ])
                     changelogEntry(version: "v0.3.3", date: "2026-12-26", items: [
                         "修复通过「打开方式 / open -a / 访达多选」打开文件时每次多弹出一个窗口的问题（改为单窗口）",
                         "修复多文件打开时合并面板只收到最后一个文件；多选 PDF / 图片 / Word / HTML / Markdown 稳定预填合并列表",

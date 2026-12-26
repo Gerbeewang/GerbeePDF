@@ -29,11 +29,13 @@ public enum PrintService {
     }
 
     /// 打印控制台：集中处理打印命令，方便 Cmd+P / 菜单 / 按钮共用。
+    @MainActor
     public final class Console: NSObject {
         public static let shared = Console()
 
-        /// 当前绑定到哪个文档（由主界面更新）。
+        /// 当前绑定到哪个文档（由主界面与 AppState 更新，确保加密文档已解锁实例可用于打印）。
         public weak var currentPDFView: PDFView?
+        public weak var currentDocument: PDFDocument?
         public var currentDocumentURL: URL?
 
         private override init() {
@@ -41,18 +43,15 @@ public enum PrintService {
         }
 
         /// 按 Cmd+P：若当前有 PDFView 则用 PDFView 打印（保留批注外观）；
-        /// 否则用 PDFDocument 的打印操作。
+        /// 否则优先用已解锁的 currentDocument，避免加密文档在非阅读态打印失败。
         @objc public func printCurrentDocument(_ sender: Any?) {
             if let view = currentPDFView, let doc = view.document {
                 let info = defaultPrintInfo(for: doc)
                 view.print(with: info, autoRotate: true, pageScaling: scaling(for: info))
-            } else if let url = currentDocumentURL, let doc = PDFDocument(url: url) {
-                let info = defaultPrintInfo(for: doc)
-                if let op = doc.printOperation(for: info, scalingMode: scaling(for: info), autoRotate: true) {
-                    op.showsPrintPanel = true
-                    op.showsProgressPanel = true
-                    op.run()
-                }
+            } else if let doc = currentDocument {
+                PrintService.print(document: doc, jobTitle: currentDocumentURL?.deletingPathExtension().lastPathComponent)
+            } else if let url = currentDocumentURL, let doc = PDFDocument(url: url), !doc.isLocked {
+                PrintService.print(document: doc, jobTitle: url.deletingPathExtension().lastPathComponent)
             }
         }
 
@@ -98,7 +97,7 @@ public enum PrintService {
     /// 把 N 合 1 拼版后的结果输出到临时文件并打印（不污染用户文件夹）。
     public static func buildPrintReadyNUp(url: URL, columns: Int, rows: Int,
                                           landscape: Bool = false, margin: CGFloat = 24,
-                                          gap: CGFloat = 8) -> URL? {
+                                          gap: CGFloat = 8, password: String? = nil) -> URL? {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("gerbee-print-\(UUID().uuidString).pdf")
         let paper = CGSize(width: 595.28, height: 841.89)
@@ -107,7 +106,7 @@ public enum PrintService {
                                                         gap: gap, margin: margin)
         options.drawBorder = true
         do {
-            try PDFExtrasKitPageBridge.nUp(url: url, options: options, outputURL: tmp)
+            try PDFExtrasKitPageBridge.nUp(url: url, options: options, outputURL: tmp, password: password)
             return tmp
         } catch {
             return nil
@@ -119,7 +118,7 @@ public enum PrintService {
 public enum PDFExtrasKitPageBridge {
     public typealias NUpOptions = PageLayoutService.NUpOptions
 
-    public static func nUp(url: URL, options: NUpOptions, outputURL: URL) throws {
-        try PageLayoutService.nUp(url: url, options: options, outputURL: outputURL)
+    public static func nUp(url: URL, options: NUpOptions, outputURL: URL, password: String? = nil) throws {
+        try PageLayoutService.nUp(url: url, options: options, outputURL: outputURL, password: password)
     }
 }

@@ -65,6 +65,7 @@ public enum PDFPageBuilder {
         }
         ctx.closePDF()
         guard wrote > 0 else {
+            try? FileManager.default.removeItem(at: outputURL)
             throw PDFEngineError.cannotOpen(images[0].lastPathComponent)
         }
     }
