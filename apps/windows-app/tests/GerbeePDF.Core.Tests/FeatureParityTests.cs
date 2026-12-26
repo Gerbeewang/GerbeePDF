@@ -355,7 +355,7 @@ public sealed class FeatureParityTests : IDisposable
         // ReorderedOrder 纯算法验证（连续 / 不连续多选前移与后移）
         Assert.Equal([1, 2, 0, 3], PdfDocumentOperations.ReorderedOrder(4, [0], 3));
         Assert.Equal([0, 2, 3, 1], PdfDocumentOperations.ReorderedOrder(4, [2, 3], 1));
-        Assert.Equal([1, 0, 2, 3], PdfDocumentOperations.ReorderedOrder(4, [0, 2], 4));
+        Assert.Equal([1, 3, 0, 2], PdfDocumentOperations.ReorderedOrder(4, [0, 2], 4));
 
         // 友好的拖出提取命名
         Assert.Equal("季度报告-第2页.pdf", PdfDocumentOperations.SuggestedExtractFileName("季度报告.pdf", [1]));
@@ -417,7 +417,24 @@ public sealed class FeatureParityTests : IDisposable
     [Fact]
     public void PdfTextEditService_ExtractAndApply_VectorAndCleanBackground_Work()
     {
-        var src = CreateSampleTextPdf("text-edit-src", 2, "EditHeader");
+        var mdLines = new List<string>
+        {
+            "# EditHeader Page1",
+            "",
+            "AlphaToken1 KeepOriginalSample",
+            "",
+            "DeleteTargetLine1 RemoveMeCompletely",
+            ""
+        };
+        for (var k = 0; k < 28; k++) mdLines.Add($"Page1PaddingLine {k + 1}: GerbeePDF test line");
+        mdLines.Add("# Page2 Header");
+        mdLines.Add("");
+        mdLines.Add("AlphaToken2 SecondPagePreserved");
+        var md = Path.Combine(_workDir, "text-edit-src.md");
+        File.WriteAllText(md, string.Join("\n", mdLines));
+        var src = Path.Combine(_workDir, "text-edit-src.pdf");
+        PdfExtrasService.ImportToPdf(md, src, new ImportDocumentOptions(FontSize: 13));
+
         var blocks = PdfTextEditService.ExtractEditableBlocks(src, 0);
         Assert.NotEmpty(blocks);
 
@@ -432,7 +449,7 @@ public sealed class FeatureParityTests : IDisposable
         alphaBlock.FontSize = 15.0;
         alphaBlock.ColorRgba = [0.75, 0.1, 0.1, 1.0];
 
-        var toDelete = blocks.FirstOrDefault(b => b != alphaBlock && b.OriginalText.Contains("填充行 1", StringComparison.Ordinal));
+        var toDelete = blocks.FirstOrDefault(b => b != alphaBlock && b.OriginalText.Contains("DeleteTargetLine1", StringComparison.Ordinal));
         Assert.NotNull(toDelete);
         toDelete!.IsDeleted = true;
 
@@ -452,11 +469,12 @@ public sealed class FeatureParityTests : IDisposable
         blocks.Add(newBlock);
 
         var map = new Dictionary<int, IReadOnlyList<EditableTextBlock>> { [0] = blocks };
+        var expectedPages = PdfRenderService.GetPageCount(src);
 
         // 模式 1：矢量保留写回
         var vectorOut = Path.Combine(_workDir, "edited-vector.pdf");
         PdfTextEditService.ApplyEdits(src, map, removeUnderlyingText: false, vectorOut);
-        Assert.Equal(2, PdfRenderService.GetPageCount(vectorOut));
+        Assert.Equal(expectedPages, PdfRenderService.GetPageCount(vectorOut));
         Assert.NotEmpty(PdfRenderService.SearchText(vectorOut, "UpdatedBetaToken99"));
         Assert.NotEmpty(PdfRenderService.SearchText(vectorOut, "BrandNewBox88"));
         Assert.NotEmpty(PdfRenderService.SearchText(vectorOut, "AlphaToken2"));
@@ -464,8 +482,9 @@ public sealed class FeatureParityTests : IDisposable
         // 模式 2：清除旧字底稿模式（300 DPI 底图 + 矢量新字，被删/被改旧词不再被搜到）
         var cleanOut = Path.Combine(_workDir, "edited-clean.pdf");
         PdfTextEditService.ApplyEdits(src, map, removeUnderlyingText: true, cleanOut);
-        Assert.Equal(2, PdfRenderService.GetPageCount(cleanOut));
+        Assert.Equal(expectedPages, PdfRenderService.GetPageCount(cleanOut));
         Assert.Empty(PdfRenderService.SearchText(cleanOut, "AlphaToken1"));
+        Assert.Empty(PdfRenderService.SearchText(cleanOut, "DeleteTargetLine1"));
         Assert.NotEmpty(PdfRenderService.SearchText(cleanOut, "UpdatedBetaToken99"));
         Assert.NotEmpty(PdfRenderService.SearchText(cleanOut, "BrandNewBox88"));
         Assert.NotEmpty(PdfRenderService.SearchText(cleanOut, "AlphaToken2"));

@@ -101,7 +101,8 @@ jobs:
         with:
           dotnet-version: '8.0.x'
 
-      - name: Run Windows dotnet test
+      - name: Run Windows build & dotnet test
         shell: pwsh
         run: |
-          dotnet test apps/windows-app/GerbeePDF.Windows.sln -c Release
+          dotnet build apps/windows-app/GerbeePDF.Windows.sln -c Release
+          dotnet test apps/windows-app/GerbeePDF.Windows.sln -c Release --no-build
