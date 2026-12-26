@@ -13,6 +13,7 @@ namespace GerbeePDF.Desktop.Dialogs;
 
 public enum MoreToolAction
 {
+    EditText,
     Watermark,
     HeaderFooter,
     Bookmarks,
@@ -112,8 +113,9 @@ internal static class MoreAndEnhancementDialogs
             body.Children.Add(grid);
         }
 
-        AddCategory("批注、水印、表单与书签",
+        AddCategory("批注、文字编辑、水印、表单与书签",
         [
+            ("编辑 PDF 文字", "识别字体、就地改字加字 (Ctrl+Shift+E)", MoreToolAction.EditText, true),
             ("水印", "居中斜向 / 平铺 / 四角", MoreToolAction.Watermark, true),
             ("页眉页脚", "支持 {page}/{pages}/{title}", MoreToolAction.HeaderFooter, true),
             ("书签目录", "读取与编辑 PDF 大纲", MoreToolAction.Bookmarks, true),
@@ -155,7 +157,7 @@ internal static class MoreAndEnhancementDialogs
 
         var closeBtn = DialogHelpers.MakePrimaryButton("关闭", (_, _) => win.Close());
         win.Content = DialogHelpers.CreatePinnedDialogLayout(
-            "全部 PDF 工具（25 项）",
+            "全部 PDF 工具（26 项）",
             "所有功能 100% 本地离线执行；编辑类操作均先暂存于会话并支持 Ctrl+Z 撤销。",
             body,
             [closeBtn],

@@ -1,0 +1,245 @@
+<UserControl x:Class="GerbeePDF.Desktop.Controls.TextEditorWorkspaceControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="#E5E8EE">
+    <UserControl.Resources>
+        <Style x:Key="EdBtn" TargetType="Button">
+            <Setter Property="Padding" Value="8,4" />
+            <Setter Property="Margin" Value="2,0" />
+            <Setter Property="Background" Value="White" />
+            <Setter Property="BorderBrush" Value="#D0D7E2" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Foreground" Value="#1E232B" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#EDF2F8" />
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.45" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="EdPrimaryBtn" TargetType="Button" BasedOn="{StaticResource EdBtn}">
+            <Setter Property="Background" Value="#0067C0" />
+            <Setter Property="BorderBrush" Value="#005AA8" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#0055A0" />
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.45" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="EdToggle" TargetType="ToggleButton">
+            <Setter Property="Width" Value="26" />
+            <Setter Property="Height" Value="26" />
+            <Setter Property="Margin" Value="1,0" />
+            <Setter Property="Background" Value="White" />
+            <Setter Property="BorderBrush" Value="#CFD6E1" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Style.Triggers>
+                <Trigger Property="IsChecked" Value="True">
+                    <Setter Property="Background" Value="#D8E9FA" />
+                    <Setter Property="BorderBrush" Value="#0067C0" />
+                    <Setter Property="Foreground" Value="#005099" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+    </UserControl.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- 第 1 层：文字编辑主操作栏 -->
+        <Border Grid.Row="0" Background="White" BorderBrush="#DCE1EA" BorderThickness="0,0,0,1" Padding="12,7">
+            <DockPanel LastChildFill="False">
+                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Background="#E8F2FC" BorderBrush="#BBD8F6" BorderThickness="1" CornerRadius="4" Padding="8,3" Margin="0,0,8,0">
+                        <TextBlock Text="编辑 PDF 文字（矢量输出）" Foreground="#0058A3" FontWeight="SemiBold" FontSize="12" />
+                    </Border>
+                    <Button x:Name="BtnPrevPage" Style="{StaticResource EdBtn}" Content="◀" ToolTip="编辑上一页" Click="OnPrevPageClick" />
+                    <TextBlock x:Name="PageStatusText" Text="第 1 / 1 页" VerticalAlignment="Center" Margin="6,0" FontSize="12" Foreground="#3E4756" />
+                    <Button x:Name="BtnNextPage" Style="{StaticResource EdBtn}" Content="▶" ToolTip="编辑下一页" Click="OnNextPageClick" />
+
+                    <Border Width="1" Height="16" Background="#DCE1E9" Margin="8,0" />
+                    <Button Style="{StaticResource EdBtn}" Content="＋ 添加文字" ToolTip="在当前页插入新的可编辑文字框" Click="OnAddTextBlockClick" />
+
+                    <Border Width="1" Height="16" Background="#DCE1E9" Margin="8,0" />
+                    <Button Style="{StaticResource EdBtn}" Content="−" ToolTip="缩小画布" Click="OnEditorZoomOutClick" />
+                    <TextBlock x:Name="EditorZoomText" Text="125%" Width="44" TextAlignment="Center" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold" />
+                    <Button Style="{StaticResource EdBtn}" Content="+" ToolTip="放大画布" Click="OnEditorZoomInClick" />
+
+                    <Border Width="1" Height="16" Background="#DCE1E9" Margin="8,0" />
+                    <CheckBox x:Name="ChkRemoveUnderlying"
+                              Content="清除旧字底稿"
+                              VerticalAlignment="Center"
+                              FontSize="12"
+                              ToolTip="开启：以 300 DPI 底图彻底抹除原文字残影再写上层矢量新字；关闭：保留整页原矢量，用背景色块覆盖旧字后写新字" />
+                </StackPanel>
+
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <TextBlock x:Name="ModifiedCountText" Text="已修改 0 处" VerticalAlignment="Center" Margin="0,0,10,0" FontSize="12" Foreground="#5B6575" />
+                    <Button Style="{StaticResource EdBtn}" Content="退出编辑" Click="OnCancelClick" />
+                    <Button x:Name="BtnApplyEdits" Style="{StaticResource EdPrimaryBtn}" Content="应用修改" Margin="4,0,0,0" Click="OnApplyClick" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- 第 2 层：字体智能匹配 + 排版属性检查条 -->
+        <Border Grid.Row="1" Background="#F7F9FC" BorderBrush="#DCE1EA" BorderThickness="0,0,0,1" Padding="12,6">
+            <Grid>
+                <TextBlock x:Name="NoSelectionHintText"
+                           Text="点击页面上的虚线框即可就地修改文字、识别匹配系统字体、调整字号与颜色；拖动文本框左上角把手可移动位置。"
+                           Foreground="#606A7A"
+                           FontSize="12"
+                           VerticalAlignment="Center" />
+
+                <WrapPanel x:Name="InspectorPanel" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+                    <!-- 匹配度徽章 + 原 PDF 字体提示 -->
+                    <Border x:Name="MatchQualityBadge" CornerRadius="4" Padding="7,2" Margin="0,0,6,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="MatchQualityText" Text="完美匹配" FontSize="11.5" FontWeight="SemiBold" />
+                    </Border>
+                    <TextBlock x:Name="OriginalFontLabel" Text="原字体：Helvetica" FontSize="11.5" Foreground="#5B6575" VerticalAlignment="Center" Margin="0,0,10,0" MaxWidth="165" TextTrimming="CharacterEllipsis" />
+
+                    <!-- 系统字体选择器 -->
+                    <ComboBox x:Name="FontFamilyCombo"
+                              Width="165"
+                              Height="26"
+                              Padding="6,2"
+                              FontSize="12"
+                              VerticalAlignment="Center"
+                              SelectionChanged="OnFontFamilyChanged" />
+
+                    <!-- 粗体 / 斜体 -->
+                    <ToggleButton x:Name="BtnBold" Style="{StaticResource EdToggle}" Margin="6,0,1,0" Content="B" FontWeight="Bold" ToolTip="粗体" Click="OnBoldOrItalicToggled" />
+                    <ToggleButton x:Name="BtnItalic" Style="{StaticResource EdToggle}" Content="I" FontStyle="Italic" ToolTip="斜体" Click="OnBoldOrItalicToggled" />
+
+                    <!-- 字号 -->
+                    <Border Width="1" Height="16" Background="#DCE1E9" Margin="8,0" />
+                    <Button Style="{StaticResource EdBtn}" Content="−" Padding="6,2" Click="OnFontSizeDownClick" />
+                    <ComboBox x:Name="FontSizeCombo"
+                              Width="66"
+                              Height="26"
+                              IsEditable="True"
+                              FontSize="12"
+                              VerticalAlignment="Center"
+                              SelectionChanged="OnFontSizeComboChanged"
+                              LostFocus="OnFontSizeComboLostFocus"
+                              KeyDown="OnFontSizeComboKeyDown" />
+                    <Button Style="{StaticResource EdBtn}" Content="+" Padding="6,2" Click="OnFontSizeUpClick" />
+
+                    <!-- 文字颜色（无死锁轻量色板弹层） -->
+                    <Border Width="1" Height="16" Background="#DCE1E9" Margin="8,0" />
+                    <Button x:Name="BtnTextColor" Style="{StaticResource EdBtn}" Click="OnOpenColorPopupClick" ToolTip="设置文字颜色">
+                        <StackPanel Orientation="Horizontal">
+                            <Border x:Name="TextColorSwatch" Width="13" Height="13" CornerRadius="2" BorderBrush="#9AA3B2" BorderThickness="1" Background="Black" Margin="0,0,5,0" />
+                            <TextBlock Text="字色 ▾" FontSize="12" />
+                        </StackPanel>
+                    </Button>
+
+                    <!-- 背景遮盖模式 -->
+                    <ComboBox x:Name="BgCoverCombo"
+                              Width="118"
+                              Height="26"
+                              Margin="4,0"
+                              FontSize="11.5"
+                              VerticalAlignment="Center"
+                              ToolTip="编辑原有文字时旧字区域的背景遮盖方式"
+                              SelectionChanged="OnBgCoverChanged">
+                        <ComboBoxItem Content="自动采样底色" Tag="auto" />
+                        <ComboBoxItem Content="纯白底色遮盖" Tag="white" />
+                        <ComboBoxItem Content="透明不遮盖" Tag="transparent" />
+                    </ComboBox>
+
+                    <Border Width="1" Height="16" Background="#DCE1E9" Margin="8,0" />
+                    <Button x:Name="BtnResetBlock" Style="{StaticResource EdBtn}" Content="还原" Click="OnResetBlockClick" />
+                    <Button x:Name="BtnDeleteBlock" Style="{StaticResource EdBtn}" BorderBrush="#E5B8B8" Foreground="#B42318" Content="删除块" Click="OnDeleteBlockClick" />
+                </WrapPanel>
+            </Grid>
+        </Border>
+
+        <!-- 第 3 层：交互式页面画布 -->
+        <ScrollViewer x:Name="EditorScrollViewer"
+                      Grid.Row="2"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Auto"
+                      PreviewMouseWheel="OnEditorPreviewMouseWheel"
+                      Background="#DCE0E7">
+            <Grid HorizontalAlignment="Center" VerticalAlignment="Top" Margin="28,22,28,48">
+                <Border Background="White" BorderBrush="#C8CFD9" BorderThickness="1">
+                    <Grid x:Name="PageCanvasHost" Background="White" MouseLeftButtonDown="OnCanvasBackgroundMouseDown">
+                        <Image x:Name="PageBackgroundImage" Stretch="Fill" RenderOptions.BitmapScalingMode="HighQuality" />
+                        <Canvas x:Name="BlocksOverlayCanvas" Background="Transparent" MouseLeftButtonDown="OnCanvasBackgroundMouseDown" />
+                    </Grid>
+                </Border>
+                <Border x:Name="LoadingBadge"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Top"
+                        Margin="0,16,0,0"
+                        Background="#D9202733"
+                        CornerRadius="6"
+                        Padding="14,7"
+                        Visibility="Collapsed">
+                    <TextBlock Text="正在提取页内文字与匹配字体…" Foreground="White" FontSize="12.5" />
+                </Border>
+            </Grid>
+        </ScrollViewer>
+
+        <!-- 轻量无阻塞文字颜色选择浮层（12 预设色块 + 自定义 RGB/Hex） -->
+        <Popup x:Name="ColorPopup"
+               PlacementTarget="{Binding ElementName=BtnTextColor}"
+               Placement="Bottom"
+               StaysOpen="False"
+               AllowsTransparency="True">
+            <Border Background="White" BorderBrush="#C7D0DE" BorderThickness="1" CornerRadius="8" Padding="12" Width="256">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="14" ShadowDepth="3" Opacity="0.18" />
+                </Border.Effect>
+                <StackPanel>
+                    <TextBlock Text="常用字色" FontSize="12" FontWeight="SemiBold" Foreground="#36404E" Margin="0,0,0,8" />
+                    <UniformGrid x:Name="PresetSwatchesGrid" Columns="6" Margin="0,0,0,10" />
+                    <Border Height="1" Background="#E6EAF0" Margin="0,2,0,8" />
+                    <TextBlock Text="自定义颜色（RGB / Hex）" FontSize="11.5" Foreground="#5A6475" Margin="0,0,0,6" />
+                    <DockPanel Margin="0,0,0,6">
+                        <Border x:Name="CustomColorPreview" DockPanel.Dock="Left" Width="26" Height="26" CornerRadius="4" BorderBrush="#B4BDCC" BorderThickness="1" Background="Black" Margin="0,0,8,0" />
+                        <Button DockPanel.Dock="Right" Content="确定" Padding="10,3" FontSize="12" Click="OnApplyHexColorClick" />
+                        <TextBox x:Name="HexColorBox" Text="#000000" FontSize="12" VerticalContentAlignment="Center" Padding="6,2" KeyDown="OnHexBoxKeyDown" />
+                    </DockPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="18" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="32" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <TextBlock Grid.Row="0" Grid.Column="0" Text="R" FontSize="11" Foreground="#B42318" VerticalAlignment="Center" />
+                        <Slider x:Name="SliderR" Grid.Row="0" Grid.Column="1" Minimum="0" Maximum="255" IsSnapToTickEnabled="True" TickFrequency="1" ValueChanged="OnRgbSliderChanged" />
+                        <TextBlock x:Name="LabelR" Grid.Row="0" Grid.Column="2" Text="0" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                        <TextBlock Grid.Row="1" Grid.Column="0" Text="G" FontSize="11" Foreground="#107C10" VerticalAlignment="Center" />
+                        <Slider x:Name="SliderG" Grid.Row="1" Grid.Column="1" Minimum="0" Maximum="255" IsSnapToTickEnabled="True" TickFrequency="1" ValueChanged="OnRgbSliderChanged" />
+                        <TextBlock x:Name="LabelG" Grid.Row="1" Grid.Column="2" Text="0" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center" />
+
+                        <TextBlock Grid.Row="2" Grid.Column="0" Text="B" FontSize="11" Foreground="#0067C0" VerticalAlignment="Center" />
+                        <Slider x:Name="SliderB" Grid.Row="2" Grid.Column="1" Minimum="0" Maximum="255" IsSnapToTickEnabled="True" TickFrequency="1" ValueChanged="OnRgbSliderChanged" />
+                        <TextBlock x:Name="LabelB" Grid.Row="2" Grid.Column="2" Text="0" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+        </Popup>
+    </Grid>
+</UserControl>

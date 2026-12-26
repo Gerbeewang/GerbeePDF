@@ -2,6 +2,26 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v0.4.0 — 2026-12-26
+
+### 中文（`[双端功能齐平]` · macOS Universal + Windows x64 同步发布）
+- **Windows x64 桌面端全面对齐 macOS 最新基础与高阶交互能力**：
+  - **仿 Adobe Acrobat 页间横线与拖入 PDF / 图片直接插页**：左侧缩略图栏页间常驻细横线分隔；将外部 PDF 或图片从资源管理器拖入左侧缩略图栏或「组织」网格任意位置（包括第 1/2 页间或底部空白区），蓝色插入线精准高亮并就地插入页面（支持 25 步 `Ctrl+Z` 撤销与 `Ctrl+S` 保存）。
+  - **拖出页面到任意位置快捷提取 PDF**：从左侧缩略图栏或「组织」网格直接将单页或多选页面拖到桌面、资源管理器、微信或浏览器，立即生成独立提取的 PDF（如 `文档-第2页.pdf` / `文档-第1-3,5页.pdf`），不影响原文档。
+  - **左侧缩略图与「组织」网格支持 `Ctrl+单击` / `Shift+单击` 多选及批量操作**：侧栏多选时保持阅读模式并实时同步滚动；多选状态下拖动可整批重排/拖出提取，右键菜单同步按已选页面执行批量旋转、提取与删除。
+  - **突破窗口宽度限制，新增最高 6400% 无级放大与抓手平移**：Windows 阅读区支持 `5%–6400%` 无级缩放（预设百分比下拉 / `Ctrl++` / `Ctrl+-` / `Ctrl+0` / `Ctrl+9` 适合页面 / `Ctrl` 或 `Alt` + 滚轮指针居中缩放），并新增顶栏「抓手」工具 / `空格+拖动` / 鼠标中键拖动画布。
+  - **新增交互式「编辑 PDF 文字」与 Windows 系统/近似字体匹配（`Ctrl+Shift+E`）**：顶栏点击「编辑文字」或按 `Ctrl+Shift+E` 进入就地文字编辑，自动提取页面文本行与 PDF 原字体特征（剥离 `ABCDEF+` 子集前缀），智能命中已安装 Windows TrueType 系统字体（「完美匹配」）或推荐最接近的 CJK/衬线/无衬线/等宽近似字体（「近似匹配」），支持移动/拉宽文本框、添加文字框、切换系统字体、B/I 粗斜体、字号、轻量无阻塞颜色色板、自动采样背景遮盖及「清除旧字底稿」防搜索残留。
+- 统一双端版本号为 `v0.4.0`（macOS Build 11），同步提供 `GerbeePDF-macOS-Universal.dmg`、`GerbeePDF-Windows-x64-Setup.exe`、`GerbeePDF-Windows-x64-Portable.zip` 与统一 `SHA256SUMS.txt`。
+
+### English (`[Dual-Platform Parity]` · macOS Universal + Windows x64)
+- **Full Windows x64 parity with all recent macOS core & advanced interactions**:
+  - **Adobe Acrobat-style inter-page dividers & drag-in PDF/image insertion**: permanent subtle horizontal lines appear between adjacent sidebar thumbnails; dragging external PDFs or images from Explorer into any slot in the thumbnail sidebar or Organizer grid highlights a live blue insertion bar and inserts pages at that exact position (`Ctrl+Z` undo / `Ctrl+S` save).
+  - **Drag pages out anywhere to extract standalone PDFs**: drag single or multi-selected pages from the sidebar or Organizer grid directly onto Desktop, Explorer folders, chat apps, or browsers to extract clean `.pdf` files (`name-第2页.pdf` / `name-第1-3,5页.pdf`) without modifying the open document.
+  - **`Ctrl`-click / `Shift`-click multi-selection & batch actions**: multi-selecting in the thumbnail sidebar keeps Reading mode intact while syncing scroll; drag-reorder, drag-extract, and context menus act on all selected pages together.
+  - **Up to 6400% zoom & hand panning**: unlocked `5%–6400%` continuous zooming via the top bar preset menu, `Ctrl++` / `Ctrl+-` / `Ctrl+0` / `Ctrl+9` (Fit Page), and `Ctrl`/`Alt` + wheel pointer-centered zoom, alongside the Hand Pan button, `Space`-drag, and middle-mouse canvas panning.
+  - **Interactive PDF Text Editor with exact & approximate Windows system font matching (`Ctrl+Shift+E`)**: click "编辑文字" or press `Ctrl+Shift+E` to edit PDF lines in-place, move/resize frames, or add new text boxes; extracts raw PDF fonts & descriptor traits to match installed Windows TrueType fonts ("Exact Match") or substitute closest CJK/serif/sans/mono & bold/italic variants ("Approximate Match"), complete with font/B/I/size selectors, non-blocking swatch/RGB color popover, sampled background masking, and "清除旧字底稿" mode.
+- Unified version `v0.4.0` (macOS Build 11) releasing `GerbeePDF-macOS-Universal.dmg`, `GerbeePDF-Windows-x64-Setup.exe`, `GerbeePDF-Windows-x64-Portable.zip`, and combined `SHA256SUMS.txt`.
+
 ## v0.3.6 — 2026-12-26
 
 ### 中文（`[仅 macOS]` · Windows 用户可跳过本版）

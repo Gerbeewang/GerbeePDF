@@ -241,6 +241,10 @@ struct ChangelogView: View {
             Text("更新日志").font(.title2.bold())
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    changelogEntry(version: "v0.4.0", date: "2026-12-26", items: [
+                        "双端功能基线全面齐平：Windows x64 版同步补齐页间横线拖入插页、拖出页面快捷提取、Ctrl/Shift 多选、5%–6400% 缩放与抓手拖动、以及交互式「编辑 PDF 文字」（Ctrl+Shift+E）",
+                        "统一双端版本号至 v0.4.0（macOS Build 11）并同步发布 macOS + Windows 安装包与便携包",
+                    ])
                     changelogEntry(version: "v0.3.6", date: "2026-12-26", items: [
                         "新增仿 Adobe Acrobat 页间横线与拖入 PDF / 图片插入：缩略图栏每两页之间常驻横线分隔，拖入外部文件到侧栏或「组织」网格任意位置（含底部空白区）高亮蓝线提示落点并插入页面，支持 ⌘Z 撤销与 ⌘S 保存",
                         "新增直接拖出页面到桌面 / 访达 / 任意应用快捷提取 PDF：支持单页或 ⌘/⇧ 多选后整批拖出提取，不改动原文档",

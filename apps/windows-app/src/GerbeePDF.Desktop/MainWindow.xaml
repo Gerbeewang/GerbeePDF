@@ -2,6 +2,7 @@
                  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                  xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+                 xmlns:controls="clr-namespace:GerbeePDF.Desktop.Controls"
                  Title="GerbeePDF"
                  Width="1240"
                  Height="800"
@@ -12,6 +13,7 @@
                  AllowDrop="True"
                  Background="#F5F6F8"
                  PreviewKeyDown="OnWindowPreviewKeyDown"
+                 PreviewKeyUp="OnWindowPreviewKeyUp"
                  DragOver="OnWindowDragOver"
                  Drop="OnWindowDrop"
                  Closing="OnWindowClosing">
@@ -79,8 +81,9 @@
                     <Button x:Name="BtnExportImages" Style="{StaticResource ToolbarBtn}" Content="导出图片" IsEnabled="False" Click="OnExportImagesClick" />
                     <Button x:Name="BtnCompress" Style="{StaticResource ToolbarBtn}" Content="压缩" IsEnabled="False" Click="OnCompressClick" />
                     <Button x:Name="BtnAnnotate" Style="{StaticResource ToolbarBtn}" Content="批注" IsEnabled="False" Click="OnAnnotateClick" />
+                    <Button x:Name="BtnEditText" Style="{StaticResource ToolbarBtn}" Content="编辑文字" ToolTip="交互式编辑 PDF 已有文字与字体 (Ctrl+Shift+E)" IsEnabled="False" Click="OnEditTextClick" />
                     <Button x:Name="BtnPrint" Style="{StaticResource ToolbarBtn}" Content="打印" ToolTip="打印或 N 合 1 拼版打印 (Ctrl+P)" IsEnabled="False" Click="OnPrintClick" />
-                    <Button Style="{StaticResource ToolbarBtn}" Content="更多 ▾" ToolTip="查看全部 25 项 PDF 离线工具" Click="OnMoreToolsClick" />
+                    <Button Style="{StaticResource ToolbarBtn}" Content="更多 ▾" ToolTip="查看全部 26 项 PDF 离线工具" Click="OnMoreToolsClick" />
 
                     <Border Width="1" Height="18" Background="#DCE1E9" Margin="6,0" />
 
@@ -137,9 +140,11 @@
                     <Button Style="{StaticResource ToolbarBtn}" Content="▶" ToolTip="下一页" Click="OnNextPageClick" />
 
                     <Border Width="1" Height="16" Background="#DCE1E9" Margin="8,0" />
+                    <Button x:Name="BtnHandTool" Style="{StaticResource ToolbarBtn}" Content="抓手" ToolTip="抓手拖动平移画布（按住空格键或鼠标中键也可临时拖动）" Click="OnToggleHandToolClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="−" ToolTip="缩小 (Ctrl+-)" Click="OnZoomOutClick" />
-                    <TextBlock x:Name="ZoomPercentText" Text="100%" VerticalAlignment="Center" Width="46" TextAlignment="Center" FontSize="12" FontWeight="SemiBold" />
+                    <Button x:Name="BtnZoomMenu" Style="{StaticResource ToolbarBtn}" Content="100% ▾" MinWidth="68" ToolTip="选择缩放比例 (5% - 6400%)" Click="OnZoomMenuClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="+" ToolTip="放大 (Ctrl++)" Click="OnZoomInClick" />
+                    <Button Style="{StaticResource ToolbarBtn}" Content="适合页面" ToolTip="缩放至完整显示一页 (Ctrl+9)" Click="OnZoomFitPageClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="适合宽度" Click="OnZoomFitWidthClick" />
 
                     <Border Width="1" Height="16" Background="#DCE1E9" Margin="8,0" />
@@ -238,50 +243,31 @@
                         BorderThickness="0,0,1,0">
                     <DockPanel>
                         <Border DockPanel.Dock="Top" Padding="10,7" Background="#E9EDF3" BorderBrush="#DCE1EA" BorderThickness="0,0,0,1">
-                            <TextBlock Text="页面缩略图（可拖拽调序）" FontSize="11.5" Foreground="#505A69" FontWeight="SemiBold" />
+                            <StackPanel>
+                                <DockPanel LastChildFill="False">
+                                    <TextBlock DockPanel.Dock="Left" Text="页面缩略图" FontSize="11.5" Foreground="#505A69" FontWeight="SemiBold" VerticalAlignment="Center" />
+                                    <Border x:Name="SidebarSelectedBadge"
+                                            DockPanel.Dock="Right"
+                                            Visibility="Collapsed"
+                                            Background="#0067C0"
+                                            CornerRadius="8"
+                                            Padding="6,1">
+                                        <TextBlock x:Name="SidebarSelectedCountText" Text="已选 2 页" Foreground="White" FontSize="10.5" FontWeight="SemiBold" />
+                                    </Border>
+                                </DockPanel>
+                                <TextBlock Text="页间可拖入 PDF/图片 · 可拖出提取" FontSize="10" Foreground="#737D8C" Margin="0,2,0,0" />
+                            </StackPanel>
                         </Border>
-                        <ListBox x:Name="ThumbnailList"
-                                 Background="Transparent"
-                                 BorderThickness="0"
-                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                 AllowDrop="True"
-                                 SelectionChanged="OnThumbnailSelectionChanged"
-                                 PreviewMouseLeftButtonDown="OnThumbnailMouseDown"
-                                 PreviewMouseMove="OnThumbnailMouseMove"
-                                 DragOver="OnThumbnailDragOver"
-                                 Drop="OnThumbnailDrop"
-                                 DragLeave="OnThumbnailDragLeave">
-                            <ListBox.ItemContainerStyle>
-                                <Style TargetType="ListBoxItem">
-                                    <Setter Property="Padding" Value="4,2" />
-                                    <Setter Property="Margin" Value="6,3" />
-                                    <Setter Property="HorizontalContentAlignment" Value="Center" />
-                                    <Setter Property="Template">
-                                        <Setter.Value>
-                                            <ControlTemplate TargetType="ListBoxItem">
-                                                <Border x:Name="Bd"
-                                                        Background="Transparent"
-                                                        BorderBrush="Transparent"
-                                                        BorderThickness="2"
-                                                        CornerRadius="7"
-                                                        Padding="{TemplateBinding Padding}">
-                                                    <ContentPresenter />
-                                                </Border>
-                                                <ControlTemplate.Triggers>
-                                                    <Trigger Property="IsMouseOver" Value="True">
-                                                        <Setter TargetName="Bd" Property="Background" Value="#E4EAF2" />
-                                                    </Trigger>
-                                                    <Trigger Property="IsSelected" Value="True">
-                                                        <Setter TargetName="Bd" Property="Background" Value="#D8E9FA" />
-                                                        <Setter TargetName="Bd" Property="BorderBrush" Value="#0067C0" />
-                                                    </Trigger>
-                                                </ControlTemplate.Triggers>
-                                            </ControlTemplate>
-                                        </Setter.Value>
-                                    </Setter>
-                                </Style>
-                            </ListBox.ItemContainerStyle>
-                        </ListBox>
+                        <ScrollViewer x:Name="ThumbnailScrollViewer"
+                                      VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      AllowDrop="True"
+                                      Background="Transparent"
+                                      DragOver="OnThumbnailDragOver"
+                                      Drop="OnThumbnailDrop"
+                                      DragLeave="OnThumbnailDragLeave">
+                            <StackPanel x:Name="ThumbnailItemsPanel" Margin="0,4,0,18" />
+                        </ScrollViewer>
                     </DockPanel>
                 </Border>
 
@@ -292,7 +278,7 @@
                               VerticalAlignment="Stretch"
                               Background="Transparent" />
 
-                <!-- 中间阅读 / 组织主区域 -->
+                <!-- 中间阅读 / 组织 / 文字编辑主区域 -->
                 <Grid Grid.Column="2"
                       x:Name="ReaderHostGrid"
                       Background="#E5E8EE"
@@ -305,13 +291,18 @@
                                   HorizontalScrollBarVisibility="Auto"
                                   ScrollChanged="OnReaderScrollChanged"
                                   PreviewMouseWheel="OnReaderPreviewMouseWheel"
+                                  PreviewMouseLeftButtonDown="OnReaderPreviewMouseLeftButtonDown"
+                                  PreviewMouseDown="OnReaderPreviewMouseDown"
+                                  PreviewMouseMove="OnReaderPreviewMouseMove"
+                                  PreviewMouseLeftButtonUp="OnReaderPreviewMouseLeftButtonUp"
+                                  PreviewMouseUp="OnReaderPreviewMouseUp"
                                   Background="#E5E8EE">
                         <StackPanel x:Name="ReaderPagesPanel"
                                     HorizontalAlignment="Center"
                                     Margin="24,20,24,48" />
                     </ScrollViewer>
 
-                    <!-- 模式 2：组织多列网格视图（多选 + 拖拽调序 + 双击回阅读） -->
+                    <!-- 模式 2：组织多列网格视图（Ctrl/Shift多选 + 页间插入 + 拖出提取 + 双击回阅读） -->
                     <DockPanel x:Name="OrganizerPanel" Visibility="Collapsed" Background="#EEF0F4">
                         <Border DockPanel.Dock="Top"
                                 Background="White"
@@ -321,7 +312,7 @@
                             <DockPanel LastChildFill="False">
                                 <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
                                     <TextBlock x:Name="OrganizerSelectionText"
-                                               Text="已选 0 页（单击多选 · 拖拽调序 · 双击进入阅读）"
+                                               Text="已选 0 页（Ctrl/Shift多选 · 拖出提取 · 拖入插页 · 双击阅读）"
                                                VerticalAlignment="Center"
                                                Foreground="#424C5C"
                                                FontSize="12.5"
@@ -335,10 +326,22 @@
                                 <Button DockPanel.Dock="Right" Style="{StaticResource PrimaryToolbarBtn}" Content="返回阅读" Click="OnSwitchReaderClick" />
                             </DockPanel>
                         </Border>
-                        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="18">
-                            <WrapPanel x:Name="OrganizerWrapPanel" Orientation="Horizontal" />
+                        <ScrollViewer x:Name="OrganizerScrollViewer"
+                                      VerticalScrollBarVisibility="Auto"
+                                      Padding="18"
+                                      AllowDrop="True"
+                                      DragOver="OnOrganizerDragOver"
+                                      Drop="OnOrganizerDrop"
+                                      DragLeave="OnOrganizerDragLeave">
+                            <Grid>
+                                <WrapPanel x:Name="OrganizerWrapPanel" Orientation="Horizontal" />
+                                <Canvas x:Name="OrganizerInsertionCanvas" IsHitTestVisible="False" />
+                            </Grid>
                         </ScrollViewer>
                     </DockPanel>
+
+                    <!-- 模式 3：交互式编辑 PDF 文字工作区 -->
+                    <controls:TextEditorWorkspaceControl x:Name="TextEditorControl" Visibility="Collapsed" />
 
                     <!-- 仿 Adobe Acrobat 左下角高对比度当前页尺寸浮层 -->
                     <Border x:Name="PageDimHud"

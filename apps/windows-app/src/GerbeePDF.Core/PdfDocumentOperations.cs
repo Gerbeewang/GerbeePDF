@@ -329,6 +329,185 @@ public static class PdfDocumentOperations
     }
 
     /// <summary>
+    /// 计算把多页（支持不连续选中）拖到目标插入槽位（0..pageCount）后的新页码顺序。
+    /// </summary>
+    public static List<int> ReorderedOrder(int pageCount, IReadOnlyList<int> movingPages, int destinationSlot)
+    {
+        if (pageCount <= 0)
+        {
+            return [];
+        }
+
+        var moving = movingPages
+            .Where(i => i >= 0 && i < pageCount)
+            .Distinct()
+            .OrderBy(i => i)
+            .ToList();
+        if (moving.Count == 0)
+        {
+            return Enumerable.Range(0, pageCount).ToList();
+        }
+
+        var clampedSlot = Math.Clamp(destinationSlot, 0, pageCount);
+        var movingSet = moving.ToHashSet();
+        var remaining = Enumerable.Range(0, pageCount).Where(i => !movingSet.Contains(i)).ToList();
+        var removedBefore = moving.Count(i => i < clampedSlot);
+        var insertAt = Math.Clamp(clampedSlot - removedBefore, 0, remaining.Count);
+        remaining.InsertRange(insertAt, moving);
+        return remaining;
+    }
+
+    /// <summary>批量重排多页（保持多选页内部相对顺序并整体插入到目标槽位）。</summary>
+    public static void ReorderMultiplePages(
+        string inputPath,
+        IReadOnlyList<int> movingPages,
+        int destinationSlot,
+        string outputPath,
+        string? password = null)
+    {
+        using var src = OpenPdfSharp(inputPath, PdfDocumentOpenMode.Import, password);
+        var order = ReorderedOrder(src.PageCount, movingPages, destinationSlot);
+        if (order.Count == 0)
+        {
+            throw new PdfEngineException("新的页码顺序为空或无效。");
+        }
+
+        using var outDoc = new PdfDocument();
+        foreach (var i in order)
+        {
+            outDoc.AddPage(src.Pages[i]);
+        }
+
+        SaveAtomically(outDoc, outputPath);
+    }
+
+    /// <summary>
+    /// 将外部 PDF 或图片文件在指定页码位置（0..pageCount）直接插入当前文档。返回新增页数。
+    /// </summary>
+    public static int InsertExternalFiles(
+        string inputPath,
+        IReadOnlyList<string> externalPaths,
+        int insertAtIndex,
+        string outputPath,
+        string? password = null)
+    {
+        var validInputs = externalPaths
+            .Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p) && (OutputNaming.IsPdf(p) || OutputNaming.IsSupportedImage(p)))
+            .ToList();
+        if (validInputs.Count == 0)
+        {
+            throw new PdfEngineException("未检测到可插入的 PDF 或图片文件。");
+        }
+
+        WindowsCjkFontResolver.EnsureRegistered();
+        using var src = OpenPdfSharp(inputPath, PdfDocumentOpenMode.Import, password);
+        var safeInsert = Math.Clamp(insertAtIndex, 0, src.PageCount);
+
+        using var outDoc = new PdfDocument();
+        var streams = new List<MemoryStream>();
+        var insertedCount = 0;
+
+        try
+        {
+            for (var i = 0; i < safeInsert; i++)
+            {
+                outDoc.AddPage(src.Pages[i]);
+            }
+
+            foreach (var extPath in validInputs)
+            {
+                var before = outDoc.PageCount;
+                if (OutputNaming.IsSupportedImage(extPath))
+                {
+                    AddImageAsPage(outDoc, extPath, streams);
+                }
+                else
+                {
+                    try
+                    {
+                        using var extDoc = OpenPdfSharp(extPath, PdfDocumentOpenMode.Import, null);
+                        for (var p = 0; p < extDoc.PageCount; p++)
+                        {
+                            outDoc.AddPage(extDoc.Pages[p]);
+                        }
+                    }
+                    catch (PdfPasswordRequiredException)
+                    {
+                        throw new PdfEngineException($"无法插入已加密的 PDF「{Path.GetFileName(extPath)}」，请先解密后再拖入。");
+                    }
+                }
+                insertedCount += outDoc.PageCount - before;
+            }
+
+            for (var i = safeInsert; i < src.PageCount; i++)
+            {
+                outDoc.AddPage(src.Pages[i]);
+            }
+
+            if (outDoc.PageCount == 0)
+            {
+                throw new PdfEngineException("插入后文档没有任何页面。");
+            }
+
+            SaveAtomically(outDoc, outputPath);
+            return insertedCount;
+        }
+        finally
+        {
+            foreach (var s in streams)
+            {
+                s.Dispose();
+            }
+        }
+    }
+
+    /// <summary>生成友好的拖出提取文件名（单页：`原名-第2页.pdf`；多页：`原名-第1-3,5页.pdf`）。</summary>
+    public static string SuggestedExtractFileName(string? sourceName, IReadOnlyList<int> pageIndices)
+    {
+        var rawBase = string.IsNullOrWhiteSpace(sourceName) ? "document" : Path.GetFileNameWithoutExtension(sourceName);
+        var cleanBase = string.Concat(rawBase.Select(ch => Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch)).Trim();
+        if (string.IsNullOrEmpty(cleanBase))
+        {
+            cleanBase = "document";
+        }
+
+        var sorted = pageIndices.Where(i => i >= 0).Distinct().OrderBy(i => i).ToList();
+        if (sorted.Count == 0)
+        {
+            return $"{cleanBase}-提取.pdf";
+        }
+
+        if (sorted.Count == 1)
+        {
+            return $"{cleanBase}-第{sorted[0] + 1}页.pdf";
+        }
+
+        var parts = new List<string>();
+        var start = sorted[0];
+        var prev = sorted[0];
+        for (var i = 1; i < sorted.Count; i++)
+        {
+            var cur = sorted[i];
+            if (cur == prev + 1)
+            {
+                prev = cur;
+            }
+            else
+            {
+                parts.Add(start == prev ? $"{start + 1}" : $"{start + 1}-{prev + 1}");
+                start = cur;
+                prev = cur;
+            }
+        }
+        parts.Add(start == prev ? $"{start + 1}" : $"{start + 1}-{prev + 1}");
+
+        var rangeDesc = parts.Count <= 3
+            ? string.Join(",", parts)
+            : $"{string.Join(",", parts.Take(3))}等{sorted.Count}页";
+        return $"{cleanBase}-第{rangeDesc}页.pdf";
+    }
+
+    /// <summary>
     /// 压缩 PDF：支持 5 档位 + 目标体积自动降档 + 保留可搜索隐藏文本层 + 体积不膨胀保护。
     /// </summary>
     public static CompressionResult Compress(CompressionRequest request, Action<double>? progress = null)

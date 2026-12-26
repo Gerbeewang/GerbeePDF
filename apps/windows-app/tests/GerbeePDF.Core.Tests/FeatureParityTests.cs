@@ -348,4 +348,126 @@ public sealed class FeatureParityTests : IDisposable
         var hits = PdfRenderService.SearchText(searchable, "GerbeePDF");
         Assert.NotEmpty(hits);
     }
+
+    [Fact]
+    public void DragDropPageOps_ReorderMultiple_InsertExternalFiles_AndSuggestedNaming_Work()
+    {
+        // ReorderedOrder 纯算法验证（连续 / 不连续多选前移与后移）
+        Assert.Equal([1, 2, 0, 3], PdfDocumentOperations.ReorderedOrder(4, [0], 3));
+        Assert.Equal([0, 2, 3, 1], PdfDocumentOperations.ReorderedOrder(4, [2, 3], 1));
+        Assert.Equal([1, 0, 2, 3], PdfDocumentOperations.ReorderedOrder(4, [0, 2], 4));
+
+        // 友好的拖出提取命名
+        Assert.Equal("季度报告-第2页.pdf", PdfDocumentOperations.SuggestedExtractFileName("季度报告.pdf", [1]));
+        Assert.Equal("季度报告-第1-3,5页.pdf", PdfDocumentOperations.SuggestedExtractFileName("季度报告.pdf", [4, 2, 0, 1]));
+
+        var basePdf = Path.Combine(_workDir, "base-doc.pdf");
+        PdfEngineFacade.CreateBlankPdf(basePdf, 3, "Base");
+        var extraPdf = CreateSampleTextPdf("inserted", 1, "InsertedMarker");
+
+        var pngBytes = PdfRenderService.EncodeImageBytes(
+            new RenderedBitmapData(Enumerable.Repeat((byte)200, 32 * 32 * 4).ToArray(), 32, 32, 32 * 4),
+            ExportImageFormat.Png);
+        var extraImg = Path.Combine(_workDir, "photo.png");
+        File.WriteAllBytes(extraImg, pngBytes);
+
+        // 在第 1 页与第 2 页之间（insertAtIndex = 1）同时插入 1 份 PDF + 1 张图片
+        var afterInsert = Path.Combine(_workDir, "after-insert.pdf");
+        var inserted = PdfDocumentOperations.InsertExternalFiles(basePdf, [extraPdf, extraImg], 1, afterInsert);
+        Assert.True(inserted >= 2);
+        Assert.Equal(3 + inserted, PdfRenderService.GetPageCount(afterInsert));
+
+        var texts = PdfRenderService.ExtractText(afterInsert);
+        Assert.True(texts[1].Text.Contains("InsertedMarker", StringComparison.Ordinal));
+
+        // 验证多选跨槽重排不会丢页
+        var reordered = Path.Combine(_workDir, "reordered.pdf");
+        var total = PdfRenderService.GetPageCount(afterInsert);
+        PdfDocumentOperations.ReorderMultiplePages(afterInsert, [1, 2], total, reordered);
+        Assert.Equal(total, PdfRenderService.GetPageCount(reordered));
+    }
+
+    [Fact]
+    public void WindowsFontMatcher_MatchesExactAndCrossPlatformApproximateFonts()
+    {
+        Assert.Equal("PingFangSC-Regular", WindowsFontMatcher.StripSubsetPrefix("ABCDEF+PingFangSC-Regular"));
+        Assert.Equal("ArialMT", WindowsFontMatcher.StripSubsetPrefix("/ArialMT"));
+
+        var families = WindowsFontMatcher.AvailableSystemFontFamilies();
+        Assert.NotEmpty(families);
+
+        var cjkMatch = WindowsFontMatcher.Match("GHIJKL+PingFangSC-Regular", null, "中文排版测试");
+        Assert.False(string.IsNullOrWhiteSpace(cjkMatch.MatchedFamilyName));
+
+        var serifBoldMatch = WindowsFontMatcher.Match(
+            "TimesNewRomanPS-BoldItalicMT",
+            new PdfFontDescriptorHint("TimesNewRomanPS-BoldItalicMT", null, -12, 700),
+            "Heading Title");
+        Assert.True(serifBoldMatch.IsBold);
+        Assert.True(serifBoldMatch.IsItalic);
+        Assert.True(serifBoldMatch.IsSerif);
+        Assert.False(string.IsNullOrWhiteSpace(serifBoldMatch.MatchedFamilyName));
+
+        var unknownFallback = WindowsFontMatcher.Match("NonExistentAlienFont-Bold", null, "Plain ASCII Text");
+        Assert.Equal(FontMatchQuality.Approximate, unknownFallback.Quality);
+        Assert.True(unknownFallback.IsBold);
+        Assert.False(string.IsNullOrWhiteSpace(unknownFallback.MatchedFamilyName));
+    }
+
+    [Fact]
+    public void PdfTextEditService_ExtractAndApply_VectorAndCleanBackground_Work()
+    {
+        var src = CreateSampleTextPdf("text-edit-src", 2, "EditHeader");
+        var blocks = PdfTextEditService.ExtractEditableBlocks(src, 0);
+        Assert.NotEmpty(blocks);
+
+        var alphaBlock = blocks.FirstOrDefault(b => b.OriginalText.Contains("AlphaToken1", StringComparison.Ordinal));
+        Assert.NotNull(alphaBlock);
+        Assert.NotNull(alphaBlock!.FontMatch);
+        Assert.Equal(4, alphaBlock.ColorRgba.Length);
+        Assert.NotNull(alphaBlock.BackgroundColorRgba);
+        Assert.True(alphaBlock.OriginalBoundsDisplay.Width > 5);
+
+        alphaBlock.EditedText = "UpdatedBetaToken99";
+        alphaBlock.FontSize = 15.0;
+        alphaBlock.ColorRgba = [0.75, 0.1, 0.1, 1.0];
+
+        var toDelete = blocks.FirstOrDefault(b => b != alphaBlock && b.OriginalText.Contains("填充行 1", StringComparison.Ordinal));
+        Assert.NotNull(toDelete);
+        toDelete!.IsDeleted = true;
+
+        var newBlock = new EditableTextBlock
+        {
+            PageIndex = 0,
+            OriginalText = "",
+            EditedText = "BrandNewBox88",
+            OriginalBoundsDisplay = new PdfRectPt(60, 740, 220, 28),
+            EditedBoundsDisplay = new PdfRectPt(60, 740, 220, 28),
+            OriginalPdfFontName = "Segoe UI",
+            FontMatch = alphaBlock.FontMatch,
+            SelectedFamilyName = alphaBlock.SelectedFamilyName,
+            FontSize = 16,
+            IsNewBlock = true
+        };
+        blocks.Add(newBlock);
+
+        var map = new Dictionary<int, IReadOnlyList<EditableTextBlock>> { [0] = blocks };
+
+        // 模式 1：矢量保留写回
+        var vectorOut = Path.Combine(_workDir, "edited-vector.pdf");
+        PdfTextEditService.ApplyEdits(src, map, removeUnderlyingText: false, vectorOut);
+        Assert.Equal(2, PdfRenderService.GetPageCount(vectorOut));
+        Assert.NotEmpty(PdfRenderService.SearchText(vectorOut, "UpdatedBetaToken99"));
+        Assert.NotEmpty(PdfRenderService.SearchText(vectorOut, "BrandNewBox88"));
+        Assert.NotEmpty(PdfRenderService.SearchText(vectorOut, "AlphaToken2"));
+
+        // 模式 2：清除旧字底稿模式（300 DPI 底图 + 矢量新字，被删/被改旧词不再被搜到）
+        var cleanOut = Path.Combine(_workDir, "edited-clean.pdf");
+        PdfTextEditService.ApplyEdits(src, map, removeUnderlyingText: true, cleanOut);
+        Assert.Equal(2, PdfRenderService.GetPageCount(cleanOut));
+        Assert.Empty(PdfRenderService.SearchText(cleanOut, "AlphaToken1"));
+        Assert.NotEmpty(PdfRenderService.SearchText(cleanOut, "UpdatedBetaToken99"));
+        Assert.NotEmpty(PdfRenderService.SearchText(cleanOut, "BrandNewBox88"));
+        Assert.NotEmpty(PdfRenderService.SearchText(cleanOut, "AlphaToken2"));
+    }
 }

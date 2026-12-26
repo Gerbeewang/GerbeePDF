@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
 using System.Windows;
@@ -16,7 +17,9 @@ using GerbeePDF.Ocr;
 using Microsoft.Win32;
 using Wpf.Ui.Controls;
 using Button = System.Windows.Controls.Button;
+using CheckBox = System.Windows.Controls.CheckBox;
 using Image = System.Windows.Controls.Image;
+using MenuItem = System.Windows.Controls.MenuItem;
 using MessageBox = System.Windows.MessageBox;
 using MessageBoxButton = System.Windows.MessageBoxButton;
 using MessageBoxResult = System.Windows.MessageBoxResult;
@@ -35,11 +38,32 @@ public partial class MainWindow : FluentWindow
     private int _currentPageIndex;
     private double _zoom = 1.0;
     private bool _isOrganizerMode;
+    private bool _isTextEditMode;
     private bool _sidebarVisible = true;
     private bool _isBusy;
 
-    // 多选页（组织模式 / 范围选择）
+    // 抓手平移画布状态
+    private bool _isHandPanMode;
+    private bool _isSpaceHeld;
+    private bool _isPanningReader;
+    private Point _panStartPoint;
+    private double _panStartHOffset;
+    private double _panStartVOffset;
+
+    // 多选页（侧栏 & 组织视图共用）
     private readonly HashSet<int> _selectedPages = new();
+    private int? _selectionAnchor;
+
+    // 侧栏缩略图与页间插入指示条（0.._pageCount）
+    private readonly List<Border> _thumbCards = new();
+    private readonly List<Image> _thumbImages = new();
+    private readonly List<Border> _thumbRestingLines = new();
+    private readonly List<Grid> _thumbActiveBars = new();
+    private int _activeSidebarDropSlot = -1;
+
+    // 组织网格卡片与插入槽
+    private readonly List<Border> _organizerCards = new();
+    private int _activeOrganizerDropSlot = -1;
 
     // 渲染与搜索状态
     private CancellationTokenSource? _renderCts;
@@ -49,12 +73,13 @@ public partial class MainWindow : FluentWindow
     private readonly List<Image> _readerPageImages = new();
     private IReadOnlyList<SearchHit> _searchHits = Array.Empty<SearchHit>();
     private int _currentHitIndex = -1;
-    private bool _suppressThumbSelection;
 
-    // 拖拽调序状态
+    // 拖拽调序 / 拖出提取临时目录
     private Point _dragStartPoint;
-    private int _dragSourceIndex = -1;
-    private Border? _currentDropIndicatorBorder;
+    private int _dragCandidateIndex = -1;
+    private bool _dragCollapseMultiOnClickUp;
+    private bool _isDraggingPagesSession;
+    private readonly List<string> _dragExtractTempDirs = new();
 
     // 左下角仿 Adobe 尺寸浮层计时器
     private readonly DispatcherTimer _hudHideTimer;
@@ -79,6 +104,18 @@ public partial class MainWindow : FluentWindow
         {
             _hudHideTimer.Stop();
             if (!_hudHovered) PageDimHud.Visibility = Visibility.Collapsed;
+        };
+
+        TextEditorControl.ApplyRequested += OnTextEditorApplyRequested;
+        TextEditorControl.CancelRequested += ExitTextEditMode;
+        TextEditorControl.PageChanged += idx =>
+        {
+            if (!_isTextEditMode) return;
+            _currentPageIndex = Math.Clamp(idx, 0, Math.Max(0, _pageCount - 1));
+            _selectedPages.Clear();
+            _selectedPages.Add(_currentPageIndex);
+            _selectionAnchor = _currentPageIndex;
+            UpdateCurrentPageDisplays(flashHud: false);
         };
 
         UpdateChromeState();
@@ -169,6 +206,12 @@ public partial class MainWindow : FluentWindow
 
     private bool ConfirmDiscardIfDirty()
     {
+        if (_isTextEditMode)
+        {
+            if (!TextEditorControl.ConfirmDiscardIfDirty()) return false;
+            TextEditorControl.ResetState();
+            _isTextEditMode = false;
+        }
         if (!_session.HasUnsavedChanges) return true;
         var ans = MessageBox.Show(
             this,
@@ -191,7 +234,22 @@ public partial class MainWindow : FluentWindow
         }
         _renderCts?.Cancel();
         _thumbCts?.Cancel();
+        TextEditorControl.ResetState();
+        CleanupDragTempDirs();
         _session.Dispose();
+    }
+
+    private void CleanupDragTempDirs()
+    {
+        foreach (var dir in _dragExtractTempDirs)
+        {
+            try
+            {
+                if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true);
+            }
+            catch { }
+        }
+        _dragExtractTempDirs.Clear();
     }
 
     private void OnOpenClick(object sender, RoutedEventArgs e)
@@ -301,9 +359,13 @@ public partial class MainWindow : FluentWindow
         try
         {
             _session.OpenDocument(workingPath, password, sourceWasEncrypted, displayName, outputAnchorPath, allowDirectSave);
-            _zoom = _prefs.DefaultZoom;
+            _zoom = Math.Clamp(_prefs.DefaultZoom, 0.05, 64.0);
             _currentPageIndex = 0;
+            _isTextEditMode = false;
+            TextEditorControl.ResetState();
             _selectedPages.Clear();
+            _selectedPages.Add(0);
+            _selectionAnchor = 0;
             ClearSearchState();
             ReloadActiveSnapshot(preservePageIndex: false);
             SetStatus($"已打开「{_session.DisplayFileName}」（共 {_pageCount} 页）");
@@ -331,6 +393,15 @@ public partial class MainWindow : FluentWindow
             ? Math.Clamp(_currentPageIndex, 0, Math.Max(0, _pageCount - 1))
             : 0;
         _selectedPages.RemoveWhere(i => i < 0 || i >= _pageCount);
+        if (_selectedPages.Count == 0 && _pageCount > 0)
+        {
+            _selectedPages.Add(_currentPageIndex);
+            _selectionAnchor = _currentPageIndex;
+        }
+        else if (_selectionAnchor is int anc && (anc < 0 || anc >= _pageCount))
+        {
+            _selectionAnchor = _currentPageIndex;
+        }
 
         BuildThumbnails();
         BuildReaderPages();
@@ -347,6 +418,11 @@ public partial class MainWindow : FluentWindow
 
     private void OnUndoClick(object sender, RoutedEventArgs e)
     {
+        if (_isTextEditMode)
+        {
+            if (!TextEditorControl.ConfirmDiscardIfDirty()) return;
+            ExitTextEditMode();
+        }
         var label = _session.NextUndoLabel;
         if (_session.Undo() is not null)
         {
@@ -357,6 +433,11 @@ public partial class MainWindow : FluentWindow
 
     private void OnRedoClick(object sender, RoutedEventArgs e)
     {
+        if (_isTextEditMode)
+        {
+            if (!TextEditorControl.ConfirmDiscardIfDirty()) return;
+            ExitTextEditMode();
+        }
         var label = _session.NextRedoLabel;
         if (_session.Redo() is not null)
         {
@@ -409,6 +490,7 @@ public partial class MainWindow : FluentWindow
         BtnExportImages.IsEnabled = has;
         BtnCompress.IsEnabled = has;
         BtnAnnotate.IsEnabled = has;
+        BtnEditText.IsEnabled = has;
         BtnPrint.IsEnabled = has;
         BtnModeOrganizer.IsEnabled = has;
         BtnUndo.IsEnabled = has && _session.CanUndo;
@@ -422,13 +504,35 @@ public partial class MainWindow : FluentWindow
             : new SolidColorBrush(Color.FromRgb(30, 35, 43));
         BtnSave.FontWeight = _session.HasUnsavedChanges ? FontWeights.Bold : FontWeights.Normal;
 
-        BtnModeReader.Background = !_isOrganizerMode ? Brushes.White : Brushes.Transparent;
-        BtnModeReader.FontWeight = !_isOrganizerMode ? FontWeights.SemiBold : FontWeights.Normal;
-        BtnModeOrganizer.Background = _isOrganizerMode ? Brushes.White : Brushes.Transparent;
-        BtnModeOrganizer.FontWeight = _isOrganizerMode ? FontWeights.SemiBold : FontWeights.Normal;
+        BtnEditText.Background = _isTextEditMode
+            ? new SolidColorBrush(Color.FromRgb(216, 233, 250))
+            : Brushes.Transparent;
+        BtnEditText.BorderBrush = _isTextEditMode
+            ? new SolidColorBrush(Color.FromRgb(0, 103, 192))
+            : Brushes.Transparent;
+        BtnEditText.FontWeight = _isTextEditMode ? FontWeights.SemiBold : FontWeights.Normal;
 
-        ReaderScrollViewer.Visibility = !_isOrganizerMode ? Visibility.Visible : Visibility.Collapsed;
-        OrganizerPanel.Visibility = _isOrganizerMode ? Visibility.Visible : Visibility.Collapsed;
+        BtnHandTool.Background = _isHandPanMode
+            ? new SolidColorBrush(Color.FromRgb(216, 233, 250))
+            : Brushes.Transparent;
+        BtnHandTool.BorderBrush = _isHandPanMode
+            ? new SolidColorBrush(Color.FromRgb(0, 103, 192))
+            : Brushes.Transparent;
+        BtnHandTool.FontWeight = _isHandPanMode ? FontWeights.SemiBold : FontWeights.Normal;
+
+        var inReader = !_isOrganizerMode && !_isTextEditMode;
+        BtnModeReader.Background = inReader ? Brushes.White : Brushes.Transparent;
+        BtnModeReader.FontWeight = inReader ? FontWeights.SemiBold : FontWeights.Normal;
+        BtnModeOrganizer.Background = (_isOrganizerMode && !_isTextEditMode) ? Brushes.White : Brushes.Transparent;
+        BtnModeOrganizer.FontWeight = (_isOrganizerMode && !_isTextEditMode) ? FontWeights.SemiBold : FontWeights.Normal;
+
+        ReaderScrollViewer.Visibility = inReader ? Visibility.Visible : Visibility.Collapsed;
+        OrganizerPanel.Visibility = (_isOrganizerMode && !_isTextEditMode) ? Visibility.Visible : Visibility.Collapsed;
+        TextEditorControl.Visibility = _isTextEditMode ? Visibility.Visible : Visibility.Collapsed;
+        if (!inReader)
+        {
+            PageDimHud.Visibility = Visibility.Collapsed;
+        }
 
         var titleDoc = has
             ? $"{(_session.HasUnsavedChanges ? "● " : "")}{_session.DisplayFileName} — GerbeePDF"
@@ -436,9 +540,10 @@ public partial class MainWindow : FluentWindow
         Title = titleDoc;
         AppTitleBar.Title = titleDoc;
 
-        ZoomPercentText.Text = $"{(int)Math.Round(_zoom * 100)}%";
+        BtnZoomMenu.Content = $"{(int)Math.Round(_zoom * 100)}% ▾";
         TotalPagesText.Text = $"/ {_pageCount} 页";
         BtnFullScreen.Content = _isFullScreen ? "退出全屏" : "全屏";
+        UpdateReaderCursor();
     }
 
     private void UpdateCurrentPageDisplays(bool flashHud)
@@ -458,15 +563,13 @@ public partial class MainWindow : FluentWindow
         HudBadgeText.Text = dim.BadgeText;
         HudDetailText.Text = $"{dim.PtText} · {dim.InchText} · 第 {idx + 1} / {_pageCount} 页 · {(int)Math.Round(_zoom * 100)}%";
 
-        _suppressThumbSelection = true;
-        if (idx < ThumbnailList.Items.Count)
+        RefreshSidebarSelectionVisuals();
+        if (idx >= 0 && idx < _thumbCards.Count)
         {
-            ThumbnailList.SelectedIndex = idx;
-            ThumbnailList.ScrollIntoView(ThumbnailList.Items[idx]);
+            _thumbCards[idx].BringIntoView();
         }
-        _suppressThumbSelection = false;
 
-        if (flashHud && !_isOrganizerMode)
+        if (flashHud && !_isOrganizerMode && !_isTextEditMode)
         {
             PageDimHud.Visibility = Visibility.Visible;
             _hudHideTimer.Stop();
@@ -476,7 +579,7 @@ public partial class MainWindow : FluentWindow
 
     private void OnReaderHostMouseMove(object sender, MouseEventArgs e)
     {
-        if (!_session.HasDocument || _isOrganizerMode) return;
+        if (!_session.HasDocument || _isOrganizerMode || _isTextEditMode) return;
         var pos = e.GetPosition(ReaderHostGrid);
         var inBottomLeft = pos.X <= 260 && pos.Y >= ReaderHostGrid.ActualHeight - 135;
         if (inBottomLeft)
@@ -524,8 +627,8 @@ public partial class MainWindow : FluentWindow
         for (var i = 0; i < _pageCount; i++)
         {
             var dim = _pageDims[i];
-            var displayW = Math.Max(120, dim.WidthPt * (96.0 / 72.0) * _zoom);
-            var displayH = Math.Max(120, dim.HeightPt * (96.0 / 72.0) * _zoom);
+            var displayW = Math.Max(24, dim.WidthPt * (96.0 / 72.0) * _zoom);
+            var displayH = Math.Max(24, dim.HeightPt * (96.0 / 72.0) * _zoom);
 
             var img = new Image
             {
@@ -553,13 +656,17 @@ public partial class MainWindow : FluentWindow
                 Child = stack,
                 Tag = i
             };
-            card.Effect = new System.Windows.Media.Effects.DropShadowEffect
+            // 超高倍率（1600%~6400%）下关闭大面积投影特效，防止 WPF 离屏位图溢出
+            if (displayW <= 2200 && displayH <= 2200)
             {
-                BlurRadius = 10,
-                ShadowDepth = 2,
-                Opacity = 0.14,
-                Color = Colors.Black
-            };
+                card.Effect = new System.Windows.Media.Effects.DropShadowEffect
+                {
+                    BlurRadius = 10,
+                    ShadowDepth = 2,
+                    Opacity = 0.14,
+                    Color = Colors.Black
+                };
+            }
 
             ReaderPagesPanel.Children.Add(card);
             _readerPageContainers.Add(card);
@@ -569,10 +676,11 @@ public partial class MainWindow : FluentWindow
 
         DrawSearchHighlights();
 
-        // 后台逐页异步渲染（优先渲染当前页附近，再渲染其余页，响应极快）
-        var renderDpi = Math.Clamp(110.0 * _zoom, 72.0, 260.0);
+        // 后台逐页异步渲染（高倍率时仅对当前及相邻页使用高 DPI，防止内存飙升）
+        var focusPage = _currentPageIndex;
+        var zoomNow = _zoom;
         var order = Enumerable.Range(0, _pageCount)
-            .OrderBy(i => Math.Abs(i - _currentPageIndex))
+            .OrderBy(i => Math.Abs(i - focusPage))
             .ToList();
 
         Task.Run(() =>
@@ -585,7 +693,10 @@ public partial class MainWindow : FluentWindow
                 if (ct.IsCancellationRequested) return;
                 try
                 {
-                    var data = PdfRenderService.RenderPageToBgra(bytes, pIdx, renderDpi, false, false, 3200, pw);
+                    var isNear = zoomNow <= 2.2 || Math.Abs(pIdx - focusPage) <= 1;
+                    var renderDpi = isNear ? Math.Clamp(110.0 * zoomNow, 72.0, 480.0) : 110.0;
+                    var maxDim = isNear ? (zoomNow > 2.2 ? 4200 : 3200) : 1800;
+                    var data = PdfRenderService.RenderPageToBgra(bytes, pIdx, renderDpi, false, false, maxDim, pw);
                     var bs = PdfRenderService.ToFrozenBitmapSource(data, 96.0);
                     Dispatcher.BeginInvoke(() =>
                     {
@@ -602,20 +713,29 @@ public partial class MainWindow : FluentWindow
 
     private void ScrollToPage(int pageIndex)
     {
-        if (pageIndex < 0 || pageIndex >= _readerPageContainers.Count) return;
+        if (pageIndex < 0 || pageIndex >= _pageCount) return;
         _currentPageIndex = pageIndex;
+        if (_isTextEditMode)
+        {
+            TextEditorControl.NavigateToPage(pageIndex);
+            UpdateCurrentPageDisplays(flashHud: false);
+            return;
+        }
         if (_isOrganizerMode)
         {
             _isOrganizerMode = false;
             UpdateChromeState();
         }
-        _readerPageContainers[pageIndex].BringIntoView();
+        if (pageIndex < _readerPageContainers.Count)
+        {
+            _readerPageContainers[pageIndex].BringIntoView();
+        }
         UpdateCurrentPageDisplays(flashHud: true);
     }
 
     private void OnReaderScrollChanged(object sender, ScrollChangedEventArgs e)
     {
-        if (!_session.HasDocument || _isOrganizerMode || _readerPageContainers.Count == 0) return;
+        if (!_session.HasDocument || _isOrganizerMode || _isTextEditMode || _readerPageContainers.Count == 0) return;
         var viewportMid = ReaderScrollViewer.VerticalOffset + ReaderScrollViewer.ViewportHeight * 0.35;
         double acc = 20;
         var found = 0;
@@ -638,23 +758,64 @@ public partial class MainWindow : FluentWindow
 
     private void OnReaderPreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
-        if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+        if ((Keyboard.Modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) != 0)
         {
             e.Handled = true;
-            SetZoom(_zoom * (e.Delta > 0 ? 1.12 : 1.0 / 1.12));
+            var factor = e.Delta > 0 ? 1.15 : (1.0 / 1.15);
+            SetZoom(_zoom * factor, e.GetPosition(ReaderScrollViewer));
         }
     }
 
-    private void SetZoom(double newZoom)
+    private void SetZoom(double newZoom, Point? viewportAnchor = null)
     {
-        _zoom = Math.Clamp(newZoom, 0.35, 3.5);
-        ZoomPercentText.Text = $"{(int)Math.Round(_zoom * 100)}%";
+        var clamped = Math.Clamp(newZoom, 0.05, 64.0);
+        if (Math.Abs(clamped - _zoom) < 0.0005)
+        {
+            BtnZoomMenu.Content = $"{(int)Math.Round(_zoom * 100)}% ▾";
+            return;
+        }
+
+        // 记录当前视口/指针比例，缩放后自动居中对齐原位置
+        var anchor = viewportAnchor ?? new Point(ReaderScrollViewer.ViewportWidth * 0.5, ReaderScrollViewer.ViewportHeight * 0.5);
+        var contentW = Math.Max(1.0, ReaderPagesPanel.ActualWidth);
+        var contentH = Math.Max(1.0, ReaderPagesPanel.ActualHeight);
+        var relX = (ReaderScrollViewer.HorizontalOffset + anchor.X) / contentW;
+        var relY = (ReaderScrollViewer.VerticalOffset + anchor.Y) / contentH;
+
+        _zoom = clamped;
+        BtnZoomMenu.Content = $"{(int)Math.Round(_zoom * 100)}% ▾";
         BuildReaderPages();
         UpdateCurrentPageDisplays(flashHud: true);
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            var newW = ReaderPagesPanel.ActualWidth;
+            var newH = ReaderPagesPanel.ActualHeight;
+            if (newW > 10 && newH > 10)
+            {
+                ReaderScrollViewer.ScrollToHorizontalOffset(Math.Max(0, relX * newW - anchor.X));
+                ReaderScrollViewer.ScrollToVerticalOffset(Math.Max(0, relY * newH - anchor.Y));
+            }
+        }, DispatcherPriority.Loaded);
     }
 
-    private void OnZoomInClick(object sender, RoutedEventArgs e) => SetZoom(_zoom * 1.15);
-    private void OnZoomOutClick(object sender, RoutedEventArgs e) => SetZoom(_zoom / 1.15);
+    private double AdaptiveZoomStep(bool zoomIn)
+    {
+        var factor = _zoom >= 4.0 ? 1.4 : 1.25;
+        return zoomIn ? _zoom * factor : _zoom / factor;
+    }
+
+    private void OnZoomInClick(object sender, RoutedEventArgs e)
+    {
+        if (_isTextEditMode) { TextEditorControl.StepZoom(1.25); return; }
+        SetZoom(AdaptiveZoomStep(zoomIn: true));
+    }
+
+    private void OnZoomOutClick(object sender, RoutedEventArgs e)
+    {
+        if (_isTextEditMode) { TextEditorControl.StepZoom(1.0 / 1.25); return; }
+        SetZoom(AdaptiveZoomStep(zoomIn: false));
+    }
 
     private void OnZoomFitWidthClick(object sender, RoutedEventArgs e)
     {
@@ -663,6 +824,127 @@ public partial class MainWindow : FluentWindow
         var availW = Math.Max(300, ReaderScrollViewer.ViewportWidth - 64);
         var basePx = dim.WidthPt * (96.0 / 72.0);
         if (basePx > 10) SetZoom(availW / basePx);
+    }
+
+    private void OnZoomFitPageClick(object sender, RoutedEventArgs e)
+    {
+        if (_pageCount == 0) return;
+        var dim = _pageDims[Math.Clamp(_currentPageIndex, 0, _pageCount - 1)];
+        var availW = Math.Max(220, ReaderScrollViewer.ViewportWidth - 64);
+        var availH = Math.Max(220, ReaderScrollViewer.ViewportHeight - 48);
+        var baseW = dim.WidthPt * (96.0 / 72.0);
+        var baseH = dim.HeightPt * (96.0 / 72.0);
+        if (baseW > 10 && baseH > 10)
+        {
+            SetZoom(Math.Min(availW / baseW, availH / baseH));
+        }
+    }
+
+    private void OnZoomMenuClick(object sender, RoutedEventArgs e)
+    {
+        var menu = new ContextMenu { PlacementTarget = BtnZoomMenu, Placement = PlacementMode.Bottom };
+        (string Label, double Value)[] presets =
+        [
+            ("25%", 0.25), ("50%", 0.5), ("75%", 0.75), ("100%（实际大小）", 1.0),
+            ("125%", 1.25), ("150%", 1.5), ("200%", 2.0), ("400%", 4.0),
+            ("800%", 8.0), ("1600%", 16.0), ("3200%", 32.0), ("6400%（最高清晰细节）", 64.0)
+        ];
+        foreach (var p in presets)
+        {
+            var mi = new MenuItem
+            {
+                Header = p.Label,
+                IsCheckable = true,
+                IsChecked = Math.Abs(_zoom - p.Value) < 0.01
+            };
+            var target = p.Value;
+            mi.Click += (_, _) => SetZoom(target);
+            menu.Items.Add(mi);
+        }
+        menu.Items.Add(new Separator());
+        var fitPage = new MenuItem { Header = "适合页面 (Ctrl+9)" };
+        fitPage.Click += OnZoomFitPageClick;
+        menu.Items.Add(fitPage);
+        var fitWidth = new MenuItem { Header = "适合宽度" };
+        fitWidth.Click += OnZoomFitWidthClick;
+        menu.Items.Add(fitWidth);
+        menu.IsOpen = true;
+    }
+
+    // MARK: - 抓手工具与画布平移（按钮 / 空格键 + 左键 / 鼠标中键）
+
+    private void OnToggleHandToolClick(object sender, RoutedEventArgs e)
+    {
+        _isHandPanMode = !_isHandPanMode;
+        UpdateChromeState();
+    }
+
+    private void UpdateReaderCursor()
+    {
+        if (_isPanningReader)
+        {
+            ReaderScrollViewer.Cursor = Cursors.ScrollAll;
+        }
+        else if (_isHandPanMode || _isSpaceHeld)
+        {
+            ReaderScrollViewer.Cursor = Cursors.Hand;
+        }
+        else
+        {
+            ReaderScrollViewer.Cursor = Cursors.Arrow;
+        }
+    }
+
+    private void BeginReaderPan(MouseButtonEventArgs e)
+    {
+        _isPanningReader = true;
+        _panStartPoint = e.GetPosition(ReaderScrollViewer);
+        _panStartHOffset = ReaderScrollViewer.HorizontalOffset;
+        _panStartVOffset = ReaderScrollViewer.VerticalOffset;
+        ReaderScrollViewer.CaptureMouse();
+        UpdateReaderCursor();
+        e.Handled = true;
+    }
+
+    private void OnReaderPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if ((_isHandPanMode || _isSpaceHeld) && !_isOrganizerMode && !_isTextEditMode)
+        {
+            BeginReaderPan(e);
+        }
+    }
+
+    private void OnReaderPreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Middle && !_isOrganizerMode && !_isTextEditMode)
+        {
+            BeginReaderPan(e);
+        }
+    }
+
+    private void OnReaderPreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_isPanningReader) return;
+        var cur = e.GetPosition(ReaderScrollViewer);
+        var dx = cur.X - _panStartPoint.X;
+        var dy = cur.Y - _panStartPoint.Y;
+        ReaderScrollViewer.ScrollToHorizontalOffset(Math.Max(0, _panStartHOffset - dx));
+        ReaderScrollViewer.ScrollToVerticalOffset(Math.Max(0, _panStartVOffset - dy));
+    }
+
+    private void EndReaderPan()
+    {
+        if (!_isPanningReader) return;
+        _isPanningReader = false;
+        if (ReaderScrollViewer.IsMouseCaptured) ReaderScrollViewer.ReleaseMouseCapture();
+        UpdateReaderCursor();
+    }
+
+    private void OnReaderPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e) => EndReaderPan();
+
+    private void OnReaderPreviewMouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton == MouseButton.Middle) EndReaderPan();
     }
 
     private void OnPrevPageClick(object sender, RoutedEventArgs e) => ScrollToPage(Math.Max(0, _currentPageIndex - 1));
@@ -684,7 +966,7 @@ public partial class MainWindow : FluentWindow
         SidebarSplitter.Visibility = _sidebarVisible ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    // MARK: - 左侧缩略图栏（异步渲染 + 拖拽调序 + 右键菜单）
+    // MARK: - 左侧缩略图栏（Adobe 页间横线 + Ctrl/Shift 多选 + 拖入插页 + 拖出提取）
 
     private void BuildThumbnails()
     {
@@ -692,15 +974,21 @@ public partial class MainWindow : FluentWindow
         _thumbCts = new CancellationTokenSource();
         var ct = _thumbCts.Token;
 
-        _suppressThumbSelection = true;
-        ThumbnailList.Items.Clear();
+        ThumbnailItemsPanel.Children.Clear();
+        _thumbCards.Clear();
+        _thumbImages.Clear();
+        _thumbRestingLines.Clear();
+        _thumbActiveBars.Clear();
+        _activeSidebarDropSlot = -1;
 
-        var thumbImages = new List<Image>(_pageCount);
-        for (var i = 0; i < _pageCount; i++)
+        for (var i = 0; i <= _pageCount; i++)
         {
+            AddSidebarDividerSlot(i);
+            if (i == _pageCount) break;
+
             var pageIdx = i;
             var img = new Image { Width = 128, Height = 166, Stretch = Stretch.Uniform };
-            thumbImages.Add(img);
+            _thumbImages.Add(img);
 
             var imgFrame = new Border
             {
@@ -711,34 +999,95 @@ public partial class MainWindow : FluentWindow
                 Child = img
             };
 
-            var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(6, 6, 6, 4) };
+            var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center };
             stack.Children.Add(imgFrame);
             stack.Children.Add(new TextBlock
             {
-                Text = $"第 {i + 1} 页",
+                Text = $"第 {pageIdx + 1} 页",
                 HorizontalAlignment = HorizontalAlignment.Center,
                 FontSize = 11.5,
                 Foreground = new SolidColorBrush(Color.FromRgb(64, 72, 84)),
                 Margin = new Thickness(0, 4, 0, 0)
             });
 
-            var dropBorder = new Border
+            var card = new Border
             {
-                BorderThickness = new Thickness(0, 3, 0, 0),
+                Margin = new Thickness(8, 1, 8, 1),
+                Padding = new Thickness(6, 5, 6, 5),
+                CornerRadius = new CornerRadius(7),
+                BorderThickness = new Thickness(2),
+                Background = Brushes.Transparent,
                 BorderBrush = Brushes.Transparent,
-                Child = stack,
+                Cursor = Cursors.Hand,
                 Tag = pageIdx,
-                ContextMenu = BuildPageContextMenu(pageIdx)
+                ContextMenu = BuildPageContextMenu(pageIdx),
+                Child = stack
             };
 
-            ThumbnailList.Items.Add(dropBorder);
+            card.MouseEnter += (_, _) =>
+            {
+                if (!IsSidebarCardSelected(pageIdx))
+                {
+                    card.Background = new SolidColorBrush(Color.FromRgb(228, 234, 242));
+                }
+            };
+            card.MouseLeave += (_, _) => ApplySingleSidebarCardVisual(pageIdx);
+            card.MouseLeftButtonDown += (_, ev) =>
+            {
+                if (ev.ClickCount == 2)
+                {
+                    ScrollToPage(pageIdx);
+                    ev.Handled = true;
+                    return;
+                }
+
+                var ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
+                var shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+                _dragStartPoint = ev.GetPosition(null);
+                _dragCandidateIndex = pageIdx;
+
+                if (ctrl || shift)
+                {
+                    _dragCollapseMultiOnClickUp = false;
+                    HandleSelectionClick(pageIdx, ctrl, shift, jumpReaderIfPlain: true);
+                }
+                else if (_selectedPages.Contains(pageIdx) && _selectedPages.Count > 1)
+                {
+                    // 按下已多选中的某页先保留多选，若后续拖出则一起拖走，若松手未拖再折叠单选
+                    _dragCollapseMultiOnClickUp = true;
+                }
+                else
+                {
+                    _dragCollapseMultiOnClickUp = false;
+                    HandleSelectionClick(pageIdx, false, false, jumpReaderIfPlain: true);
+                }
+            };
+            card.MouseLeftButtonUp += (_, _) =>
+            {
+                if (_dragCollapseMultiOnClickUp && _dragCandidateIndex == pageIdx)
+                {
+                    HandleSelectionClick(pageIdx, isCtrl: false, isShift: false, jumpReaderIfPlain: true);
+                }
+                _dragCollapseMultiOnClickUp = false;
+                _dragCandidateIndex = -1;
+            };
+            card.MouseMove += (_, ev) =>
+            {
+                if (ev.LeftButton != MouseButtonState.Pressed || _dragCandidateIndex != pageIdx || _isDraggingPagesSession) return;
+                var cur = ev.GetPosition(null);
+                if (Math.Abs(cur.X - _dragStartPoint.X) > 6 || Math.Abs(cur.Y - _dragStartPoint.Y) > 6)
+                {
+                    _dragCollapseMultiOnClickUp = false;
+                    _dragCandidateIndex = -1;
+                    StartPageDragSession(card, pageIdx);
+                }
+            };
+
+            _thumbCards.Add(card);
+            ThumbnailItemsPanel.Children.Add(card);
         }
 
-        if (_currentPageIndex >= 0 && _currentPageIndex < ThumbnailList.Items.Count)
-        {
-            ThumbnailList.SelectedIndex = _currentPageIndex;
-        }
-        _suppressThumbSelection = false;
+        RefreshSidebarSelectionVisuals();
 
         var activePath = _session.ActiveWorkingPath;
         var pw = _session.CurrentPassword;
@@ -749,7 +1098,7 @@ public partial class MainWindow : FluentWindow
             byte[] bytes;
             try { bytes = File.ReadAllBytes(activePath); } catch { return; }
 
-            for (var i = 0; i < thumbImages.Count; i++)
+            for (var i = 0; i < _thumbImages.Count; i++)
             {
                 if (ct.IsCancellationRequested) return;
                 var idx = i;
@@ -759,9 +1108,9 @@ public partial class MainWindow : FluentWindow
                     var bs = PdfRenderService.ToFrozenBitmapSource(data, 96.0);
                     Dispatcher.BeginInvoke(() =>
                     {
-                        if (!ct.IsCancellationRequested && idx < thumbImages.Count)
+                        if (!ct.IsCancellationRequested && idx < _thumbImages.Count)
                         {
-                            thumbImages[idx].Source = bs;
+                            _thumbImages[idx].Source = bs;
                         }
                     }, DispatcherPriority.Background);
                 }
@@ -770,118 +1119,362 @@ public partial class MainWindow : FluentWindow
         }, ct);
     }
 
+    private void AddSidebarDividerSlot(int slot)
+    {
+        var restingLine = new Border
+        {
+            Height = 1,
+            Margin = new Thickness(12, 0, 12, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Background = new SolidColorBrush(Color.FromRgb(202, 210, 222)),
+            Visibility = (slot > 0 && slot < _pageCount) ? Visibility.Visible : Visibility.Collapsed
+        };
+
+        var activeBar = new Grid
+        {
+            Visibility = Visibility.Collapsed,
+            Margin = new Thickness(4, 0, 4, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        activeBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        activeBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        activeBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var accentBrush = new SolidColorBrush(Color.FromRgb(0, 120, 212));
+        var dotLeft = new Ellipse { Width = 7, Height = 7, Fill = accentBrush, VerticalAlignment = VerticalAlignment.Center };
+        var barMid = new Rectangle { Height = 3, Fill = accentBrush, VerticalAlignment = VerticalAlignment.Center };
+        var dotRight = new Ellipse { Width = 7, Height = 7, Fill = accentBrush, VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(dotLeft, 0);
+        Grid.SetColumn(barMid, 1);
+        Grid.SetColumn(dotRight, 2);
+        activeBar.Children.Add(dotLeft);
+        activeBar.Children.Add(barMid);
+        activeBar.Children.Add(dotRight);
+
+        var slotHost = new Grid
+        {
+            Height = 12,
+            IsHitTestVisible = false,
+            Tag = slot
+        };
+        slotHost.Children.Add(restingLine);
+        slotHost.Children.Add(activeBar);
+
+        _thumbRestingLines.Add(restingLine);
+        _thumbActiveBars.Add(activeBar);
+        ThumbnailItemsPanel.Children.Add(slotHost);
+    }
+
+    private bool IsSidebarCardSelected(int pageIdx) =>
+        _selectedPages.Count > 1
+            ? _selectedPages.Contains(pageIdx)
+            : (_selectedPages.Count == 1 ? _selectedPages.Contains(pageIdx) : pageIdx == _currentPageIndex);
+
+    private void ApplySingleSidebarCardVisual(int pageIdx)
+    {
+        if (pageIdx < 0 || pageIdx >= _thumbCards.Count) return;
+        var card = _thumbCards[pageIdx];
+        var selected = IsSidebarCardSelected(pageIdx);
+        var isCurrent = pageIdx == _currentPageIndex;
+
+        card.Background = selected
+            ? new SolidColorBrush(Color.FromRgb(216, 233, 250))
+            : Brushes.Transparent;
+        card.BorderBrush = (isCurrent || selected)
+            ? new SolidColorBrush(isCurrent ? Color.FromRgb(0, 103, 192) : Color.FromRgb(94, 156, 224))
+            : Brushes.Transparent;
+    }
+
+    private void RefreshSidebarSelectionVisuals()
+    {
+        for (var i = 0; i < _thumbCards.Count; i++)
+        {
+            ApplySingleSidebarCardVisual(i);
+        }
+
+        if (_selectedPages.Count > 1)
+        {
+            SidebarSelectedBadge.Visibility = Visibility.Visible;
+            SidebarSelectedCountText.Text = $"已选 {_selectedPages.Count} 页";
+        }
+        else
+        {
+            SidebarSelectedBadge.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void HandleSelectionClick(int clickedIndex, bool isCtrl, bool isShift, bool jumpReaderIfPlain)
+    {
+        if (clickedIndex < 0 || clickedIndex >= _pageCount) return;
+
+        if (isShift)
+        {
+            var anchor = Math.Clamp(_selectionAnchor ?? _currentPageIndex, 0, Math.Max(0, _pageCount - 1));
+            var lo = Math.Min(anchor, clickedIndex);
+            var hi = Math.Max(anchor, clickedIndex);
+            if (!isCtrl)
+            {
+                _selectedPages.Clear();
+            }
+            for (var i = lo; i <= hi; i++) _selectedPages.Add(i);
+            _selectionAnchor = anchor;
+            _currentPageIndex = clickedIndex;
+            if (jumpReaderIfPlain) ScrollToPage(clickedIndex);
+        }
+        else if (isCtrl)
+        {
+            if (_selectedPages.Contains(clickedIndex))
+            {
+                _selectedPages.Remove(clickedIndex);
+            }
+            else
+            {
+                _selectedPages.Add(clickedIndex);
+                _currentPageIndex = clickedIndex;
+                if (jumpReaderIfPlain) ScrollToPage(clickedIndex);
+            }
+            _selectionAnchor = clickedIndex;
+        }
+        else
+        {
+            _selectedPages.Clear();
+            _selectedPages.Add(clickedIndex);
+            _selectionAnchor = clickedIndex;
+            if (jumpReaderIfPlain) ScrollToPage(clickedIndex);
+        }
+
+        RefreshSidebarSelectionVisuals();
+        if (_isOrganizerMode) RefreshOrganizerCardsVisuals();
+    }
+
     private ContextMenu BuildPageContextMenu(int pageIndex)
     {
         var menu = new ContextMenu();
-        void Add(string header, Action action, bool enabled = true)
+        menu.Opened += (_, _) =>
         {
-            var mi = new System.Windows.Controls.MenuItem { Header = header, IsEnabled = enabled };
-            mi.Click += (_, _) => action();
-            menu.Items.Add(mi);
-        }
+            menu.Items.Clear();
+            var targets = (_selectedPages.Contains(pageIndex) && _selectedPages.Count > 1)
+                ? _selectedPages.OrderBy(i => i).ToList()
+                : [pageIndex];
+            var batchSuffix = targets.Count > 1 ? $"（已选 {targets.Count} 页）" : string.Empty;
 
-        Add("跳转到此页", () => ScrollToPage(pageIndex));
-        menu.Items.Add(new Separator());
-        Add("上移一页", () => MovePage(pageIndex, pageIndex - 1), pageIndex > 0);
-        Add("下移一页", () => MovePage(pageIndex, pageIndex + 1), pageIndex < _pageCount - 1);
-        Add("旋转 90°", () => RotatePagesStaged([pageIndex], 90));
-        Add("提取此页…", () => ExtractPagesToFile([pageIndex]));
-        menu.Items.Add(new Separator());
-        Add("删除此页", () => DeletePagesStaged([pageIndex]), _pageCount > 1);
+            void Add(string header, Action action, bool enabled = true)
+            {
+                var mi = new MenuItem { Header = header, IsEnabled = enabled };
+                mi.Click += (_, _) => action();
+                menu.Items.Add(mi);
+            }
+
+            Add("跳转到此页", () => ScrollToPage(pageIndex));
+            Add("编辑此页文字…", () =>
+            {
+                _currentPageIndex = pageIndex;
+                EnterTextEditMode();
+            });
+            menu.Items.Add(new Separator());
+            if (targets.Count == 1)
+            {
+                Add("上移一页", () => MovePage(pageIndex, pageIndex - 1), pageIndex > 0);
+                Add("下移一页", () => MovePage(pageIndex, pageIndex + 1), pageIndex < _pageCount - 1);
+            }
+            Add($"顺时针旋转 90°{batchSuffix}", () => RotatePagesStaged(targets, 90));
+            Add($"逆时针旋转 90°{batchSuffix}", () => RotatePagesStaged(targets, 270));
+            Add(targets.Count > 1 ? $"提取选中 {targets.Count} 页…" : "提取此页…", () => ExtractPagesToFile(targets));
+            menu.Items.Add(new Separator());
+            Add(targets.Count > 1 ? $"删除选中 {targets.Count} 页" : "删除此页",
+                () => DeletePagesStaged(targets),
+                targets.Count < _pageCount);
+        };
         return menu;
     }
 
-    private void OnThumbnailSelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void StartPageDragSession(DependencyObject source, int initiatedPageIndex)
     {
-        if (_suppressThumbSelection || ThumbnailList.SelectedIndex < 0) return;
-        ScrollToPage(ThumbnailList.SelectedIndex);
-    }
+        if (!_session.HasDocument) return;
+        var pagesToDrag = (_selectedPages.Contains(initiatedPageIndex) && _selectedPages.Count > 1)
+            ? _selectedPages.OrderBy(i => i).ToList()
+            : [initiatedPageIndex];
 
-    private void OnThumbnailMouseDown(object sender, MouseButtonEventArgs e)
-    {
-        _dragStartPoint = e.GetPosition(null);
-        _dragSourceIndex = FindPageIndexFromVisual(e.OriginalSource as DependencyObject);
-    }
-
-    private void OnThumbnailMouseMove(object sender, MouseEventArgs e)
-    {
-        if (e.LeftButton != MouseButtonState.Pressed || _dragSourceIndex < 0) return;
-        var cur = e.GetPosition(null);
-        if (Math.Abs(cur.X - _dragStartPoint.X) > 6 || Math.Abs(cur.Y - _dragStartPoint.Y) > 6)
+        if (!_selectedPages.Contains(initiatedPageIndex))
         {
-            var src = _dragSourceIndex;
-            _dragSourceIndex = -1;
-            DragDrop.DoDragDrop(ThumbnailList, new DataObject("GerbeePageIndex", src), DragDropEffects.Move);
-            ClearDropIndicator();
+            _selectedPages.Clear();
+            _selectedPages.Add(initiatedPageIndex);
+            _selectionAnchor = initiatedPageIndex;
+            RefreshSidebarSelectionVisuals();
+        }
+
+        var data = new DataObject();
+        data.SetData("GerbeePageDragList", string.Join(",", pagesToDrag));
+
+        // 同步生成按需提取临时 PDF 供拖到桌面 / 资源管理器 / 任意外部应用
+        var extractedTempPath = TryMaterializeDragOutPdf(pagesToDrag);
+        if (extractedTempPath is not null)
+        {
+            var files = new StringCollection { extractedTempPath };
+            data.SetFileDropList(files);
+        }
+
+        _isDraggingPagesSession = true;
+        try
+        {
+            DragDrop.DoDragDrop(source, data, DragDropEffects.Move | DragDropEffects.Copy);
+        }
+        finally
+        {
+            _isDraggingPagesSession = false;
+            ClearAllDropIndicators();
+        }
+    }
+
+    private string? TryMaterializeDragOutPdf(IReadOnlyList<int> pagesToDrag)
+    {
+        var activePath = _session.ActiveWorkingPath;
+        if (activePath is null || pagesToDrag.Count == 0 || pagesToDrag.Count > 50)
+        {
+            return null;
+        }
+
+        try
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"gerbee-dragout-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(dir);
+            _dragExtractTempDirs.Add(dir);
+            var fileName = PdfDocumentOperations.SuggestedExtractFileName(_session.DisplayFileName, pagesToDrag);
+            var outPath = Path.Combine(dir, fileName);
+            PdfDocumentOperations.ExtractPages(activePath, pagesToDrag, outPath, _session.CurrentPassword);
+            return outPath;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static List<int> ParseDragPageList(IDataObject data)
+    {
+        if (data.GetData("GerbeePageDragList") is not string raw) return [];
+        return raw.Split(',', StringSplitOptions.RemoveEmptyEntries)
+            .Select(s => int.TryParse(s.Trim(), out var v) ? v : -1)
+            .Where(v => v >= 0)
+            .Distinct()
+            .OrderBy(v => v)
+            .ToList();
+    }
+
+    private static List<string> ExtractSupportedExternalFiles(IDataObject data)
+    {
+        if (!data.GetDataPresent(DataFormats.FileDrop)) return [];
+        if (data.GetData(DataFormats.FileDrop) is not string[] raw) return [];
+        return raw.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p) && (OutputNaming.IsPdf(p) || OutputNaming.IsSupportedImage(p))).ToList();
+    }
+
+    private void ClearAllDropIndicators()
+    {
+        SetSidebarDropSlot(-1);
+        _activeOrganizerDropSlot = -1;
+        OrganizerInsertionCanvas.Children.Clear();
+    }
+
+    private int ComputeSidebarSlot(Point posInPanel)
+    {
+        if (_pageCount <= 0 || _thumbCards.Count == 0) return 0;
+        for (var i = 0; i < _thumbCards.Count; i++)
+        {
+            var card = _thumbCards[i];
+            var midY = card.TranslatePoint(new Point(0, card.ActualHeight * 0.5), ThumbnailItemsPanel).Y;
+            if (posInPanel.Y < midY)
+            {
+                return i;
+            }
+        }
+        return _pageCount;
+    }
+
+    private void SetSidebarDropSlot(int slot)
+    {
+        if (_activeSidebarDropSlot == slot) return;
+        if (_activeSidebarDropSlot >= 0 && _activeSidebarDropSlot < _thumbActiveBars.Count)
+        {
+            var old = _activeSidebarDropSlot;
+            _thumbActiveBars[old].Visibility = Visibility.Collapsed;
+            _thumbRestingLines[old].Visibility = (old > 0 && old < _pageCount) ? Visibility.Visible : Visibility.Collapsed;
+        }
+        _activeSidebarDropSlot = slot;
+        if (slot >= 0 && slot < _thumbActiveBars.Count)
+        {
+            _thumbRestingLines[slot].Visibility = Visibility.Collapsed;
+            _thumbActiveBars[slot].Visibility = Visibility.Visible;
         }
     }
 
     private void OnThumbnailDragOver(object sender, DragEventArgs e)
     {
-        if (!e.Data.GetDataPresent("GerbeePageIndex"))
+        if (!_session.HasDocument)
         {
             e.Effects = DragDropEffects.None;
             return;
         }
-        e.Effects = DragDropEffects.Move;
+
+        var isInternal = e.Data.GetDataPresent("GerbeePageDragList");
+        var externalFiles = isInternal ? [] : ExtractSupportedExternalFiles(e.Data);
+        if (!isInternal && externalFiles.Count == 0)
+        {
+            e.Effects = DragDropEffects.None;
+            ClearAllDropIndicators();
+            return;
+        }
+
+        e.Effects = isInternal ? DragDropEffects.Move : DragDropEffects.Copy;
         e.Handled = true;
-        var border = FindTaggedBorder(e.OriginalSource as DependencyObject);
-        SetDropIndicator(border);
+
+        var posInScroller = e.GetPosition(ThumbnailScrollViewer);
+        if (posInScroller.Y < 28)
+        {
+            ThumbnailScrollViewer.ScrollToVerticalOffset(Math.Max(0, ThumbnailScrollViewer.VerticalOffset - 18));
+        }
+        else if (posInScroller.Y > ThumbnailScrollViewer.ActualHeight - 28)
+        {
+            ThumbnailScrollViewer.ScrollToVerticalOffset(ThumbnailScrollViewer.VerticalOffset + 18);
+        }
+
+        var slot = ComputeSidebarSlot(e.GetPosition(ThumbnailItemsPanel));
+        SetSidebarDropSlot(slot);
     }
 
-    private void OnThumbnailDragLeave(object sender, DragEventArgs e) => ClearDropIndicator();
+    private void OnThumbnailDragLeave(object sender, DragEventArgs e) => SetSidebarDropSlot(-1);
 
     private void OnThumbnailDrop(object sender, DragEventArgs e)
     {
-        ClearDropIndicator();
-        if (!e.Data.GetDataPresent("GerbeePageIndex")) return;
-        var from = (int)e.Data.GetData("GerbeePageIndex");
-        var to = FindPageIndexFromVisual(e.OriginalSource as DependencyObject);
-        if (to < 0) to = _pageCount - 1;
-        e.Handled = true;
-        if (from != to) MovePage(from, to);
-    }
+        var slot = ComputeSidebarSlot(e.GetPosition(ThumbnailItemsPanel));
+        ClearAllDropIndicators();
+        if (!_session.HasDocument) return;
 
-    private void SetDropIndicator(Border? target)
-    {
-        if (_currentDropIndicatorBorder == target) return;
-        ClearDropIndicator();
-        if (target is not null)
+        if (e.Data.GetDataPresent("GerbeePageDragList"))
         {
-            target.BorderBrush = new SolidColorBrush(Color.FromRgb(0, 120, 212));
-            _currentDropIndicatorBorder = target;
+            var moving = ParseDragPageList(e.Data);
+            e.Handled = true;
+            ReorderMultiplePagesStaged(moving, slot);
+            return;
+        }
+
+        var files = ExtractSupportedExternalFiles(e.Data);
+        if (files.Count > 0)
+        {
+            e.Handled = true;
+            InsertExternalFilesStaged(files, slot);
         }
     }
 
-    private void ClearDropIndicator()
-    {
-        if (_currentDropIndicatorBorder is not null)
-        {
-            _currentDropIndicatorBorder.BorderBrush = Brushes.Transparent;
-            _currentDropIndicatorBorder = null;
-        }
-    }
-
-    private static int FindPageIndexFromVisual(DependencyObject? dep)
-    {
-        var b = FindTaggedBorder(dep);
-        return b?.Tag is int idx ? idx : -1;
-    }
-
-    private static Border? FindTaggedBorder(DependencyObject? dep)
-    {
-        while (dep is not null)
-        {
-            if (dep is Border b && b.Tag is int) return b;
-            dep = VisualTreeHelper.GetParent(dep);
-        }
-        return null;
-    }
-
-    // MARK: - 组织多列网格视图（多选 + 拖拽调序 + 双击进入阅读）
+    // MARK: - 组织多列网格视图（Ctrl/Shift多选 + 页间横竖插页指示 + 拖出提取 + 双击进入阅读）
 
     private void OnSwitchReaderClick(object sender, RoutedEventArgs e)
     {
+        if (_isTextEditMode)
+        {
+            if (!TextEditorControl.ConfirmDiscardIfDirty()) return;
+            TextEditorControl.ResetState();
+            _isTextEditMode = false;
+        }
         _isOrganizerMode = false;
         UpdateChromeState();
     }
@@ -889,6 +1482,12 @@ public partial class MainWindow : FluentWindow
     private void OnSwitchOrganizerClick(object sender, RoutedEventArgs e)
     {
         if (!_session.HasDocument) return;
+        if (_isTextEditMode)
+        {
+            if (!TextEditorControl.ConfirmDiscardIfDirty()) return;
+            TextEditorControl.ResetState();
+            _isTextEditMode = false;
+        }
         _isOrganizerMode = true;
         PageDimHud.Visibility = Visibility.Collapsed;
         BuildOrganizerGrid();
@@ -898,6 +1497,8 @@ public partial class MainWindow : FluentWindow
     private void BuildOrganizerGrid()
     {
         OrganizerWrapPanel.Children.Clear();
+        OrganizerInsertionCanvas.Children.Clear();
+        _organizerCards.Clear();
         UpdateOrganizerToolbar();
 
         var activePath = _session.ActiveWorkingPath;
@@ -908,13 +1509,11 @@ public partial class MainWindow : FluentWindow
         for (var i = 0; i < _pageCount; i++)
         {
             var idx = i;
-            var isSelected = _selectedPages.Contains(idx);
-
             var img = new Image { Width = 152, Height = 200, Stretch = Stretch.Uniform };
             cardImgs.Add(img);
 
             var footer = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
-            var check = new CheckBox { IsChecked = isSelected, Content = $"第 {idx + 1} 页", FontSize = 12, FontWeight = FontWeights.SemiBold };
+            var check = new CheckBox { IsChecked = _selectedPages.Contains(idx), Content = $"第 {idx + 1} 页", FontSize = 12, FontWeight = FontWeights.SemiBold };
             var dimTag = new TextBlock
             {
                 Text = _pageDims[idx].BadgeText,
@@ -942,29 +1541,18 @@ public partial class MainWindow : FluentWindow
                 Margin = new Thickness(8),
                 Padding = new Thickness(10),
                 CornerRadius = new CornerRadius(8),
-                Background = isSelected ? new SolidColorBrush(Color.FromRgb(232, 243, 255)) : Brushes.White,
-                BorderBrush = isSelected ? new SolidColorBrush(Color.FromRgb(0, 103, 192)) : new SolidColorBrush(Color.FromRgb(210, 216, 226)),
-                BorderThickness = new Thickness(isSelected ? 2 : 1),
                 Tag = idx,
-                AllowDrop = true,
                 Cursor = Cursors.Hand,
                 ContextMenu = BuildPageContextMenu(idx),
                 Child = inner
             };
+            card.Tag = (idx, check);
 
-            void ToggleSelect()
+            check.Click += (_, ev) =>
             {
-                if (_selectedPages.Contains(idx)) _selectedPages.Remove(idx);
-                else _selectedPages.Add(idx);
-                var nowSel = _selectedPages.Contains(idx);
-                check.IsChecked = nowSel;
-                card.Background = nowSel ? new SolidColorBrush(Color.FromRgb(232, 243, 255)) : Brushes.White;
-                card.BorderBrush = nowSel ? new SolidColorBrush(Color.FromRgb(0, 103, 192)) : new SolidColorBrush(Color.FromRgb(210, 216, 226));
-                card.BorderThickness = new Thickness(nowSel ? 2 : 1);
-                UpdateOrganizerToolbar();
-            }
-
-            check.Click += (_, ev) => { ev.Handled = true; ToggleSelect(); };
+                ev.Handled = true;
+                HandleSelectionClick(idx, isCtrl: true, isShift: false, jumpReaderIfPlain: false);
+            };
             card.MouseLeftButtonDown += (_, ev) =>
             {
                 if (ev.ClickCount == 2)
@@ -973,47 +1561,53 @@ public partial class MainWindow : FluentWindow
                     ev.Handled = true;
                     return;
                 }
+
+                var ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
+                var shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
                 _dragStartPoint = ev.GetPosition(null);
-                _dragSourceIndex = idx;
-                ToggleSelect();
+                _dragCandidateIndex = idx;
+
+                if (ctrl || shift)
+                {
+                    _dragCollapseMultiOnClickUp = false;
+                    HandleSelectionClick(idx, ctrl, shift, jumpReaderIfPlain: false);
+                }
+                else if (_selectedPages.Contains(idx) && _selectedPages.Count > 1)
+                {
+                    _dragCollapseMultiOnClickUp = true;
+                }
+                else
+                {
+                    _dragCollapseMultiOnClickUp = false;
+                    HandleSelectionClick(idx, false, false, jumpReaderIfPlain: false);
+                }
+            };
+            card.MouseLeftButtonUp += (_, _) =>
+            {
+                if (_dragCollapseMultiOnClickUp && _dragCandidateIndex == idx)
+                {
+                    HandleSelectionClick(idx, isCtrl: false, isShift: false, jumpReaderIfPlain: false);
+                }
+                _dragCollapseMultiOnClickUp = false;
+                _dragCandidateIndex = -1;
             };
             card.MouseMove += (_, ev) =>
             {
-                if (ev.LeftButton != MouseButtonState.Pressed || _dragSourceIndex < 0) return;
+                if (ev.LeftButton != MouseButtonState.Pressed || _dragCandidateIndex != idx || _isDraggingPagesSession) return;
                 var cur = ev.GetPosition(null);
                 if (Math.Abs(cur.X - _dragStartPoint.X) > 8 || Math.Abs(cur.Y - _dragStartPoint.Y) > 8)
                 {
-                    var from = _dragSourceIndex;
-                    _dragSourceIndex = -1;
-                    DragDrop.DoDragDrop(card, new DataObject("GerbeePageIndex", from), DragDropEffects.Move);
+                    _dragCollapseMultiOnClickUp = false;
+                    _dragCandidateIndex = -1;
+                    StartPageDragSession(card, idx);
                 }
-            };
-            card.DragOver += (_, ev) =>
-            {
-                if (ev.Data.GetDataPresent("GerbeePageIndex"))
-                {
-                    ev.Effects = DragDropEffects.Move;
-                    ev.Handled = true;
-                    card.BorderBrush = new SolidColorBrush(Color.FromRgb(0, 120, 212));
-                    card.BorderThickness = new Thickness(3);
-                }
-            };
-            card.DragLeave += (_, _) =>
-            {
-                var sel = _selectedPages.Contains(idx);
-                card.BorderBrush = sel ? new SolidColorBrush(Color.FromRgb(0, 103, 192)) : new SolidColorBrush(Color.FromRgb(210, 216, 226));
-                card.BorderThickness = new Thickness(sel ? 2 : 1);
-            };
-            card.Drop += (_, ev) =>
-            {
-                if (!ev.Data.GetDataPresent("GerbeePageIndex")) return;
-                var from = (int)ev.Data.GetData("GerbeePageIndex");
-                ev.Handled = true;
-                if (from != idx) MovePage(from, idx);
             };
 
+            _organizerCards.Add(card);
             OrganizerWrapPanel.Children.Add(card);
         }
+
+        RefreshOrganizerCardsVisuals();
 
         // 异步填充卡片缩略图
         Task.Run(() =>
@@ -1037,10 +1631,167 @@ public partial class MainWindow : FluentWindow
         });
     }
 
+    private void RefreshOrganizerCardsVisuals()
+    {
+        for (var i = 0; i < _organizerCards.Count; i++)
+        {
+            var card = _organizerCards[i];
+            var sel = _selectedPages.Contains(i);
+            card.Background = sel ? new SolidColorBrush(Color.FromRgb(232, 243, 255)) : Brushes.White;
+            card.BorderBrush = sel ? new SolidColorBrush(Color.FromRgb(0, 103, 192)) : new SolidColorBrush(Color.FromRgb(210, 216, 226));
+            card.BorderThickness = new Thickness(sel ? 2 : 1);
+            if (card.Tag is ValueTuple<int, CheckBox> pair)
+            {
+                pair.Item2.IsChecked = sel;
+            }
+        }
+        UpdateOrganizerToolbar();
+    }
+
+    private int ComputeOrganizerGridSlot(Point loc, out List<(int Index, Rect Frame)> frames)
+    {
+        frames = new List<(int Index, Rect Frame)>(_organizerCards.Count);
+        if (_organizerCards.Count == 0) return 0;
+
+        for (var i = 0; i < _organizerCards.Count; i++)
+        {
+            var c = _organizerCards[i];
+            var topLeft = c.TranslatePoint(new Point(0, 0), OrganizerWrapPanel);
+            frames.Add((i, new Rect(topLeft.X, topLeft.Y, Math.Max(1, c.ActualWidth), Math.Max(1, c.ActualHeight))));
+        }
+
+        // 按行聚拢卡片（与 macOS PageDropHelper.gridSlot 算法一致）
+        var rows = new List<List<(int Index, Rect Frame)>>();
+        foreach (var entry in frames)
+        {
+            var repMidY = entry.Frame.Top + entry.Frame.Height * 0.5;
+            if (rows.Count > 0)
+            {
+                var lastRow = rows[^1];
+                var rowMid = lastRow[0].Frame.Top + lastRow[0].Frame.Height * 0.5;
+                if (Math.Abs(repMidY - rowMid) < Math.Max(40, lastRow[0].Frame.Height * 0.45))
+                {
+                    lastRow.Add(entry);
+                    continue;
+                }
+            }
+            rows.Add([entry]);
+        }
+
+        var bottomRow = rows[^1];
+        var lastBottom = bottomRow.Max(r => r.Frame.Bottom);
+        if (loc.Y > lastBottom + 14)
+        {
+            return _organizerCards.Count;
+        }
+
+        var matchedRow = rows.OrderBy(r => Math.Abs(loc.Y - r.Average(x => x.Frame.Top + x.Frame.Height * 0.5))).First();
+        foreach (var card in matchedRow)
+        {
+            if (loc.X < card.Frame.Left + card.Frame.Width * 0.5)
+            {
+                return card.Index;
+            }
+        }
+        return Math.Min(_organizerCards.Count, matchedRow[^1].Index + 1);
+    }
+
+    private void RenderOrganizerInsertionLine(int slot, List<(int Index, Rect Frame)> frames)
+    {
+        if (_activeOrganizerDropSlot == slot && OrganizerInsertionCanvas.Children.Count > 0) return;
+        _activeOrganizerDropSlot = slot;
+        OrganizerInsertionCanvas.Children.Clear();
+        if (frames.Count == 0) return;
+
+        double lineX, topY, height;
+        if (slot < frames.Count)
+        {
+            var f = frames[slot].Frame;
+            lineX = Math.Max(0, f.Left - 8);
+            topY = f.Top;
+            height = f.Height;
+        }
+        else
+        {
+            var f = frames[^1].Frame;
+            lineX = f.Right + 6;
+            topY = f.Top;
+            height = f.Height;
+        }
+
+        var accent = new SolidColorBrush(Color.FromRgb(0, 120, 212));
+        var bar = new Rectangle { Width = 3, Height = Math.Max(20, height), Fill = accent };
+        var topDot = new Ellipse { Width = 8, Height = 8, Fill = accent };
+        var botDot = new Ellipse { Width = 8, Height = 8, Fill = accent };
+
+        Canvas.SetLeft(bar, lineX - 1.5);
+        Canvas.SetTop(bar, topY);
+        Canvas.SetLeft(topDot, lineX - 4);
+        Canvas.SetTop(topDot, topY - 4);
+        Canvas.SetLeft(botDot, lineX - 4);
+        Canvas.SetTop(botDot, topY + height - 4);
+
+        OrganizerInsertionCanvas.Children.Add(bar);
+        OrganizerInsertionCanvas.Children.Add(topDot);
+        OrganizerInsertionCanvas.Children.Add(botDot);
+    }
+
+    private void OnOrganizerDragOver(object sender, DragEventArgs e)
+    {
+        if (!_session.HasDocument)
+        {
+            e.Effects = DragDropEffects.None;
+            return;
+        }
+
+        var isInternal = e.Data.GetDataPresent("GerbeePageDragList");
+        var externalFiles = isInternal ? [] : ExtractSupportedExternalFiles(e.Data);
+        if (!isInternal && externalFiles.Count == 0)
+        {
+            e.Effects = DragDropEffects.None;
+            ClearAllDropIndicators();
+            return;
+        }
+
+        e.Effects = isInternal ? DragDropEffects.Move : DragDropEffects.Copy;
+        e.Handled = true;
+
+        var slot = ComputeOrganizerGridSlot(e.GetPosition(OrganizerWrapPanel), out var frames);
+        RenderOrganizerInsertionLine(slot, frames);
+    }
+
+    private void OnOrganizerDragLeave(object sender, DragEventArgs e)
+    {
+        _activeOrganizerDropSlot = -1;
+        OrganizerInsertionCanvas.Children.Clear();
+    }
+
+    private void OnOrganizerDrop(object sender, DragEventArgs e)
+    {
+        var slot = ComputeOrganizerGridSlot(e.GetPosition(OrganizerWrapPanel), out _);
+        ClearAllDropIndicators();
+        if (!_session.HasDocument) return;
+
+        if (e.Data.GetDataPresent("GerbeePageDragList"))
+        {
+            var moving = ParseDragPageList(e.Data);
+            e.Handled = true;
+            ReorderMultiplePagesStaged(moving, slot);
+            return;
+        }
+
+        var files = ExtractSupportedExternalFiles(e.Data);
+        if (files.Count > 0)
+        {
+            e.Handled = true;
+            InsertExternalFilesStaged(files, slot);
+        }
+    }
+
     private void UpdateOrganizerToolbar()
     {
         var count = _selectedPages.Count;
-        OrganizerSelectionText.Text = $"已选 {count} / {_pageCount} 页（单击多选 · 拖拽调序 · 双击进入阅读）";
+        OrganizerSelectionText.Text = $"已选 {count} / {_pageCount} 页（Ctrl/Shift 多选 · 拖出提取 · 拖入插页 · 双击进入阅读）";
         BtnOrgRotate.IsEnabled = count > 0;
         BtnOrgExtract.IsEnabled = count > 0;
         BtnOrgDelete.IsEnabled = count > 0 && count < _pageCount;
@@ -1050,13 +1801,17 @@ public partial class MainWindow : FluentWindow
     {
         _selectedPages.Clear();
         for (var i = 0; i < _pageCount; i++) _selectedPages.Add(i);
-        BuildOrganizerGrid();
+        _selectionAnchor = _pageCount > 0 ? 0 : null;
+        RefreshOrganizerCardsVisuals();
+        RefreshSidebarSelectionVisuals();
     }
 
     private void OnOrgClearSelectionClick(object sender, RoutedEventArgs e)
     {
         _selectedPages.Clear();
-        BuildOrganizerGrid();
+        _selectionAnchor = null;
+        RefreshOrganizerCardsVisuals();
+        RefreshSidebarSelectionVisuals();
     }
 
     private void OnOrgRotateSelectedClick(object sender, RoutedEventArgs e)
@@ -1074,22 +1829,66 @@ public partial class MainWindow : FluentWindow
         if (_selectedPages.Count > 0) DeletePagesStaged(_selectedPages.OrderBy(i => i).ToList());
     }
 
-    // MARK: - 会话暂存页面操作（拖拽重排 / 删除 / 旋转 / 提取）
+    // MARK: - 会话暂存页面操作（单/多页重排 / 外部插页 / 删除 / 旋转 / 提取）
 
     private void MovePage(int fromIndex, int toIndex)
     {
         if (!_session.HasDocument || fromIndex == toIndex) return;
         if (fromIndex < 0 || fromIndex >= _pageCount || toIndex < 0 || toIndex >= _pageCount) return;
 
-        var order = Enumerable.Range(0, _pageCount).ToList();
-        var item = order[fromIndex];
-        order.RemoveAt(fromIndex);
-        order.Insert(toIndex, item);
+        var destSlot = toIndex > fromIndex ? toIndex + 1 : toIndex;
+        ReorderMultiplePagesStaged([fromIndex], destSlot);
+    }
 
-        StageInPlaceEdit($"调换页面顺序（第 {fromIndex + 1} → {toIndex + 1} 页）", (src, dst, pw, _) =>
+    private void ReorderMultiplePagesStaged(IReadOnlyList<int> movingPages, int destinationSlot)
+    {
+        if (!_session.HasDocument || movingPages.Count == 0) return;
+        var currentOrder = Enumerable.Range(0, _pageCount).ToList();
+        var nextOrder = PdfDocumentOperations.ReorderedOrder(_pageCount, movingPages, destinationSlot);
+        if (currentOrder.SequenceEqual(nextOrder)) return;
+
+        var movedCount = movingPages.Count;
+        var removedBefore = movingPages.Count(i => i < Math.Clamp(destinationSlot, 0, _pageCount));
+        var newStart = Math.Clamp(destinationSlot - removedBefore, 0, Math.Max(0, _pageCount - movedCount));
+
+        var label = movedCount == 1
+            ? $"移动第 {movingPages[0] + 1} 页"
+            : $"重排 {movedCount} 页位置";
+
+        StageInPlaceEdit(label, (src, dst, pw, _) =>
         {
-            PdfDocumentOperations.ReorderPages(src, order, dst, pw);
-        }, () => _currentPageIndex = toIndex);
+            PdfDocumentOperations.ReorderMultiplePages(src, movingPages, destinationSlot, dst, pw);
+        }, () =>
+        {
+            _selectedPages.Clear();
+            for (var i = 0; i < movedCount; i++) _selectedPages.Add(newStart + i);
+            _selectionAnchor = newStart;
+            _currentPageIndex = newStart;
+        });
+    }
+
+    private void InsertExternalFilesStaged(IReadOnlyList<string> externalPaths, int insertSlot)
+    {
+        if (!_session.HasDocument || externalPaths.Count == 0) return;
+        var clampedSlot = Math.Clamp(insertSlot, 0, _pageCount);
+        var insertedTotal = 0;
+        var desc = externalPaths.Count == 1
+            ? $"第 {clampedSlot + 1} 页位置插入「{Path.GetFileName(externalPaths[0])}」"
+            : $"第 {clampedSlot + 1} 页位置插入 {externalPaths.Count} 个文件";
+
+        StageInPlaceEdit(desc, (src, dst, pw, _) =>
+        {
+            insertedTotal = PdfDocumentOperations.InsertExternalFiles(src, externalPaths, clampedSlot, dst, pw);
+        }, () =>
+        {
+            if (insertedTotal > 0)
+            {
+                _selectedPages.Clear();
+                for (var i = 0; i < insertedTotal; i++) _selectedPages.Add(clampedSlot + i);
+                _selectionAnchor = clampedSlot;
+                _currentPageIndex = clampedSlot;
+            }
+        });
     }
 
     private void DeletePagesStaged(IReadOnlyList<int> indices)
@@ -1378,6 +2177,57 @@ public partial class MainWindow : FluentWindow
         }
     }
 
+    private void OnEditTextClick(object sender, RoutedEventArgs e)
+    {
+        if (!_session.HasDocument) return;
+        if (_isTextEditMode)
+        {
+            if (TextEditorControl.ConfirmDiscardIfDirty()) ExitTextEditMode();
+        }
+        else
+        {
+            EnterTextEditMode();
+        }
+    }
+
+    private void EnterTextEditMode()
+    {
+        if (!_session.HasDocument || _session.ActiveWorkingPath is null) return;
+        _isOrganizerMode = false;
+        _isTextEditMode = true;
+        PageDimHud.Visibility = Visibility.Collapsed;
+        UpdateChromeState();
+        TextEditorControl.LoadDocument(
+            _session.ActiveWorkingPath,
+            _session.CurrentPassword,
+            _pageCount,
+            _pageDims,
+            _currentPageIndex);
+        SetStatus("已进入文字编辑模式：点击页面虚线框可就地修改文字、识别字体与字色");
+    }
+
+    private void ExitTextEditMode()
+    {
+        TextEditorControl.ResetState();
+        _isTextEditMode = false;
+        UpdateChromeState();
+        UpdateCurrentPageDisplays(flashHud: false);
+    }
+
+    private void OnTextEditorApplyRequested(Dictionary<int, IReadOnlyList<EditableTextBlock>> editsByPage, bool removeUnderlyingText)
+    {
+        if (!_session.HasDocument) return;
+        var editCount = editsByPage.Values.Sum(list => list.Count(b => b.IsModified));
+        StageInPlaceEdit($"编辑 PDF 文字（{editCount} 处）", (src, dst, pw, progress) =>
+        {
+            PdfTextEditService.ApplyEdits(src, editsByPage, removeUnderlyingText, dst, pw, progress);
+        }, () =>
+        {
+            TextEditorControl.ResetState();
+            _isTextEditMode = false;
+        }, $"已应用 {editCount} 处文字修改（已暂存，按 Ctrl+Z 撤销、Ctrl+S 保存）");
+    }
+
     private void OnPrintClick(object sender, RoutedEventArgs e)
     {
         if (!_session.HasDocument) return;
@@ -1412,6 +2262,10 @@ public partial class MainWindow : FluentWindow
 
         switch (action)
         {
+            case MoreToolAction.EditText:
+                EnterTextEditMode();
+                break;
+
             case MoreToolAction.Watermark:
             {
                 var r = MoreAndEnhancementDialogs.ShowWatermarkDialog(this, _currentPageIndex, selected, _pageCount);
@@ -1746,6 +2600,16 @@ public partial class MainWindow : FluentWindow
             e.Handled = true;
             return;
         }
+        if (e.Key == Key.Space && !ctrl && !inTextInput && _session.HasDocument && !_isOrganizerMode && !_isTextEditMode)
+        {
+            if (!_isSpaceHeld)
+            {
+                _isSpaceHeld = true;
+                UpdateReaderCursor();
+            }
+            e.Handled = true;
+            return;
+        }
 
         if (!ctrl) return;
 
@@ -1771,6 +2635,10 @@ public partial class MainWindow : FluentWindow
                 if (_session.HasDocument) NavigateSearchHit(shift ? -1 : +1);
                 e.Handled = true;
                 break;
+            case Key.E when shift:
+                if (_session.HasDocument) OnEditTextClick(this, new RoutedEventArgs());
+                e.Handled = true;
+                break;
             case Key.Z when !inTextInput:
                 if (shift) OnRedoClick(this, new RoutedEventArgs());
                 else OnUndoClick(this, new RoutedEventArgs());
@@ -1781,22 +2649,46 @@ public partial class MainWindow : FluentWindow
                 e.Handled = true;
                 break;
             case Key.OemPlus or Key.Add:
-                if (_session.HasDocument) SetZoom(_zoom * 1.15);
+                if (_session.HasDocument) OnZoomInClick(this, new RoutedEventArgs());
                 e.Handled = true;
                 break;
             case Key.OemMinus or Key.Subtract:
-                if (_session.HasDocument) SetZoom(_zoom / 1.15);
+                if (_session.HasDocument) OnZoomOutClick(this, new RoutedEventArgs());
                 e.Handled = true;
                 break;
             case Key.D0 or Key.NumPad0:
-                if (_session.HasDocument) SetZoom(1.0);
+                if (_session.HasDocument)
+                {
+                    if (_isTextEditMode) TextEditorControl.SetEditorZoom(1.0);
+                    else SetZoom(1.0);
+                }
+                e.Handled = true;
+                break;
+            case Key.D9 or Key.NumPad9:
+                if (_session.HasDocument && !_isTextEditMode) OnZoomFitPageClick(this, new RoutedEventArgs());
                 e.Handled = true;
                 break;
         }
     }
 
+    private void OnWindowPreviewKeyUp(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Space && _isSpaceHeld)
+        {
+            _isSpaceHeld = false;
+            EndReaderPan();
+            UpdateReaderCursor();
+        }
+    }
+
     private void OnWindowDragOver(object sender, DragEventArgs e)
     {
+        if (_isDraggingPagesSession || e.Data.GetDataPresent("GerbeePageDragList"))
+        {
+            e.Effects = DragDropEffects.None;
+            e.Handled = true;
+            return;
+        }
         if (e.Data.GetDataPresent(DataFormats.FileDrop))
         {
             e.Effects = DragDropEffects.Copy;
@@ -1806,6 +2698,11 @@ public partial class MainWindow : FluentWindow
 
     private void OnWindowDrop(object sender, DragEventArgs e)
     {
+        if (_isDraggingPagesSession || e.Data.GetDataPresent("GerbeePageDragList"))
+        {
+            e.Handled = true;
+            return;
+        }
         if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
         {
             e.Handled = true;
