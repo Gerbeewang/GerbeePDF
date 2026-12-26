@@ -34,14 +34,20 @@ struct PDFTextEditorWorkspaceView: View {
 
     private var selectedBinding: Binding<EditableTextBlock>? {
         guard let selID = selectedBlockID,
-              let idx = blocksByPage[currentPageIndex]?.firstIndex(where: { $0.id == selID }) else {
+              let currentList = blocksByPage[currentPageIndex],
+              let initial = currentList.first(where: { $0.id == selID }) else {
             return nil
         }
         let pageIdx = currentPageIndex
         return Binding(
-            get: { blocksByPage[pageIdx]?[idx] ?? currentBlocks[idx] },
+            get: {
+                blocksByPage[pageIdx]?.first(where: { $0.id == selID }) ?? initial
+            },
             set: { newVal in
-                blocksByPage[pageIdx]?[idx] = newVal
+                guard var list = blocksByPage[pageIdx],
+                      let idx = list.firstIndex(where: { $0.id == selID }) else { return }
+                list[idx] = newVal
+                blocksByPage[pageIdx] = list
             }
         )
     }
@@ -339,10 +345,13 @@ struct PDFTextEditorWorkspaceView: View {
 
                     Divider().frame(height: 16)
 
-                    // 文字颜色
-                    ColorPicker("字色", selection: colorBinding(for: blockBinding.colorRGBA))
-                        .labelsHidden()
-                        .help("文字颜色")
+                    // 文字颜色（快速预设色板 + 安全自定义 ColorPicker）
+                    InlineColorSwatchButton(
+                        title: "字色",
+                        rgba: block.colorRGBA,
+                        binding: colorBinding(for: blockBinding.colorRGBA)
+                    )
+                    .help("设置文字颜色")
 
                     // 背景遮盖方式
                     Menu {
@@ -362,10 +371,13 @@ struct PDFTextEditorWorkspaceView: View {
                     .menuStyle(.borderlessButton)
                     .help("设置替换原文字时使用的遮盖底色")
 
-                    if block.backgroundColorRGBA != nil {
-                        ColorPicker("底色", selection: optionalColorBinding(for: blockBinding.backgroundColorRGBA))
-                            .labelsHidden()
-                            .help("微调遮盖底色")
+                    if let bgRGBA = block.backgroundColorRGBA {
+                        InlineColorSwatchButton(
+                            title: "底色",
+                            rgba: bgRGBA,
+                            binding: optionalColorBinding(for: blockBinding.backgroundColorRGBA)
+                        )
+                        .help("微调遮盖底色")
                     }
 
                     if !block.isNewBlock && block.isModified {
@@ -674,11 +686,16 @@ struct PDFTextEditorWorkspaceView: View {
         Binding(
             get: {
                 let c = rgbaBinding.wrappedValue
-                return Color(red: c[0], green: c[1], blue: c[2], opacity: c.count >= 4 ? c[3] : 1)
+                return Color(.sRGB, red: c[0], green: c[1], blue: c[2], opacity: c.count >= 4 ? c[3] : 1)
             },
             set: { color in
                 if let ns = NSColor(color).usingColorSpace(.sRGB) {
-                    rgbaBinding.wrappedValue = [ns.redComponent, ns.greenComponent, ns.blueComponent, ns.alphaComponent]
+                    let next: [CGFloat] = [ns.redComponent, ns.greenComponent, ns.blueComponent, ns.alphaComponent]
+                    let old = rgbaBinding.wrappedValue
+                    let diff = zip(old, next).map { abs($0 - $1) }.max() ?? 1
+                    if old.count != next.count || diff > 0.0015 {
+                        rgbaBinding.wrappedValue = next
+                    }
                 }
             }
         )
@@ -688,11 +705,16 @@ struct PDFTextEditorWorkspaceView: View {
         Binding(
             get: {
                 let c = rgbaBinding.wrappedValue ?? [1, 1, 1, 1]
-                return Color(red: c[0], green: c[1], blue: c[2], opacity: c.count >= 4 ? c[3] : 1)
+                return Color(.sRGB, red: c[0], green: c[1], blue: c[2], opacity: c.count >= 4 ? c[3] : 1)
             },
             set: { color in
                 if let ns = NSColor(color).usingColorSpace(.sRGB) {
-                    rgbaBinding.wrappedValue = [ns.redComponent, ns.greenComponent, ns.blueComponent, ns.alphaComponent]
+                    let next: [CGFloat] = [ns.redComponent, ns.greenComponent, ns.blueComponent, ns.alphaComponent]
+                    let old = rgbaBinding.wrappedValue ?? [1, 1, 1, 1]
+                    let diff = zip(old, next).map { abs($0 - $1) }.max() ?? 1
+                    if rgbaBinding.wrappedValue == nil || old.count != next.count || diff > 0.0015 {
+                        rgbaBinding.wrappedValue = next
+                    }
                 }
             }
         )
@@ -794,6 +816,9 @@ private struct InlineEditableNSTextView: NSViewRepresentable {
         tv.drawsBackground = false
         tv.isRichText = false
         tv.importsGraphics = false
+        tv.usesFontPanel = false
+        tv.usesRuler = false
+        tv.usesInspectorBar = false
         tv.allowsUndo = true
         tv.textContainerInset = .zero
         tv.textContainer?.lineFragmentPadding = 0
@@ -811,15 +836,32 @@ private struct InlineEditableNSTextView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSTextView, context: Context) {
         context.coordinator.parent = self
-        if nsView.font != font { nsView.font = font }
-        if nsView.textColor != textColor { nsView.textColor = textColor }
+        var changed = false
+        if nsView.font != font {
+            nsView.font = font
+            changed = true
+        }
+        if nsView.textColor != textColor {
+            nsView.textColor = textColor
+        }
         if nsView.string != text {
             nsView.string = text
+            changed = true
         }
-        nsView.invalidateIntrinsicContentSize()
+        if changed {
+            nsView.invalidateIntrinsicContentSize()
+        }
     }
 
     final class AutoSizingTextView: NSTextView {
+        override func changeColor(_ sender: Any?) {
+            // 阻止 NSColorPanel 沿响应链直接回调 NSTextView.changeColor(_:)，避免与 SwiftUI ColorPicker 形成无限重绘死循环
+        }
+
+        override func changeFont(_ sender: Any?) {
+            // 字体统一由工具栏控制，阻止 NSFontPanel 绕过状态直接改写
+        }
+
         override var intrinsicContentSize: NSSize {
             guard let lm = layoutManager, let tc = textContainer else { return super.intrinsicContentSize }
             lm.ensureLayout(for: tc)
@@ -843,6 +885,83 @@ private struct InlineEditableNSTextView: NSViewRepresentable {
                 parent.text = tv.string
             }
             tv.invalidateIntrinsicContentSize()
+        }
+    }
+}
+
+// MARK: - 快速颜色选择面板（预设色板 + 自定义 ColorPicker，防止 NSColorPanel 直连 NSTextView 卡死）
+
+private struct InlineColorSwatchButton: View {
+    let title: String
+    let rgba: [CGFloat]
+    let binding: Binding<Color>
+    @State private var showPopover = false
+
+    private static let presets: [(name: String, color: Color)] = [
+        ("纯黑", Color(.sRGB, red: 0, green: 0, blue: 0, opacity: 1)),
+        ("深灰", Color(.sRGB, red: 0.28, green: 0.28, blue: 0.28, opacity: 1)),
+        ("中灰", Color(.sRGB, red: 0.55, green: 0.55, blue: 0.55, opacity: 1)),
+        ("纯白", Color(.sRGB, red: 1, green: 1, blue: 1, opacity: 1)),
+        ("红色", Color(.sRGB, red: 0.85, green: 0.14, blue: 0.14, opacity: 1)),
+        ("橙色", Color(.sRGB, red: 0.92, green: 0.45, blue: 0.08, opacity: 1)),
+        ("黄色", Color(.sRGB, red: 0.88, green: 0.72, blue: 0.05, opacity: 1)),
+        ("绿色", Color(.sRGB, red: 0.12, green: 0.62, blue: 0.26, opacity: 1)),
+        ("青色", Color(.sRGB, red: 0.08, green: 0.60, blue: 0.68, opacity: 1)),
+        ("蓝色", Color(.sRGB, red: 0.08, green: 0.38, blue: 0.90, opacity: 1)),
+        ("靛蓝", Color(.sRGB, red: 0.32, green: 0.24, blue: 0.82, opacity: 1)),
+        ("紫色", Color(.sRGB, red: 0.58, green: 0.22, blue: 0.78, opacity: 1)),
+    ]
+
+    private var previewColor: Color {
+        let r = rgba.count > 0 ? rgba[0] : 0
+        let g = rgba.count > 1 ? rgba[1] : 0
+        let b = rgba.count > 2 ? rgba[2] : 0
+        let a = rgba.count > 3 ? rgba[3] : 1
+        return Color(.sRGB, red: r, green: g, blue: b, opacity: a)
+    }
+
+    var body: some View {
+        Button {
+            showPopover.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(previewColor)
+                    .frame(width: 15, height: 15)
+                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.primary.opacity(0.28), lineWidth: 0.75))
+                Text(title)
+                    .font(.caption)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.12), lineWidth: 0.75))
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $showPopover, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("选择\(title)").font(.caption.bold()).foregroundStyle(.secondary)
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(24), spacing: 8), count: 6), spacing: 8) {
+                    ForEach(Array(Self.presets.enumerated()), id: \.offset) { _, preset in
+                        Button {
+                            binding.wrappedValue = preset.color
+                            showPopover = false
+                        } label: {
+                            Circle()
+                                .fill(preset.color)
+                                .frame(width: 22, height: 22)
+                                .overlay(Circle().stroke(Color.primary.opacity(0.25), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .help(preset.name)
+                    }
+                }
+                Divider()
+                ColorPicker("自定义颜色…", selection: binding)
+                    .font(.caption)
+            }
+            .padding(12)
+            .frame(width: 210)
         }
     }
 }
