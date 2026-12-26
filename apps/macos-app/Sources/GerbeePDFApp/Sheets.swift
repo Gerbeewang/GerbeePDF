@@ -697,6 +697,10 @@ struct MetadataSheet: View {
 
                     sectionHeader("批注、表单与印章")
                     LazyVGrid(columns: gridColumns, spacing: 10) {
+                        toolButton("编辑 PDF 文字", "character.textbox", .blue) { st in
+                            st.isSelectionMode = false
+                            st.isTextEditMode = true
+                        }
                         toolButton("填表与签章", "signature", .purple) { st in st.showFormSheet = true }
                         toolButton("水印", "drop", .cyan) { st in st.showWatermarkSheet = true }
                         toolButton("页眉页脚", "textformat.size", .gray) { st in st.showHeaderFooterSheet = true }

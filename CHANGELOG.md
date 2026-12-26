@@ -7,12 +7,16 @@
 ### 中文（`[仅 macOS]` · Windows 用户可跳过本版）
 - **新增仿 Adobe Acrobat 页间横线与拖入 PDF / 图片插入页面**：左侧缩略图栏每两页之间常驻清晰横线分隔；将外部 PDF 或图片（JPG / PNG / HEIC / TIFF / BMP / GIF / WebP）直接拖入左侧缩略图栏或「组织」网格任意位置（含第 1/2 页间横线、某页下半区或底部空白区），高亮蓝色插入线精准指示落点并在该位置展开插入页面（支持 `⌘Z` 撤销与 `⌘S` 保存）。
 - **新增拖出页面到任意位置快捷提取 PDF**：从左侧缩略图栏或「组织」网格直接把单页或多选页面拖到桌面、访达文件夹、邮件、微信、浏览器或其它应用中，松手即按页码生成并提取为独立 PDF（如 `文档-第2页.pdf` / `文档-第1,3-5页.pdf`），不影响原文档。
+- **突破窗口宽度限制，新增最高 6400% 无级放大与抓手平移**：修复阅读区此前只能跟随机身窗口大小放大的问题，现支持 `5%–6400%` 缩放（顶栏 `- / 百分比下拉 / +`、`⌘+` / `⌘-` / `⌘0` / `⌘9`、`⌘` 或 `⌥` + 滚轮指针居中缩放及触控板捏合），并支持抓手模式 / 空格+拖动 / 鼠标中键拖动画布查看小字。
+- **新增交互式「编辑 PDF 文字」与系统/近似字体匹配（`⇧⌘E`）**：点击顶栏「编辑文字」即可点选页面任意文本行原地修改、拖拽移位、加宽换行或「添加文字」；自动读取 PDF 底层 `BaseFont` 与字型特征（剥离 `ABCDEF+` 子集前缀），系统已安装时精确命中（显示「完美匹配」），系统未安装时按 CJK/衬线/无衬线/等宽/粗斜体智能推荐最接近的系统字体（显示「近似匹配」），并支持自由切换系统字体、字号、粗斜体、颜色、自动采样底色遮盖及「清除旧字底稿」防搜索残留，修改走会话暂存 + `⌘Z` 撤销 + `⌘S` 保存。
 - **优化页面多选与右键批量操作（⌘ / ⇧）**：在左侧缩略图栏按住 `⌘` 加选/减选或 `⇧` 连续选中时保持当前阅读视图不被强制切走，并实时同步滚动；缩略图与组织网格右键菜单（旋转、提取、删除）与拖拽调序/拖出自动作用于全部已选页面。
 - 版本号 `v0.3.6`（Build 10），仅 macOS 变更。
 
 ### English (`[macOS only]` · Windows users can skip)
 - **Adobe Acrobat-style inter-page dividers & drag-in PDF/image insertion**: thumbnail rows now display horizontal divider lines between pages (e.g. between pages 1 and 2); drag external PDFs or images into any slot in the thumbnail sidebar or Organizer grid (including below the last page) with a live blue insertion bar and full `⌘Z` undo / `⌘S` save support.
 - **Drag pages out anywhere to extract PDFs**: drag single or multi-selected pages from the thumbnail sidebar or Organizer grid directly onto the Desktop, Finder folders, Mail, browsers, or any other app to instantly extract those pages as a standalone PDF (`name-第2页.pdf` / `name-第1,3-5页.pdf`) without modifying the open document.
+- **Up to 6400% zoom & hand panning**: removed the viewport-bound feeling by unlocking `5%–6400%` zooming via header zoom controls (`- / % menu / +`), keyboard shortcuts (`⌘+` / `⌘-` / `⌘0` / `⌘9`), `⌘`/`⌥` + scroll wheel cursor-centered zoom, horizontal/vertical scrollbars, and hand-tool / `Space`-drag / middle-mouse panning.
+- **Interactive PDF Text Editor with exact & approximate system font matching (`⇧⌘E`)**: click "编辑文字" to edit existing PDF text lines in-place, move/resize blocks, or add new text boxes; inspects raw PDF `BaseFont` & font descriptor traits, matching installed system fonts ("Exact Match") or selecting the closest installed CJK/serif/sans/monospace & weight/italic substitute ("Approximate Match"), with full font/style/size/color/background controls and `⌘Z` undo / `⌘S` save.
 - **Refined `⌘`-click / `⇧`-click multi-selection & batch actions**: multi-selecting in the thumbnail sidebar keeps Reading mode intact while syncing scroll position; context menus and drag-reorder/drag-extract act on all selected pages together.
 - Version `v0.3.6` (Build 10); macOS-only changes.
 

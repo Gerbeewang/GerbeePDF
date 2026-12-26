@@ -1155,4 +1155,58 @@ extension RegressionTests {
         XCTAssertEqual(PDFDocumentService.suggestedExtractFileName(baseName: "a/b:c", pageIndices: Array(stride(from: 0, to: 30, by: 2))),
                        "a-b-c-提取15页.pdf")
     }
+
+    func testFontMatcherExactAndApproximateMatching() {
+        // 1. 剥离 PDF 6位子集前缀 + 系统已安装字体 -> 完美匹配
+        XCTAssertEqual(PDFFontMatcher.stripSubsetPrefix("ABCDEF+Helvetica-Bold"), "Helvetica-Bold")
+        XCTAssertEqual(PDFFontMatcher.stripSubsetPrefix("NoPrefixFont"), "NoPrefixFont")
+        let exact = PDFFontMatcher.match(pdfFontName: "AAAAAB+Helvetica-Bold", sampleText: "Contract Title", size: 18)
+        XCTAssertEqual(exact.quality, .exact)
+        XCTAssertEqual(exact.matchedFontName, "Helvetica-Bold")
+
+        // 2. 系统未安装字体（如 Windows 微软雅黑 / Calibri / SimSun）-> 智能近似匹配
+        let yahei = PDFFontMatcher.match(pdfFontName: "BCDEEE+MicrosoftYaHei", sampleText: "甲乙双方合同金额", size: 14)
+        XCTAssertEqual(yahei.quality, .approximate)
+        XCTAssertFalse(yahei.matchedFontName.isEmpty)
+
+        let simsun = PDFFontMatcher.match(pdfFontName: "XYZABC+SimSun", sampleText: "正文宋体测试", size: 12)
+        XCTAssertEqual(simsun.quality, .approximate)
+        XCTAssertTrue(simsun.matchedFontName.contains("Song") || simsun.matchedFontName.contains("PingFang"))
+
+        let calibriBold = PDFFontMatcher.match(pdfFontName: "GHIJKL+Calibri-Bold", sampleText: "Summary", size: 16)
+        XCTAssertEqual(calibriBold.quality, .approximate)
+        XCTAssertTrue(calibriBold.isBold)
+
+        let families = PDFFontMatcher.availableSystemFontFamilies()
+        XCTAssertFalse(families.isEmpty)
+        XCTAssertTrue(families.contains(where: { $0.isRecommended }))
+    }
+
+    func testTextEditExtractAndApplyVectorAndCleanModes() throws {
+        let src = tmp.appendingPathComponent("text-edit-src.pdf")
+        try makeMarkerPDF(src, markers: ["OldAmount1000", "PageTwoKeep"])
+
+        // 提取第一页文本块并确认字体匹配
+        var blocks = try PDFTextEditService.extractEditableBlocks(url: src, pageIndex: 0)
+        XCTAssertFalse(blocks.isEmpty)
+        blocks[0].editedText = "NewAmount9999"
+        blocks[0].fontSize = 20
+
+        // 1. 纯矢量模式修改第 1 页，第 2 页原样保留
+        let vectorOut = tmp.appendingPathComponent("text-edit-vector.pdf")
+        try PDFTextEditService.applyEdits(url: src, editsByPage: [0: blocks], removeUnderlyingText: false, outputURL: vectorOut)
+        let vTexts = try pageTexts(vectorOut)
+        XCTAssertEqual(vTexts.count, 2)
+        XCTAssertTrue(vTexts[0].contains("NewAmount9999"))
+        XCTAssertTrue(vTexts[1].contains("PageTwoKeep"))
+
+        // 2. 清除旧字底稿模式：旧字不再能被搜到，新字保留为矢量可搜索文本
+        let cleanOut = tmp.appendingPathComponent("text-edit-clean.pdf")
+        try PDFTextEditService.applyEdits(url: src, editsByPage: [0: blocks], removeUnderlyingText: true, outputURL: cleanOut)
+        let cTexts = try pageTexts(cleanOut)
+        XCTAssertEqual(cTexts.count, 2)
+        XCTAssertTrue(cTexts[0].contains("NewAmount9999"))
+        XCTAssertFalse(cTexts[0].contains("OldAmount1000"))
+        XCTAssertTrue(cTexts[1].contains("PageTwoKeep"))
+    }
 }

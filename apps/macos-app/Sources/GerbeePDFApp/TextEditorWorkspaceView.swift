@@ -1,0 +1,834 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+import SwiftUI
+import PDFCoreKit
+import PDFConvertKit
+import PDFKit
+import AppKit
+
+// MARK: - Adobe 风格交互式 PDF 文字编辑工作区
+
+struct PDFTextEditorWorkspaceView: View {
+    let doc: PDFDocument
+    @EnvironmentObject var state: AppState
+
+    @State private var blocksByPage: [Int: [EditableTextBlock]] = [:]
+    @State private var selectedBlockID: UUID?
+    @State private var hoveredBlockID: UUID?
+    @State private var editorZoom: CGFloat = 1.25
+    @State private var removeUnderlyingText: Bool = false
+    @State private var isLoadingPage: Bool = false
+    @State private var dragStartOrigin: CGPoint?
+    @State private var resizeStartWidth: CGFloat?
+    @State private var showDiscardAlert: Bool = false
+
+    private let systemFamilies: [SystemFontFamilyOption] = PDFFontMatcher.availableSystemFontFamilies()
+
+    private var currentPageIndex: Int {
+        min(max(0, state.currentPageIndex), max(0, doc.pageCount - 1))
+    }
+
+    private var currentBlocks: [EditableTextBlock] {
+        blocksByPage[currentPageIndex] ?? []
+    }
+
+    private var selectedBinding: Binding<EditableTextBlock>? {
+        guard let selID = selectedBlockID,
+              let idx = blocksByPage[currentPageIndex]?.firstIndex(where: { $0.id == selID }) else {
+            return nil
+        }
+        let pageIdx = currentPageIndex
+        return Binding(
+            get: { blocksByPage[pageIdx]?[idx] ?? currentBlocks[idx] },
+            set: { newVal in
+                blocksByPage[pageIdx]?[idx] = newVal
+            }
+        )
+    }
+
+    private var totalModifiedCount: Int {
+        blocksByPage.values.reduce(0) { sum, list in
+            sum + list.filter(\.isModified).count
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topActionBar
+            Divider()
+            formattingInspectorBar
+            Divider()
+            editorCanvas
+        }
+        .task(id: "\(ObjectIdentifier(doc).hashValue)-\(currentPageIndex)") {
+            await loadBlocksIfNeeded(pageIndex: currentPageIndex)
+        }
+        .onChange(of: state.documentURL) { _, _ in
+            blocksByPage.removeAll()
+            selectedBlockID = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .gerbeeZoomCommand)) { note in
+            guard state.isTextEditMode, let cmd = note.object as? AppState.ZoomCommand else { return }
+            switch cmd {
+            case .zoomIn: editorZoom = min(16.0, editorZoom * 1.25)
+            case .zoomOut: editorZoom = max(0.5, editorZoom / 1.25)
+            case .actualSize: editorZoom = 1.0
+            case .fitPage, .fitWidth: editorZoom = 1.25
+            case .setScale(let s): editorZoom = min(max(0.5, s), 16.0)
+            }
+        }
+        .alert("放弃未应用的文字修改？", isPresented: $showDiscardAlert) {
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃修改并退出", role: .destructive) {
+                blocksByPage.removeAll()
+                selectedBlockID = nil
+                state.isTextEditMode = false
+            }
+        } message: {
+            Text("当前有 \(totalModifiedCount) 处文字修改尚未应用到文档。")
+        }
+    }
+
+    // MARK: - 顶部操作条
+
+    private var topActionBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                addNewTextBlock()
+            } label: {
+                Label("添加文字", systemImage: "plus.square.on.square")
+            }
+
+            Divider().frame(height: 16)
+
+            HStack(spacing: 4) {
+                Button {
+                    stepPage(-1)
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .disabled(currentPageIndex <= 0)
+                Text("第 \(currentPageIndex + 1) / \(doc.pageCount) 页")
+                    .font(.caption.monospacedDigit())
+                    .frame(minWidth: 74)
+                Button {
+                    stepPage(1)
+                } label: {
+                    Image(systemName: "chevron.right")
+                }
+                .disabled(currentPageIndex >= doc.pageCount - 1)
+            }
+
+            Divider().frame(height: 16)
+
+            HStack(spacing: 4) {
+                Button {
+                    editorZoom = max(0.5, editorZoom / 1.25)
+                } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                }
+                .buttonStyle(.borderless)
+                Menu {
+                    ForEach([50, 75, 100, 125, 150, 200, 300, 400, 600, 800, 1200, 1600], id: \.self) { pct in
+                        Button("\(pct)%") { editorZoom = CGFloat(pct) / 100.0 }
+                    }
+                } label: {
+                    Text("\(Int(round(editorZoom * 100)))%")
+                        .font(.caption.monospacedDigit())
+                        .frame(minWidth: 42)
+                }
+                .menuStyle(.borderlessButton)
+                Button {
+                    editorZoom = min(16.0, editorZoom * 1.25)
+                } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                }
+                .buttonStyle(.borderless)
+            }
+
+            Spacer()
+
+            Toggle("清除旧字底稿", isOn: $removeUnderlyingText)
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                .help("开启后将本页底稿转为 300 DPI 图像并抹除被修改处原文字，防止搜索命中旧文字；关闭则保留整页矢量清晰度。")
+
+            Button("退出") {
+                if totalModifiedCount > 0 {
+                    showDiscardAlert = true
+                } else {
+                    state.isTextEditMode = false
+                }
+            }
+
+            Button {
+                applyAllEdits()
+            } label: {
+                Text(totalModifiedCount > 0 ? "应用修改（\(totalModifiedCount) 处）" : "应用修改")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(totalModifiedCount == 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    // MARK: - 字体与格式属性栏
+
+    @ViewBuilder
+    private var formattingInspectorBar: some View {
+        if let blockBinding = selectedBinding {
+            let block = blockBinding.wrappedValue
+            let currentNSFont = NSFont(name: block.selectedFontName, size: 12) ?? NSFont.systemFont(ofSize: 12)
+            let currentFamily = currentNSFont.familyName ?? block.fontMatch.matchedFamilyName
+            let traits = NSFontManager.shared.traits(of: currentNSFont)
+            let isBold = traits.contains(.boldFontMask)
+            let isItalic = traits.contains(.italicFontMask)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    // 原始 PDF 字体 & 匹配状态徽标
+                    if !block.isNewBlock {
+                        HStack(spacing: 5) {
+                            Image(systemName: block.fontMatch.quality == .exact ? "checkmark.seal.fill" : "wand.and.stars")
+                                .foregroundStyle(block.fontMatch.quality == .exact ? .green : .orange)
+                                .font(.caption)
+                            Text("原字体: \(block.originalPDFFontName)")
+                                .font(.caption)
+                                .lineLimit(1)
+                            Text(block.fontMatch.quality.displayBadge)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    (block.fontMatch.quality == .exact ? Color.green : Color.orange).opacity(0.16),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(block.fontMatch.quality == .exact ? .green : .orange)
+                        }
+                        .help(block.fontMatch.reason)
+
+                        Divider().frame(height: 16)
+                    }
+
+                    // 字体家族选择器（常用推荐置顶 + 全部系统字体）
+                    Menu {
+                        Section("常用中英文字体") {
+                            ForEach(systemFamilies.filter(\.isRecommended)) { fam in
+                                Button {
+                                    applyFamily(fam, to: blockBinding, keepBold: isBold, keepItalic: isItalic)
+                                } label: {
+                                    HStack {
+                                        Text(fam.displayName)
+                                        if fam.familyName == currentFamily { Image(systemName: "checkmark") }
+                                    }
+                                }
+                            }
+                        }
+                        Section("全部系统字体") {
+                            ForEach(systemFamilies.filter { !$0.isRecommended }) { fam in
+                                Button {
+                                    applyFamily(fam, to: blockBinding, keepBold: isBold, keepItalic: isItalic)
+                                } label: {
+                                    HStack {
+                                        Text(fam.displayName)
+                                        if fam.familyName == currentFamily { Image(systemName: "checkmark") }
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(NSFontManager.shared.localizedName(forFamily: currentFamily, face: nil))
+                                .lineLimit(1)
+                            Image(systemName: "chevron.down").font(.caption2)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.12), lineWidth: 0.75))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .help("选择系统字体（已优先匹配最接近的字体）")
+
+                    // 同家族字重/字型成员选择
+                    let members = PDFFontMatcher.members(ofFamily: currentFamily)
+                    if members.count > 1 {
+                        Menu {
+                            ForEach(members, id: \.postScriptName) { member in
+                                Button {
+                                    blockBinding.selectedFontName.wrappedValue = member.postScriptName
+                                } label: {
+                                    HStack {
+                                        Text(member.faceName)
+                                        if member.postScriptName == block.selectedFontName {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            let curFace = members.first(where: { $0.postScriptName == block.selectedFontName })?.faceName ?? "常规"
+                            HStack(spacing: 3) {
+                                Text(curFace).font(.caption).lineLimit(1)
+                                Image(systemName: "chevron.down").font(.caption2)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+                            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.primary.opacity(0.12), lineWidth: 0.75))
+                        }
+                        .menuStyle(.borderlessButton)
+                    }
+
+                    // 粗体 / 斜体快捷按钮
+                    HStack(spacing: 3) {
+                        Button {
+                            let next = PDFFontMatcher.fontByApplyingTraits(
+                                fontName: block.selectedFontName, size: block.fontSize,
+                                bold: !isBold, italic: isItalic
+                            )
+                            blockBinding.selectedFontName.wrappedValue = next.fontName
+                        } label: {
+                            Text("B").font(.system(size: 12, weight: .bold))
+                                .frame(width: 22, height: 22)
+                                .background(isBold ? Color.accentColor.opacity(0.22) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.borderless)
+                        .help("切换粗体")
+
+                        Button {
+                            let next = PDFFontMatcher.fontByApplyingTraits(
+                                fontName: block.selectedFontName, size: block.fontSize,
+                                bold: isBold, italic: !isItalic
+                            )
+                            blockBinding.selectedFontName.wrappedValue = next.fontName
+                        } label: {
+                            Text("I").font(.system(size: 12).italic())
+                                .frame(width: 22, height: 22)
+                                .background(isItalic ? Color.accentColor.opacity(0.22) : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+                        }
+                        .buttonStyle(.borderless)
+                        .help("切换斜体")
+                    }
+
+                    // 字号控制
+                    HStack(spacing: 3) {
+                        Button {
+                            blockBinding.fontSize.wrappedValue = max(6, block.fontSize - 1)
+                        } label: { Image(systemName: "minus") }
+                        .buttonStyle(.borderless)
+
+                        Menu {
+                            ForEach([8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48, 64, 72], id: \.self) { sz in
+                                Button("\(sz) pt") { blockBinding.fontSize.wrappedValue = CGFloat(sz) }
+                            }
+                        } label: {
+                            Text("\(Int(round(block.fontSize))) pt")
+                                .font(.caption.monospacedDigit())
+                                .frame(minWidth: 40)
+                        }
+                        .menuStyle(.borderlessButton)
+
+                        Button {
+                            blockBinding.fontSize.wrappedValue = min(144, block.fontSize + 1)
+                        } label: { Image(systemName: "plus") }
+                        .buttonStyle(.borderless)
+                    }
+
+                    Divider().frame(height: 16)
+
+                    // 文字颜色
+                    ColorPicker("字色", selection: colorBinding(for: blockBinding.colorRGBA))
+                        .labelsHidden()
+                        .help("文字颜色")
+
+                    // 背景遮盖方式
+                    Menu {
+                        Button("恢复自动采样底色") {
+                            blockBinding.backgroundColorRGBA.wrappedValue = block.originalBackgroundColorRGBA ?? [1, 1, 1, 1]
+                        }
+                        Button("纯白遮盖 (#FFFFFF)") {
+                            blockBinding.backgroundColorRGBA.wrappedValue = [1, 1, 1, 1]
+                        }
+                        Button("透明背景（仅叠加文字）") {
+                            blockBinding.backgroundColorRGBA.wrappedValue = nil
+                        }
+                    } label: {
+                        Label(block.backgroundColorRGBA == nil ? "透明底" : "遮盖底色", systemImage: "rectangle.fill")
+                            .font(.caption)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .help("设置替换原文字时使用的遮盖底色")
+
+                    if block.backgroundColorRGBA != nil {
+                        ColorPicker("底色", selection: optionalColorBinding(for: blockBinding.backgroundColorRGBA))
+                            .labelsHidden()
+                            .help("微调遮盖底色")
+                    }
+
+                    if !block.isNewBlock && block.isModified {
+                        Button("还原此块") {
+                            var restored = block
+                            restored.editedText = block.originalText
+                            restored.editedBoundsDisplay = block.originalBoundsDisplay
+                            restored.selectedFontName = block.fontMatch.matchedFontName
+                            restored.fontSize = block.originalFontSize
+                            restored.colorRGBA = block.originalColorRGBA
+                            restored.backgroundColorRGBA = block.originalBackgroundColorRGBA
+                            restored.isDeleted = false
+                            blockBinding.wrappedValue = restored
+                        }
+                        .font(.caption)
+                    }
+
+                    Button(role: .destructive) {
+                        deleteBlock(block.id)
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                            .font(.caption)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+            }
+            .background(Color(nsColor: .windowBackgroundColor))
+        } else {
+            HStack(spacing: 8) {
+                Image(systemName: "character.cursor.ibeam")
+                    .foregroundStyle(.secondary)
+                Text("点击页面上的虚线文字框即可直接修改内容并匹配/切换字体；也可点上方「添加文字」在任意位置插入新文本。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if isLoadingPage {
+                    ProgressView().controlSize(.small)
+                    Text("正在识别页面文字与字体…").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color(nsColor: .windowBackgroundColor))
+        }
+    }
+
+    // MARK: - 矢量页面画布与可编辑文本框叠加层
+
+    @ViewBuilder
+    private var editorCanvas: some View {
+        if let page = doc.page(at: currentPageIndex) {
+            let dispSize = page.gerbeeDisplaySize
+            let canvasW = dispSize.width * editorZoom
+            let canvasH = dispSize.height * editorZoom
+
+            ScrollView([.horizontal, .vertical]) {
+                ZStack(alignment: .topLeading) {
+                    VectorPDFPageBackdrop(page: page)
+                        .frame(width: canvasW, height: canvasH)
+                        .background(Color.white)
+                        .shadow(color: .black.opacity(0.16), radius: 8, y: 2)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            selectedBlockID = nil
+                        }
+
+                    ForEach(currentBlocks) { block in
+                        if !block.isDeleted {
+                            blockOverlay(block: block, pageSize: dispSize)
+                        }
+                    }
+                }
+                .frame(width: canvasW, height: canvasH)
+                .padding(28)
+            }
+            .background(Color(nsColor: .underPageBackgroundColor))
+        } else {
+            Text("无法加载当前页面").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private func blockOverlay(block: EditableTextBlock, pageSize: CGSize) -> some View {
+        let isSelected = selectedBlockID == block.id
+        let isHovered = hoveredBlockID == block.id
+        let z = editorZoom
+
+        // 当文字较长或修改过时按字体实际换行尺寸扩展高度，保证编辑时所见即所得
+        let rawX = block.editedBoundsDisplay.minX * z
+        let rawTopY = (pageSize.height - block.editedBoundsDisplay.maxY) * z
+        let boxW = max(36, block.editedBoundsDisplay.width * z)
+        let boxH = max(18, block.editedBoundsDisplay.height * z)
+
+        let bgColor: Color = {
+            guard let bg = block.backgroundColorRGBA else { return .clear }
+            return Color(red: bg[0], green: bg[1], blue: bg[2], opacity: bg.count >= 4 ? bg[3] : 1)
+        }()
+        let fgNSColor = NSColor(
+            srgbRed: block.colorRGBA[0],
+            green: block.colorRGBA[1],
+            blue: block.colorRGBA[2],
+            alpha: block.colorRGBA.count >= 4 ? block.colorRGBA[3] : 1
+        )
+        let scaledNSFont = NSFont(name: block.selectedFontName, size: max(4, block.fontSize * z))
+            ?? NSFont.systemFont(ofSize: max(4, block.fontSize * z))
+
+        ZStack(alignment: .topLeading) {
+            if (isSelected || block.isModified) && block.backgroundColorRGBA != nil {
+                Rectangle()
+                    .fill(bgColor)
+                    .frame(minWidth: boxW + 4, minHeight: boxH + 2)
+            }
+
+            if isSelected, let binding = selectedBinding {
+                InlineEditableNSTextView(
+                    text: binding.editedText,
+                    font: scaledNSFont,
+                    textColor: fgNSColor
+                )
+                .frame(width: boxW + 8)
+                .frame(minHeight: boxH + 6)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(block.backgroundColorRGBA == nil ? Color.white.opacity(0.65) : bgColor)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 2)
+                        .stroke(Color.accentColor, lineWidth: 1.5)
+                )
+                // 左上角拖动移动句柄
+                .overlay(alignment: .topLeading) {
+                    Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(3)
+                        .background(Color.accentColor, in: Circle())
+                        .offset(x: -10, y: -10)
+                        .gesture(
+                            DragGesture()
+                                .onChanged { value in
+                                    if dragStartOrigin == nil {
+                                        dragStartOrigin = block.editedBoundsDisplay.origin
+                                    }
+                                    if let start = dragStartOrigin {
+                                        var updated = binding.wrappedValue
+                                        updated.editedBoundsDisplay.origin.x = max(0, min(pageSize.width - 20, start.x + value.translation.width / z))
+                                        updated.editedBoundsDisplay.origin.y = max(0, min(pageSize.height - 10, start.y - value.translation.height / z))
+                                        binding.wrappedValue = updated
+                                    }
+                                }
+                                .onEnded { _ in
+                                    dragStartOrigin = nil
+                                }
+                        )
+                        .help("拖动调整文字位置")
+                }
+                // 右边缘拉宽句柄
+                .overlay(alignment: .trailing) {
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(Color.accentColor)
+                        .frame(width: 5, height: min(22, max(12, boxH * 0.7)))
+                        .offset(x: 4)
+                        .gesture(
+                            DragGesture()
+                                .onChanged { value in
+                                    if resizeStartWidth == nil {
+                                        resizeStartWidth = block.editedBoundsDisplay.width
+                                    }
+                                    if let sw = resizeStartWidth {
+                                        var updated = binding.wrappedValue
+                                        updated.editedBoundsDisplay.size.width = max(24, min(pageSize.width - updated.editedBoundsDisplay.minX, sw + value.translation.width / z))
+                                        binding.wrappedValue = updated
+                                    }
+                                }
+                                .onEnded { _ in
+                                    resizeStartWidth = nil
+                                }
+                        )
+                        .help("向右拖动加宽文本框")
+                }
+            } else if block.isModified {
+                Text(block.editedText)
+                    .font(Font(scaledNSFont))
+                    .foregroundStyle(Color(nsColor: fgNSColor))
+                    .lineSpacing(1)
+                    .frame(width: boxW + 6, alignment: .topLeading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 2)
+                            .stroke(Color.green.opacity(0.75), style: StrokeStyle(lineWidth: 1, dash: [4, 2]))
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture { selectedBlockID = block.id }
+            } else {
+                Rectangle()
+                    .fill(isHovered ? Color.accentColor.opacity(0.09) : Color.clear)
+                    .frame(width: boxW, height: boxH)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 2)
+                            .stroke(
+                                isHovered ? Color.accentColor : Color.accentColor.opacity(0.32),
+                                style: StrokeStyle(lineWidth: isHovered ? 1.2 : 0.8, dash: [3, 2])
+                            )
+                    )
+                    .contentShape(Rectangle())
+                    .onHover { hovering in
+                        hoveredBlockID = hovering ? block.id : (hoveredBlockID == block.id ? nil : hoveredBlockID)
+                    }
+                    .onTapGesture {
+                        selectedBlockID = block.id
+                    }
+            }
+        }
+        .offset(x: rawX, y: rawTopY)
+    }
+
+    // MARK: - 业务动作
+
+    private func loadBlocksIfNeeded(pageIndex: Int) async {
+        guard blocksByPage[pageIndex] == nil, let url = state.documentURL else { return }
+        let password = state.currentPassword
+        await MainActor.run { isLoadingPage = true }
+        let loaded = await Task.detached(priority: .userInitiated) {
+            (try? PDFTextEditService.extractEditableBlocks(url: url, pageIndex: pageIndex, password: password)) ?? []
+        }.value
+        await MainActor.run {
+            if blocksByPage[pageIndex] == nil {
+                blocksByPage[pageIndex] = loaded
+            }
+            isLoadingPage = false
+        }
+    }
+
+    private func stepPage(_ delta: Int) {
+        let target = min(max(0, currentPageIndex + delta), max(0, doc.pageCount - 1))
+        guard target != currentPageIndex else { return }
+        selectedBlockID = nil
+        state.currentPageIndex = target
+    }
+
+    private func addNewTextBlock() {
+        guard let page = doc.page(at: currentPageIndex) else { return }
+        let dispSize = page.gerbeeDisplaySize
+        let defaultW: CGFloat = min(220, max(120, dispSize.width * 0.4))
+        let defaultH: CGFloat = 24
+        let rect = CGRect(
+            x: max(20, (dispSize.width - defaultW) / 2),
+            y: max(20, (dispSize.height - defaultH) / 2),
+            width: defaultW,
+            height: defaultH
+        )
+        let match = PDFFontMatcher.match(pdfFontName: "PingFangSC-Regular", sampleText: "新文本", size: 16)
+        let newBlock = EditableTextBlock(
+            pageIndex: currentPageIndex,
+            originalText: "",
+            editedText: "请输入文字",
+            originalBoundsDisplay: rect,
+            editedBoundsDisplay: rect,
+            originalPDFFontName: match.matchedFontName,
+            fontMatch: match,
+            selectedFontName: match.matchedFontName,
+            originalFontSize: 16,
+            fontSize: 16,
+            originalColorRGBA: [0, 0, 0, 1],
+            colorRGBA: [0, 0, 0, 1],
+            backgroundColorRGBA: nil,
+            isNewBlock: true
+        )
+        var list = blocksByPage[currentPageIndex] ?? []
+        list.append(newBlock)
+        blocksByPage[currentPageIndex] = list
+        selectedBlockID = newBlock.id
+    }
+
+    private func deleteBlock(_ id: UUID) {
+        guard var list = blocksByPage[currentPageIndex],
+              let idx = list.firstIndex(where: { $0.id == id }) else { return }
+        if list[idx].isNewBlock {
+            list.remove(at: idx)
+        } else {
+            list[idx].isDeleted = true
+        }
+        blocksByPage[currentPageIndex] = list
+        if selectedBlockID == id { selectedBlockID = nil }
+    }
+
+    private func applyFamily(_ fam: SystemFontFamilyOption, to binding: Binding<EditableTextBlock>, keepBold: Bool, keepItalic: Bool) {
+        let styled = PDFFontMatcher.fontByApplyingTraits(
+            fontName: fam.defaultPostScriptName,
+            size: binding.wrappedValue.fontSize,
+            bold: keepBold,
+            italic: keepItalic
+        )
+        binding.selectedFontName.wrappedValue = styled.fontName
+    }
+
+    private func colorBinding(for rgbaBinding: Binding<[CGFloat]>) -> Binding<Color> {
+        Binding(
+            get: {
+                let c = rgbaBinding.wrappedValue
+                return Color(red: c[0], green: c[1], blue: c[2], opacity: c.count >= 4 ? c[3] : 1)
+            },
+            set: { color in
+                if let ns = NSColor(color).usingColorSpace(.sRGB) {
+                    rgbaBinding.wrappedValue = [ns.redComponent, ns.greenComponent, ns.blueComponent, ns.alphaComponent]
+                }
+            }
+        )
+    }
+
+    private func optionalColorBinding(for rgbaBinding: Binding<[CGFloat]?>) -> Binding<Color> {
+        Binding(
+            get: {
+                let c = rgbaBinding.wrappedValue ?? [1, 1, 1, 1]
+                return Color(red: c[0], green: c[1], blue: c[2], opacity: c.count >= 4 ? c[3] : 1)
+            },
+            set: { color in
+                if let ns = NSColor(color).usingColorSpace(.sRGB) {
+                    rgbaBinding.wrappedValue = [ns.redComponent, ns.greenComponent, ns.blueComponent, ns.alphaComponent]
+                }
+            }
+        )
+    }
+
+    private func applyAllEdits() {
+        guard let url = state.documentURL else { return }
+        let snapshotEdits = blocksByPage
+        let password = state.currentPassword
+        let cleanOld = removeUnderlyingText
+        let out = state.makeWorkingSnapshotURL(prefix: "textedit")
+        let count = totalModifiedCount
+        let keepPage = currentPageIndex
+
+        state.runTask("正在应用 \(count) 处文字编辑…", onSuccess: { _ in
+            Task { @MainActor in
+                blocksByPage.removeAll()
+                selectedBlockID = nil
+                state.isTextEditMode = false
+                state.openEditedResult(
+                    url: out,
+                    password: password,
+                    actionName: "编辑 PDF 文字（\(count) 处）",
+                    keepingPage: keepPage,
+                    selectedPages: state.selectedPages,
+                    keepSaveTarget: true,
+                    markUnsaved: true
+                )
+            }
+        }) { progress in
+            try PDFTextEditService.applyEdits(
+                url: url,
+                editsByPage: snapshotEdits,
+                removeUnderlyingText: cleanOld,
+                outputURL: out,
+                password: password,
+                progress: progress
+            )
+            return "已应用 \(count) 处文字编辑（⌘Z 撤销，⌘S 保存）"
+        }
+    }
+}
+
+// MARK: - 矢量 PDF 页面背景画布（任意缩放比例均保持锐利矢量渲染）
+
+private struct VectorPDFPageBackdrop: NSViewRepresentable {
+    let page: PDFPage
+
+    func makeNSView(context: Context) -> BackdropView {
+        let v = BackdropView()
+        v.page = page
+        return v
+    }
+
+    func updateNSView(_ nsView: BackdropView, context: Context) {
+        if nsView.page !== page {
+            nsView.page = page
+            nsView.needsDisplay = true
+        }
+    }
+
+    final class BackdropView: NSView {
+        var page: PDFPage?
+
+        override var isOpaque: Bool { true }
+
+        override func draw(_ dirtyRect: NSRect) {
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fill(bounds)
+            guard let page else { return }
+            let dispSize = page.gerbeeDisplaySize
+            guard dispSize.width > 0, dispSize.height > 0, bounds.width > 0, bounds.height > 0 else { return }
+            ctx.saveGState()
+            ctx.scaleBy(x: bounds.width / dispSize.width, y: bounds.height / dispSize.height)
+            page.draw(with: .mediaBox, to: ctx)
+            ctx.restoreGState()
+        }
+    }
+}
+
+// MARK: - 原位可编辑 NSTextView（实时反映所选字体、字号与颜色）
+
+private struct InlineEditableNSTextView: NSViewRepresentable {
+    @Binding var text: String
+    let font: NSFont
+    let textColor: NSColor
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSTextView {
+        let tv = AutoSizingTextView()
+        tv.delegate = context.coordinator
+        tv.drawsBackground = false
+        tv.isRichText = false
+        tv.importsGraphics = false
+        tv.allowsUndo = true
+        tv.textContainerInset = .zero
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.textContainer?.widthTracksTextView = true
+        tv.isHorizontallyResizable = false
+        tv.isVerticallyResizable = true
+        tv.font = font
+        tv.textColor = textColor
+        tv.string = text
+        DispatchQueue.main.async {
+            tv.window?.makeFirstResponder(tv)
+        }
+        return tv
+    }
+
+    func updateNSView(_ nsView: NSTextView, context: Context) {
+        context.coordinator.parent = self
+        if nsView.font != font { nsView.font = font }
+        if nsView.textColor != textColor { nsView.textColor = textColor }
+        if nsView.string != text {
+            nsView.string = text
+        }
+        nsView.invalidateIntrinsicContentSize()
+    }
+
+    final class AutoSizingTextView: NSTextView {
+        override var intrinsicContentSize: NSSize {
+            guard let lm = layoutManager, let tc = textContainer else { return super.intrinsicContentSize }
+            lm.ensureLayout(for: tc)
+            let rect = lm.usedRect(for: tc)
+            return NSSize(width: NSView.noIntrinsicMetric, height: max(18, ceil(rect.height)))
+        }
+
+        override func didChangeText() {
+            super.didChangeText()
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: InlineEditableNSTextView
+        init(_ parent: InlineEditableNSTextView) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let tv = notification.object as? NSTextView else { return }
+            if parent.text != tv.string {
+                parent.text = tv.string
+            }
+            tv.invalidateIntrinsicContentSize()
+        }
+    }
+}

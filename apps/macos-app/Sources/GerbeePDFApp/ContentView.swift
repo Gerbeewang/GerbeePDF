@@ -158,6 +158,27 @@ struct GerbeePDFApp: App {
                     .keyboardShortcut("g", modifiers: [.command, .shift])
                     .disabled(state.searchHits.isEmpty)
             }
+            CommandGroup(after: .toolbar) {
+                Button("放大") { state.zoomIn() }
+                    .keyboardShortcut("=", modifiers: .command)
+                    .disabled(state.document == nil)
+                Button("缩小") { state.zoomOut() }
+                    .keyboardShortcut("-", modifiers: .command)
+                    .disabled(state.document == nil)
+                Button("实际大小（100%）") { state.zoomActualSize() }
+                    .keyboardShortcut("0", modifiers: .command)
+                    .disabled(state.document == nil)
+                Button("适合窗口") { state.zoomFitPage() }
+                    .keyboardShortcut("9", modifiers: .command)
+                    .disabled(state.document == nil)
+                Divider()
+                Button(state.isTextEditMode ? "退出文字编辑" : "编辑 PDF 文字") {
+                    state.isSelectionMode = false
+                    state.isTextEditMode.toggle()
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(state.document == nil)
+            }
         }
         Settings {
             SettingsView()
@@ -451,6 +472,9 @@ struct MainWorkspace: View {
                         if state.isSelectionMode {
                             PageOrganizerGridView(doc: doc)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if state.isTextEditMode {
+                            PDFTextEditorWorkspaceView(doc: doc)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             ZStack(alignment: .bottomLeading) {
                                 PDFViewWrapper(doc: doc)
@@ -581,10 +605,66 @@ struct DocumentHeaderBar: View {
                         .help("下一个匹配（⌘G）")
                 }
             }
-            Picker("视图", selection: Binding(get: { state.isSelectionMode }, set: { state.isSelectionMode = $0 })) {
+            if !state.isSelectionMode && !state.isTextEditMode {
+                HStack(spacing: 4) {
+                    Toggle(isOn: $state.isHandPanTool) {
+                        Image(systemName: "hand.raised")
+                    }
+                    .toggleStyle(.button)
+                    .buttonStyle(.borderless)
+                    .help("抓手拖动（放大后可拖拽页面，阅读时按住空格键也可临时拖动）")
+
+                    Button { state.zoomOut() } label: {
+                        Image(systemName: "minus.magnifyingglass")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("缩小（⌘- 或 ⌘+滚轮）")
+
+                    Menu {
+                        Button("适合页面（⌘9）") { state.zoomFitPage() }
+                        Button("适合宽度") { state.zoomFitWidth() }
+                        Button("实际大小 100%（⌘0）") { state.zoomActualSize() }
+                        Divider()
+                        ForEach([50, 75, 100, 125, 150, 200, 400, 800, 1600, 3200, 6400], id: \.self) { pct in
+                            Button("\(pct)%") { state.zoomToScale(CGFloat(pct) / 100.0) }
+                        }
+                    } label: {
+                        Text("\(Int(round(state.currentZoomScale * 100)))%")
+                            .font(.caption.monospacedDigit())
+                            .frame(minWidth: 46)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .help("选择缩放比例（最高支持 6400%）")
+
+                    Button { state.zoomIn() } label: {
+                        Image(systemName: "plus.magnifyingglass")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("放大（⌘+ 或 ⌘+滚轮，最高 6400%）")
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            }
+            Picker("视图", selection: Binding(
+                get: { state.isSelectionMode },
+                set: { newVal in
+                    state.isSelectionMode = newVal
+                    if newVal { state.isTextEditMode = false }
+                }
+            )) {
                 Label("阅读", systemImage: "doc.text").tag(false)
                 Label("组织", systemImage: "square.grid.2x2").tag(true)
             }.pickerStyle(.segmented).frame(width: 160)
+            Button {
+                state.isSelectionMode = false
+                state.isTextEditMode.toggle()
+            } label: {
+                Label("编辑文字", systemImage: "character.textbox")
+            }
+            .buttonStyle(.bordered)
+            .tint(state.isTextEditMode ? .accentColor : nil)
+            .help("编辑 PDF 已有文字并智能匹配字体（⇧⌘E）")
             Button { state.showAnnotationPanel = true } label: { Label("批注", systemImage: "highlighter") }
             Button { state.showMetadataSheet = true } label: { Label("更多", systemImage: "ellipsis.circle") }
         }
@@ -985,12 +1065,28 @@ struct ThumbnailCell: View {
 
 // MARK: - PDFView 包装（含无侵入左下角悬停尺寸追踪）
 
-/// 自定义 PDFView 子类：通过窗口级本地事件监听器被动追踪鼠标是否位于阅读区左下角，
-/// 彻底绕开 PDFView 内部 NSScrollView/PDFDocumentView 吞噬 mouseMoved 的问题，且不拦截点击/选字/滚动。
+/// 自定义 PDFView 子类：
+/// - 窗口级事件监听：无侵入追踪左下角悬停尺寸浮层与空格键抓手状态；
+/// - 最高支持 6400% 缩放，支持 `⌘`/`⌥` + 滚轮以指针为中心平滑放大查看小字；
+/// - 放大后支持抓手模式 / 空格+拖动 / 鼠标中键拖动平移画布，以及外部文件拖拽拦截。
 final class GerbeePDFView: PDFView {
     var onBottomLeftHoverChanged: ((Bool) -> Void)?
+    var onZoomScaleChanged: ((CGFloat) -> Void)?
+    var isHandToolEnabled: Bool = false {
+        didSet {
+            if oldValue != isHandToolEnabled {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
     private var eventMonitor: Any?
     private var isInCorner = false
+    private var isSpacePanning = false
+    private var lastReportedZoomScale: CGFloat = 0
+
+    private var pdfScrollView: NSScrollView? {
+        subviews.compactMap { $0 as? NSScrollView }.first
+    }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -998,12 +1094,168 @@ final class GerbeePDFView: PDFView {
         configureDropHandling()
         guard let window else {
             setCornerState(false)
+            isSpacePanning = false
             return
         }
         window.acceptsMouseMovedEvents = true
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .mouseExited]) { [weak self] event in
-            self?.handlePointerEvent(event)
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .mouseExited, .keyDown, .keyUp]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .keyDown || event.type == .keyUp {
+                self.handleKeyEvent(event)
+            } else {
+                self.handlePointerEvent(event)
+            }
             return event
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        configureZoomSupport()
+        let s = scaleFactor
+        if abs(s - lastReportedZoomScale) > 0.0005 {
+            lastReportedZoomScale = s
+            onZoomScaleChanged?(s)
+        }
+    }
+
+    func configureZoomSupport() {
+        // 必须等视图完成布局（bounds > 0）后再调整缩放边界，否则零宽高时设置 minScaleFactor 会导致 autoScales 失效并锁死在 10%
+        guard bounds.width > 10, bounds.height > 10 else { return }
+        let fit = scaleFactorForSizeToFit
+        let minAllowed: CGFloat = fit > 0 ? min(0.05, fit * 0.5) : 0.05
+        let maxAllowed: CGFloat = fit > 0 ? max(64.0, fit * 64.0) : 64.0
+        let wasAuto = autoScales
+        if abs(minScaleFactor - minAllowed) > 0.0001 { minScaleFactor = minAllowed }
+        if abs(maxScaleFactor - maxAllowed) > 0.0001 { maxScaleFactor = maxAllowed }
+        if let sv = pdfScrollView {
+            sv.allowsMagnification = true
+            if abs(sv.minMagnification - minAllowed) > 0.0001 { sv.minMagnification = minAllowed }
+            if abs(sv.maxMagnification - maxAllowed) > 0.0001 { sv.maxMagnification = maxAllowed }
+            sv.hasHorizontalScroller = true
+            sv.hasVerticalScroller = true
+            sv.autohidesScrollers = true
+        }
+        if wasAuto && !autoScales {
+            autoScales = true
+        }
+    }
+
+    func applyZoom(factor: CGFloat, centeredAtWindowPoint windowPoint: NSPoint? = nil) {
+        configureZoomSupport()
+        autoScales = false
+        let target = min(max(factor, minScaleFactor), maxScaleFactor)
+        if let windowPoint, let sv = pdfScrollView, let dv = sv.documentView {
+            let ptInDoc = dv.convert(windowPoint, from: nil)
+            sv.setMagnification(target, centeredAt: ptInDoc)
+        } else if let sv = pdfScrollView {
+            let centerInClip = NSPoint(x: sv.contentView.bounds.midX, y: sv.contentView.bounds.midY)
+            if let dv = sv.documentView {
+                let ptInDoc = dv.convert(centerInClip, from: sv.contentView)
+                sv.setMagnification(target, centeredAt: ptInDoc)
+            } else {
+                scaleFactor = target
+            }
+        } else {
+            scaleFactor = target
+        }
+        onZoomScaleChanged?(scaleFactor)
+    }
+
+    func fitToPage() {
+        configureZoomSupport()
+        autoScales = true
+        onZoomScaleChanged?(scaleFactor)
+    }
+
+    func fitToWidth() {
+        configureZoomSupport()
+        guard let page = currentPage else { return }
+        let pageWidth = max(1, page.gerbeeDisplaySize.width)
+        let visibleW = max(60, (pdfScrollView?.contentView.bounds.width ?? bounds.width) - 24)
+        applyZoom(factor: visibleW / pageWidth)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if isHandToolEnabled || isSpacePanning {
+            addCursorRect(bounds, cursor: .openHand)
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let mods = event.modifierFlags
+        if mods.contains(.command) || mods.contains(.option) {
+            let rawDelta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY * 0.012 : event.scrollingDeltaY * 0.14
+            guard abs(rawDelta) > 0.0005 else { return }
+            let multiplier = exp(min(max(rawDelta, -0.5), 0.5))
+            applyZoom(factor: scaleFactor * multiplier, centeredAtWindowPoint: event.locationInWindow)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if isHandToolEnabled || isSpacePanning {
+            performHandPan(with: event, isMiddleMouse: false)
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func otherMouseDown(with event: NSEvent) {
+        if event.buttonNumber == 2 {
+            performHandPan(with: event, isMiddleMouse: true)
+            return
+        }
+        super.otherMouseDown(with: event)
+    }
+
+    private func performHandPan(with initialEvent: NSEvent, isMiddleMouse: Bool) {
+        guard let window, let sv = pdfScrollView else { return }
+        NSCursor.closedHand.push()
+        defer { NSCursor.pop() }
+        var lastWinPt = initialEvent.locationInWindow
+        let clipView = sv.contentView
+        let mask: NSEvent.EventTypeMask = isMiddleMouse ? [.otherMouseDragged, .otherMouseUp] : [.leftMouseDragged, .leftMouseUp]
+        let upType: NSEvent.EventType = isMiddleMouse ? .otherMouseUp : .leftMouseUp
+
+        while true {
+            guard let next = window.nextEvent(
+                matching: mask,
+                until: .distantFuture,
+                inMode: .eventTracking,
+                dequeue: true
+            ) else { break }
+            if next.type == upType { break }
+
+            let curWinPt = next.locationInWindow
+            let p1 = clipView.convert(lastWinPt, from: nil)
+            let p0 = clipView.convert(curWinPt, from: nil)
+            lastWinPt = curWinPt
+
+            var targetBounds = clipView.bounds
+            targetBounds.origin.x -= (p0.x - p1.x)
+            targetBounds.origin.y -= (p0.y - p1.y)
+            let constrained = clipView.constrainBoundsRect(targetBounds)
+            clipView.scroll(to: constrained.origin)
+            sv.reflectScrolledClipView(clipView)
+        }
+    }
+
+    private func handleKeyEvent(_ event: NSEvent) {
+        guard event.keyCode == 49, let win = window, event.window === win else { return }
+        if win.firstResponder is NSTextView || win.firstResponder is NSTextField {
+            if isSpacePanning {
+                isSpacePanning = false
+                win.invalidateCursorRects(for: self)
+            }
+            return
+        }
+        let nextState = (event.type == .keyDown)
+        if nextState != isSpacePanning {
+            isSpacePanning = nextState
+            win.invalidateCursorRects(for: self)
         }
     }
 
@@ -1116,14 +1368,22 @@ struct PDFViewWrapper: NSViewRepresentable {
         view.backgroundColor = NSColor.windowBackgroundColor
         view.document = doc
         view.configureDropHandling()
+        view.isHandToolEnabled = state.isHandPanTool
         view.onBottomLeftHoverChanged = { [weak state = self.state] hovering in
             Task { @MainActor in
                 state?.isHoveringBottomLeftCorner = hovering
             }
         }
+        view.onZoomScaleChanged = { [weak state = self.state] scale in
+            Task { @MainActor in
+                state?.currentZoomScale = scale
+            }
+        }
         context.coordinator.pdfView = view
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.jump(_:)),
                                                name: .gerbeeJumpToPage, object: nil)
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.zoomCommand(_:)),
+                                               name: .gerbeeZoomCommand, object: nil)
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.pageChanged(_:)),
                                                name: .PDFViewPageChanged, object: view)
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.scaleChanged(_:)),
@@ -1143,9 +1403,12 @@ struct PDFViewWrapper: NSViewRepresentable {
     func updateNSView(_ nsView: GerbeePDFView, context: Context) {
         PrintService.Console.shared.currentPDFView = nsView
         PrintService.Console.shared.currentDocumentURL = state.documentURL
+        nsView.isHandToolEnabled = state.isHandPanTool
         if nsView.document !== doc {
             nsView.document = doc
             nsView.configureDropHandling()
+            nsView.autoScales = true
+            nsView.configureZoomSupport()
             let targetIdx = min(max(0, state.currentPageIndex), max(0, doc.pageCount - 1))
             if let page = doc.page(at: targetIdx) {
                 nsView.go(to: page)
@@ -1180,10 +1443,11 @@ struct PDFViewWrapper: NSViewRepresentable {
     static func dismantleNSView(_ nsView: GerbeePDFView, coordinator: Coordinator) {
         NotificationCenter.default.removeObserver(coordinator)
         nsView.onBottomLeftHoverChanged = nil
+        nsView.onZoomScaleChanged = nil
     }
 
     final class Coordinator: NSObject {
-        weak var pdfView: PDFView?
+        weak var pdfView: GerbeePDFView?
         let state: AppState
         /// 最近一次同步到 PDFView 的页码（用来捕捉「只改 state.currentPageIndex、未发 jump 通知」的翻页）。
         var lastSyncedPage: Int?
@@ -1194,6 +1458,26 @@ struct PDFViewWrapper: NSViewRepresentable {
             guard let idx = note.object as? Int, let page = pdfView?.document?.page(at: idx) else { return }
             pdfView?.go(to: page)
             lastSyncedPage = idx
+        }
+
+        @objc func zoomCommand(_ note: Notification) {
+            guard let view = pdfView, let cmd = note.object as? AppState.ZoomCommand else { return }
+            Task { @MainActor in
+                switch cmd {
+                case .zoomIn:
+                    view.applyZoom(factor: view.scaleFactor * 1.25)
+                case .zoomOut:
+                    view.applyZoom(factor: view.scaleFactor / 1.25)
+                case .actualSize:
+                    view.applyZoom(factor: 1.0)
+                case .fitPage:
+                    view.fitToPage()
+                case .fitWidth:
+                    view.fitToWidth()
+                case .setScale(let s):
+                    view.applyZoom(factor: s)
+                }
+            }
         }
 
         @objc func pageChanged(_ note: Notification) {
@@ -1473,6 +1757,7 @@ enum OutputNaming {
 extension Notification.Name {
     static let gerbeeJumpToPage = Notification.Name("com.gerbee.GerbeePDF.jumpToPage")
     static let gerbeeOpenImportSheet = Notification.Name("com.gerbee.GerbeePDF.openImportSheet")
+    static let gerbeeZoomCommand = Notification.Name("com.gerbee.GerbeePDF.zoomCommand")
 }
 
 // MARK: - 从 Finder 扩展接收请求

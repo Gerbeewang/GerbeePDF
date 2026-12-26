@@ -56,6 +56,10 @@ final class AppState: ObservableObject {
     /// 区间选择的锚点（Shift 点击以它为起点，与 selectedPages 一起维护）。
     @Published var selectionAnchor: Int?
     @Published var isSelectionMode = false
+    /// 进入「编辑 PDF 文字」模式（与「组织」模式互斥）。
+    @Published var isTextEditMode = false
+    /// 抓手拖动画布模式（放大页面后拖动查看，或在阅读区按住空格/鼠标中键临时启用）。
+    @Published var isHandPanTool = false
     /// 当前内部拖拽会话涉及的页面索引（0-based，支持单页或多选批量拖拽重排/拖出）。
     @Published var activeInternalDragPages: [Int]?
     /// 标记本次拖拽会话是否在应用内部完成了页面重排（用于区分拖出提取提示）。
@@ -160,7 +164,42 @@ final class AppState: ObservableObject {
     }
 
     var shouldShowPageSizeHUD: Bool {
-        document != nil && !needsPassword && !isSelectionMode && (isHoveringBottomLeftCorner || pageSizeFlashVisible)
+        document != nil && !needsPassword && !isSelectionMode && !isTextEditMode && (isHoveringBottomLeftCorner || pageSizeFlashVisible)
+    }
+
+    // MARK: - 缩放控制（支持最高 6400%）
+
+    enum ZoomCommand {
+        case zoomIn
+        case zoomOut
+        case actualSize
+        case fitPage
+        case fitWidth
+        case setScale(CGFloat)
+    }
+
+    func zoomIn() {
+        NotificationCenter.default.post(name: .gerbeeZoomCommand, object: ZoomCommand.zoomIn)
+    }
+
+    func zoomOut() {
+        NotificationCenter.default.post(name: .gerbeeZoomCommand, object: ZoomCommand.zoomOut)
+    }
+
+    func zoomActualSize() {
+        NotificationCenter.default.post(name: .gerbeeZoomCommand, object: ZoomCommand.actualSize)
+    }
+
+    func zoomFitPage() {
+        NotificationCenter.default.post(name: .gerbeeZoomCommand, object: ZoomCommand.fitPage)
+    }
+
+    func zoomFitWidth() {
+        NotificationCenter.default.post(name: .gerbeeZoomCommand, object: ZoomCommand.fitWidth)
+    }
+
+    func zoomToScale(_ scale: CGFloat) {
+        NotificationCenter.default.post(name: .gerbeeZoomCommand, object: ZoomCommand.setScale(scale))
     }
 
     var canUndo: Bool { !undoStack.isEmpty }
@@ -197,6 +236,8 @@ final class AppState: ObservableObject {
             let doc = try PDFDocumentService.open(url: url, password: password)
             let sum = try PDFDocumentService.summary(url: url, password: password)
             resetHistorySession()
+            isTextEditMode = false
+            isHandPanTool = false
             let isTemp = isTemporaryURL(url)
             applyLoadedDocument(
                 doc: doc,
@@ -528,6 +569,8 @@ final class AppState: ObservableObject {
         selectionAnchor = nil
         activeInternalDragPages = nil
         activeDragSession = nil
+        isTextEditMode = false
+        isHandPanTool = false
         searchHits = []
         activeSearchHit = nil
         pageOrder = []

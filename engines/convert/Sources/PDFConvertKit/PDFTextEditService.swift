@@ -1,0 +1,1009 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+import Foundation
+import PDFKit
+import CoreGraphics
+import CoreText
+import AppKit
+import PDFCoreKit
+
+// MARK: - 字体匹配结果与系统字体引擎
+
+/// PDF 字体在当前 macOS 系统中的匹配等级。
+public enum FontMatchQuality: String, Sendable, Equatable {
+    /// 系统已安装原字体（完美匹配）。
+    case exact
+    /// 系统未安装原字体，已自动匹配视觉最接近的已安装系统字体。
+    case approximate
+
+    public var displayBadge: String {
+        switch self {
+        case .exact: return "完美匹配"
+        case .approximate: return "近似匹配"
+        }
+    }
+}
+
+/// 字体匹配结果。
+public struct FontMatchResult: Sendable, Equatable {
+    public let rawPDFBaseFont: String
+    public let cleanPDFFontName: String
+    public let matchedFontName: String
+    public let matchedFamilyName: String
+    public let matchedDisplayName: String
+    public let quality: FontMatchQuality
+    public let reason: String
+    public let isBold: Bool
+    public let isItalic: Bool
+    public let isMonospace: Bool
+    public let isSerif: Bool
+
+    public init(rawPDFBaseFont: String, cleanPDFFontName: String, matchedFontName: String,
+                matchedFamilyName: String, matchedDisplayName: String, quality: FontMatchQuality,
+                reason: String, isBold: Bool, isItalic: Bool, isMonospace: Bool, isSerif: Bool) {
+        self.rawPDFBaseFont = rawPDFBaseFont
+        self.cleanPDFFontName = cleanPDFFontName
+        self.matchedFontName = matchedFontName
+        self.matchedFamilyName = matchedFamilyName
+        self.matchedDisplayName = matchedDisplayName
+        self.quality = quality
+        self.reason = reason
+        self.isBold = isBold
+        self.isItalic = isItalic
+        self.isMonospace = isMonospace
+        self.isSerif = isSerif
+    }
+}
+
+/// 系统已安装字体家族信息（供字体选择器展示）。
+public struct SystemFontFamilyOption: Identifiable, Sendable, Equatable {
+    public var id: String { familyName }
+    public let familyName: String
+    public let displayName: String
+    public let defaultPostScriptName: String
+    public let isRecommended: Bool
+}
+
+/// PDF 字体匹配与系统字体查询服务。
+public enum PDFFontMatcher {
+
+    /// 常见字体家族别名/跨平台近似映射表（按优先顺序尝试）。
+    private static let crossPlatformEquivalents: [(tokens: [String], macCandidates: [String], isCJK: Bool)] = [
+        // 中文字体（Windows / Linux / Office / 方正 / 思源 -> macOS 原生对应体）
+        (["microsoftyahei", "msyh", "微软雅黑", "simhei", "heiti", "黑体", "notosanscjk", "sourcehansans", "思源黑体", "wenquanyi", "droidsansfallback", "alibaba", "harmonyos"],
+         ["PingFangSC-Regular", "HiraginoSansGB-W3", "STHeitiSC-Light", "Heiti SC"], true),
+        (["simsun", "nsimsun", "宋体", "新宋体", "songti", "stsong", "notoserifcjk", "sourcehanserif", "思源宋体", "fzshusong", "方正书宋"],
+         ["STSongti-SC-Regular", "STSong", "Songti SC"], true),
+        (["kaiti", "stkaiti", "楷体", "dfkai", "fzkai", "方正楷体"],
+         ["STKaitiSC-Regular", "STKaiti", "Kaiti SC"], true),
+        (["fangsong", "stfangsong", "仿宋", "fzfangsong", "方正仿宋"],
+         ["STFangsong", "STSongti-SC-Regular"], true),
+        // 西文等宽字体
+        (["consolas", "cascadia", "firacode", "jetbrains", "dejavusansmono", "liberationmono", "inconsolata", "sourcecodepro", "ubuntumono", "hack", "monaco", "sfmono"],
+         ["Menlo-Regular", "SFMono-Regular", "Monaco", "CourierNewPSMT"], false),
+        // 西文衬线字体
+        (["cambria", "caladea", "georgia", "garamond", "palatino", "liberationserif", "dejavuserif", "notoserif", "baskerville", "minion", "caslon", "century"],
+         ["Georgia", "TimesNewRomanPSMT", "Palatino-Roman", "Baskerville"], false),
+        // 西文无衬线字体
+        (["calibri", "segoeui", "carlito", "roboto", "opensans", "lato", "inter", "notosans", "sourcesans", "tahoma", "verdana", "trebuchet", "liberationsans", "dejavusans", "arial", "helvetica"],
+         ["HelveticaNeue", "ArialMT", "Helvetica"], false),
+    ]
+
+    /// 常见 PDF 标准 PostScript 名到 macOS 已安装字体名的直连别名。
+    private static let exactAliases: [String: [String]] = [
+        "times-roman": ["TimesNewRomanPSMT", "Times-Roman"],
+        "times-bold": ["TimesNewRomanPS-BoldMT", "Times-Bold"],
+        "times-italic": ["TimesNewRomanPS-ItalicMT", "Times-Italic"],
+        "times-bolditalic": ["TimesNewRomanPS-BoldItalicMT", "Times-BoldItalic"],
+        "timesnewroman": ["TimesNewRomanPSMT"],
+        "timesnewromanpsmt": ["TimesNewRomanPSMT"],
+        "arial": ["ArialMT"],
+        "arial-boldmt": ["Arial-BoldMT"],
+        "arial-italicmt": ["Arial-ItalicMT"],
+        "arial-bolditalicmt": ["Arial-BoldItalicMT"],
+        "courier": ["CourierNewPSMT", "Courier"],
+        "courier-bold": ["CourierNewPS-BoldMT", "Courier-Bold"],
+        "courier-oblique": ["CourierNewPS-ItalicMT", "Courier-Oblique"],
+        "helvetica": ["Helvetica"],
+        "helvetica-bold": ["Helvetica-Bold"],
+        "helvetica-oblique": ["Helvetica-Oblique"],
+        "helvetica-boldoblique": ["Helvetica-BoldOblique"],
+        "pingfang-sc-regular": ["PingFangSC-Regular"],
+        "pingfang-sc-medium": ["PingFangSC-Medium"],
+        "pingfang-sc-semibold": ["PingFangSC-Semibold"],
+        "pingfangsc-regular": ["PingFangSC-Regular"],
+        "pingfangsc-semibold": ["PingFangSC-Semibold"],
+        "stsong": ["STSong", "STSongti-SC-Regular"],
+    ]
+
+    /// 剥离 PDF 子集字体的 6 位大写字母前缀（如 `BCDEEE+MicrosoftYaHei` -> `MicrosoftYaHei`）。
+    public static func stripSubsetPrefix(_ rawName: String) -> String {
+        guard rawName.count > 7 else { return rawName }
+        let plusIndex = rawName.index(rawName.startIndex, offsetBy: 6)
+        guard rawName[plusIndex] == "+" else { return rawName }
+        let prefix = rawName[..<plusIndex]
+        if prefix.allSatisfy({ $0 >= "A" && $0 <= "Z" }) {
+            return String(rawName[rawName.index(after: plusIndex)...])
+        }
+        return rawName
+    }
+
+    /// 匹配 PDF 字体到当前 macOS 系统字体（优先完美匹配，系统缺失时按风格/字重/语种智能近似匹配）。
+    public static func match(pdfFontName: String,
+                             descriptorFlags: Int? = nil,
+                             italicAngle: Double? = nil,
+                             fontWeight: Double? = nil,
+                             sampleText: String = "",
+                             size: CGFloat = 14) -> FontMatchResult {
+        let raw = pdfFontName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clean = stripSubsetPrefix(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSize = max(6, size)
+        let lower = clean.lowercased()
+        let normalizedKey = lower.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "_", with: "-")
+
+        let hasCJK = containsCJK(sampleText)
+        let isBold = inferBold(nameLower: lower, flags: descriptorFlags, fontWeight: fontWeight)
+        let isItalic = inferItalic(nameLower: lower, flags: descriptorFlags, italicAngle: italicAngle)
+        let isMono = inferMonospace(nameLower: lower, flags: descriptorFlags)
+        let isSerif = inferSerif(nameLower: lower, flags: descriptorFlags, isMono: isMono)
+
+        // 1. 先尝试直接/别名完美匹配系统已安装字体（跳过苹果内部隐藏 UI 字体 `.SF*`，CoreText 写 PDF 会拒绝该私有字体名）
+        var exactCandidates: [String] = []
+        if !clean.isEmpty && !clean.hasPrefix(".") {
+            exactCandidates.append(clean)
+            exactCandidates.append(clean.replacingOccurrences(of: ",", with: "-"))
+        }
+        if let mapped = exactAliases[normalizedKey] {
+            exactCandidates.append(contentsOf: mapped)
+        }
+        // 尝试剥离末尾字重名当家族名查
+        for candidate in exactCandidates where !candidate.isEmpty {
+            if let font = NSFont(name: candidate, size: effectiveSize),
+               canRender(font: font, text: sampleText) {
+                let family = font.familyName ?? candidate
+                let disp = font.displayName ?? font.fontName
+                return FontMatchResult(
+                    rawPDFBaseFont: raw.isEmpty ? candidate : raw,
+                    cleanPDFFontName: clean.isEmpty ? candidate : clean,
+                    matchedFontName: font.fontName,
+                    matchedFamilyName: family,
+                    matchedDisplayName: disp,
+                    quality: .exact,
+                    reason: "系统已安装原字体（\(disp)）",
+                    isBold: isBold || NSFontManager.shared.traits(of: font).contains(.boldFontMask),
+                    isItalic: isItalic || NSFontManager.shared.traits(of: font).contains(.italicFontMask),
+                    isMonospace: isMono,
+                    isSerif: isSerif
+                )
+            }
+        }
+
+        // 2. 再按家族名精确匹配（如 "Helvetica Neue" 或 "PingFang SC"）
+        let strippedFamilyGuess = clean
+            .components(separatedBy: CharacterSet(charactersIn: "-_,"))
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !strippedFamilyGuess.isEmpty {
+            let matchingFamily = NSFontManager.shared.availableFontFamilies.first {
+                $0.caseInsensitiveCompare(strippedFamilyGuess) == .orderedSame
+                || $0.replacingOccurrences(of: " ", with: "").caseInsensitiveCompare(strippedFamilyGuess.replacingOccurrences(of: " ", with: "")) == .orderedSame
+            }
+            if let family = matchingFamily,
+               let baseFont = NSFontManager.shared.font(withFamily: family, traits: traitsMask(bold: isBold, italic: isItalic), weight: isBold ? 9 : 5, size: effectiveSize),
+               canRender(font: baseFont, text: sampleText) {
+                let disp = baseFont.displayName ?? baseFont.fontName
+                return FontMatchResult(
+                    rawPDFBaseFont: raw.isEmpty ? clean : raw,
+                    cleanPDFFontName: clean,
+                    matchedFontName: baseFont.fontName,
+                    matchedFamilyName: family,
+                    matchedDisplayName: disp,
+                    quality: .exact,
+                    reason: "系统已安装同家族字体（\(disp)）",
+                    isBold: isBold,
+                    isItalic: isItalic,
+                    isMonospace: isMono,
+                    isSerif: isSerif
+                )
+            }
+        }
+
+        // 3. 系统未安装：按跨平台映射表 + 风格/字重/斜体/CJK 特征找最接近的系统字体
+        let compactLower = lower.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "-", with: "").replacingOccurrences(of: "_", with: "")
+        var approxFont: NSFont?
+        for rule in crossPlatformEquivalents {
+            if rule.tokens.contains(where: { compactLower.contains($0) }) {
+                if hasCJK && !rule.isCJK { continue }
+                for cand in rule.macCandidates {
+                    if let base = NSFont(name: cand, size: effectiveSize) {
+                        let styled = applyTraits(to: base, bold: isBold, italic: isItalic)
+                        if canRender(font: styled, text: sampleText) {
+                            approxFont = styled
+                            break
+                        }
+                    }
+                }
+                if approxFont != nil { break }
+            }
+        }
+
+        // 通用兜底特征匹配（无对照表命中时按 CJK/等宽/衬线/无衬线 + 粗斜体挑选）
+        if approxFont == nil {
+            let fallbackCandidates: [String]
+            if hasCJK {
+                if isSerif {
+                    fallbackCandidates = ["STSongti-SC-Regular", "STSong", "PingFangSC-Regular"]
+                } else if lower.contains("kai") || lower.contains("楷") {
+                    fallbackCandidates = ["STKaitiSC-Regular", "STKaiti", "PingFangSC-Regular"]
+                } else {
+                    fallbackCandidates = ["PingFangSC-Regular", "HiraginoSansGB-W3", "STHeitiSC-Light"]
+                }
+            } else if isMono {
+                fallbackCandidates = ["Menlo-Regular", "CourierNewPSMT", "Monaco"]
+            } else if isSerif {
+                fallbackCandidates = ["TimesNewRomanPSMT", "Georgia", "Palatino-Roman"]
+            } else {
+                fallbackCandidates = ["HelveticaNeue", "ArialMT", "Helvetica"]
+            }
+            for cand in fallbackCandidates {
+                if let base = NSFont(name: cand, size: effectiveSize) {
+                    let styled = applyTraits(to: base, bold: isBold, italic: isItalic)
+                    if canRender(font: styled, text: sampleText) {
+                        approxFont = styled
+                        break
+                    }
+                }
+            }
+        }
+
+        let resolved = approxFont ?? NSFont.systemFont(ofSize: effectiveSize)
+        let disp = resolved.displayName ?? resolved.fontName
+        let family = resolved.familyName ?? disp
+        let styleDesc = hasCJK ? (isSerif ? "宋体" : "黑体") : (isMono ? "等宽体" : (isSerif ? "衬线体" : "无衬线体"))
+        let originalLabel = clean.isEmpty ? "未知字体" : clean
+        return FontMatchResult(
+            rawPDFBaseFont: raw.isEmpty ? originalLabel : raw,
+            cleanPDFFontName: originalLabel,
+            matchedFontName: resolved.fontName,
+            matchedFamilyName: family,
+            matchedDisplayName: disp,
+            quality: .approximate,
+            reason: "系统未安装「\(originalLabel)」，已近似匹配\(styleDesc)：\(disp)",
+            isBold: isBold,
+            isItalic: isItalic,
+            isMonospace: isMono,
+            isSerif: isSerif
+        )
+    }
+
+    /// 对任意指定 PostScript 字体应用粗体/斜体变体（尽量保留同家族字体）。
+    public static func fontByApplyingTraits(fontName: String, size: CGFloat, bold: Bool, italic: Bool) -> NSFont {
+        let base = NSFont(name: fontName, size: max(6, size)) ?? NSFont.systemFont(ofSize: max(6, size))
+        return applyTraits(to: base, bold: bold, italic: italic)
+    }
+
+    /// 返回当前系统可用字体家族列表（常用中/英文字体置顶推荐）。
+    public static func availableSystemFontFamilies() -> [SystemFontFamilyOption] {
+        let recommendedFamilies = [
+            "PingFang SC", "Songti SC", "Kaiti SC", "STFangsong", "Hiragino Sans GB",
+            "Helvetica Neue", "Helvetica", "Arial", "Times New Roman", "Georgia",
+            "Courier New", "Menlo", "SF Pro", "Palatino"
+        ]
+        let allFamilies = NSFontManager.shared.availableFontFamilies
+        var seen = Set<String>()
+        var options: [SystemFontFamilyOption] = []
+
+        func makeOption(family: String, recommended: Bool) -> SystemFontFamilyOption? {
+            guard !seen.contains(family) else { return nil }
+            guard let font = NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: 14) else {
+                return nil
+            }
+            seen.insert(family)
+            let localized = NSFontManager.shared.localizedName(forFamily: family, face: nil)
+            return SystemFontFamilyOption(
+                familyName: family,
+                displayName: localized,
+                defaultPostScriptName: font.fontName,
+                isRecommended: recommended
+            )
+        }
+
+        for rec in recommendedFamilies where allFamilies.contains(rec) {
+            if let opt = makeOption(family: rec, recommended: true) {
+                options.append(opt)
+            }
+        }
+        for fam in allFamilies.sorted(by: { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }) {
+            if let opt = makeOption(family: fam, recommended: false) {
+                options.append(opt)
+            }
+        }
+        return options
+    }
+
+    /// 返回某个字体家族下的所有字重/字型（如 Regular / Medium / Semibold / Bold / Italic）。
+    public static func members(ofFamily family: String) -> [(postScriptName: String, faceName: String)] {
+        guard let raw = NSFontManager.shared.availableMembers(ofFontFamily: family) else { return [] }
+        return raw.compactMap { arr in
+            guard arr.count >= 2,
+                  let ps = arr[0] as? String,
+                  let face = arr[1] as? String else { return nil }
+            return (ps, face)
+        }
+    }
+
+    // MARK: 内部特征判断
+
+    private static func containsCJK(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+                || (0xF900...0xFAFF).contains(v) || (0x3000...0x303F).contains(v) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func canRender(font: NSFont, text: String) -> Bool {
+        let nonSpace = text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }
+        guard !nonSpace.isEmpty else { return true }
+        let sample = String(String.UnicodeScalarView(nonSpace.prefix(24)))
+        let utf16 = Array(sample.utf16)
+        var glyphs = [CGGlyph](repeating: 0, count: utf16.count)
+        let ctFont = font as CTFont
+        // 先检查主字体；若仅含少量标点缺失但主字符覆盖 >= 75%，仍认为可渲染
+        _ = CTFontGetGlyphsForCharacters(ctFont, utf16, &glyphs, utf16.count)
+        let hitCount = glyphs.filter { $0 != 0 }.count
+        return Double(hitCount) / Double(max(1, utf16.count)) >= 0.75
+    }
+
+    private static func inferBold(nameLower: String, flags: Int?, fontWeight: Double?) -> Bool {
+        if let fw = fontWeight, fw >= 600 { return true }
+        if let fl = flags, (fl & (1 << 18)) != 0 { return true }
+        return nameLower.contains("bold") || nameLower.contains("semibold")
+            || nameLower.contains("demibold") || nameLower.contains("heavy")
+            || nameLower.contains("black") || nameLower.contains("w6") || nameLower.contains("w7")
+    }
+
+    private static func inferItalic(nameLower: String, flags: Int?, italicAngle: Double?) -> Bool {
+        if let ang = italicAngle, abs(ang) > 1.0 { return true }
+        if let fl = flags, (fl & (1 << 6)) != 0 { return true }
+        return nameLower.contains("italic") || nameLower.contains("oblique") || nameLower.contains("slant")
+    }
+
+    private static func inferMonospace(nameLower: String, flags: Int?) -> Bool {
+        if let fl = flags, (fl & 1) != 0 { return true }
+        return nameLower.contains("mono") || nameLower.contains("courier")
+            || nameLower.contains("consolas") || nameLower.contains("code") || nameLower.contains("menlo")
+    }
+
+    private static func inferSerif(nameLower: String, flags: Int?, isMono: Bool) -> Bool {
+        if isMono { return false }
+        if let fl = flags, (fl & (1 << 1)) != 0 { return true }
+        return nameLower.contains("serif") || nameLower.contains("times")
+            || nameLower.contains("georgia") || nameLower.contains("song")
+            || nameLower.contains("宋体") || nameLower.contains("cambria")
+            || nameLower.contains("garamond") || nameLower.contains("palatino")
+            || nameLower.contains("baskerville") || nameLower.contains("minion")
+    }
+
+    private static func traitsMask(bold: Bool, italic: Bool) -> NSFontTraitMask {
+        var mask: NSFontTraitMask = []
+        if bold { mask.insert(.boldFontMask) }
+        if italic { mask.insert(.italicFontMask) }
+        return mask
+    }
+
+    private static func applyTraits(to font: NSFont, bold: Bool, italic: Bool) -> NSFont {
+        var cur = font
+        let fm = NSFontManager.shared
+        cur = bold ? fm.convert(cur, toHaveTrait: .boldFontMask) : fm.convert(cur, toNotHaveTrait: .boldFontMask)
+        cur = italic ? fm.convert(cur, toHaveTrait: .italicFontMask) : fm.convert(cur, toNotHaveTrait: .italicFontMask)
+        return cur
+    }
+}
+
+// MARK: - PDF 底层字体资源扫描（捕获未安装字体的原始 BaseFont 与 FontDescriptor）
+
+private struct PDFRawFontResource {
+    let baseFont: String
+    let flags: Int?
+    let italicAngle: Double?
+    let fontWeight: Double?
+}
+
+private struct PDFRawTextDrawEvent {
+    let displayPoint: CGPoint
+    let font: PDFRawFontResource
+    let fontSize: CGFloat
+}
+
+private enum PDFRawFontScanner {
+    private final class ScanState {
+        var resourceFonts: [String: PDFRawFontResource] = [:]
+        var ctmStack: [CGAffineTransform] = []
+        var ctm: CGAffineTransform = .identity
+        var textMatrix: CGAffineTransform = .identity
+        var lineMatrix: CGAffineTransform = .identity
+        var textLeading: CGFloat = 0
+        var currentFontKey: String = ""
+        var currentFontSize: CGFloat = 12
+        var pageToDisplayTransform: CGAffineTransform = .identity
+        var events: [PDFRawTextDrawEvent] = []
+        let maxEvents = 15000
+    }
+
+    static func scan(page: PDFPage) -> [PDFRawTextDrawEvent] {
+        guard let cgPage = page.pageRef, let pageDict = cgPage.dictionary else { return [] }
+        let state = ScanState()
+        state.pageToDisplayTransform = page.transform(for: .mediaBox)
+        collectFonts(fromPageOrXObjectDict: pageDict, into: &state.resourceFonts, visitedDepth: 0)
+        guard !state.resourceFonts.isEmpty else { return [] }
+
+        let stream = CGPDFContentStreamCreateWithPage(cgPage)
+        defer { CGPDFContentStreamRelease(stream) }
+        guard let table = CGPDFOperatorTableCreate() else { return [] }
+        defer { CGPDFOperatorTableRelease(table) }
+
+        CGPDFOperatorTableSetCallback(table, "q") { _, info in
+            guard let info else { return }
+            let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+            if st.ctmStack.count < 128 { st.ctmStack.append(st.ctm) }
+        }
+        CGPDFOperatorTableSetCallback(table, "Q") { _, info in
+            guard let info else { return }
+            let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+            if let last = st.ctmStack.popLast() { st.ctm = last }
+        }
+        CGPDFOperatorTableSetCallback(table, "cm") { scanner, info in
+            guard let info else { return }
+            let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+            guard let m = PDFRawFontScanner.popMatrix(scanner) else { return }
+            st.ctm = m.concatenating(st.ctm)
+        }
+        CGPDFOperatorTableSetCallback(table, "BT") { _, info in
+            guard let info else { return }
+            let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+            st.textMatrix = .identity
+            st.lineMatrix = .identity
+        }
+        CGPDFOperatorTableSetCallback(table, "Tf") { scanner, info in
+            guard let info else { return }
+            let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+            var sz: CGPDFReal = 12
+            var namePtr: UnsafePointer<Int8>?
+            guard CGPDFScannerPopNumber(scanner, &sz),
+                  CGPDFScannerPopName(scanner, &namePtr),
+                  let namePtr else { return }
+            st.currentFontKey = String(cString: namePtr)
+            st.currentFontSize = abs(CGFloat(sz))
+        }
+        CGPDFOperatorTableSetCallback(table, "TL") { scanner, info in
+            guard let info else { return }
+            let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+            var leading: CGPDFReal = 0
+            if CGPDFScannerPopNumber(scanner, &leading) {
+                st.textLeading = CGFloat(leading)
+            }
+        }
+        CGPDFOperatorTableSetCallback(table, "Tm") { scanner, info in
+            guard let info else { return }
+            let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+            guard let m = PDFRawFontScanner.popMatrix(scanner) else { return }
+            st.textMatrix = m
+            st.lineMatrix = m
+        }
+        CGPDFOperatorTableSetCallback(table, "Td") { scanner, info in
+            guard let info else { return }
+            let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+            var ty: CGPDFReal = 0, tx: CGPDFReal = 0
+            guard CGPDFScannerPopNumber(scanner, &ty), CGPDFScannerPopNumber(scanner, &tx) else { return }
+            let next = CGAffineTransform(translationX: CGFloat(tx), y: CGFloat(ty)).concatenating(st.lineMatrix)
+            st.lineMatrix = next
+            st.textMatrix = next
+        }
+        CGPDFOperatorTableSetCallback(table, "TD") { scanner, info in
+            guard let info else { return }
+            let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+            var ty: CGPDFReal = 0, tx: CGPDFReal = 0
+            guard CGPDFScannerPopNumber(scanner, &ty), CGPDFScannerPopNumber(scanner, &tx) else { return }
+            st.textLeading = -CGFloat(ty)
+            let next = CGAffineTransform(translationX: CGFloat(tx), y: CGFloat(ty)).concatenating(st.lineMatrix)
+            st.lineMatrix = next
+            st.textMatrix = next
+        }
+        CGPDFOperatorTableSetCallback(table, "T*") { _, info in
+            guard let info else { return }
+            let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+            let next = CGAffineTransform(translationX: 0, y: -st.textLeading).concatenating(st.lineMatrix)
+            st.lineMatrix = next
+            st.textMatrix = next
+        }
+
+        CGPDFOperatorTableSetCallback(table, "Tj") { _, info in PDFRawFontScanner.recordDraw(info) }
+        CGPDFOperatorTableSetCallback(table, "TJ") { _, info in PDFRawFontScanner.recordDraw(info) }
+        CGPDFOperatorTableSetCallback(table, "'") { _, info in
+            guard let info else { return }
+            let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+            let next = CGAffineTransform(translationX: 0, y: -st.textLeading).concatenating(st.lineMatrix)
+            st.lineMatrix = next
+            st.textMatrix = next
+            PDFRawFontScanner.recordDraw(info)
+        }
+        CGPDFOperatorTableSetCallback(table, "\"") { _, info in
+            guard let info else { return }
+            let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+            let next = CGAffineTransform(translationX: 0, y: -st.textLeading).concatenating(st.lineMatrix)
+            st.lineMatrix = next
+            st.textMatrix = next
+            PDFRawFontScanner.recordDraw(info)
+        }
+
+        let ptr = Unmanaged.passUnretained(state).toOpaque()
+        let scanner = CGPDFScannerCreate(stream, table, ptr)
+        defer { CGPDFScannerRelease(scanner) }
+        CGPDFScannerScan(scanner)
+        return state.events
+    }
+
+    private static func recordDraw(_ info: UnsafeMutableRawPointer?) {
+        guard let info else { return }
+        let st = Unmanaged<ScanState>.fromOpaque(info).takeUnretainedValue()
+        guard st.events.count < st.maxEvents,
+              let resFont = st.resourceFonts[st.currentFontKey] else { return }
+        let combined = st.textMatrix.concatenating(st.ctm).concatenating(st.pageToDisplayTransform)
+        let pt = CGPoint(x: combined.tx, y: combined.ty)
+        let scaleY = hypot(combined.b, combined.d)
+        let effSize = max(1, st.currentFontSize * max(0.1, scaleY))
+        st.events.append(PDFRawTextDrawEvent(displayPoint: pt, font: resFont, fontSize: effSize))
+    }
+
+    private static func popMatrix(_ scanner: CGPDFScannerRef) -> CGAffineTransform? {
+        var f: CGPDFReal = 0, e: CGPDFReal = 0, d: CGPDFReal = 0, c: CGPDFReal = 0, b: CGPDFReal = 0, a: CGPDFReal = 0
+        guard CGPDFScannerPopNumber(scanner, &f),
+              CGPDFScannerPopNumber(scanner, &e),
+              CGPDFScannerPopNumber(scanner, &d),
+              CGPDFScannerPopNumber(scanner, &c),
+              CGPDFScannerPopNumber(scanner, &b),
+              CGPDFScannerPopNumber(scanner, &a) else { return nil }
+        return CGAffineTransform(a: CGFloat(a), b: CGFloat(b), c: CGFloat(c), d: CGFloat(d), tx: CGFloat(e), ty: CGFloat(f))
+    }
+
+    private static func collectFonts(fromPageOrXObjectDict dict: CGPDFDictionaryRef,
+                                     into map: inout [String: PDFRawFontResource],
+                                     visitedDepth: Int) {
+        guard visitedDepth < 6 else { return }
+        var resDict: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(dict, "Resources", &resDict), let res = resDict else { return }
+
+        var fontDict: CGPDFDictionaryRef?
+        if CGPDFDictionaryGetDictionary(res, "Font", &fontDict), let fonts = fontDict {
+            let box = FontMapBox()
+            let ptr = Unmanaged.passUnretained(box).toOpaque()
+            CGPDFDictionaryApplyFunction(fonts, { key, obj, info in
+                guard let info else { return }
+                let b = Unmanaged<FontMapBox>.fromOpaque(info).takeUnretainedValue()
+                var fd: CGPDFDictionaryRef?
+                guard CGPDFObjectGetValue(obj, .dictionary, &fd), let fontRef = fd else { return }
+                if let parsed = PDFRawFontScanner.parseFontDictionary(fontRef) {
+                    b.items[String(cString: key)] = parsed
+                }
+            }, ptr)
+            for (k, v) in box.items {
+                map[k] = v
+            }
+        }
+
+        var xobjDict: CGPDFDictionaryRef?
+        if CGPDFDictionaryGetDictionary(res, "XObject", &xobjDict), let xobjs = xobjDict {
+            let xBox = XObjectBox()
+            let ptr = Unmanaged.passUnretained(xBox).toOpaque()
+            CGPDFDictionaryApplyFunction(xobjs, { _, obj, info in
+                guard let info else { return }
+                let b = Unmanaged<XObjectBox>.fromOpaque(info).takeUnretainedValue()
+                var streamRef: CGPDFStreamRef?
+                if CGPDFObjectGetValue(obj, .stream, &streamRef), let st = streamRef,
+                   let stDict = CGPDFStreamGetDictionary(st) {
+                    b.dicts.append(stDict)
+                }
+            }, ptr)
+            for sub in xBox.dicts {
+                collectFonts(fromPageOrXObjectDict: sub, into: &map, visitedDepth: visitedDepth + 1)
+            }
+        }
+    }
+
+    private final class FontMapBox { var items: [String: PDFRawFontResource] = [:] }
+    private final class XObjectBox { var dicts: [CGPDFDictionaryRef] = [] }
+
+    private static func parseFontDictionary(_ dict: CGPDFDictionaryRef) -> PDFRawFontResource? {
+        var basePtr: UnsafePointer<Int8>?
+        CGPDFDictionaryGetName(dict, "BaseFont", &basePtr)
+        var baseFont = basePtr.map { String(cString: $0) } ?? ""
+
+        var descDict: CGPDFDictionaryRef?
+        if !CGPDFDictionaryGetDictionary(dict, "FontDescriptor", &descDict) {
+            // Type0 CID 字体：Descriptor 常在 DescendantFonts[0]
+            var descArr: CGPDFArrayRef?
+            if CGPDFDictionaryGetArray(dict, "DescendantFonts", &descArr),
+               let arr = descArr, CGPDFArrayGetCount(arr) > 0 {
+                var childDict: CGPDFDictionaryRef?
+                if CGPDFArrayGetDictionary(arr, 0, &childDict), let cd = childDict {
+                    if baseFont.isEmpty {
+                        var childBase: UnsafePointer<Int8>?
+                        CGPDFDictionaryGetName(cd, "BaseFont", &childBase)
+                        baseFont = childBase.map { String(cString: $0) } ?? ""
+                    }
+                    CGPDFDictionaryGetDictionary(cd, "FontDescriptor", &descDict)
+                }
+            }
+        }
+        guard !baseFont.isEmpty else { return nil }
+
+        var flags: Int?
+        var italicAngle: Double?
+        var fontWeight: Double?
+        if let dd = descDict {
+            var fl: CGPDFInteger = 0
+            if CGPDFDictionaryGetInteger(dd, "Flags", &fl) { flags = Int(fl) }
+            var ang: CGPDFReal = 0
+            if CGPDFDictionaryGetNumber(dd, "ItalicAngle", &ang) { italicAngle = Double(ang) }
+            var fw: CGPDFReal = 0
+            if CGPDFDictionaryGetNumber(dd, "FontWeight", &fw) { fontWeight = Double(fw) }
+        }
+        return PDFRawFontResource(baseFont: baseFont, flags: flags, italicAngle: italicAngle, fontWeight: fontWeight)
+    }
+}
+
+// MARK: - 可编辑文本块模型与 PDF 文本编辑服务
+
+/// 单页内可交互编辑的一块文字（源自现有 PDF 文本行或用户新增文本框）。
+public struct EditableTextBlock: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let pageIndex: Int
+    public let originalText: String
+    public var editedText: String
+    /// 页面显示坐标系（原点左下角，单位 pt，已考虑 /Rotate）下的原始矩形。
+    public let originalBoundsDisplay: CGRect
+    /// 页面显示坐标系下的目标矩形（支持拖拽调整位置/宽度）。
+    public var editedBoundsDisplay: CGRect
+    public let originalPDFFontName: String
+    public let fontMatch: FontMatchResult
+    /// 当前选中用于重绘的系统字体 PostScript 名称。
+    public var selectedFontName: String
+    public let originalFontSize: CGFloat
+    public var fontSize: CGFloat
+    public let originalColorRGBA: [CGFloat]
+    public var colorRGBA: [CGFloat]
+    /// 初始自动采样的背景色 RGBA。
+    public let originalBackgroundColorRGBA: [CGFloat]?
+    /// 覆盖原文字用的背景色 RGBA（nil 表示透明，如新建文本框）。
+    public var backgroundColorRGBA: [CGFloat]?
+    public let isNewBlock: Bool
+    public var isDeleted: Bool
+
+    public var isModified: Bool {
+        if isNewBlock { return !isDeleted && !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if isDeleted { return true }
+        return editedText != originalText
+            || abs(editedBoundsDisplay.minX - originalBoundsDisplay.minX) > 0.5
+            || abs(editedBoundsDisplay.minY - originalBoundsDisplay.minY) > 0.5
+            || abs(editedBoundsDisplay.width - originalBoundsDisplay.width) > 0.5
+            || selectedFontName != fontMatch.matchedFontName
+            || abs(fontSize - originalFontSize) > 0.2
+            || colorRGBA != originalColorRGBA
+            || backgroundColorRGBA != originalBackgroundColorRGBA
+    }
+
+    public init(id: UUID = UUID(), pageIndex: Int, originalText: String, editedText: String,
+                originalBoundsDisplay: CGRect, editedBoundsDisplay: CGRect,
+                originalPDFFontName: String, fontMatch: FontMatchResult, selectedFontName: String,
+                originalFontSize: CGFloat, fontSize: CGFloat,
+                originalColorRGBA: [CGFloat], colorRGBA: [CGFloat],
+                backgroundColorRGBA: [CGFloat]?, isNewBlock: Bool, isDeleted: Bool = false) {
+        self.id = id
+        self.pageIndex = pageIndex
+        self.originalText = originalText
+        self.editedText = editedText
+        self.originalBoundsDisplay = originalBoundsDisplay
+        self.editedBoundsDisplay = editedBoundsDisplay
+        self.originalPDFFontName = originalPDFFontName
+        self.fontMatch = fontMatch
+        self.selectedFontName = selectedFontName
+        self.originalFontSize = originalFontSize
+        self.fontSize = fontSize
+        self.originalColorRGBA = originalColorRGBA
+        self.colorRGBA = colorRGBA
+        self.originalBackgroundColorRGBA = backgroundColorRGBA
+        self.backgroundColorRGBA = backgroundColorRGBA
+        self.isNewBlock = isNewBlock
+        self.isDeleted = isDeleted
+    }
+}
+
+/// Adobe 风格「编辑 PDF 文字」服务：提取页内可编辑文本行 + 匹配字体 + 重写页面输出。
+public enum PDFTextEditService {
+
+    /// 提取指定页上的可编辑文本块（含原始 PDF 字体匹配结果与周围背景色采样）。
+    public static func extractEditableBlocks(url: URL, pageIndex: Int, password: String? = nil) throws -> [EditableTextBlock] {
+        let doc = try PDFDocumentService.open(url: url, password: password)
+        guard pageIndex >= 0, pageIndex < doc.pageCount, let page = doc.page(at: pageIndex) else {
+            throw PDFEngineError.invalidSelection("页码超出范围")
+        }
+        let dispSize = page.gerbeeDisplaySize
+        let pageTransform = page.transform(for: .mediaBox)
+        let crop = page.bounds(for: .cropBox)
+        guard let fullSel = page.selection(for: crop) else { return [] }
+        let lineSelections = fullSel.selectionsByLine()
+        guard !lineSelections.isEmpty else { return [] }
+
+        let rawEvents = PDFRawFontScanner.scan(page: page)
+        let sampleImage = Rasterizer.render(page: page, dpi: 144)
+
+        var blocks: [EditableTextBlock] = []
+        for sel in lineSelections {
+            let rawStr = (sel.string ?? "").precomposedStringWithCanonicalMapping
+            let trimmed = rawStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+
+            let rawBounds = sel.bounds(for: page)
+            var dispBounds = rawBounds.applying(pageTransform).standardized
+            dispBounds.origin.x = max(0, dispBounds.origin.x)
+            dispBounds.origin.y = max(0, dispBounds.origin.y)
+            guard dispBounds.width >= 2, dispBounds.height >= 2 else { continue }
+
+            let (kitFont, kitColor) = primaryAttributes(in: sel.attributedString)
+            let fallbackFontName = kitFont?.fontName ?? "Helvetica"
+            let fontSize = max(6, kitFont?.pointSize ?? max(8, dispBounds.height * 0.78))
+
+            // 用 CGPDFScanner 定位的原始字体补全（捕捉 PDFKit 已经降级掉的真实 BaseFont）
+            let nearestRaw = findNearestRawFont(for: dispBounds, in: rawEvents)
+            let rawFontName = nearestRaw?.font.baseFont ?? fallbackFontName
+            let match = PDFFontMatcher.match(
+                pdfFontName: rawFontName,
+                descriptorFlags: nearestRaw?.font.flags,
+                italicAngle: nearestRaw?.font.italicAngle,
+                fontWeight: nearestRaw?.font.fontWeight,
+                sampleText: trimmed,
+                size: fontSize
+            )
+
+            let colorRGBA = rgbaComponents(of: kitColor)
+            let bgRGBA = sampleBackgroundColor(around: dispBounds, pageDisplaySize: dispSize, image: sampleImage)
+
+            blocks.append(EditableTextBlock(
+                pageIndex: pageIndex,
+                originalText: trimmed,
+                editedText: trimmed,
+                originalBoundsDisplay: dispBounds,
+                editedBoundsDisplay: dispBounds,
+                originalPDFFontName: match.cleanPDFFontName,
+                fontMatch: match,
+                selectedFontName: match.matchedFontName,
+                originalFontSize: fontSize,
+                fontSize: fontSize,
+                originalColorRGBA: colorRGBA,
+                colorRGBA: colorRGBA,
+                backgroundColorRGBA: bgRGBA,
+                isNewBlock: false,
+                isDeleted: false
+            ))
+        }
+        return blocks
+    }
+
+    /// 把跨多页的所有文字修改写回生成新的 PDF（未改动页原样矢量复制；改动页支持纯矢量叠加或清除旧字底稿模式）。
+    public static func applyEdits(url: URL,
+                                  editsByPage: [Int: [EditableTextBlock]],
+                                  removeUnderlyingText: Bool = false,
+                                  outputURL: URL,
+                                  password: String? = nil,
+                                  progress: ProgressHandler? = nil) throws {
+        let doc = try PDFDocumentService.open(url: url, password: password)
+        let total = doc.pageCount
+        guard total > 0 else { throw PDFEngineError.emptyDocument }
+
+        let activePages = editsByPage.filter { _, list in list.contains(where: { $0.isModified }) }
+        guard !activePages.isEmpty else {
+            // 没有任何修改：安全复制一份
+            let fresh = PDFDocument()
+            for i in 0..<total {
+                if let p = doc.page(at: i)?.copy() as? PDFPage { fresh.insert(p, at: fresh.pageCount) }
+            }
+            guard fresh.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+            progress?(1)
+            return
+        }
+
+        let outDoc = PDFDocument()
+        for i in 0..<total {
+            guard let page = doc.page(at: i) else { continue }
+            if let pageEdits = activePages[i], !pageEdits.isEmpty {
+                let rewritten = try rewritePage(page, blocks: pageEdits, removeUnderlyingText: removeUnderlyingText)
+                outDoc.insert(rewritten, at: outDoc.pageCount)
+            } else if let copied = page.copy() as? PDFPage {
+                outDoc.insert(copied, at: outDoc.pageCount)
+            }
+            progress?(Double(i + 1) / Double(total))
+        }
+        guard outDoc.write(to: outputURL) else {
+            throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+        }
+    }
+
+    // MARK: 页面重绘细节
+
+    private static func rewritePage(_ page: PDFPage, blocks: [EditableTextBlock], removeUnderlyingText: Bool) throws -> PDFPage {
+        let dispSize = page.gerbeeDisplaySize
+        var mediaBox = CGRect(origin: .zero, size: dispSize)
+        let data = NSMutableData()
+        guard let consumer = CGDataConsumer(data: data as CFMutableData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            throw PDFEngineError.writeFailed("创建文字编辑输出页失败")
+        }
+
+        let pageData = NSData(bytes: &mediaBox, length: MemoryLayout<CGRect>.size)
+        ctx.beginPDFPage([kCGPDFContextMediaBox as String: pageData,
+                          kCGPDFContextCropBox as String: pageData] as CFDictionary)
+
+        if removeUnderlyingText {
+            // 清除旧字底稿模式：300 DPI 底图抹除被改/删的旧块区域，再把新文字以纯矢量 CoreText 写在上层
+            if let bgCG = Rasterizer.render(page: page, dpi: 300) {
+                ctx.draw(bgCG, in: mediaBox)
+            } else if let cgPage = page.pageRef {
+                CGPDFPageRenderer.drawPage(cgPage, in: mediaBox, context: ctx)
+            }
+        } else if let cgPage = page.pageRef {
+            // 纯矢量保留模式：整页原样矢量绘制
+            CGPDFPageRenderer.drawPage(cgPage, in: mediaBox, context: ctx)
+        }
+
+        // 1. 覆盖被修改或被删除的原文字块矩形
+        for block in blocks where !block.isNewBlock && block.isModified {
+            let coverRect = block.originalBoundsDisplay.insetBy(dx: -1.5, dy: -1.5)
+            let bg = block.backgroundColorRGBA ?? [1, 1, 1, 1]
+            ctx.saveGState()
+            ctx.setFillColor(red: bg[0], green: bg[1], blue: bg[2], alpha: bg.count >= 4 ? bg[3] : 1)
+            ctx.fill(coverRect)
+            ctx.restoreGState()
+        }
+
+        // 2. 用 CoreText 以纯矢量写出修改后 / 新增的文本
+        for block in blocks where block.isModified && !block.isDeleted {
+            let text = block.editedText
+            guard !text.isEmpty else { continue }
+            drawVectorTextBlock(block, in: dispSize, context: ctx)
+        }
+
+        ctx.endPDFPage()
+        ctx.closePDF()
+
+        guard let singleDoc = PDFDocument(data: data as Data), let newPage = singleDoc.page(at: 0) else {
+            throw PDFEngineError.writeFailed("解析编辑后页面失败")
+        }
+        return (newPage.copy() as? PDFPage) ?? newPage
+    }
+
+    private static func drawVectorTextBlock(_ block: EditableTextBlock, in pageSize: CGSize, context ctx: CGContext) {
+        let font = NSFont(name: block.selectedFontName, size: max(4, block.fontSize))
+            ?? NSFont.systemFont(ofSize: max(4, block.fontSize))
+        let rgba = block.colorRGBA
+        let color = NSColor(srgbRed: rgba[0], green: rgba[1], blue: rgba[2], alpha: rgba.count >= 4 ? rgba[3] : 1)
+        let attr = NSAttributedString(string: block.editedText, attributes: [
+            .font: font,
+            .foregroundColor: color,
+        ])
+
+        let framesetter = CTFramesetterCreateWithAttributedString(attr)
+        let targetW = max(24, block.editedBoundsDisplay.width + 6)
+        let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+            framesetter,
+            CFRangeMake(0, attr.length),
+            nil,
+            CGSize(width: targetW, height: .greatestFiniteMagnitude),
+            nil
+        )
+        let drawW = max(targetW, ceil(suggested.width) + 2)
+        let drawH = max(block.editedBoundsDisplay.height + 2, ceil(suggested.height) + 2)
+
+        // 顶部对齐锚定：加长多行文本时向下延展，保持首行位置不漂移
+        let topY = min(pageSize.height, block.editedBoundsDisplay.maxY)
+        let originY = max(0, topY - drawH)
+        let drawRect = CGRect(x: block.editedBoundsDisplay.minX, y: originY, width: drawW, height: drawH)
+
+        ctx.saveGState()
+        ctx.textMatrix = .identity
+        let path = CGPath(rect: drawRect, transform: nil)
+        let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, attr.length), path, nil)
+        CTFrameDraw(frame, ctx)
+        ctx.restoreGState()
+    }
+
+    private static func primaryAttributes(in attr: NSAttributedString?) -> (NSFont?, NSColor?) {
+        guard let attr, attr.length > 0 else { return (nil, nil) }
+        var bestLen = -1
+        var bestFont: NSFont?
+        var bestColor: NSColor?
+        attr.enumerateAttributes(in: NSRange(location: 0, length: attr.length)) { attrs, range, _ in
+            if range.length > bestLen {
+                bestLen = range.length
+                bestFont = attrs[.font] as? NSFont
+                bestColor = attrs[.foregroundColor] as? NSColor
+            }
+        }
+        return (bestFont, bestColor)
+    }
+
+    private static func findNearestRawFont(for rect: CGRect, in events: [PDFRawTextDrawEvent]) -> PDFRawTextDrawEvent? {
+        guard !events.isEmpty else { return nil }
+        let expanded = rect.insetBy(dx: -8, dy: -max(6, rect.height * 0.5))
+        var best: PDFRawTextDrawEvent?
+        var bestScore = CGFloat.greatestFiniteMagnitude
+        for ev in events {
+            let p = ev.displayPoint
+            guard expanded.contains(p) else { continue }
+            let dist = hypot(p.x - rect.minX, p.y - rect.minY)
+            if dist < bestScore {
+                bestScore = dist
+                best = ev
+            }
+        }
+        return best
+    }
+
+    private static func rgbaComponents(of color: NSColor?) -> [CGFloat] {
+        guard let color, let rgb = color.usingColorSpace(.sRGB) else {
+            return [0, 0, 0, 1]
+        }
+        return [rgb.redComponent, rgb.greenComponent, rgb.blueComponent, rgb.alphaComponent]
+    }
+
+    /// 采样文本块外圈 2px 边缘像素的中位数颜色，自动适配浅底、表格底色或深色横幅。
+    private static func sampleBackgroundColor(around dispRect: CGRect, pageDisplaySize: CGSize, image: CGImage?) -> [CGFloat] {
+        guard let image, let provider = image.dataProvider, let cfData = provider.data,
+              let ptr = CFDataGetBytePtr(cfData) else {
+            return [1, 1, 1, 1]
+        }
+        let imgW = image.width, imgH = image.height
+        let bytesPerPixel = max(1, image.bitsPerPixel / 8)
+        let bytesPerRow = image.bytesPerRow
+        let dataLen = CFDataGetLength(cfData)
+        guard bytesPerPixel >= 3, imgW > 0, imgH > 0, pageDisplaySize.width > 0, pageDisplaySize.height > 0 else {
+            return [1, 1, 1, 1]
+        }
+
+        let sx = CGFloat(imgW) / pageDisplaySize.width
+        let sy = CGFloat(imgH) / pageDisplaySize.height
+        // CGImage 像素坐标系原点在左上角
+        let pxMinX = max(0, min(imgW - 1, Int(floor(dispRect.minX * sx)) - 2))
+        let pxMaxX = max(0, min(imgW - 1, Int(ceil(dispRect.maxX * sx)) + 2))
+        let pxMinY = max(0, min(imgH - 1, Int(floor((pageDisplaySize.height - dispRect.maxY) * sy)) - 2))
+        let pxMaxY = max(0, min(imgH - 1, Int(ceil((pageDisplaySize.height - dispRect.minY) * sy)) + 2))
+
+        var rs: [UInt8] = [], gs: [UInt8] = [], bs: [UInt8] = []
+        func samplePixel(x: Int, y: Int) {
+            let offset = y * bytesPerRow + x * bytesPerPixel
+            guard offset >= 0, offset + 2 < dataLen else { return }
+            rs.append(ptr[offset])
+            gs.append(ptr[offset + 1])
+            bs.append(ptr[offset + 2])
+        }
+
+        let stepX = max(1, (pxMaxX - pxMinX) / 16)
+        for x in stride(from: pxMinX, through: pxMaxX, by: stepX) {
+            samplePixel(x: x, y: pxMinY)
+            samplePixel(x: x, y: pxMaxY)
+        }
+        let stepY = max(1, (pxMaxY - pxMinY) / 8)
+        for y in stride(from: pxMinY, through: pxMaxY, by: stepY) {
+            samplePixel(x: pxMinX, y: y)
+            samplePixel(x: pxMaxX, y: y)
+        }
+
+        guard !rs.isEmpty else { return [1, 1, 1, 1] }
+        rs.sort(); gs.sort(); bs.sort()
+        let mid = rs.count / 2
+        return [CGFloat(rs[mid]) / 255.0, CGFloat(gs[mid]) / 255.0, CGFloat(bs[mid]) / 255.0, 1.0]
+    }
+}
