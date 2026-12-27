@@ -122,10 +122,14 @@ public enum ExternalAIUploadGate {
     }
 
     /// 首次开启确认时的告知文案。
+    /// 必须与实际外发内容一致：在线 API 走「整份文档提取文字喂给模型」路线（超长文档分块上传），
+    /// 因此如实告知会发送整篇文字，而不是只发「相关片段」。
     public static let confirmationMessage = """
-    外部 API 默认关闭。开启后，AI 问答与长文档总结会把与问题相关的文档片段（文本，不含整份文件）\
-    发送到您配置的外部服务（OpenAI 兼容端点）。API Key 将保存在本机系统钥匙串中，不会写入偏好设置或仓库。\
-    如不同意上传，请保持此功能关闭；本地抽取式与 Apple 设备端模型不受影响。
+    外部 API 默认关闭。开启后，AI 问答与长文档总结会把**当前文档提取出的全部文字**发送到您配置的外部服务\
+    （OpenAI 兼容端点）。不含原始 PDF 文件本身，也不含图片；扫描件会先在本机 OCR 成文字再上传。\
+    长文档会分块上传，单次最多约 2.8 万字符，合计可能包含整篇文档的全部文字。\
+    API Key 将保存在本机系统钥匙串中，不会写入偏好设置或仓库。\
+    如不同意上传，请保持此功能关闭或改用本地模型；本地模型完全离线，不会上传任何内容。
     """
 }
 
@@ -346,9 +350,13 @@ public enum ExternalAIClient {
     public static func chat(config: ExternalAIConfig, apiKey: String,
                             system: String, user: String,
                             temperature: Double = 0.2,
-                            maxTokens: Int = 1024) async throws -> String {
+                            maxTokens: Int = 1024,
+                            timeout: TimeInterval? = nil) async throws -> String {
+        // 按请求规模放宽超时：长文档 + 长输出在 gpt-4o-mini / DeepSeek 等服务端常需 20~60 秒，
+        // 固定 30 秒会让长文档总结必然超时并静默降级为抽取式。
+        let estimated = timeout ?? min(600, max(60, 60 + Double(system.count + user.count) / 200 + Double(maxTokens) / 4))
         let req = try makeRequest(config: config, apiKey: apiKey, system: system, user: user,
-                                  temperature: temperature, maxTokens: maxTokens)
+                                  temperature: temperature, maxTokens: maxTokens, timeout: estimated)
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {

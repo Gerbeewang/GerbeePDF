@@ -57,18 +57,54 @@ public static class PdfAIAssistantService
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "GerbeePDF", "ai-key.bin");
 
+    private static readonly object KeyLock = new();
+
+    /// <summary>
+    /// 读取或创建 AES 主密钥。
+    /// 主密钥用 Windows DPAPI（CurrentUser）再包一层：仅当前登录用户可解密，
+    /// 避免「密钥与密文同目录明文共存」导致加密形同虚设。
+    /// 兼容旧版明文 32 字节密钥（就地迁移为 DPAPI 保护）。
+    /// </summary>
     private static byte[] LoadOrCreateLocalKey()
     {
-        var dir = Path.GetDirectoryName(KeyPath)!;
-        Directory.CreateDirectory(dir);
-        if (File.Exists(KeyPath))
+        lock (KeyLock)
         {
-            var raw = File.ReadAllBytes(KeyPath);
-            if (raw.Length == 32) return raw;
+            var dir = Path.GetDirectoryName(KeyPath)!;
+            Directory.CreateDirectory(dir);
+            if (File.Exists(KeyPath))
+            {
+                var raw = File.ReadAllBytes(KeyPath);
+                if (raw.Length > 0)
+                {
+                    try
+                    {
+                        var unprot = ProtectedData.Unprotect(raw, null, DataProtectionScope.CurrentUser);
+                        if (unprot.Length == 32) return unprot;
+                    }
+                    catch
+                    {
+                        // 旧版明文密钥：就地迁移为 DPAPI 保护
+                        if (raw.Length == 32)
+                        {
+                            SaveLocalKey(raw);
+                            return raw;
+                        }
+                    }
+                }
+            }
+            var key = RandomNumberGenerator.GetBytes(32);
+            SaveLocalKey(key);
+            return key;
         }
-        var key = RandomNumberGenerator.GetBytes(32);
-        File.WriteAllBytes(KeyPath, key);
-        return key;
+    }
+
+    /// <summary>原子写入 DPAPI 保护后的主密钥（先写临时文件再替换，避免中途崩溃截断）。</summary>
+    private static void SaveLocalKey(byte[] key)
+    {
+        var protectedKey = ProtectedData.Protect(key, null, DataProtectionScope.CurrentUser);
+        var tmp = KeyPath + ".tmp";
+        File.WriteAllBytes(tmp, protectedKey);
+        File.Move(tmp, KeyPath, overwrite: true);
     }
 
     public static string EncryptSecret(string plain)

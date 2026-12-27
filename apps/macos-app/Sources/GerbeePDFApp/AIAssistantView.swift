@@ -38,6 +38,9 @@ struct AIAssistantSheet: View {
     @State private var showSettings = false
     @State private var showUploadConfirm = false
     @State private var pendingSwitchToAPI = false
+    /// 在途的问答 / 总结任务句柄，供「停止」按钮真正取消（否则停止后答案仍会被追加）。
+    @State private var askTask: Task<Void, Never>?
+    @State private var summaryTask: Task<Void, Never>?
 
     private let onboardingDoneKey = "GerbeePDF.ai.onboardingDone"
 
@@ -467,9 +470,14 @@ struct AIAssistantSheet: View {
     // MARK: 流程
 
     private func stopGenerating() {
+        askTask?.cancel()
+        askTask = nil
+        summaryTask?.cancel()
+        summaryTask = nil
         generating = false
         progressNote = ""
-        localService.releaseMemory()
+        // 本地模型：取消令牌会让 Helper 的 poll 循环抛 CancellationError；再立即终止进程释放内存。
+        if enginePreference == .local { localService.releaseMemory() }
     }
 
     private func prepare() {
@@ -570,18 +578,20 @@ struct AIAssistantSheet: View {
         let pid = providerID
         let docText = text?.fullText ?? ""
         let title = documentTitle
-        Task {
+        askTask = Task {
             let errorBox = AIErrorBox()
             let a = await AIAssistantService.answerDocumentAsync(
                 question: q, text: docText, title: title,
                 preference: pref, providerID: pid,
                 onError: { msg in errorBox.append(msg) })
             await MainActor.run {
-                if a.answer != "已取消" { history.append(a) }
+                // 用户已点「停止」时丢弃结果，避免答案在停止后仍被追加。
+                if !Task.isCancelled && a.answer != "已取消" { history.append(a) }
                 question = ""
                 generating = false
                 progressNote = ""
                 lastAIError = errorBox.text
+                askTask = nil
             }
         }
     }
@@ -599,7 +609,7 @@ struct AIAssistantSheet: View {
         generating = true
         lastAIError = ""
         progressNote = ""
-        Task {
+        summaryTask = Task {
             let errorBox = AIErrorBox()
             let s = await AIAssistantService.summarizeDocumentAsync(
                 text: docText, title: title, pageCount: text?.pageCount ?? 1,
@@ -607,10 +617,12 @@ struct AIAssistantSheet: View {
                 onError: { msg in errorBox.append(msg) },
                 onProgress: { msg in Task { @MainActor in progressNote = msg } })
             await MainActor.run {
-                summary = s
+                // 用户已点「停止」时丢弃结果，避免残缺总结覆盖界面。
+                if !Task.isCancelled { summary = s }
                 generating = false
                 progressNote = ""
                 lastAIError = errorBox.text
+                summaryTask = nil
             }
         }
     }

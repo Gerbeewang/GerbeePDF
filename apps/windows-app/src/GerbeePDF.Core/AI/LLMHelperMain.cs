@@ -24,6 +24,18 @@ public static class LLMHelperProgram
     private static int _loadedCtx;
     private static int _loadedGpu;
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(10) };
+    /// <summary>
+    /// 本次进程内随机生成的 llama-server 访问密钥。
+    /// llama-server 会同时暴露 Web UI 与 /v1/chat/completions，且不校验 Origin；
+    /// 不加鉴权时本机任意进程与浏览器里的恶意页面都能驱动模型推理、读取模型信息。
+    /// </summary>
+    private static string? _serverApiKey;
+
+    private static void AddAuthHeader(HttpRequestMessage req)
+    {
+        if (!string.IsNullOrEmpty(_serverApiKey))
+            req.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _serverApiKey);
+    }
 
     public static int Main(string[] args)
     {
@@ -73,13 +85,14 @@ public static class LLMHelperProgram
     private static string? FindServerExe()
     {
         var dir = HelperDir ?? "";
+        // 不再包含开发机硬编码路径：正式包带着 C:\Work\... 既是死代码，
+        // 也让任何能创建该目录的低权限进程可以劫持 llama-server.exe / DLL。
         var candidates = new List<string>
         {
             Path.Combine(dir, "llama-server.exe"),
             Path.Combine(dir, "llm", "llama-server.exe"),
             Path.Combine(dir, "..", "llm", "llama-server.exe"),
             Path.Combine(AppContext.BaseDirectory, "llama-server.exe"),
-            @"C:\Work\GerbeePDF\Vendor\llm-win\win-cpu-x64\llama-server.exe",
         };
         return candidates.Where(c => File.Exists(c)).Select(Path.GetFullPath).FirstOrDefault();
     }
@@ -109,6 +122,7 @@ public static class LLMHelperProgram
         var serverExe = FindServerExe();
         if (serverExe is null) { Emit(new { error = "找不到 llama-server.exe（本地大模型运行库）" }); return; }
         _serverPort = PickFreePort();
+        _serverApiKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
         var psi = new ProcessStartInfo
         {
             FileName = serverExe,
@@ -124,6 +138,9 @@ public static class LLMHelperProgram
         psi.ArgumentList.Add("127.0.0.1");
         psi.ArgumentList.Add("--port");
         psi.ArgumentList.Add(_serverPort.ToString());
+        // 鉴权：仅持有本次随机密钥的本进程可调用推理接口。
+        psi.ArgumentList.Add("--api-key");
+        psi.ArgumentList.Add(_serverApiKey);
         psi.ArgumentList.Add("-c");
         psi.ArgumentList.Add(Math.Max(1024, nCtx).ToString());
         psi.ArgumentList.Add("-ngl");
@@ -133,25 +150,37 @@ public static class LLMHelperProgram
         _ = _server.StandardOutput.ReadToEndAsync();
         _ = _server.StandardError.ReadToEndAsync();
         var deadline = DateTime.UtcNow.AddSeconds(180);
+        var ready = false;
         while (DateTime.UtcNow < deadline)
         {
             if (_server.HasExited)
                 throw new InvalidOperationException($"llama-server 提前退出（code {_server.ExitCode}）");
             try
             {
-                using var resp = Http.GetAsync($"http://127.0.0.1:{_serverPort}/health").GetAwaiter().GetResult();
+                using var healthReq = new HttpRequestMessage(HttpMethod.Get, $"http://127.0.0.1:{_serverPort}/health");
+                AddAuthHeader(healthReq);
+                using var resp = Http.SendAsync(healthReq).GetAwaiter().GetResult();
                 if (resp.IsSuccessStatusCode)
                 {
                     var body = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
                     if (body.Contains("\"ok\"", StringComparison.OrdinalIgnoreCase) || body.Contains("ready", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ready = true;
                         break;
+                    }
                 }
             }
             catch { }
             Thread.Sleep(250);
         }
         sw.Stop();
-        if (_server.HasExited) throw new InvalidOperationException("llama-server 启动失败");
+        // 超时但进程仍存活时不得谎报加载成功：否则后续推理才失败，报错信息会误导为「推理失败」。
+        if (!ready)
+        {
+            StopServer();
+            Emit(new { error = "llama-server 在 180 秒内未就绪（模型文件可能损坏或磁盘过慢）" });
+            return;
+        }
         _loadedModel = model;
         _loadedCtx = nCtx;
         _loadedGpu = nGpu;
@@ -186,6 +215,7 @@ public static class LLMHelperProgram
         });
         var sw = Stopwatch.StartNew();
         using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{_serverPort}/v1/chat/completions");
+        AddAuthHeader(req);
         req.Content = new StringContent(body, Encoding.UTF8, "application/json");
         using var resp = await Http.SendAsync(req);
         var respText = await resp.Content.ReadAsStringAsync();
@@ -228,6 +258,7 @@ public static class LLMHelperProgram
         catch { }
         try { _server?.Dispose(); } catch { }
         _server = null;
+        _serverApiKey = null;
         _loadedModel = "";
     }
 

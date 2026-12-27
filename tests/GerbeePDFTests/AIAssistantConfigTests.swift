@@ -260,4 +260,64 @@ final class AIAssistantConfigTests: XCTestCase {
         XCTAssertEqual(a.engine, .extractive)
         XCTAssertTrue(a.grounded)
     }
+
+    /// 回归：长文档分块汇总的最终聚合输入必须受上下文预算约束。
+    /// 修复前 3 万字以上文档的 partials 拼接会远超 n_ctx，LLMHelper 直接拒绝（"输入超出上下文长度"），
+    /// 导致本地大模型总结必然失败并静默退回抽取式。
+    func testLongDocumentPartialsAreReducedWithinBudget() async throws {
+        // 模拟 60 段、每段接近 900 token 输出上限的分段摘要（约 6 万字文档的分块结果）
+        let perChunk = String(repeating: "分块摘要正文内容。", count: 180)
+        let partials = (0..<60).map { "【第 \($0 + 1) 部分】\n" + perChunk }
+        let rawJoined = partials.reduce(0) { $0 + $1.count + 2 }
+        let budget = 6000  // ctx 8192 时的最终汇总预算（singleShotBudget / 2）
+        XCTAssertGreaterThan(rawJoined, budget, "前置条件：原始拼接必须超出预算")
+
+        // 记录压缩过程实际发出的请求，断言每一轮输入都不超预算
+        let recorder = ReductionRecorder()
+        let reduced = try await AIAssistantService.reducePartials(
+            partials, maxChars: budget, maxTokensPerRound: 900, providerID: nil,
+            generate: { req in
+                await recorder.record(req.user.count)
+                return AIGenerateResult(text: String(repeating: "压缩摘要。", count: 40), engine: .localLLM)
+            }, onProgress: nil)
+
+        let reducedJoined = reduced.reduce(0) { $0 + $1.count + 2 }
+        XCTAssertLessThanOrEqual(reducedJoined, budget,
+                                 "压缩后必须落在预算内，否则最终汇总会被模型拒绝；实际 \(reducedJoined) > \(budget)")
+        XCTAssertLessThan(reduced.count, partials.count, "应确实发生了多轮压缩")
+        let maxRequest = await recorder.maxChars
+        XCTAssertLessThanOrEqual(maxRequest, budget + 512,
+                                 "任何一轮压缩请求的输入都不得明显超出预算；实际最大 \(maxRequest)")
+    }
+
+    /// 回归：单段本身超预算时必须截断而不是整段提交（否则请求必然被拒）。
+    func testOversizedSinglePartialIsTruncated() async throws {
+        let huge = String(repeating: "超长单段摘要内容。", count: 2000)  // 约 1.8 万字
+        let reduced = try await AIAssistantService.reducePartials(
+            [huge], maxChars: 3000, maxTokensPerRound: 900, providerID: nil,
+            generate: { _ in
+                XCTFail("单段超预算时不应再调用模型（应直接截断）")
+                return AIGenerateResult(text: "", engine: .localLLM)
+            }, onProgress: nil)
+        XCTAssertEqual(reduced.count, 1)
+        XCTAssertLessThanOrEqual(reduced[0].count, 3000, "超长单段必须截断到预算内")
+    }
+
+    /// 分组工具：每组不超过预算，且不丢段。
+    func testGroupPartialsRespectsBudgetAndKeepsAll() {
+        let partials = (0..<10).map { "第\($0)段" + String(repeating: "内容", count: 100) }
+        let groups = AIAssistantService.groupPartials(partials, maxChars: 500)
+        XCTAssertGreaterThan(groups.count, 1)
+        XCTAssertEqual(groups.flatMap { $0 }.count, partials.count, "分组不得丢失任何分段")
+        for group in groups.dropLast() {
+            let size = group.reduce(0) { $0 + $1.count + 2 }
+            XCTAssertLessThanOrEqual(size, 500, "非末组不得超过预算")
+        }
+    }
+}
+
+/// 记录压缩轮次中实际提交的请求大小（线程安全）。
+private actor ReductionRecorder {
+    private(set) var maxChars = 0
+    func record(_ count: Int) { if count > maxChars { maxChars = count } }
 }

@@ -23,6 +23,25 @@ public partial class App : Application
         WindowsCjkFontResolver.EnsureRegistered();
         PdfRenderService.EnsureInitialized();
 
+        // 全局异常兜底：AI 助手等面板大量使用 async void 事件处理器，异常不会回到调用方；
+        // 未注册时任何一次 IO 失败（导出到只读目录、磁盘满）都会直接杀掉整个应用。
+        DispatcherUnhandledException += (_, args) =>
+        {
+            try { AiPaths.Log("未处理异常: " + args.Exception); } catch { }
+            MessageBox.Show("发生未预期错误：" + args.Exception.Message, "GerbeePDF",
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            args.Handled = true; // 不让整个应用退出
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            try { AiPaths.Log("后台线程未处理异常: " + args.ExceptionObject); } catch { }
+        };
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            try { AiPaths.Log("未观察任务异常: " + args.Exception); } catch { }
+            args.SetObserved();
+        };
+
         // 若已有实例正在运行且带命令行参数（例如资源管理器多选右键），转发给现有主窗口处理
         _instanceMutex = new Mutex(true, "Local\\GerbeePDF_SingleInstance_Mutex_v1", out var createdNew);
         if (!createdNew && e.Args.Length > 0)
@@ -59,6 +78,8 @@ public partial class App : Application
     {
         _pipeCts?.Cancel();
         _pipeCts?.Dispose();
+        // 主动终止本地大模型推理进程，避免退出后留下占用数 GB 内存的 llama-server / LLMHelper。
+        try { AiLocalLlmService.Shared.Dispose(); } catch { }
         try { _instanceMutex?.ReleaseMutex(); } catch { }
         _instanceMutex?.Dispose();
         base.OnExit(e);

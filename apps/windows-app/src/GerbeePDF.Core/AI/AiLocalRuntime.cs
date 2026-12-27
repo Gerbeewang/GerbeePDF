@@ -131,28 +131,38 @@ public sealed class AiLocalLlmService : IDisposable
 
     private JsonElement SendRequest(string payload, string loadRequest, TimeSpan timeout, CancellationToken ct)
     {
+        // 字段保护锁只在读写进程句柄时短暂持有，绝不能在锁内做阻塞 I/O：
+        // 否则 UI 线程调用 StateDescription / CurrentSettings / ReleaseMemory 会卡到推理结束（最长 300 秒）。
+        bool needLoad;
         lock (_lock)
         {
-            if (_process is null || _process.HasExited || _loadedConfig != loadRequest)
+            needLoad = _process is null || _process.HasExited || _loadedConfig != loadRequest;
+            if (needLoad)
             {
                 TerminateLocked();
                 StartProcessLocked();
-                var loaded = Exchange(loadRequest, TimeSpan.FromSeconds(120), ct);
-                if (loaded.TryGetProperty("error", out var le) && le.ValueKind == JsonValueKind.String)
-                {
-                    TerminateLocked();
-                    throw new PdfEngineException($"模型加载失败：{le.GetString()}");
-                }
-                _loadedConfig = loadRequest;
+                _loadedConfig = null; // 加载成功后才回填
             }
-            var response = Exchange(payload, timeout, ct);
-            if (response.TryGetProperty("error", out var re) && re.ValueKind == JsonValueKind.String)
-            {
-                TerminateLocked();
-                throw new PdfEngineException($"本地模型推理失败：{re.GetString()}");
-            }
-            return response;
         }
+        if (needLoad)
+        {
+            // 父进程超时必须大于子进程（LLMHelperMain）自身的 180 秒健康检查上限，否则慢盘/大模型
+            // 会形成「父进程先超时杀进程 → 下次又从零加载 → 永远失败」的死循环。
+            var loaded = Exchange(loadRequest, TimeSpan.FromSeconds(240), ct);
+            if (loaded.TryGetProperty("error", out var le) && le.ValueKind == JsonValueKind.String)
+            {
+                lock (_lock) TerminateLocked();
+                throw new PdfEngineException($"模型加载失败：{le.GetString()}");
+            }
+            lock (_lock) _loadedConfig = loadRequest;
+        }
+        var response = Exchange(payload, timeout, ct);
+        if (response.TryGetProperty("error", out var re) && re.ValueKind == JsonValueKind.String)
+        {
+            lock (_lock) TerminateLocked();
+            throw new PdfEngineException($"本地模型推理失败：{re.GetString()}");
+        }
+        return response;
     }
 
     private void StartProcessLocked()
@@ -186,16 +196,24 @@ public sealed class AiLocalLlmService : IDisposable
 
     private JsonElement Exchange(string json, TimeSpan timeout, CancellationToken ct)
     {
-        if (_stdin is null || _stdout is null) throw new PdfEngineException("推理进程未运行");
+        // 快照管道句柄：Exchange 全程不持锁（否则 UI 线程会被阻塞到推理结束），
+        // 并发 ReleaseMemory 置空字段时也不会 NullReference。
+        StreamWriter stdin;
+        StreamReader stdout;
+        lock (_lock)
+        {
+            if (_stdin is null || _stdout is null) throw new PdfEngineException("推理进程未运行");
+            stdin = _stdin;
+            stdout = _stdout;
+        }
 
-        _stdin.Write(json);
-        _stdin.Write('\n');
-        _stdin.Flush();
+        stdin.Write(json);
+        stdin.Write('\n');
+        stdin.Flush();
 
         // 注意：StreamReader 不支持并发 ReadLineAsync（会抛 "stream is currently in use"）；
         // 这里在同步读取专用线程上阻塞读一行，并通过等待任务支持取消与超时。
         var deadline = DateTime.UtcNow + timeout;
-        var stdout = _stdout;
         while (true)
         {
             ct.ThrowIfCancellationRequested();
@@ -207,12 +225,12 @@ public sealed class AiLocalLlmService : IDisposable
             {
                 if (ct.IsCancellationRequested)
                 {
-                    TerminateLocked();
+                    TerminateSafe();
                     ct.ThrowIfCancellationRequested();
                 }
                 if (DateTime.UtcNow > deadline)
                 {
-                    TerminateLocked();
+                    TerminateSafe();
                     throw new PdfEngineException($"推理超时（{(int)timeout.TotalSeconds} 秒）");
                 }
             }
@@ -229,6 +247,12 @@ public sealed class AiLocalLlmService : IDisposable
                 throw new PdfEngineException("推理组件返回了无法解析的内容");
             }
         }
+    }
+
+    /// <summary>加锁终止（供不持锁的调用方使用）。</summary>
+    private void TerminateSafe()
+    {
+        lock (_lock) TerminateLocked();
     }
 
     private void RestartIdleTimer()
@@ -281,9 +305,30 @@ public sealed class AiLocalLlmService : IDisposable
         AiPaths.Log("LLMHelper terminated; memory released");
     }
 
+    /// <summary>
+    /// 立即释放内存（终止推理进程）。
+    /// UI 线程绝不能阻塞在 WaitForExit / Kill 上（最长 1.5 秒），因此有在途推理时
+    /// 改为后台线程终止：先杀掉进程让在途 Exchange 立即失败返回，再回收句柄。
+    /// </summary>
     public void ReleaseMemory()
     {
-        lock (_lock) TerminateLocked();
+        Process? proc;
+        lock (_lock)
+        {
+            proc = _process;
+        }
+        if (proc is { HasExited: false })
+        {
+            // 立即杀进程树：正在阻塞读的 Exchange 会立刻拿到 EOF 并抛错，不会挂到超时。
+            try { proc.Kill(entireProcessTree: true); } catch { }
+        }
+        // 句柄回收与状态清理放到后台，UI 线程立即返回。
+        _ = Task.Run(() =>
+        {
+            if (!_requestGate.Wait(TimeSpan.FromSeconds(10))) return;
+            try { lock (_lock) TerminateLocked(); }
+            finally { _requestGate.Release(); }
+        });
     }
 
     public void Restart() => ReleaseMemory();
@@ -292,8 +337,17 @@ public sealed class AiLocalLlmService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        ReleaseMemory();
-        _requestGate.Dispose();
+        // 同步终止（应用退出路径不能等后台线程），不经过 ReleaseMemory 的异步分支。
+        Process? proc;
+        lock (_lock) proc = _process;
+        if (proc is { HasExited: false })
+        {
+            try { proc.Kill(entireProcessTree: true); } catch { }
+        }
+        lock (_lock) TerminateLocked();
+        // 推理可能仍在等待 gate：不 Dispose gate，避免后台线程访问已释放对象。
+        _idleTimer?.Dispose();
+        _idleTimer = null;
     }
 }
 
@@ -366,12 +420,14 @@ public sealed class AiModelDownloadManager
         };
         lock (_lock) _active[model.Id] = task;
 
+        // 临时文件名带随机 GUID，若失败/取消后不清理，每次重试都会留下一个 0~3GB 的垃圾文件。
+        var dir = Path.GetDirectoryName(task.Destination)!;
+        var partial = Path.Combine(dir, $".{task.Id:N}.partial");
+
         try
         {
             AiPaths.EnsureDirectories();
-            var dir = Path.GetDirectoryName(task.Destination)!;
             Directory.CreateDirectory(dir);
-            var partial = Path.Combine(dir, $".{task.Id:N}.partial");
             bool valid = false;
             if (File.Exists(task.Destination))
             {
@@ -429,6 +485,9 @@ public sealed class AiModelDownloadManager
             {
                 _cts.Remove(model.Id);
             }
+            // 无论成功/失败/取消都清理临时文件（成功后已 Move 走，删除会静默失败）。
+            // 与 macOS LLMDownloadTask 的 defer { removeItem } 对齐，避免 GB 级磁盘泄漏。
+            try { if (File.Exists(partial)) File.Delete(partial); } catch { }
         }
     }
 

@@ -84,8 +84,13 @@ public final class LLMHelperProcess: @unchecked Sendable {
     // MARK: 生命周期
 
     /// 发一次生成请求；若需要加载/切换模型，先加载再生成（同一串行队列保证并发安全）。
+    /// - Parameters:
+    ///   - timeout: 生成阶段超时（默认 300 秒）。
+    ///   - loadTimeout: 模型加载阶段超时。5~6GB GGUF 冷盘读取 + 首次 Metal shader 编译常超过 120 秒，
+    ///     必须给足，否则用户会看到「推理超时」但实际是加载超时，且没有重试机会。
     public func request(_ payload: [String: Any], loading loadRequest: [String: Any],
-                        timeout: TimeInterval = 300) async throws -> LLMHelperResponse {
+                        timeout: TimeInterval = 300,
+                        loadTimeout: TimeInterval = 900) async throws -> LLMHelperResponse {
         try Task.checkCancellation()
         let configuration = try JSONSerialization.data(withJSONObject: loadRequest, options: .sortedKeys)
         let requestData = try JSONSerialization.data(withJSONObject: payload)
@@ -102,7 +107,7 @@ public final class LLMHelperProcess: @unchecked Sendable {
                                 if self.isRunning { self.terminateOnQueue() }
                                 self.setState(.launching)
                                 try self.launch()
-                                let loaded = try self.send(configuration, cancellation: cancellation)
+                                let loaded = try self.send(configuration, cancellation: cancellation, timeout: loadTimeout)
                                 if let error = loaded.error { throw HelperError.loadFailed(error) }
                                 self.backend = loaded.backend ?? ""
                                 self.loadMilliseconds = loaded["load_ms"] as? Int ?? 0

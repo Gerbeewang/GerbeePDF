@@ -206,16 +206,14 @@ public enum AIEngineRouter {
     // MARK: 单引擎实现
 
     static func generateWithLocal(_ request: AIGenerateRequest) async throws -> String {
-        let task: Task<String, Error> = await MainActor.run {
-            let service = LocalLLMService.shared
-            return Task {
-                try await service.generate(system: request.system,
-                                           user: request.user,
-                                           maxOutputTokens: request.maxTokens,
-                                           temperatureOverride: request.temperature)
-            }
-        }
-        return try await task.value
+        // 直接 await（不再包非结构化 Task），取消才能沿调用链传导到 Helper 的 poll 循环。
+        let service = await MainActor.run { LocalLLMService.shared }
+        let userMaxTokens = await MainActor.run { service.maxTokens }
+        // 用户在「推理参数」里设的「最大输出 tokens」是上限；请求自带的值不得超过它。
+        return try await service.generate(system: request.system,
+                                          user: request.user,
+                                          maxOutputTokens: min(request.maxTokens, userMaxTokens),
+                                          temperatureOverride: nil) // nil = 用设置里的温度
     }
 
     static func generateWithAPI(_ request: AIGenerateRequest, providerID: UUID?) async throws -> String {
@@ -236,10 +234,12 @@ public enum AIEngineRouter {
                                       hasAPIKey: true,
                                       uploadConfirmed: true)
         do {
+            // 使用该 API 配置里用户设定的温度 / 最大 tokens（请求自带的值仅作上限）。
             return try await ExternalAIClient.chat(
                 config: config, apiKey: key,
                 system: request.system, user: request.user,
-                temperature: request.temperature, maxTokens: request.maxTokens)
+                temperature: provider.temperature,
+                maxTokens: min(request.maxTokens, provider.maxTokens))
         } catch {
             throw AIEngineError.apiFailed(error.localizedDescription)
         }

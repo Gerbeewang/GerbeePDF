@@ -76,8 +76,9 @@ public static class AiPaths
         {
             Path.Combine(AppContext.BaseDirectory, "llm"),
             Path.Combine(AppContext.BaseDirectory, "runtimes", "win-x64", "native", "llm"),
-            @"C:\Work\GerbeePDF\build\llm-win\runtime",
         };
+        // 不再包含开发机硬编码的 C:\Work\... 路径：正式包里它既永远匹配不上，
+        // 又会让任何能创建该目录的低权限进程可以劫持运行库 DLL。
         try
         {
             var dir = new DirectoryInfo(AppContext.BaseDirectory);

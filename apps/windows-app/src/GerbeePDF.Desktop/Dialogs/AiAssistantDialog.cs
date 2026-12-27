@@ -351,7 +351,7 @@ internal static partial class V1FeatureDialogs
         if (!store.UploadConfirmed)
         {
             var r = MessageBox.Show(owner,
-                "在线 API 默认关闭。开启后，AI 问答与长文档总结会把与问题相关的文档文本（不含整份文件）发送到您配置的外部服务（OpenAI 兼容端点）。\n\nAPI Key 保存在本机加密存储中，不会写入明文或仓库。如不同意上传，请保持关闭或改用本地模型。\n\n是否同意并启用在线 API？",
+                "在线 API 默认关闭。开启后，AI 问答与长文档总结会把当前文档提取出的全部文字发送到您配置的外部服务（OpenAI 兼容端点）。不含原始 PDF 文件本身，也不含图片；扫描件会先在本机 OCR 成文字再上传。长文档会分块上传，单次最多约 2.8 万字符，合计可能包含整篇文档的全部文字。\n\nAPI Key 保存在本机加密存储中（主密钥由 Windows DPAPI 绑定当前登录用户），不会写入明文或仓库。如不同意上传，请保持关闭或改用本地模型；本地模型完全离线，不会上传任何内容。\n\n是否同意并启用在线 API？",
                 "确认启用在线 API", MessageBoxButton.YesNo, MessageBoxImage.Warning);
             if (r != MessageBoxResult.Yes) return false;
             store.UploadConfirmed = true;
@@ -373,27 +373,40 @@ internal static partial class V1FeatureDialogs
         {
             if (dlBtn is not null) dlBtn.IsEnabled = false;
             status.Text = $"正在下载 {model.Name}…";
-            var ok = await AiModelDownloadManager.Shared.DownloadAsync(model, t =>
+            try
             {
-                var pct = (int)Math.Round(t.Progress * 100);
-                win.Dispatcher.Invoke(() => status.Text = t.State switch
+                var ok = await AiModelDownloadManager.Shared.DownloadAsync(model, t =>
                 {
-                    "downloading" => $"下载中 {pct}%（{t.DownloadedBytes / 1048576} MB / {t.TotalBytes / 1048576} MB）",
-                    "verifying" => "正在校验文件…",
-                    "completed" => "已完成",
-                    "cancelled" => "已取消",
-                    "failed" => "失败：" + t.Error,
-                    _ => t.State
+                    var pct = (int)Math.Round(t.Progress * 100);
+                    // BeginInvoke 异步封送：Invoke 是同步等待，3GB 模型约 3.8 万次回调会与下载线程互相卡死。
+                    win.Dispatcher.BeginInvoke(() => status.Text = t.State switch
+                    {
+                        "downloading" => $"下载中 {pct}%（{t.DownloadedBytes / 1048576} MB / {t.TotalBytes / 1048576} MB）",
+                        "verifying" => "正在校验文件…",
+                        "completed" => "已完成",
+                        "cancelled" => "已取消",
+                        "failed" => "失败：" + t.Error,
+                        _ => t.State,
+                    });
                 });
-            });
-            if (dlBtn is not null) dlBtn.IsEnabled = true;
-            if (ok)
+                if (ok)
+                {
+                    registry.ScanDisk();
+                    store.OnboardingDone = true;
+                    store.EnginePreference = "local";
+                    MessageBox.Show(win, $"本地模型 {model.Name} 已安装并设为默认引擎。", "安装完成", MessageBoxButton.OK, MessageBoxImage.Information);
+                    win.Close();
+                }
+            }
+            catch (Exception ex)
             {
-                registry.ScanDisk();
-                store.OnboardingDone = true;
-                store.EnginePreference = "local";
-                MessageBox.Show(win, $"本地模型 {model.Name} 已安装并设为默认引擎。", "安装完成", MessageBoxButton.OK, MessageBoxImage.Information);
-                win.Close();
+                // async void 事件处理器必须自己 catch，否则未处理异常会直接杀掉整个应用。
+                MessageBox.Show(win, "下载出错：" + ex.Message, "下载失败",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                if (dlBtn is not null) dlBtn.IsEnabled = true;
             }
         });
 
@@ -528,21 +541,56 @@ internal static partial class V1FeatureDialogs
             }
             else
             {
-                var taskForModel = AiModelDownloadManager.Shared.TaskFor(model.Id);
-                var dl = DialogHelpers.MakeSecondaryButton("下载", async (_, _) =>
+                // 进度条只创建一次并原地更新：修复前每 80KB 回调就新增一个 TextBlock，
+                // 3GB 模型会产生约 3.8 万个控件，把 WPF 布局拖垮且内存持续上涨。
+                var bar = new ProgressBar { Minimum = 0, Maximum = 100, Height = 6, Width = 120, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
+                var note = new TextBlock { Foreground = Brushes.DimGray, FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+                Grid.SetColumn(bar, 1); row.Children.Add(bar);
+                Grid.SetColumn(note, 1); row.Children.Add(note);
+                Button? dl = null;
+                dl = DialogHelpers.MakeSecondaryButton("下载", async (_, _) =>
                 {
-                    var ok = await AiModelDownloadManager.Shared.DownloadAsync(model, t =>
-                        win.Dispatcher.Invoke(() => info.Children.Add(new TextBlock { Text = t.State == "downloading" ? $"下载中 {(int)(t.Progress * 100)}%…" : t.State, Foreground = Brushes.DimGray, FontSize = 11 })));
-                    if (ok)
+                    if (dl is not null) dl.IsEnabled = false;
+                    bar.Visibility = Visibility.Visible;
+                    try
                     {
-                        registry.ScanDisk();
-                        RefreshLocalList();
-                        MessageBox.Show(win, $"{model.Name} 下载完成并已登记。", "下载完成");
+                        var ok = await AiModelDownloadManager.Shared.DownloadAsync(model, t =>
+                            // BeginInvoke 异步封送，不阻塞下载线程（Invoke 是同步等待，会互相卡住）。
+                            win.Dispatcher.BeginInvoke(() =>
+                            {
+                                var pct = (int)Math.Round(t.Progress * 100);
+                                bar.Value = pct;
+                                note.Text = t.State switch
+                                {
+                                    "downloading" => $"下载中 {pct}%",
+                                    "verifying" => "校验文件中…",
+                                    "completed" => "已完成",
+                                    "cancelled" => "已取消",
+                                    _ => t.State,
+                                };
+                            }));
+                        if (ok)
+                        {
+                            registry.ScanDisk();
+                            RefreshLocalList();
+                            MessageBox.Show(win, $"{model.Name} 下载完成并已登记。", "下载完成");
+                        }
+                        else if (AiModelDownloadManager.Shared.TaskFor(model.Id)?.Error is { Length: > 0 } err)
+                            MessageBox.Show(win, err, "下载失败", MessageBoxButton.OK, MessageBoxImage.Error);
                     }
-                    else if (AiModelDownloadManager.Shared.TaskFor(model.Id)?.Error is { Length: > 0 } err)
-                        MessageBox.Show(win, err, "下载失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                    catch (Exception ex)
+                    {
+                        // async void 事件处理器必须自己 catch，否则未处理异常会直接杀掉整个应用。
+                        MessageBox.Show(win, "下载出错：" + ex.Message, "下载失败",
+                            MessageBoxButton.OK, MessageBoxImage.Error);
+                    }
+                    finally
+                    {
+                        if (dl is not null) dl.IsEnabled = true;
+                        bar.Visibility = Visibility.Collapsed;
+                    }
                 });
-                Grid.SetColumn(dl, 1); row.Children.Add(dl);
+                if (dl is not null) { Grid.SetColumn(dl, 1); row.Children.Add(dl); }
             }
             localPanel.Children.Add(row);
         }
@@ -644,7 +692,7 @@ internal static partial class V1FeatureDialogs
             rowBtns.Children.Add(fetchBtn); rowBtns.Children.Add(testBtn);
             eb.Children.Add(rowBtns);
             eb.Children.Add(DialogHelpers.MakeLabeledRow("API Key", keyBox, 90));
-            eb.Children.Add(new TextBlock { Text = "API Key 使用本机 AES-GCM 加密存储，不写明文。本地 Ollama 等本机地址可留空。", Foreground = Brushes.DimGray, TextWrapping = TextWrapping.Wrap });
+            eb.Children.Add(new TextBlock { Text = "API Key 使用本机 AES-GCM 加密存储，主密钥由 Windows DPAPI 绑定当前登录用户，不写明文。本地 Ollama 等本机地址可留空。", Foreground = Brushes.DimGray, TextWrapping = TextWrapping.Wrap });
             ew.Content = DialogHelpers.CreatePinnedDialogLayout(existing is null ? "添加 API 配置" : "编辑 API 配置", null, eb, [cancelBtn, saveBtn]);
             ew.ShowDialog();
         }

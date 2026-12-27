@@ -218,13 +218,20 @@ public static class AiLlmPrompts
     public static string ChunkSummaryPrompt(string heading, string text) =>
         $"以下是文档《{heading}》的一部分内容，请提炼其核心信息，保留关键数字、结论与事实（不要泛泛而谈）：\n\n{text}";
 
-    public static string FinalSummaryPrompt(string title, int pageCount, IEnumerable<string> partials, int totalChars) =>
-        $"文档标题：{title}（共 {pageCount} 页，约 {totalChars} 字）\n\n以下是按顺序整理的文档各部分摘要：\n\n{string.Join("\n\n", partials)}\n\n" +
-        "请据此生成一份完整的中文总结，严格按以下 Markdown 结构输出：\n\n" +
-        "## 一句话总结\n（一句话概括整份文档）\n\n" +
-        "## 核心要点\n- （3~6 条要点，每条一句话，保留关键数据）\n\n" +
-        "## 分章概述\n### 章节标题\n（该章节 1~2 句话概述；按文档原有逻辑分 3~6 个章节）\n\n" +
-        "## 结论 / 建议\n（若有明确的结论、风险或建议则列出；没有则写「文档未提供明确结论」）";
+    public static string FinalSummaryPrompt(string title, int pageCount, IEnumerable<string> partials,
+        int totalChars, IReadOnlyCollection<int>? incompleteParts = null)
+    {
+        // 有失败分块时必须如实告知模型，避免它按「完整文档」编出看似完整的假总结。
+        var coverageNote = incompleteParts is null || incompleteParts.Count == 0
+            ? ""
+            : $"\n\n⚠️ 注意：文档第 {string.Join("、", incompleteParts)} 部分未能成功总结，以下内容不覆盖全文。请在「一句话总结」末尾明确注明「本总结未覆盖全文」。";
+        return $"文档标题：{title}（共 {pageCount} 页，约 {totalChars} 字）\n\n以下是按顺序整理的文档各部分摘要：\n\n{string.Join("\n\n", partials)}{coverageNote}\n\n" +
+            "请据此生成一份完整的中文总结，严格按以下 Markdown 结构输出：\n\n" +
+            "## 一句话总结\n（一句话概括整份文档）\n\n" +
+            "## 核心要点\n- （3~6 条要点，每条一句话，保留关键数据）\n\n" +
+            "## 分章概述\n### 章节标题\n（该章节 1~2 句话概述；按文档原有逻辑分 3~6 个章节）\n\n" +
+            "## 结论 / 建议\n（若有明确的结论、风险或建议则列出；没有则写「文档未提供明确结论」）";
+    }
 
     public static string SummaryPrompt(string fullText) =>
         "以下是整份文档的文本内容，请生成完整总结，严格按以下 Markdown 结构输出：\n\n" +
@@ -273,6 +280,97 @@ public static class AiLlmPrompts
         }
         if (current.ToString().Trim().Length > 0) chunks.Add(current.ToString());
         return chunks.Count == 0 ? [text] : chunks;
+    }
+
+    /// <summary>汇总后分段摘要的字符总量（含分隔符）。</summary>
+    public static int JoinedPartialsLength(IEnumerable<string> partials) =>
+        partials.Sum(p => p.Length + 2);
+
+    /// <summary>把已生成的分段摘要按 maxChars 分组（每组不超过预算）。</summary>
+    public static List<List<string>> GroupPartials(IReadOnlyList<string> partials, int maxChars)
+    {
+        if (maxChars <= 0) return [partials.ToList()];
+        var groups = new List<List<string>>();
+        var current = new List<string>();
+        var currentChars = 0;
+        foreach (var partial in partials)
+        {
+            var size = partial.Length + 2;
+            if (current.Count > 0 && currentChars + size > maxChars)
+            {
+                groups.Add(current);
+                current = [];
+                currentChars = 0;
+            }
+            current.Add(partial);
+            currentChars += size;
+        }
+        if (current.Count > 0) groups.Add(current);
+        return groups;
+    }
+
+    /// <summary>
+    /// 多轮压缩分段摘要，保证最终汇总输入不超出模型上下文预算。
+    /// 与 macOS 端 AIAssistantService.reducePartials 行为一致：
+    /// 超长文档（约 3 万字以上）的 partials 拼接会远超 n_ctx，llama-server 会直接拒绝请求，
+    /// 导致总结必然失败并静默退回抽取式，因此必须先压缩到预算内。
+    /// </summary>
+    public static async Task<List<string>> ReducePartialsAsync(
+        IReadOnlyList<string> partials,
+        int maxChars,
+        int maxTokensPerRound,
+        Guid? providerId,
+        Func<AiGenerateRequest, CancellationToken, Task<AiGenerateResult>> generate,
+        Action<string>? onProgress,
+        CancellationToken ct)
+    {
+        var current = partials.ToList();
+        var round = 0;
+        // 最多 4 轮压缩，每轮至少把段数减半，防止极端输入无限循环。
+        while (current.Count > 1 && JoinedPartialsLength(current) > maxChars && round < 4)
+        {
+            round++;
+            var groups = GroupPartials(current, maxChars);
+            if (groups.Count <= 1) break;
+            onProgress?.Invoke($"文档较长，正在压缩中间摘要（第 {round} 轮）…");
+            var reduced = new List<string>();
+            for (var gi = 0; gi < groups.Count; gi++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var group = groups[gi];
+                if (group.Count == 1)
+                {
+                    // 单段已超预算：截断保留开头，避免整段被模型拒绝。
+                    var text = group[0];
+                    reduced.Add(text.Length > maxChars ? text[..maxChars] : text);
+                    continue;
+                }
+                var r = await generate(new AiGenerateRequest(AiLlmPrompts.System,
+                    AiLlmPrompts.ChunkSummaryPrompt($"分段摘要（第 {round} 轮 · 第 {gi + 1} 组）",
+                        string.Join("\n\n", group)),
+                    0.2, maxTokensPerRound, providerId), ct);
+                reduced.Add($"【第 {gi + 1} 组】\n{r.Text}");
+            }
+            current = reduced;
+        }
+        // 兜底：仍超预算（单段超大等极端情况）时逐段截断，必要时只保留前若干段。
+        if (JoinedPartialsLength(current) > maxChars)
+        {
+            current = current.Select(p => p.Length > maxChars ? p[..maxChars] : p).ToList();
+            if (JoinedPartialsLength(current) > maxChars)
+            {
+                var kept = new List<string>();
+                var total = 0;
+                foreach (var part in current)
+                {
+                    if (total + part.Length + 2 > maxChars) break;
+                    kept.Add(part);
+                    total += part.Length + 2;
+                }
+                current = kept.Count == 0 ? [current[0][..Math.Min(maxChars, current[0].Length)]] : kept;
+            }
+        }
+        return current;
     }
 }
 

@@ -108,4 +108,43 @@ final class AILocalIntegrationTests: XCTestCase {
         XCTAssertTrue(answer.answer.contains("1234") || answer.answer.contains("25"), "回答应包含营收数据，实际：\\(answer.answer.prefix(300))")
         XCTAssertTrue(answer.grounded)
     }
+
+    /// 回归（真实模型）：长文档总结不得因「最终聚合输入超出上下文」而失败。
+    /// 修复前约 3 万字以上文档的 partials 拼接会远超 n_ctx，LLMHelper 直接拒绝
+    /// （"输入超出上下文长度"），总结静默退回抽取式；修复后应走多轮压缩并成功。
+    @MainActor
+    func testLongDocumentSummaryStaysWithinContextWhenModelProvided() async throws {
+        guard let modelPath = testModelPath() else {
+            throw XCTSkip("未设置 GERBEE_LLM_TEST_MODEL，跳过真实本地模型集成测试")
+        }
+        guard let model = LLMModelRegistry.inspect(gguf: URL(fileURLWithPath: modelPath)) else {
+            XCTFail("无法读取测试模型的 GGUF 头：\(modelPath)")
+            return
+        }
+        let registry = LLMModelRegistry.shared
+        let previousModels = registry.models
+        let previousSelected = registry.selectedModelID
+        registry.register(model)
+        registry.selectedModelID = model.id
+        defer {
+            registry.setModelsForTesting(previousModels, selectedID: previousSelected)
+            LocalLLMService.shared.releaseMemory()
+        }
+
+        // 约 3.4 万字：分块后最终聚合输入必然超出默认 8192 上下文
+        let para = "这是一段用于验证长文档分块总结的中文正文内容，包含大量文字以占用模型上下文窗口。"
+        let longText = (0..<60).map { "第 \($0 + 1) 页：" + String(repeating: para, count: 14) }.joined()
+        XCTAssertGreaterThan(longText.count, 30000, "前置条件：文档需足够长以触发多轮压缩")
+
+        var errors: [String] = []
+        let summary = await AIAssistantService.summarizeDocumentAsync(
+            text: longText, title: "长文档回归", pageCount: 60,
+            preference: .local, onError: { msg in errors.append(msg) })
+
+        XCTAssertFalse(errors.contains { $0.contains("输入超出上下文长度") },
+                       "不得再出现上下文溢出；实际错误：\(errors)")
+        XCTAssertEqual(summary.engine, .localLLM,
+                       "长文档总结应由本地大模型完成而非退回抽取式；错误：\(errors)")
+        XCTAssertFalse(summary.abstract.isEmpty, "应有一句话总结")
+    }
 }

@@ -664,6 +664,83 @@ public extension AIAssistantService {
         return chunks.isEmpty ? [text] : chunks
     }
 
+    /// 把已生成的分段摘要按 `maxChars` 分组（每组不超过预算），供超长文档做多轮汇总。
+    /// 分段本身若已超预算，会被单独成组并由调用方截断，避免整份汇总超出模型上下文。
+    static func groupPartials(_ partials: [String], maxChars: Int) -> [[String]] {
+        guard maxChars > 0 else { return [partials] }
+        var groups: [[String]] = []
+        var current: [String] = []
+        var currentChars = 0
+        for partial in partials {
+            let size = partial.count + 2
+            if !current.isEmpty, currentChars + size > maxChars {
+                groups.append(current)
+                current = []
+                currentChars = 0
+            }
+            current.append(partial)
+            currentChars += size
+        }
+        if !current.isEmpty { groups.append(current) }
+        return groups
+    }
+
+    /// 多轮汇总分段摘要：若一次性汇总仍超出模型上下文预算，则先按组压缩再合并，
+    /// 保证任意长度文档的最终汇总都不会超过上下文（否则 LLMHelper 会直接拒绝请求）。
+    /// - Returns: 压缩后的分段摘要列表（长度已保证可一次性汇总）。
+    static func reducePartials(_ partials: [String], maxChars: Int, maxTokensPerRound: Int,
+                              providerID: UUID?,
+                              generate: (AIGenerateRequest) async throws -> AIGenerateResult,
+                              onProgress: (@Sendable (String) -> Void)?) async throws -> [String] {
+        var current = partials
+        var round = 0
+        // 最多 4 轮压缩；每轮至少把段数减半，防止极端输入下无限循环。
+        while current.count > 1, joinedPartialsCount(current) > maxChars, round < 4 {
+            round += 1
+            let groups = groupPartials(current, maxChars: maxChars)
+            guard groups.count > 1 else { break }
+            onProgress?("文档较长，正在压缩中间摘要（第 \(round) 轮）…")
+            var reduced: [String] = []
+            for (gi, group) in groups.enumerated() {
+                try Task.checkCancellation()
+                if group.count == 1 {
+                    // 单段已超预算：截断保留开头，避免整段被模型拒绝。
+                    let text = group[0]
+                    reduced.append(text.count > maxChars ? String(text.prefix(maxChars)) : text)
+                    continue
+                }
+                let r = try await generate(AIGenerateRequest(
+                    system: LLMPrompts.system,
+                    user: LLMPrompts.chunkSummaryPrompt(heading: "分段摘要（第 \(round) 轮 · 第 \(gi + 1) 组）",
+                                                       text: group.joined(separator: "\n\n")),
+                    temperature: 0.2, maxTokens: maxTokensPerRound, providerID: providerID))
+                reduced.append("【第 \(gi + 1) 组】\n" + r.text)
+            }
+            current = reduced
+        }
+        // 兜底：若仍超预算（单段超大等极端情况），逐段截断到预算内。
+        if joinedPartialsCount(current) > maxChars {
+            current = current.map { $0.count > maxChars ? String($0.prefix(maxChars)) : $0 }
+            if joinedPartialsCount(current) > maxChars {
+                // 多段仍然超限：只保留前若干段，保证请求一定能发出。
+                var kept: [String] = []
+                var total = 0
+                for part in current {
+                    if total + part.count + 2 > maxChars { break }
+                    kept.append(part)
+                    total += part.count + 2
+                }
+                current = kept.isEmpty ? [String(current[0].prefix(maxChars))] : kept
+            }
+        }
+        return current
+    }
+
+    /// 汇总后分段摘要的字符总量（含分隔符）。
+    private static func joinedPartialsCount(_ partials: [String]) -> Int {
+        partials.reduce(0) { $0 + $1.count + 2 }
+    }
+
     /// 面向大模型的总结提示词（要求真正的理解型摘要、分章节、要点）。
     enum LLMPrompts {
         public static let system = """
@@ -679,15 +756,20 @@ public extension AIAssistantService {
             """
         }
 
-        public static func finalSummaryPrompt(title: String, pageCount: Int, partialSummaries: [String], totalChars: Int) -> String {
+        public static func finalSummaryPrompt(title: String, pageCount: Int, partialSummaries: [String],
+                                             totalChars: Int, incompleteParts: [Int] = []) -> String {
             let joined = partialSummaries.joined(separator: "\n\n")
+            // 有失败分块时必须如实告知模型，避免它按「完整文档」编出看似完整的假总结。
+            let coverageNote = incompleteParts.isEmpty
+                ? ""
+                : "\n\n⚠️ 注意：文档第 \(incompleteParts.map(String.init).joined(separator: "、")) 部分未能成功总结，以下内容不覆盖全文。请在「一句话总结」末尾明确注明「本总结未覆盖全文」。"
             return """
             文档标题：\(title)（共 \(pageCount) 页，约 \(totalChars) 字）
-            
+
             以下是按顺序整理的文档各部分摘要：
-            
-            \(joined)
-            
+
+            \(joined)\(coverageNote)
+
             请据此生成一份完整的中文总结，严格按以下 Markdown 结构输出：
             
             ## 一句话总结
@@ -767,11 +849,17 @@ public extension AIAssistantService {
         // 模型上下文预算：本地模型按设置上下文，在线 API 给较大的单次文本量
         var singleShotBudget = 14000
         var chunkBudget = 6000
+        // 最终汇总输入预算（分段摘要拼接后的上限）。必须小于单次预算，否则长文档汇总会被模型拒绝。
+        var finalAggregateBudget = 14000
         if preference == .local {
             let ctx = await MainActor.run { LocalLLMService.shared.contextLength }
             // 留出输出 token 与提示词开销（中文约 1.5~2 字符/token，保守按 2 字节估计）
             singleShotBudget = max(2000, min(12000, ctx * 2 - 3000))
             chunkBudget = max(1500, min(4500, singleShotBudget / 3))
+            // 汇总轮还要给 2000 输出 token 留位置，预算取单次预算的一半。
+            finalAggregateBudget = max(1000, singleShotBudget / 2)
+        } else {
+            finalAggregateBudget = max(4000, singleShotBudget)
         }
 
         let chunks = splitIntoChunks(normalized, maxChars: preference == .local ? chunkBudget : singleShotBudget * 2)
@@ -790,6 +878,7 @@ public extension AIAssistantService {
                 return parseModelSummary(result.text, title: title, pageCount: pageCount, engine: result.engine, fallback: baseline)
             }
             // 长文档：先分块提炼，再汇总
+            var failedChunks: [Int] = []
             for (i, chunk) in chunks.enumerated() {
                 try Task.checkCancellation()
                 onProgress?("正在分块总结 \(i + 1)/\(chunks.count)…")
@@ -805,15 +894,32 @@ public extension AIAssistantService {
                     lastError = error
                     if error is CancellationError { throw error }
                     onError?(error.localizedDescription)
-                    break
+                    // 记录失败块后继续：单块失败不应让整篇总结只覆盖开头几段。
+                    failedChunks.append(i + 1)
                 }
             }
             guard !partials.isEmpty else { throw lastError ?? AIEngineError.emptyResponse }
+            // 失败块过半时放弃：宁可不输出，也不把残缺内容伪装成「全文总结」。
+            guard failedChunks.count * 2 <= chunks.count else {
+                throw AIEngineError.localModelFailed(
+                    "分块总结失败 \(failedChunks.count)/\(chunks.count) 块（第 \(failedChunks.map(String.init).joined(separator: "、")) 部分），已放弃生成全文总结")
+            }
+            if !failedChunks.isEmpty {
+                onError?("注意：第 \(failedChunks.map(String.init).joined(separator: "、")) 部分总结失败，以下总结未覆盖全文")
+            }
+            // 分段摘要总量可能远超上下文（长文档），先多轮压缩到预算内再汇总。
+            let reduced = try await reducePartials(
+                partials, maxChars: finalAggregateBudget, maxTokensPerRound: 900, providerID: providerID,
+                generate: { req in
+                    try await AIEngineRouter.generate(req, preference: preference, providerID: providerID)
+                }, onProgress: onProgress)
             onProgress?("正在汇总全文…")
+            // 有失败块时不得按完整页数/字数告知模型，否则会生成看似完整的假总结。
             let final = try await AIEngineRouter.generate(
                 AIGenerateRequest(system: LLMPrompts.system,
                                   user: LLMPrompts.finalSummaryPrompt(title: title, pageCount: pageCount,
-                                                                      partialSummaries: partials, totalChars: normalized.count),
+                                                                      partialSummaries: reduced, totalChars: normalized.count,
+                                                                      incompleteParts: failedChunks),
                                   temperature: 0.2, maxTokens: 2000, providerID: providerID),
                 preference: preference, providerID: providerID, onError: onError)
             usedEngine = final.engine

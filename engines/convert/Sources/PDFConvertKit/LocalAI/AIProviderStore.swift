@@ -236,6 +236,12 @@ public final class AIProviderStore: ObservableObject {
     // MARK: CRUD
 
     public func store(_ provider: AIAPIProvider, apiKey: String) throws {
+        // 钥匙串账号只按 provider.id 隔离，与 baseURL 无关；因此更换服务地址时必须清除旧 Key，
+        // 否则会把旧服务商的 Key 用 Authorization 头发送到新地址（凭据外泄）。
+        let previous = configs.first(where: { $0.id == provider.id })
+        let endpointChanged = previous.map {
+            $0.endpoint?.absoluteString != provider.endpoint?.absoluteString
+        } ?? false
         var updated = configs
         if let index = updated.firstIndex(where: { $0.id == provider.id }) {
             updated[index] = provider
@@ -247,9 +253,11 @@ public final class AIProviderStore: ObservableObject {
         }
         save(updated)
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            try setAPIKey(trimmed, for: provider)
+        if trimmed.isEmpty {
+            if endpointChanged { deleteAPIKey(for: provider) }
+            return
         }
+        try setAPIKey(trimmed, for: provider)
     }
 
     public func delete(_ provider: AIAPIProvider) {

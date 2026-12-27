@@ -9,5 +9,7 @@
     <PackageReference Include="PDFsharp-WPF" />
     <PackageReference Include="PdfPig" />
     <PackageReference Include="PDFiumCore" />
+    <!-- DPAPI：AI API Key 的本地 AES 主密钥绑定当前登录用户 -->
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" />
   </ItemGroup>
 </Project>

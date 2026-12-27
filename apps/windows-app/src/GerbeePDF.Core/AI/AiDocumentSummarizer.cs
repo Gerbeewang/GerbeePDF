@@ -103,6 +103,10 @@ public static class AiDocumentSummarizer
         var chunkBudget = preference == AiPreference.Local
             ? Math.Max(1500, Math.Min(4500, singleShotBudget / 3))
             : singleShotBudget * 2;
+        // 最终汇总输入预算（分段摘要拼接后的上限）。必须小于单次预算，否则长文档汇总会被模型拒绝。
+        var finalAggregateBudget = preference == AiPreference.Local
+            ? Math.Max(1000, singleShotBudget / 2)
+            : Math.Max(4000, singleShotBudget);
         var chunks = AiLlmPrompts.SplitIntoChunks(normalized, chunkBudget);
         AiEngineKind engine = AiEngineKind.Extractive;
         try
@@ -117,6 +121,7 @@ public static class AiDocumentSummarizer
                 return ParseModelSummary(result.Text, engine, baseline);
             }
             var partials = new List<string>();
+            var failedChunks = new List<int>();
             Exception? lastError = null;
             for (var i = 0; i < chunks.Count; i++)
             {
@@ -132,31 +137,54 @@ public static class AiDocumentSummarizer
                     partials.Add($"【第 {i + 1} 部分】\n{r.Text}");
                     engine = ToEngineKind(r.Engine);
                 }
-                catch (OperationCanceledException) { throw; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
+                    // 记录失败块后继续：单块失败不应让整篇总结只覆盖开头几段。
                     lastError = ex;
                     onError?.Invoke(ex.Message);
-                    break;
+                    failedChunks.Add(i + 1);
                 }
             }
             if (partials.Count == 0) throw lastError ?? new AiEngineException("模型返回了空内容");
+            // 失败块过半时放弃：宁可不输出，也不把残缺内容伪装成「全文总结」。
+            if (failedChunks.Count * 2 > chunks.Count)
+            {
+                throw new AiEngineException(
+                    $"分块总结失败 {failedChunks.Count}/{chunks.Count} 块（第 {string.Join("、", failedChunks)} 部分），已放弃生成全文总结");
+            }
+            if (failedChunks.Count > 0)
+            {
+                onError?.Invoke($"注意：第 {string.Join("、", failedChunks)} 部分总结失败，以下总结未覆盖全文");
+            }
+            // 分段摘要总量可能远超上下文（长文档），先多轮压缩到预算内再汇总。
+            var reduced = await AiLlmPrompts.ReducePartialsAsync(
+                partials, finalAggregateBudget, 900, providerId,
+                (req, token) => AiEngineRouter.GenerateAsync(req, preference, providerId, null, token),
+                onProgress, ct);
             onProgress?.Invoke("正在汇总全文…");
             var final = await AiEngineRouter.GenerateAsync(
                 new AiGenerateRequest(AiLlmPrompts.System,
-                    AiLlmPrompts.FinalSummaryPrompt(title, pageCount, partials, normalized.Length),
+                    AiLlmPrompts.FinalSummaryPrompt(title, pageCount, reduced, normalized.Length, failedChunks),
                     0.2, 2000, providerId),
                 preference, providerId, onError, ct);
             engine = ToEngineKind(final.Engine);
             return ParseModelSummary(final.Text, engine, baseline);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            return baseline;
+        }
+        catch (OperationCanceledException oce)
+        {
+            // HttpClient 超时也会抛 OperationCanceledException，不能当成用户取消。
+            onError?.Invoke($"请求超时：{oce.Message}");
             return baseline;
         }
         catch (Exception ex)
         {
-            if (engine == AiEngineKind.Extractive) onError?.Invoke(ex.Message);
+            // 汇总阶段失败必须报错，否则用户会静默拿到抽取式兜底却以为是大模型总结。
+            onError?.Invoke(ex.Message);
             return baseline;
         }
     }

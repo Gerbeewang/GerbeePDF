@@ -559,6 +559,13 @@ struct AIProviderEditorView: View {
         return AIProviderStore.shared.hasAPIKey(for: saved)
     }
 
+    /// 编辑器里的服务地址是否与已保存的配置不同。
+    /// 地址变更后旧 Key 已不再对应该服务商，不得复用（否则会把旧 Key 发到新地址）。
+    private var endpointChanged: Bool {
+        guard let saved = AIProviderStore.shared.config(id: provider.id) else { return false }
+        return saved.endpoint?.absoluteString != provider.endpoint?.absoluteString
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(isNew ? "添加 API 配置" : "编辑 API 配置").font(.headline).padding()
@@ -600,7 +607,8 @@ struct AIProviderEditorView: View {
                         } label: {
                             if fetchingModels { ProgressView().controlSize(.small) } else { Text("获取列表") }
                         }
-                        .disabled(fetchingModels || provider.modelsEndpoint == nil || (apiKey.isEmpty && !hasSavedKey))
+                        .disabled(fetchingModels || provider.modelsEndpoint == nil
+                                  || (apiKey.isEmpty && (!hasSavedKey || endpointChanged)))
                     }
                     let suggestions = modelList.isEmpty ? (activePreset?.suggestedModels ?? []) : modelList
                     if !suggestions.isEmpty {
@@ -649,7 +657,12 @@ struct AIProviderEditorView: View {
         if c.modelID.isEmpty { errorText = "请填写 Model ID"; return }
         guard c.maxTokens > 0 else { errorText = "最大 tokens 必须大于 0"; return }
         let keyOptional = (activePreset?.requiresAPIKey == false) || AIProviderStore.keyOptional(c)
-        guard !key.isEmpty || hasSavedKey || keyOptional else { errorText = "新增配置或更换服务地址后，请填写对应的 API Key。"; return }
+        guard !key.isEmpty || (hasSavedKey && !endpointChanged) || keyOptional else {
+            errorText = endpointChanged
+                ? "已更换服务地址，必须重新填写该服务商的 API Key（旧 Key 会被清除，避免误发到新地址）。"
+                : "新增配置或更换服务地址后，请填写对应的 API Key。"
+            return
+        }
         do {
             try onSave(c, key)
         } catch {
@@ -658,9 +671,14 @@ struct AIProviderEditorView: View {
     }
 
     private func fetchModels() {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 地址已改但没填新 Key 时，绝不能把旧服务商的 Key 发到新地址。
+        guard !endpointChanged || !key.isEmpty else {
+            errorText = "服务地址已修改，请先填写新地址对应的 API Key 再获取列表。"
+            return
+        }
         fetchingModels = true
         errorText = nil
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedKey = key.isEmpty ? (AIProviderStore.shared.apiKey(for: provider) ?? "") : key
         Task {
             let config = ExternalAIConfig(enabled: true, baseURL: provider.baseURL, model: "x",

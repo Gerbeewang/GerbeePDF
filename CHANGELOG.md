@@ -2,6 +2,48 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.1.1 — 2026-12-28
+
+### 中文（`[双端]` · AI 助手 P0/P1 缺陷修复）
+- **修复长文档 AI 总结必然失败（重要）**：约 3 万字以上的文档，分块摘要拼接后超出模型上下文，本地推理组件直接拒绝（`输入超出上下文长度`），总结**静默退回抽取式**——用户拿到一份"假总结"却无法分辨。修复后最终汇总输入受上下文预算约束，超长文档自动多轮分组压缩。已在真实 9B 模型上验证：3.4 万字文档从"必然失败"变为正常完成。
+- **修复上传确认文案与实际行为不符**：原确认弹窗承诺"只发送与问题相关的文档片段，不含整份文件"，实际会把**整篇文档提取出的全部文字**发送到外部服务。现已改为如实告知（不含原始 PDF 与图片，长文档分块上传）。
+- **修复更换服务商后旧 API Key 外泄**：编辑 API 配置时改 Base URL 且 Key 留空，旧服务商的 Key 会被发送到新地址。现已按地址变更强制重新填写并清除旧 Key（"获取模型列表"同样受保护）。
+- **修复在线 API 硬编码 30 秒超时**：长文档总结必然超时并静默降级；现按请求规模自适应（60~600 秒）。
+- **修复推理参数设置项无效**：本地模型的「温度」「最大输出 tokens」与在线 API 的「温度」「最大 tokens」共 4 个设置项此前被硬编码覆盖，滑块完全不起作用；现已生效。
+- **修复「停止」按钮不生效**：停止后答案仍会被追加；现已真正取消在途任务并丢弃结果。
+- **修复分块中途失败仍输出"全文总结"**：单块失败后仍按完整页数生成总结，可能让用户把只覆盖开头几段的内容当作全文结论；现记录失败块、失败过半直接放弃，并在提示词中如实告知模型。
+- **修复本地模型加载超时写死 120 秒**：大模型冷盘读取 + 首次 Metal 编译常超时被误杀；现放宽到 900 秒。
+- **Windows 端修复**：
+  - API Key 主密钥改用 Windows DPAPI 绑定当前登录用户（此前密钥与密文同目录明文共存，加密形同虚设）；
+  - 修复推理期间打开「AI 设置」/关闭窗口导致界面冻结最长 300 秒；
+  - 修复下载 3GB 模型时产生约 3.8 万个进度控件导致界面卡死；
+  - 修复下载失败/取消后 `.partial` 残留造成 GB 级磁盘泄漏；
+  - 修复未处理异常直接导致整个应用崩溃（补全局异常兜底）；
+  - 修复模型加载超时倒挂（父进程 120 秒 < 子进程 180 秒）导致的永久失败死循环；
+  - llama-server 启动时启用随机 API Key 鉴权（此前本机任意进程与浏览器页面均可驱动模型）；
+  - 移除发布版中残留的开发机硬编码路径。
+- 补充回归测试：macOS 269 项全绿（+3）、Windows 42 项全绿（+3），含真实模型长文档端到端验证。
+
+### English (`[Dual-Platform]` · AI assistant P0/P1 bug fixes)
+- **Fixed long-document AI summary always failing (important)**: for documents over ~30k characters, the concatenated chunk summaries exceeded the model context and the local inference helper rejected the request (`input exceeds context length`), so the summary **silently fell back to extractive mode** — users got a fake summary with no way to tell. The final aggregation input is now bounded by a context budget, with automatic multi-round grouped reduction for very long documents. Verified on a real 9B model: a 34k-character document now completes instead of always failing.
+- **Fixed upload confirmation text not matching actual behavior**: the dialog promised to send "only document snippets relevant to the question, not the whole file", while the implementation sent **the entire extracted text of the document**. The wording now describes the real behavior (no original PDF or images; long documents are uploaded in chunks).
+- **Fixed API key leaking to a different provider**: editing a config's Base URL while leaving the key field empty sent the previous provider's key to the new endpoint. Changing the endpoint now requires re-entering the key and clears the old one (model listing is protected the same way).
+- **Fixed hardcoded 30-second timeout for online APIs**: long-document summaries always timed out and silently degraded; the timeout now scales with request size (60–600 s).
+- **Fixed inference parameter settings being ignored**: four settings (local temperature, local max tokens, API temperature, API max tokens) were overwritten by hardcoded values; all now take effect.
+- **Fixed the "Stop" button doing nothing**: answers were still appended after stopping; in-flight tasks are now truly cancelled and results discarded.
+- **Fixed partial chunk failures being presented as a "full-document summary"**: a single failed chunk still produced a summary claiming to cover the whole document; failures are now recorded, a majority failure aborts, and the prompt tells the model the coverage is incomplete.
+- **Fixed hardcoded 120-second model load timeout**: large models were killed during cold-disk reads and first-time Metal shader compilation; raised to 900 s.
+- **Windows fixes**:
+  - The API key master key is now protected with Windows DPAPI bound to the current user (previously stored in plaintext next to the ciphertext);
+  - Fixed UI freezes of up to 300 s when opening AI settings or closing the window during inference;
+  - Fixed ~38k progress controls being created while downloading a 3GB model;
+  - Fixed GB-scale disk leaks from `.partial` files left behind after failed or cancelled downloads;
+  - Fixed unhandled exceptions crashing the whole app (added global exception handlers);
+  - Fixed the inverted load timeouts (parent 120 s vs child 180 s) that caused an endless failure loop;
+  - llama-server now starts with a random API key (previously any local process or browser page could drive the model);
+  - Removed development-machine hardcoded paths from release builds.
+- Added regression tests: macOS 269 passing (+3), Windows 42 passing (+3), including a real-model long-document end-to-end check.
+
 ## v1.1.0 — 2026-12-28
 
 ### 中文（`[双端]` · AI 助手接入本地大模型与在线 API）

@@ -161,12 +161,15 @@ Copy-Item -Path (Join-Path $DesktopStage '*') -Destination $MergedStage -Recurse
 $MergedHelpers = Join-Path $MergedStage 'Helpers'
 New-Item -ItemType Directory -Path $MergedHelpers -Force | Out-Null
 # 发布目录已包含 self-contained 的 LLMHelper.exe 及其 .NET 运行时与依赖 dll；按白名单复制避免覆盖主程序 e_sqlite3 等依赖
+# 缺任何一个文件都必须中止：此前用 if (Test-Path) 静默跳过，缺 LLMHelper.dll 时安装包会带着
+# 一个启动即报错的 AI 组件发出去，而后续门禁只检查 LLMHelper.exe 是否存在。
 foreach ($f in @('LLMHelper.exe','LLMHelper.dll','LLMHelper.runtimeconfig.json','LLMHelper.deps.json')) {
     $src = Join-Path $HelperStage $f
-    if (Test-Path -LiteralPath $src) {
-        Copy-Item -LiteralPath $src -Destination $MergedStage -Force
-        Copy-Item -LiteralPath $src -Destination $MergedHelpers -Force
+    if (-not (Test-Path -LiteralPath $src)) {
+        throw "LLMHelper 发布产物缺失: $src"
     }
+    Copy-Item -LiteralPath $src -Destination $MergedStage -Force
+    Copy-Item -LiteralPath $src -Destination $MergedHelpers -Force
 }
 Copy-Item -Path (Join-Path $LlmVendor '*') -Destination $MergedStage -Force
 Copy-Item -LiteralPath (Join-Path $LlmVendor 'LICENSE') -Destination (Join-Path $MergedStage 'LICENSE.llama.cpp') -Force -ErrorAction SilentlyContinue
