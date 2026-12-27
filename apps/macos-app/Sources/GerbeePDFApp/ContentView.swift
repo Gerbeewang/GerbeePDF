@@ -148,8 +148,7 @@ struct GerbeePDFApp: App {
                     if state.document != nil { state.showImportSheet = true }
                     else { NotificationCenter.default.post(name: .gerbeeOpenImportSheet, object: nil) }
                 }
-                Button("批量工作流…") { state.showWorkflowSheet = true }
-                    .disabled(state.document == nil)
+                Button("批量工作流…") { state.showWorkflowBatchSheet = true }
                 Button("对比两个 PDF…") { state.showCompareSheet = true }
                     .disabled(state.document == nil)
                 Button("修复 PDF…") { state.showRepairSheet = true }

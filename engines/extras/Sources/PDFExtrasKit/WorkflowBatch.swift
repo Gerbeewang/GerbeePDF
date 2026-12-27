@@ -169,6 +169,8 @@ public enum WorkflowBatchRunner {
         public var maxConcurrency: Int
         public var dryRun: Bool
         public var password: String?
+        /// 并发调度预占的唯一输出路径（仅内部使用）。
+        public var reservedOutput: URL?
         public init(outputDirectory: URL, naming: WorkflowDefinition.OutputNamingPolicy = .suffix,
                     continueOnError: Bool = true, retryFailedOnce: Bool = false,
                     maxConcurrency: Int = 1, dryRun: Bool = false, password: String? = nil) {
@@ -179,6 +181,7 @@ public enum WorkflowBatchRunner {
             self.maxConcurrency = max(1, maxConcurrency)
             self.dryRun = dryRun
             self.password = password
+            self.reservedOutput = nil
         }
     }
 
@@ -251,25 +254,39 @@ public enum WorkflowBatchRunner {
         var cancelled = false
         let total = inputs.count
         // 并发：串行默认；maxConcurrency > 1 时用并发执行（保持结果顺序按输入）
-        if options.maxConcurrency > 1 && !options.dryRun {
+        if options.maxConcurrency > 1 && options.continueOnError && !options.dryRun {
             let lock = NSLock()
             var resultsByIndex = [WorkflowFileOutcome?](repeating: nil, count: total)
             var cancelFlag = false
+            var stopFlag = false
+            var completedCount = 0
+            var reservedNames = Set<String>()
             let queue = DispatchQueue(label: "gerbee.workflow.batch", attributes: .concurrent)
             let group = DispatchGroup()
             let sem = DispatchSemaphore(value: options.maxConcurrency)
             for (i, input) in inputs.enumerated() {
                 if isCancelled?() == true { cancelFlag = true; break }
+                lock.lock()
+                let shouldStop = stopFlag
+                var fileOptions = options
+                if !shouldStop && options.naming != .overwrite,
+                   let unique = reserveUniqueOutput(for: input, options: options, reserved: &reservedNames) {
+                    fileOptions.reservedOutput = unique
+                }
+                lock.unlock()
+                if shouldStop { break }
                 sem.wait()
                 group.enter()
                 queue.async {
                     defer { sem.signal(); group.leave() }
                     if isCancelled?() == true { lock.lock(); cancelFlag = true; lock.unlock(); return }
                     onEvent?(WorkflowRunEvent(kind: .fileStarted(index: i, total: total, file: input), progress: Double(i) / Double(max(1, total))))
-                    let outcome = runOne(input: input, workflow: workflow, options: options)
+                    let outcome = runOne(input: input, workflow: workflow, options: fileOptions)
                     lock.lock()
                     resultsByIndex[i] = outcome
-                    let currentProgress = Double(i + 1) / Double(max(1, total))
+                    completedCount += 1
+                    if !outcome.success && !options.continueOnError { stopFlag = true }
+                    let currentProgress = Double(completedCount) / Double(max(1, total))
                     lock.unlock()
                     onEvent?(WorkflowRunEvent(kind: .fileFinished(index: i, result: outcome), progress: currentProgress))
                 }
@@ -307,32 +324,80 @@ public enum WorkflowBatchRunner {
     public static func runOne(input: URL, workflow: WorkflowDefinition, options: RunOptions) -> WorkflowFileOutcome {
         let started = Date()
         var attempts = 1
-        let out = outputURL(for: input, options: options)
-        if outputURL(for: input, options: options).standardizedFileURL == input.standardizedFileURL &&
-            options.naming != .overwrite {
+        let out = options.reservedOutput ?? outputURL(for: input, options: options)
+        if out.standardizedFileURL == input.standardizedFileURL && options.naming != .overwrite {
             // 防止误覆盖原文件
             return WorkflowFileOutcome(inputPath: input.path, outputPath: nil, success: false,
                                        error: "输出路径与原文件相同，已阻止覆盖", duration: 0)
         }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)
         var lastError: String?
         let maxAttempts = options.retryFailedOnce ? 2 : 1
         for attempt in 1...maxAttempts {
             attempts = attempt
+            // 始终先写入临时文件，全部步骤成功后再替换到目标；失败只清理临时文件，绝不删除源文件
+            let tmpOut = out.deletingLastPathComponent()
+                .appendingPathComponent(".gerbee-wf-\(UUID().uuidString).pdf")
             do {
-                let r = try PDFWorkflowRunner.run(inputURL: input, outputURL: out, steps: workflow.steps,
-                                                  password: options.password)
-                let produced = r.producedFiles.map { $0.path }
-                return WorkflowFileOutcome(inputPath: input.path, outputPath: r.finalURL.path, success: true,
+                let r = try PDFWorkflowRunner.run(inputURL: input, outputURL: tmpOut, steps: workflow.steps, password: options.password)
+                // 确定实际输出路径：区分 rename（tmpOut 同目录换名）与 move/copy（runner 已把最终文件移到目标目录）。
+                var finalPath = out
+                let runnerFinal = r.finalURL
+                let runnerDir = runnerFinal.deletingLastPathComponent().standardizedFileURL
+                let tmpDir = tmpOut.deletingLastPathComponent().standardizedFileURL
+                if runnerFinal.standardizedFileURL != out.standardizedFileURL {
+                    if runnerDir != tmpDir {
+                        // move / copy 终态：沿用 runner 的最终路径（仍在目标目录）
+                        finalPath = runnerFinal
+                    } else if runnerFinal.lastPathComponent == tmpOut.lastPathComponent || runnerFinal.lastPathComponent.hasPrefix(".gerbee-wf-") {
+                        if fm.fileExists(atPath: out.path) { _ = try? fm.removeItem(at: out) }
+                        try fm.moveItem(at: runnerFinal, to: out)
+                        finalPath = out
+                    } else {
+                        // rename 终态：用模板名落盘到输出目录（runner 输出的文件可能已被 rename 步骤移动）
+                        let target = out.deletingLastPathComponent().appendingPathComponent(runnerFinal.lastPathComponent)
+                        try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if runnerFinal.standardizedFileURL == target.standardizedFileURL {
+                            // runner 的最终文件已经就是目标路径：无需移动
+                            finalPath = target
+                        } else if fm.fileExists(atPath: runnerFinal.path) {
+                            if fm.fileExists(atPath: target.path) { _ = try? fm.removeItem(at: target) }
+                            try fm.moveItem(at: runnerFinal, to: target)
+                            finalPath = target
+                        } else if fm.fileExists(atPath: out.path) {
+                            finalPath = out
+                        }
+                    }
+                }
+                if fm.fileExists(atPath: tmpOut.path), tmpOut.standardizedFileURL != finalPath.standardizedFileURL {
+                    try? fm.removeItem(at: tmpOut)
+                }
+                return WorkflowFileOutcome(inputPath: input.path, outputPath: finalPath.path, success: true,
                                            error: nil, duration: Date().timeIntervalSince(started),
-                                           producedFiles: produced, log: r.log, attempts: attempt)
+                                           producedFiles: r.producedFiles.map { $0.path }, log: r.log, attempts: attempt)
             } catch {
                 lastError = error.localizedDescription
-                if FileManager.default.fileExists(atPath: out.path) { try? FileManager.default.removeItem(at: out) }
+                if fm.fileExists(atPath: tmpOut.path) { try? fm.removeItem(at: tmpOut) }
             }
         }
         return WorkflowFileOutcome(inputPath: input.path, outputPath: nil, success: false,
                                    error: lastError, duration: Date().timeIntervalSince(started),
                                    producedFiles: [], log: [], attempts: attempts)
+    }
+
+    private static func reserveUniqueOutput(for input: URL, options: RunOptions, reserved: inout Set<String>) -> URL? {
+        let base = input.deletingPathExtension().lastPathComponent + (options.naming == .suffix ? "-处理" : "")
+        let ext = input.pathExtension.isEmpty ? "pdf" : input.pathExtension
+        let dir = options.outputDirectory
+        var candidate = dir.appendingPathComponent("\(base).\(ext)")
+        var n = 2
+        while reserved.contains(candidate.standardizedFileURL.path) || FileManager.default.fileExists(atPath: candidate.path) {
+            candidate = dir.appendingPathComponent("\(base)-\(n).\(ext)")
+            n += 1
+        }
+        reserved.insert(candidate.standardizedFileURL.path)
+        return candidate
     }
 
     /// 单文件重试（失败项重新入队执行一次）。

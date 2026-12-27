@@ -227,6 +227,8 @@ public enum PDFWorkflowRunner {
         // 记录最后一次设置文档属性；后续步骤可能重写页面导致属性丢失，结束时重新应用一次
         var metadataToApply: MetadataService.DocumentMetadata?
         var metadataAppliedStep = -1
+        /// 当前文档的打开密码（encrypt/decrypt 后更新，供后续步骤使用）。
+        var activePassword = password
 
         for (i, step) in steps.enumerated() {
             let stepProgressBase = Double(i) / Double(steps.count)
@@ -243,7 +245,7 @@ public enum PDFWorkflowRunner {
                 let out = isLast ? outputURL : intermediate
                 let r = try PDFCompressor.compress(.init(inputURL: current, outputURL: out,
                                                          preset: preset, targetBytes: target,
-                                                         password: password),
+                                                         password: activePassword),
                                                    progress: stepProgress)
                 current = out
                 log.append("压缩：\(PDFCompressor.formatBytes(r.originalBytes)) → \(PDFCompressor.formatBytes(r.compressedBytes))")
@@ -252,7 +254,7 @@ public enum PDFWorkflowRunner {
             case .watermark(let text, let opacity, let layout):
                 let out = isLast ? outputURL : intermediate
                 let options = WatermarkOptions(text: text, opacity: CGFloat(opacity), layout: layout)
-                try DocumentEnhancement.addWatermark(url: current, options: options, outputURL: out, password: password)
+                try DocumentEnhancement.addWatermark(url: current, options: options, outputURL: out, password: activePassword)
                 current = out
                 log.append("水印：\(text)")
 
@@ -264,7 +266,7 @@ public enum PDFWorkflowRunner {
                 func at(_ a: [String], _ idx: Int) -> String { idx < a.count ? a[idx] : "" }
                 let options = HeaderFooterOptions(headerLeft: at(h, 0), headerCenter: at(h, 1), headerRight: at(h, 2),
                                                   footerLeft: at(f, 0), footerCenter: at(f, 1), footerRight: at(f, 2))
-                try DocumentEnhancement.addHeaderFooter(url: current, options: options, outputURL: out, password: password)
+                try DocumentEnhancement.addHeaderFooter(url: current, options: options, outputURL: out, password: activePassword)
                 current = out
                 log.append("页眉页脚已添加")
 
@@ -274,7 +276,7 @@ public enum PDFWorkflowRunner {
                     .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
                 let meta = MetadataService.DocumentMetadata(title: title, author: author,
                                                            subject: subject, keywords: kw)
-                try MetadataService.write(meta, to: current, outputURL: out, password: password)
+                try MetadataService.write(meta, to: current, outputURL: out, password: activePassword)
                 metadataToApply = meta
                 metadataAppliedStep = i
                 current = out
@@ -283,26 +285,26 @@ public enum PDFWorkflowRunner {
             case .grayscale:
                 let out = isLast ? outputURL : intermediate
                 try ColorService.convert(url: current, options: .init(mode: .grayscale),
-                                         outputURL: out, password: password, progress: stepProgress)
+                                         outputURL: out, password: activePassword, progress: stepProgress)
                 current = out
                 log.append("已转为灰度")
 
             case .invert:
                 let out = isLast ? outputURL : intermediate
                 try ColorService.convert(url: current, options: .init(mode: .invert),
-                                         outputURL: out, password: password, progress: stepProgress)
+                                         outputURL: out, password: activePassword, progress: stepProgress)
                 current = out
                 log.append("已反色")
 
             case .flatten:
                 let out = isLast ? outputURL : intermediate
-                try FlattenService.flatten(url: current, outputURL: out, password: password, progress: stepProgress)
+                try FlattenService.flatten(url: current, outputURL: out, password: activePassword, progress: stepProgress)
                 current = out
                 log.append("已拍平批注与表单")
 
             case .ocr:
                 let out = isLast ? outputURL : intermediate
-                try OCRService.makeSearchablePDF(url: current, outputURL: out, password: password, progress: stepProgress)
+                try OCRService.makeSearchablePDF(url: current, outputURL: out, password: activePassword, progress: stepProgress)
                 current = out
                 log.append("已生成可搜索文本层（OCR）")
 
@@ -313,7 +315,7 @@ public enum PDFWorkflowRunner {
                     url: current,
                     options: .init(outputDirectory: dir, dpi: dpi, format: format,
                                    fileNamePrefix: baseName),
-                    password: password,
+                    password: activePassword,
                     progress: stepProgress)
                 produced.append(contentsOf: images.map { $0.url })
                 log.append("导出 \(images.count) 张图片到 \(dir.lastPathComponent)")
@@ -323,7 +325,7 @@ public enum PDFWorkflowRunner {
                     directory: outputURL.deletingLastPathComponent(),
                     baseName: baseName,
                     ext: "rtf")
-                try WordExporter.export(url: current, to: out, strategy: .editable, password: password, progress: stepProgress)
+                try WordExporter.export(url: current, to: out, strategy: .editable, password: activePassword, progress: stepProgress)
                 produced.append(out)
                 log.append("导出可编辑 Word（RTF）：\(out.lastPathComponent)")
 
@@ -333,19 +335,20 @@ public enum PDFWorkflowRunner {
                 switch step {
                 case .repair(let strength):
                     let s: RepairReport.Strength = strength == "light" ? .light : (strength == "salvage" ? .salvage : .standard)
-                    _ = try PDFRepairService.repair(url: current, outputURL: out, options: .init(strength: s, password: password), progress: stepProgress)
+                    _ = try PDFRepairService.repair(url: current, outputURL: out, options: .init(strength: s, password: activePassword), progress: stepProgress)
                     current = out
                     log.append("修复 PDF（\(s.displayName)）")
                 case .encrypt(let pw):
-                    try DocumentEnhancement.encrypt(url: current, userPassword: pw, ownerPassword: nil, outputURL: out, password: password)
+                    try DocumentEnhancement.encrypt(url: current, userPassword: pw, ownerPassword: nil, outputURL: out, password: activePassword)
                     current = out
+                    activePassword = pw.isEmpty ? activePassword : pw
                     log.append("加密 PDF")
                 case .decrypt(let pw):
                     try DocumentEnhancement.decrypt(url: current, password: pw.isEmpty ? (password ?? "") : pw, outputURL: out)
                     current = out
                     log.append("解密 PDF")
                 case .outline(let missingFont):
-                    _ = try OutlineService.outline(url: current, outputURL: out, options: .init(missingFontPolicy: OutlineService.MissingFontPolicy.parse(missingFont)), password: password, progress: stepProgress)
+                    _ = try OutlineService.outline(url: current, outputURL: out, options: .init(missingFontPolicy: OutlineService.MissingFontPolicy.parse(missingFont)), password: activePassword, progress: stepProgress)
                     current = out
                     log.append("文字转曲")
                 case .stamp(let sealPath, let position, let marginMM, let page, let sizeMM):
@@ -358,7 +361,7 @@ public enum PDFWorkflowRunner {
                         throw PDFEngineError.fileNotFound(trimmedPath)
                     }
                     let (placement, _) = try BatchStampService.parseCLIPlacement(seal: sealURL, pos: position, margin: "\(marginMM)mm", page: page, size: "\(sizeMM)mm", keyword: nil, keywordSide: nil, keywordGap: nil, absRect: nil)
-                    let stamped = try BatchStampService.stamp(url: current, outputURL: out, placements: [placement], password: password, progress: stepProgress)
+                    let stamped = try BatchStampService.stamp(url: current, outputURL: out, placements: [placement], password: activePassword, progress: stepProgress)
                     current = out
                     log.append("盖章完成（\(stamped) 页）")
                 case .rename(let ruleID, let template, let conflict):
@@ -368,7 +371,7 @@ public enum PDFWorkflowRunner {
                     renameConflictPolicy = conflict
                     let plan = try RenameEngine.plan(urls: [current],
                                                      options: .init(ruleSet: ruleSet, template: template, conflictPolicy: conflictPolicy),
-                                                     password: password)
+                                                     password: activePassword)
                     if let item = plan.first, item.missingFields.isEmpty, !item.conflict {
                         let newBase = (item.newName as NSString).deletingPathExtension
                         if !newBase.isEmpty && newBase != "未命名" {
@@ -383,7 +386,7 @@ public enum PDFWorkflowRunner {
                     }
                 case .extractFields(let ruleID, let format):
                     let ruleSet = FieldRuleSet.byID(ruleID) ?? .invoice
-                    let ext = try ContentFieldExtractor.extract(url: current, rules: ruleSet.rules, password: password)
+                    let ext = try ContentFieldExtractor.extract(url: current, rules: ruleSet.rules, password: activePassword)
                     let side = PDFDocumentService.uniqueFileURL(directory: outputURL.deletingLastPathComponent(), baseName: baseName + "-字段", ext: format == "csv" ? "csv" : "json")
                     if format == "csv" {
                         let rows = [["字段", "值", "页码", "置信度"]] + ext.fields.values.sorted { $0.name < $1.name }.map { [$0.name, $0.value, "\($0.pageIndex + 1)", String(format: "%.2f", $0.confidence)] }
@@ -393,19 +396,24 @@ public enum PDFWorkflowRunner {
                         try enc.encode(ext).write(to: side)
                     }
                     produced.append(side)
+                    if FileManager.default.fileExists(atPath: out.path) { try? FileManager.default.removeItem(at: out) }
                     try FileManager.default.copyItem(at: current, to: out)
                     current = out
                     log.append("字段已提取：\(side.lastPathComponent)")
                 case .redact(let pageNum, let rectStr):
                     let p = rectStr.split(separator: ",").compactMap { Double($0) }
                     let rect = p.count == 4 ? CGRect(x: p[0], y: p[1], width: p[2], height: p[3]) : CGRect(x: 40, y: 700, width: 200, height: 40)
-                    try DocumentEnhancement.redact(url: current, rectsByPage: [max(0, pageNum - 1): [rect]], outputURL: out, password: password)
+                    try DocumentEnhancement.redact(url: current, rectsByPage: [max(0, pageNum - 1): [rect]], outputURL: out, password: activePassword)
                     current = out
                     log.append("已涂黑第 \(pageNum) 页")
                 case .merge(let inputs):
+                    let missing = inputs.filter { !FileManager.default.fileExists(atPath: $0) }
+                    if !missing.isEmpty {
+                        log.append("合并警告：忽略不存在的输入 \(missing.count) 个：\(missing.joined(separator: ", "))")
+                    }
                     let external = inputs.map { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
                     let mergeInputs = [current] + external
-                    try PDFDocumentService.merge(inputs: mergeInputs, outputURL: out, password: password, progress: stepProgress)
+                    try PDFDocumentService.merge(inputs: mergeInputs, outputURL: out, password: activePassword, progress: stepProgress)
                     current = out
                     log.append("合并 \(mergeInputs.count) 个文件")
                 case .split(let mode, let n):
@@ -418,7 +426,7 @@ public enum PDFWorkflowRunner {
                     let outs = try PDFDocumentService.split(url: current,
                                                             options: .init(mode: splitMode, outputDirectory: splitDir,
                                                                            fileNamePrefix: baseName),
-                                                            password: password)
+                                                            password: activePassword)
                     produced.append(contentsOf: outs)
                     log.append("拆分为 \(outs.count) 个文件（\(splitDir.lastPathComponent)）")
                     if isLast {

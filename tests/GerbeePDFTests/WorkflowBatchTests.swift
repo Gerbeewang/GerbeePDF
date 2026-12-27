@@ -386,3 +386,82 @@ extension WorkflowBatchTests {
         XCTAssertNotNil(bad.error)
     }
 }
+
+extension WorkflowBatchTests {
+    func testOverwriteFailureDoesNotDeleteSource() throws {
+        let dir = tmp.appendingPathComponent("overwrite")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let input = dir.appendingPathComponent("keep.pdf")
+        try Self.makePDF(input, pages: 1)
+        let original = try Data(contentsOf: input)
+        // 用必然失败的步骤（章图缺失），naming=.overwrite 且输出目录=输入目录
+        let wf = WorkflowDefinition(name: "会失败", steps: [.stamp(sealPath: "/tmp/does-not-exist-\(UUID().uuidString).png", position: "center", marginMM: 10, page: "first", sizeMM: 20)])
+        let summary = WorkflowBatchRunner.run(inputs: [input], workflow: wf,
+                                              options: .init(outputDirectory: dir, naming: .overwrite))
+        XCTAssertEqual(summary.failed, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: input.path), "overwrite 失败绝不能删除源文件")
+        XCTAssertEqual(try Data(contentsOf: input), original, "源文件内容必须保持不变")
+    }
+
+    func testEncryptThenNextStepUsesNewPassword() throws {
+        let input = tmp.appendingPathComponent("enc-flow.pdf")
+        try Self.makePDF(input, pages: 1)
+        let out = tmp.appendingPathComponent("enc-flow-out.pdf")
+        // 加密后紧跟灰度步骤：必须用新密码打开刚加密的中间文件
+        let r = try PDFWorkflowRunner.run(inputURL: input, outputURL: out, steps: [
+            .encrypt(password: "secret"),
+            .grayscale,
+        ])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: r.finalURL.path))
+        let doc = try PDFDocumentService.open(url: r.finalURL, password: "secret")
+        XCTAssertEqual(doc.pageCount, 1)
+        // 解密后继续步骤也应成功
+        let out2 = tmp.appendingPathComponent("enc-flow-out2.pdf")
+        let r2 = try PDFWorkflowRunner.run(inputURL: input, outputURL: out2, steps: [
+            .encrypt(password: "secret"),
+            .decrypt(password: "secret"),
+            .grayscale,
+        ])
+        let d2 = try PDFDocumentService.open(url: r2.finalURL)
+        XCTAssertEqual(d2.pageCount, 1)
+    }
+
+    func testExtractFieldsAloneDoesNotFailOnExistingOutput() throws {
+        let input = tmp.appendingPathComponent("extract-solo.pdf")
+        try Self.makePDF(input, pages: 1)
+        let out = tmp.appendingPathComponent("extract-solo-out.pdf")
+        // 预置同名输出，验证 extractFields 作为最后一步不会因 copy 覆盖报错
+        try Data("occupied".utf8).write(to: out)
+        let r = try PDFWorkflowRunner.run(inputURL: input, outputURL: out, steps: [.extractFields(ruleID: "invoice", format: "json")])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: r.finalURL.path))
+        XCTAssertGreaterThan(try Data(contentsOf: out).count, 100)
+    }
+
+    func testConcurrentContinueOnErrorFalseAndUniqueOutputs() throws {
+        let dir = tmp.appendingPathComponent("conc-src")
+        let sub = dir.appendingPathComponent("sub")
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        // 两个不同目录但同名 base 的文件，并发输出不能互相覆盖
+        try Self.makePDF(dir.appendingPathComponent("same.pdf"), pages: 1)
+        try Self.makePDF(sub.appendingPathComponent("same.pdf"), pages: 2)
+        let outDir = tmp.appendingPathComponent("conc-out")
+        let wf = WorkflowDefinition(name: "灰度", steps: [.grayscale])
+        let summary = WorkflowBatchRunner.run(inputs: [dir.appendingPathComponent("same.pdf"), sub.appendingPathComponent("same.pdf")],
+                                              workflow: wf,
+                                              options: .init(outputDirectory: outDir, naming: .suffix, maxConcurrency: 2))
+        XCTAssertEqual(summary.succeeded, 2)
+        let paths = Set(summary.outcomes.compactMap { $0.outputPath })
+        XCTAssertEqual(paths.count, 2, "并发同名输入应预占不同输出文件")
+        // continueOnError=false：并发遇到失败后不应继续全部成功
+        let bad = dir.appendingPathComponent("bad.pdf")
+        try Data("not pdf".utf8).write(to: bad)
+        let dir2 = tmp.appendingPathComponent("conc-src2")
+        try FileManager.default.createDirectory(at: dir2, withIntermediateDirectories: true)
+        let good1 = dir2.appendingPathComponent("g1.pdf"), good2 = dir2.appendingPathComponent("g2.pdf"), bad2 = dir2.appendingPathComponent("bad2.pdf")
+        try Self.makePDF(good1, pages: 1); try Self.makePDF(good2, pages: 1)
+        try Data("bad".utf8).write(to: bad2)
+        let summaryStop = WorkflowBatchRunner.run(inputs: [bad2, good1, good2], workflow: wf,
+                                                  options: .init(outputDirectory: tmp.appendingPathComponent("conc-out2"), naming: .suffix, continueOnError: false, maxConcurrency: 2))
+        XCTAssertLessThan(summaryStop.outcomes.count, 3, "并发模式下 continueOnError=false 应在失败后停止调度")
+    }
+}
