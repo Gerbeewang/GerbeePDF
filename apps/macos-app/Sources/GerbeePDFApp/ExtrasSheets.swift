@@ -1824,71 +1824,268 @@ struct CompareSheet: View {
     }
 }
 
-// MARK: - 导入转换（HTML / Word / 文本 / Markdown → PDF）
+// MARK: - 导入转换（HTML / Word / 文本 / Markdown / 图片 → PDF）
 
 struct ImportSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
-    @State private var inputURL: URL?
+    @State private var inputURLs: [URL] = []
     @State private var landscape = false
-    @State private var margin: Double = 56
+    @State private var paperChoice = 0 // 0 A4 1 A3 2 A5 3 Letter 4 自定义
+    @State private var customW = "210"; @State private var customH = "297"
+    @State private var marginText = "20"
+    @State private var marginUnit: LengthUnit = .mm
     @State private var fontSize: Double = 14
+    @State private var scale: Double = 1.0
     @State private var showPageNumbers = true
+    @State private var htmlEngine: PDFImportService.Options.HTMLEngine = .webkit
+    @State private var useLibreOffice = false
+    @State private var imageFit: PDFImportService.Options.ImageFit = .contain
+    @State private var previewImage: NSImage?
+    @State private var resultLines: [String] = []
+    @State private var failedURLs: [URL] = []
+    @State private var batchOutputDir: URL?
+    @State private var running = false
+
+    private var pageSize: CGSize {
+        switch paperChoice {
+        case 1: return CGSize(width: 841.89, height: 1190.55)
+        case 2: return CGSize(width: 419.53, height: 595.28)
+        case 3: return CGSize(width: 612, height: 792)
+        case 4:
+            return CGSize(width: LengthUnit.mm.toPoints(Double(customW) ?? 210),
+                          height: LengthUnit.mm.toPoints(Double(customH) ?? 297))
+        default: return CGSize(width: 595.28, height: 841.89)
+        }
+    }
+
+    private var marginPoints: CGFloat {
+        (LengthUnit.parsePoints(marginText, defaultUnit: marginUnit) ?? LengthUnit.mm.toPoints(20))
+    }
+
+    private var options: PDFImportService.Options {
+        PDFImportService.Options(pageSize: pageSize, landscape: landscape, margin: marginPoints,
+                                 fontSize: CGFloat(fontSize), showPageNumbers: showPageNumbers,
+                                 scale: CGFloat(scale), htmlEngine: htmlEngine,
+                                 useLibreOffice: useLibreOffice, imageFit: imageFit)
+    }
+
+    private var currentKind: PDFImportService.SourceKind? {
+        inputURLs.first.map { PDFImportService.kind(for: $0) }
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("导入并转为 PDF").font(.title2.bold())
-            Text("支持 HTML、Word（.doc/.docx/.odt）、RTF、纯文本（.txt）与 Markdown（.md），使用系统排版引擎生成矢量 PDF。").font(.callout).foregroundStyle(.secondary)
+            Text("支持 HTML、Word（.doc/.docx/.odt）、RTF、纯文本、Markdown、图片（PNG/JPG/HEIC/TIFF 等）；HTML 使用 WebKit 高保真渲染并强制离线（拦截全部 http(s) 外链、限制只能读取 HTML 所在目录）。")
+                .font(.callout).foregroundStyle(.secondary)
             HStack {
-                Button("选择文件…") { pick() }
-                Text(inputURL?.lastPathComponent ?? "未选择文件").font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                Button("选择文件…（可多选）") { pick() }
+                Button("选择文件夹…") { pickFolder() }.controlSize(.small)
+                Text(inputURLs.isEmpty ? "未选择文件" :
+                        (inputURLs.count == 1 ? inputURLs[0].lastPathComponent : "已选 \(inputURLs.count) 个文件（批量按扩展名分派）"))
+                    .font(.callout).foregroundStyle(.secondary).lineLimit(1)
             }
-            if let u = inputURL {
-                Text("识别类型：\(PDFImportService.kind(for: u).displayName)").font(.caption).foregroundStyle(.secondary)
-            }
-            HStack {
-                Text("纸张"); Picker("", selection: $landscape) {
-                    Text("A4 纵向").tag(false); Text("A4 横向").tag(true)
-                }.labelsHidden()
+            if let url = inputURLs.first {
+                Text("识别类型：\(PDFImportService.kind(for: url).displayName)").font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                Text("页边距"); TextField("56", value: $margin, format: .number).frame(width: 60); Text("pt")
-                Text("字号"); TextField("14", value: $fontSize, format: .number).frame(width: 60); Text("pt")
+                Text("纸张")
+                Picker("", selection: $paperChoice) {
+                    Text("A4").tag(0); Text("A3").tag(1); Text("A5").tag(2); Text("Letter").tag(3); Text("自定义").tag(4)
+                }.labelsHidden().frame(width: 120)
+                Picker("方向", selection: $landscape) {
+                    Text("纵向").tag(false); Text("横向").tag(true)
+                }.labelsHidden().frame(width: 100)
+                if paperChoice == 4 {
+                    TextField("210", text: $customW).frame(width: 50); Text("×")
+                    TextField("297", text: $customH).frame(width: 50); Text("mm")
+                }
             }
-            Toggle("页脚显示页码", isOn: $showPageNumbers)
             HStack {
+                Text("页边距")
+                TextField("20", text: $marginText).frame(width: 60)
+                Picker("", selection: $marginUnit) {
+                    ForEach(LengthUnit.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.labelsHidden().frame(width: 70)
+                Text("字号")
+                TextField("14", value: $fontSize, format: .number).frame(width: 46)
+                Text("缩放")
+                TextField("1.0", value: $scale, format: .number).frame(width: 46)
+                Toggle("页脚页码", isOn: $showPageNumbers)
+            }.font(.callout)
+            if let kind = currentKind {
+                if kind == .html {
+                    HStack {
+                        Text("HTML 引擎")
+                        Picker("", selection: $htmlEngine) {
+                            ForEach(PDFImportService.Options.HTMLEngine.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                        }.labelsHidden().frame(width: 230)
+                        Text("WebKit 全程离线：外链资源被拦截").font(.caption).foregroundStyle(.orange)
+                    }
+                }
+                if kind == .word {
+                    HStack {
+                        Toggle("使用 LibreOffice 高保真（需已安装可选扩展）", isOn: $useLibreOffice)
+                        Text(WordExporter.findLibreOffice() == nil ? "未检测到 LibreOffice，将使用基础排版" : "已检测到 LibreOffice")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.font(.callout)
+                }
+                if kind == .image {
+                    HStack {
+                        Text("图片适配")
+                        Picker("", selection: $imageFit) {
+                            ForEach(PDFImportService.Options.ImageFit.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                        }.labelsHidden().frame(width: 190)
+                    }.font(.callout)
+                }
+            }
+            if let img = previewImage {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("首页预览").font(.caption).foregroundStyle(.secondary)
+                    Image(nsImage: img).resizable().scaledToFit().frame(maxHeight: 160)
+                        .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+            }
+            if !resultLines.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(resultLines.enumerated()), id: \.offset) { _, line in
+                            Text(line).font(.caption.monospaced()).foregroundStyle(line.hasPrefix("FAIL") ? .red : .primary)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 70)
+                    .padding(6).background(Color(nsColor: .textBackgroundColor)).clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+            HStack {
+                Button("生成首页预览") { renderPreview() }.controlSize(.small).disabled(inputURLs.isEmpty || running)
+                if !failedURLs.isEmpty {
+                    Button("重试失败项（\(failedURLs.count)）") { retryFailed() }.controlSize(.small).disabled(batchOutputDir == nil)
+                }
+                if running { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("转换并打开") { run() }.buttonStyle(.borderedProminent).disabled(inputURL == nil)
+                Button(inputURLs.count <= 1 ? "转换并打开" : "批量转换 \(inputURLs.count) 个文件") { run() }
+                    .buttonStyle(.borderedProminent).disabled(inputURLs.isEmpty || running)
             }
-        }.padding(22).frame(width: 560)
+        }.padding(22).frame(width: 660, height: 620)
     }
 
     private func pick() {
         let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        var types: [UTType] = [.html, .rtf, .plainText, .text]
+        panel.allowsMultipleSelection = true
+        var types: [UTType] = [.html, .rtf, .plainText, .text, .png, .jpeg, .tiff, .image,
+                               .heic, .bmp, .gif]
         if let docx = UTType(filenameExtension: "docx") { types.append(docx) }
         if let doc = UTType(filenameExtension: "doc") { types.append(doc) }
         if let odt = UTType(filenameExtension: "odt") { types.append(odt) }
         if let md = UTType(filenameExtension: "md") { types.append(md) }
         panel.allowedContentTypes = types
-        panel.message = "选择要转换为 PDF 的文档"
-        if panel.runModal() == .OK { inputURL = panel.url }
+        panel.message = "选择要转换为 PDF 的文档或图片"
+        if panel.runModal() == .OK { inputURLs = panel.urls }
+    }
+
+    private func pickFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true; panel.canChooseFiles = false
+        panel.message = "选择包含待转换文档的文件夹"
+        guard panel.runModal() == .OK, let dir = panel.url else { return }
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        inputURLs = files.filter { PDFImportService.kind(for: $0) != .text || ["txt", "text"].contains($0.pathExtension.lowercased()) || PDFImportService.supportedExtensions.contains($0.pathExtension.lowercased()) }
+            .filter { PDFImportService.supportedExtensions.contains($0.pathExtension.lowercased()) }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    private func renderPreview() {
+        guard let input = inputURLs.first else { return }
+        let opts = options
+        previewImage = nil
+        let kind = PDFImportService.kind(for: input)
+        if kind == .image {
+            if let cg = ImageSupport.orientedCGImage(from: input) {
+                previewImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+            return
+        }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-import-preview-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        running = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { DispatchQueue.main.async { running = false } }
+            do {
+                _ = try PDFImportService.importToPDF(inputURL: input, outputURL: tmp, options: opts)
+                guard let doc = try? PDFDocumentService.open(url: tmp), let p = doc.page(at: 0),
+                      let cg = PDFExtrasSupport.renderRGB(page: p, dpi: 72, maxPixelDimension: 700) else { return }
+                let ns = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                DispatchQueue.main.async { previewImage = ns }
+            } catch {
+                DispatchQueue.main.async { state.errorMessage = error.localizedDescription }
+            }
+        }
     }
 
     private func run() {
-        guard let input = inputURL else { return }
-        let out = FileManager.default.temporaryDirectory
-            .appendingPathComponent("gerbee-import-\(UUID().uuidString)-\(input.deletingPathExtension().lastPathComponent).pdf")
-        let options = PDFImportService.Options(landscape: landscape, margin: CGFloat(margin),
-                                               fontSize: CGFloat(fontSize), showPageNumbers: showPageNumbers)
-        dismiss()
-        state.runTask("正在转换文档为 PDF…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
-        }) { progress in
-            let pages = try PDFImportService.importToPDF(inputURL: input, outputURL: out, options: options, progress: progress)
-            return "已转换 \(pages) 页（预览满意后按 ⌘S 另存为）"
+        let files = inputURLs
+        let opts = options
+        if files.count == 1 {
+            let input = files[0]
+            let out = FileManager.default.temporaryDirectory
+                .appendingPathComponent("gerbee-import-\(UUID().uuidString)-\(input.deletingPathExtension().lastPathComponent).pdf")
+            dismiss()
+            state.runTask("正在转换文档为 PDF…", onSuccess: { _ in
+                Task { @MainActor in state.open(url: out) }
+            }) { progress in
+                let pages = try PDFImportService.importToPDF(inputURL: input, outputURL: out, options: opts, progress: progress)
+                return "已转换 \(pages) 页（预览满意后按 ⌘S 另存为）"
+            }
+            return
+        }
+        // 批量：选择输出目录
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+        panel.prompt = "输出到此目录"
+        guard panel.runModal() == .OK, let dir = panel.url else { return }
+        batchOutputDir = dir
+        convertBatch(files, dir: dir, opts: opts)
+    }
+
+    private func retryFailed() {
+        guard let dir = batchOutputDir, !failedURLs.isEmpty else { return }
+        let files = failedURLs
+        failedURLs = []
+        convertBatch(files, dir: dir, opts: options)
+    }
+
+    private func convertBatch(_ files: [URL], dir: URL, opts: PDFImportService.Options) {
+        running = true
+        resultLines = []
+        let pw = state.currentPassword
+        DispatchQueue.global(qos: .userInitiated).async {
+            var lines: [String] = []
+            var fails: [URL] = []
+            var ok = 0
+            for input in files {
+                let base = input.deletingPathExtension().lastPathComponent
+                let out = PDFDocumentService.uniqueFileURL(directory: dir, baseName: base, ext: "pdf")
+                do {
+                    let pages = try PDFImportService.importToPDF(inputURL: input, outputURL: out, options: opts)
+                    ok += 1
+                    lines.append("OK  \(input.lastPathComponent) -> \(out.lastPathComponent)（\(pages) 页）")
+                } catch {
+                    fails.append(input)
+                    lines.append("FAIL \(input.lastPathComponent)：\(error.localizedDescription)")
+                }
+            }
+            lines.append("完成：成功 \(ok) 个，失败 \(fails.count) 个")
+            let finalLines = lines, finalFails = fails, finalDir = dir
+            DispatchQueue.main.async {
+                running = false
+                resultLines = finalLines
+                failedURLs = finalFails
+                batchOutputDir = finalDir
+                state.showToast("批量转换完成：成功 \(ok) 个，失败 \(finalFails.count) 个")
+                _ = pw
+            }
         }
     }
 }

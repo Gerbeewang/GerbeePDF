@@ -64,7 +64,7 @@ func printUsage() {
       metadata <pdf> --out <pdf> [--title T] [--author A] [--subject S] [--keywords "k1,k2"] [--created YYYY-MM-DD] [--modified YYYY-MM-DD] [--out-dir <目录>]
       prepress <pdf> --out <pdf> [--flatten] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--grayscale|--invert] [--keep-vector] [--binarize 180] [--background-only] [--title T]
       compare <left.pdf> <right.pdf> [--mode both|text|visual] [--threshold 0.01] [--pages 1-10] [--dpi 150] [--pair index|smart] [--no-denoise] [--shift 1] [--ocr] [--out report.md] [--json report.json] [--pdf-highlight report.pdf]
-      import <doc> --out <pdf> [--landscape] [--margin 56] [--font 14]
+      import <doc> --out <pdf> [--landscape] [--paper a4|a3|a5|letter|legal|210x297mm] [--margin 56] [--margin 10mm] [--font 14] [--scale 1.0] [--html-engine webkit|text] [--libreoffice] [--fit contain|original|cover] [--retry] [--out-dir <目录>]
       workflow <pdf> --out <pdf> --steps "compress:balanced;watermark:机密;grayscale;flatten"
     """)
 }
@@ -74,7 +74,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -696,13 +696,58 @@ case "compare":
     } catch { fail(error.localizedDescription) }
 
 case "import":
-    guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <文档> --out <pdf>") }
-    let options = PDFImportService.Options(landscape: switches.contains("landscape"),
-                                           margin: CGFloat(Double(flags["margin"] ?? "56") ?? 56),
-                                           fontSize: CGFloat(Double(flags["font"] ?? "14") ?? 14))
+    guard pos.count >= 1 else { fail("需要 <文档> --out <pdf> 或 --out-dir <目录>") }
     do {
-        let pages = try PDFImportService.importToPDF(inputURL: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), options: options)
-        print("已转换 \(pages) 页 -> \(outPath)")
+        // 选项解析：纸张 / mm 边距 / 缩放 / HTML 引擎 / LibreOffice / 图片适配
+        let pageSize = flags["paper"].flatMap { PageLayoutService.parsePaperSize($0) } ?? CGSize(width: 595.28, height: 841.89)
+        let marginPt = flags["margin"].flatMap { LengthUnit.parsePoints($0, defaultUnit: .pt) } ?? 56
+        let engine: PDFImportService.Options.HTMLEngine = (flags["html-engine"]?.lowercased() == "text") ? .text : .webkit
+        let fit: PDFImportService.Options.ImageFit
+        switch (flags["fit"] ?? "contain").lowercased() {
+        case "original": fit = .original
+        case "cover": fit = .cover
+        default: fit = .contain
+        }
+        let options = PDFImportService.Options(pageSize: pageSize,
+                                               landscape: switches.contains("landscape"),
+                                               margin: marginPt,
+                                               fontSize: CGFloat(Double(flags["font"] ?? "14") ?? 14),
+                                               scale: CGFloat(Double(flags["scale"] ?? "1.0") ?? 1.0),
+                                               htmlEngine: engine,
+                                               useLibreOffice: switches.contains("libreoffice"),
+                                               imageFit: fit)
+        if let outDir = flags["out-dir"] {
+            // 批量：按扩展名分派，逐个转换；失败继续（--retry 时失败项重试一次）
+            let dir = URL(fileURLWithPath: outDir)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let inputs = pos.map { URL(fileURLWithPath: $0) }
+            var ok = 0, failed = 0
+            for input in inputs {
+                let base = input.deletingPathExtension().lastPathComponent
+                let out = PDFDocumentService.uniqueFileURL(directory: dir, baseName: base, ext: "pdf")
+                var converted = false
+                var lastError: Error?
+                for attempt in 0..<(switches.contains("retry") ? 2 : 1) {
+                    do {
+                        let pages = try PDFImportService.importToPDF(inputURL: input, outputURL: out, options: options)
+                        print("OK  \(input.lastPathComponent) -> \(out.lastPathComponent)（\(pages) 页）\(attempt > 0 ? " [重试成功]" : "")")
+                        converted = true; ok += 1
+                        break
+                    } catch { lastError = error; if FileManager.default.fileExists(atPath: out.path) { try? FileManager.default.removeItem(at: out) } }
+                }
+                if !converted {
+                    failed += 1
+                    print("FAIL \(input.lastPathComponent)：\(lastError?.localizedDescription ?? "未知错误")")
+                }
+            }
+            print("批量转换完成：成功 \(ok) 个，失败 \(failed) 个 -> \(outDir)")
+            if ok == 0 && failed > 0 { exit(1) }
+        } else {
+            guard let outPath = flags["out"] else { fail("需要 --out <pdf> 或 --out-dir <目录>") }
+            let pages = try PDFImportService.importToPDF(inputURL: URL(fileURLWithPath: pos[0]),
+                                                        outputURL: URL(fileURLWithPath: outPath), options: options)
+            print("已转换 \(pages) 页 -> \(outPath)")
+        }
     } catch { fail(error.localizedDescription) }
 
 case "workflow":
