@@ -80,6 +80,7 @@ func printUsage() {
       compare <left.pdf> <right.pdf> [--mode both|text|visual] [--threshold 0.01] [--pages 1-10] [--dpi 150] [--pair index|smart] [--no-denoise] [--shift 1] [--ocr] [--out report.md] [--json report.json] [--pdf-highlight report.pdf]
       import <doc> --out <pdf> [--landscape] [--paper a4|a3|a5|letter|legal|210x297mm] [--margin 56] [--margin 10mm] [--font 14] [--scale 1.0] [--html-engine webkit|text] [--libreoffice] [--fit contain|original|cover] [--retry] [--out-dir <目录>]
       workflow <pdf> --out <pdf> --steps "compress:balanced;watermark:机密;grayscale;flatten"
+      rename-from <list.csv> <目录或文件...> [--match order|key|field] [--key-col 名称] [--field-col 发票号码] [--rule invoice] [--template "{序号:3}_{客户}"] [--dry-run] [--apply] [--undo] [--csv map.csv]
       rename <文件或目录...> [--rule invoice|contract|waybill|title] [--template "{发票号码}_{开票日期:yyyyMMdd}"] [--regex "字段=正则"] [--dry-run] [--apply] [--conflict suffix|skip] [--force] [--undo] [--csv map.csv]
     """)
 }
@@ -1107,6 +1108,51 @@ case "workflow":
         let r = try PDFWorkflowRunner.run(inputURL: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), steps: steps, password: password)
         for line in r.log { print(line) }
         print("工作流完成 -> \(outPath)")
+    } catch { fail(error.localizedDescription) }
+
+case "rename-from":
+    do {
+        if switches.contains("undo") {
+            let r = RenameEngine.undoLast()
+            print("已撤销重命名：恢复 \(r.restored) 个文件" + (r.failed.isEmpty ? "" : "，失败：\(r.failed.joined(separator: "；"))"))
+            break
+        }
+        guard pos.count >= 2 else { fail("用法: gerbeepdf rename-from <list.csv> <目录/文件...> [--match order|key|field] [--template \"{序号:3}_{客户}\"] [--dry-run] [--apply]") }
+        let table = try RenameFromListService.loadList(from: URL(fileURLWithPath: pos[0]))
+        var files: [URL] = []
+        for p in pos.dropFirst() {
+            let u = URL(fileURLWithPath: p)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue {
+                let c = (try? FileManager.default.contentsOfDirectory(at: u, includingPropertiesForKeys: nil)) ?? []
+                files.append(contentsOf: c.filter { $0.pathExtension.lowercased() == "pdf" })
+            } else { files.append(u) }
+        }
+        guard !files.isEmpty else { fail("未找到 PDF 文件") }
+        let mode: RenameFromListService.MatchMode = RenameFromListService.MatchMode(rawValue: (flags["match"] ?? "order").lowercased()) ?? .order
+        let ruleSet = FieldRuleSet.byID(flags["rule"] ?? "invoice") ?? .invoice
+        let policy: RenameConflictPolicy = (flags["conflict"] ?? "suffix") == "skip" ? .skip : .appendSuffix
+        let opts = RenameFromListService.Options(matchMode: mode, keyColumn: flags["key-col"], ruleSet: ruleSet,
+                                                 fieldColumn: flags["field-col"], fieldName: flags["field-name"] ?? "发票号码",
+                                                 template: flags["template"] ?? "{序号:3}_{客户}",
+                                                 conflictPolicy: policy, allowOCR: !switches.contains("no-ocr"))
+        let items = try RenameFromListService.plan(files: files, table: table, options: opts, password: password)
+        print("清单匹配（\(mode.displayName)）：清单 \(table.rows.count) 行 / 文件 \(files.count) 个")
+        for it in items {
+            let status = it.missingFields.isEmpty ? (it.conflict ? "冲突" : "就绪") : "待确认"
+            print("[\(status)] \(it.originalName) -> \(it.newName)  \(it.fieldSummary)\(it.reason.isEmpty ? "" : "  （\(it.reason)）")")
+        }
+        if let csvPath = flags["csv"] {
+            try RenameFromListService.exportMappingCSV(items: items).write(toFile: csvPath, atomically: true, encoding: .utf8)
+            print("对照表 -> \(csvPath)")
+        }
+        if switches.contains("apply") && !switches.contains("dry-run") {
+            let r = RenameEngine.apply(items: items)
+            let ok = r.results.filter { $0.success }.count
+            print("已执行重命名：成功 \(ok) 个，失败 \(r.results.count - ok) 个（rename --undo 可撤销）")
+        } else {
+            print("试运行：未修改任何文件（加 --apply 执行）")
+        }
     } catch { fail(error.localizedDescription) }
 
 case "rename":

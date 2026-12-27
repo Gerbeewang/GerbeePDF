@@ -348,6 +348,7 @@ struct ContentView: View {
         .sheet(isPresented: $state.showStructuredDataSheet) { StructuredDataSheet() }
         .sheet(isPresented: $state.showAIAssistantSheet) { AIAssistantSheet() }
         .sheet(isPresented: $state.showInvoicePackSheet) { InvoicePackSheet() }
+        .sheet(isPresented: $state.showRenameFromListSheet) { RenameFromListSheet() }
         .alert("提示", isPresented: Binding(get: { state.errorMessage != nil }, set: { if !$0 { state.errorMessage = nil } })) {
             Button("好") { state.errorMessage = nil }
         } message: { Text(state.errorMessage ?? "") }

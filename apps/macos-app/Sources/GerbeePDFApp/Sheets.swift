@@ -896,6 +896,7 @@ struct MetadataSheet: View {
                         toolButton("表格/键值导出", "tablecells", .teal) { st in st.showStructuredDataSheet = true }
                         toolButton("AI 助手", "sparkles", .purple) { st in st.showAIAssistantSheet = true }
                         toolButton("发票识别拼版", "doc.text.image", .green) { st in st.showInvoicePackSheet = true }
+                        toolButton("按清单改名", "list.bullet.rectangle", .brown) { st in st.showRenameFromListSheet = true }
                     }
                 }
                 .padding(.trailing, 8)

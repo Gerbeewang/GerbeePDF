@@ -98,6 +98,7 @@
 | 功能 | 怎么使用（使用教程） |
 |---|---|
 | 批量工作流 | 点「更多」→「批量工作流」（或文件菜单 →「批量工作流…」）→ 用下方按钮添加步骤（压缩 / 水印 / 页眉页脚 / 设置属性 / 灰度 / 反色 / 拍平 / OCR / 导出图片 / 导出 Word）→ 用上下箭头调整顺序、垃圾桶删除 → 点「运行工作流」，按顺序一次完成全部步骤。 |
+| 按外部清单批量改名与编号 | 点「更多」→「按清单改名」→ 选择清单 CSV/TSV（GBK/UTF-8 自动识别；XLSX 请先另存为 CSV）→ 添加 PDF 文件夹 → 选匹配方式（**顺序一一对应** / **按关键字匹配文件名**（自动忽略空白/大小写/数字前导零）/ **按提取字段匹配**）→ 设模板（可用清单列名 `{客户}`、`{序号:3}`、`{原文件名}`）→ 点「生成预览」（未匹配项标记「待确认」不会误改）→「执行重命名」→ 可撤销上次。 |
 | 按内文规则批量重命名 | 点「更多」→「批量重命名」（Finder 右键「按内容批量重命名…」也可）→ 添加文件/文件夹 → 选规则模板（发票 / 合同 / 运单 / 通用标题）或填**自定义正则**（字段名=正则）→ 编辑**命名模板**（占位符 `{发票号码}`、`{开票日期:yyyyMMdd}`、`{金额}`、`{序号:3}`、`{原文件名}`）→ 选冲突策略（自动追加 -2 / 冲突跳过）与是否扫描件 OCR → 点「生成预览」查看原名→新名、字段来源与置信度（缺失字段标「待确认」不会改名，可手改新名/取消勾选）→ 点「执行重命名」（只改文件名不改内容）→ 可点「撤销上次重命名」还原。 |
 
 ## 九、打印
@@ -173,6 +174,7 @@
 | 键值导出 | `gerbeepdf kv file.pdf --out out.json [--rule invoice|contract|waybill|title] [--format json|csv|xls] [--pages 1-3]` |
 | 导入转 PDF | `gerbeepdf import page.html --out page.pdf [--html-engine webkit|text] [--paper a4] [--margin 10mm] [--scale 1.0] [--libreoffice] [--fit contain|original|cover]`（批量：`gerbeepdf import --out-dir ./out --retry a.html b.docx c.png`） |
 | 批量工作流 | `gerbeepdf workflow file.pdf --out out.pdf --steps "compress:balanced;watermark:机密;flatten"` |
+| 按清单批量改名 | `gerbeepdf rename-from list.csv ./dir --match order|key|field [--key-col 名称] [--field-col 发票号 --field-name 发票号码] --template "{序号:3}_{客户}" [--dry-run] [--apply] [--csv map.csv]`（`rename --undo` 撤销） |
 | 批量重命名（按内文） | `gerbeepdf rename ./dir --rule invoice --template "{发票号码}_{开票日期:yyyyMMdd}" --dry-run`（`--apply` 执行；`--regex "字段=正则"` 自定义；`--conflict suffix|skip`；`--csv map.csv` 导出对照表；`rename --undo` 撤销上次） |
 
 > 提示：命令行完整用法可随时运行 `gerbeepdf help` 查看；所有命令的 `--out` 均写入新文件，不会修改源文件。
