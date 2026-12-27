@@ -778,6 +778,7 @@ struct MetadataSheet: View {
                         toolButton("批量盖章", "seal.fill", .pink) { st in st.showBatchStampSheet = true }
                         toolButton("表格/键值导出", "tablecells", .teal) { st in st.showStructuredDataSheet = true }
                         toolButton("AI 助手", "sparkles", .purple) { st in st.showAIAssistantSheet = true }
+                        toolButton("发票识别拼版", "doc.text.image", .green) { st in st.showInvoicePackSheet = true }
                     }
                 }
                 .padding(.trailing, 8)

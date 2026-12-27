@@ -90,6 +90,7 @@
 | 印前处理链（拍平 + 转色 + 改属性） | 点「更多」→「印前处理链」→ 勾选要组合的步骤（拍平含保留文本层/固化表单/书签/元数据；颜色转换含矢量灰度/二值化/仅背景反色；文档属性）→ 点「执行印前处理链」，一次输出单个新文件。 |
 | 元素体积分析 | 点「更多」→「元素体积分析」，列出文档中体积最大的对象（图片、字体、内容流等），可帮你判断该怎么压缩。 |
 | AI 助手（问答 / 总结 / 智能目录） | 点「更多」→「AI 助手」：**本地优先**（macOS 26+ 且系统模型可用时用 Apple 本地模型，否则自动降级为本地抽取式兜底，不联网；外部 API 默认关闭）。可「加载/索引文档内容」（扫描件可勾 OCR）→ ① **AI 问答**：输入问题，回答只依据文档片段并附页码出处（点击引用跳转），文档外问题明确拒答；② **长文档总结**：按章节生成摘要与要点，可导出 Markdown；③ **智能目录**：从标题层级生成目录树，点击跳转，可「写入书签并另存为…」。 |
+| 发票识别与拼版 | 点「更多」→「发票识别拼版」→ 添加 PDF/文件夹 → 点「识别发票」查看每张类型（专票/普票/电子发票/行程单）、发票号、日期、金额（可手工修正）→ 选每张张数（2/4/6/8）、纸张（A4/A5）、方向、排序（原顺序/金额/日期）、裁白边/汇总行/发票标签 → 点「生成拼版 PDF…」。横向发票会自动旋转，页脚显示本页合计与总计。 |
 | 表格与键值结构化导出 | 点「更多」→「表格/键值导出」→ 选「表格导出」或「键值对导出」→ 选格式（CSV / Excel 2003 XML(.xls) / JSON）、范围、是否 OCR 与跨页合并（键值可选发票/合同/运单规则）→ 点「识别表格 / 提取键值」→ 表格可逐格修改列名/删行 → 点「导出…」。CSV 带 UTF-8 BOM 兼容 Excel 中文；JSON 保留合并单元格 rowspan/colspan 与来源页码。 |
 
 ## 八、批量工作流
@@ -146,6 +147,7 @@
 | 清理元数据 | `gerbeepdf clean-meta file.pdf --out clean.pdf` |
 | 真涂黑 | `gerbeepdf redact file.pdf --page 1 --rect 40,740,200,40 --out red.pdf` |
 | 骑缝章 | `gerbeepdf straddle-seal file.pdf --seal seal.png --out out.pdf [--edge left|right|top] [--width 40mm] [--height 40mm] [--offset 5mm] [--pages all|odd|even|1-10]` |
+| 发票识别与拼版 | `gerbeepdf invoice-pack a.pdf b.pdf --out packed.pdf [--per-sheet 4] [--paper a4|a5] [--landscape] [--sort order|amount|date] [--json info.json]` |
 | 批量盖章 | `gerbeepdf stamp a.pdf b.pdf --seal seal.png --out ./stamped [--pos bottom-right] [--margin 15mm] [--page last] [--size 40mm]`（也支持 `--keyword 签章处 --keyword-side right`、`--rect x,y,w,h`、`--overwrite`、`--ocr`） |
 | 体积分析 | `gerbeepdf analyze file.pdf` |
 | OCR | `gerbeepdf ocr scan.pdf --out searchable.pdf` |

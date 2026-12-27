@@ -140,6 +140,7 @@ final class AppState: ObservableObject {
     @Published var showBatchStampSheet = false
     @Published var showStructuredDataSheet = false
     @Published var showAIAssistantSheet = false
+    @Published var showInvoicePackSheet = false
 
     // 任务队列（并发请求排队执行，不丢弃）
     private struct QueuedTask {

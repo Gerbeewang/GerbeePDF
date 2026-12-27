@@ -70,6 +70,7 @@ func printUsage() {
       repair <pdf> --out <pdf> [--diagnose-only] [--report report.json] [--strength light|standard|salvage] [--allow-permission-bypass] [--deskew] [--password pw]
       flatten <pdf> --out <pdf> [--pages 1-3] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--keep-metadata]
       color <pdf> --mode grayscale|invert|adjust|cmyk --out <pdf> [--keep-vector] [--binarize 180] [--background-only] [--brightness 0] [--contrast 1] [--saturation 1] [--dpi 150]
+      invoice-pack <pdf...> --out packed.pdf [--per-sheet 4] [--paper a4|a5] [--landscape] [--sort order|amount|date] [--no-trim] [--no-summary] [--json info.json]
       stamp <pdf...> --seal seal.png --out <目录或pdf> [--pos bottom-right|center|top-left|...] [--margin 15mm] [--page last|first|all|odd|even|1-3] [--size 40mm] [--keyword 签章 --keyword-side right --keyword-gap 5mm] [--rect x,y,w,h] [--overwrite] [--ocr]
       straddle-seal <pdf> --seal seal.png --out <pdf> [--edge left|right|top] [--width 40mm] [--height 40mm] [--offset 5mm] [--pages all|odd|even|first|last|1-10]
       bleed <pdf> --out <pdf> [--bleed 3mm] [--mode extend|marks] [--fill edge|scale|white] [--marks crop,fold,register,colorbar,info] [--fold-at 105mm] [--mark-area 5mm]
@@ -87,7 +88,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "exact", "strict-below", "keep-text", "priority", "images", "no-page-comments", "overwrite", "no-merge-pages", "sheet-per-table", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "no-trim", "no-summary", "no-label", "exact", "strict-below", "keep-text", "priority", "images", "no-page-comments", "overwrite", "no-merge-pages", "sheet-per-table", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -791,6 +792,31 @@ case "color":
     do {
         try ColorService.convert(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
         print("\(mode.displayName)完成 -> \(outPath)")
+    } catch { fail(error.localizedDescription) }
+
+case "invoice-pack":
+    guard pos.count >= 1, let outPath = flags["out"] else { fail("用法: gerbeepdf invoice-pack <pdf...> --out packed.pdf [--per-sheet 4] [--paper a4] [--sort order|amount|date]") }
+    do {
+        let paper = flags["paper"].flatMap { PageLayoutService.parsePaperSize($0) } ?? CGSize(width: 595.28, height: 841.89)
+        let sort: InvoiceService.SortOrder = (flags["sort"]?.lowercased() == "amount") ? .amount : ((flags["sort"]?.lowercased() == "date") ? .date : .order)
+        let opts = InvoiceService.PackOptions(perSheet: max(1, Int(flags["per-sheet"] ?? "4") ?? 4),
+                                              paperSize: paper, landscape: switches.contains("landscape"),
+                                              sort: sort,
+                                              trimWhitespace: !switches.contains("no-trim"),
+                                              showSummary: !switches.contains("no-summary"),
+                                              showInvoiceLabel: !switches.contains("no-label"),
+                                              allowOCR: !switches.contains("no-ocr"))
+        let inputs = pos.map { URL(fileURLWithPath: $0) }
+        let r = try InvoiceService.pack(urls: inputs, outputURL: URL(fileURLWithPath: outPath), options: opts, password: password)
+        print("发票拼版完成：\(r.invoiceCount) 张 -> \(r.sheetCount) 张纸，总金额 \(String(format: "%.2f", r.totalAmount)) -> \(outPath)")
+        for inv in r.invoices {
+            print("  [\(inv.kind.displayName)] \(inv.invoiceNumber.isEmpty ? "-" : inv.invoiceNumber) \(inv.date) \(inv.amount.map { String(format: "%.2f", $0) } ?? "-") (置信度 \(String(format: "%.2f", inv.confidence)))")
+        }
+        if let jsonPath = flags["json"] {
+            let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try enc.encode(r.invoices).write(to: URL(fileURLWithPath: jsonPath))
+            print("识别结果 JSON -> \(jsonPath)")
+        }
     } catch { fail(error.localizedDescription) }
 
 case "stamp":
