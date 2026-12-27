@@ -47,17 +47,6 @@ extension GerbeePDFView {
             }
             v.needsDisplay = true
         }
-        // compositingFilter 兼容层（某些 macOS 版本 filters 数组不生效）
-        if mode == .original {
-            layer?.compositingFilter = nil
-            contentView?.layer?.compositingFilter = nil
-        } else if mode == .inverted {
-            layer?.compositingFilter = "colorInvert"
-            contentView?.layer?.compositingFilter = "colorInvert"
-        } else {
-            layer?.compositingFilter = nil
-            contentView?.layer?.compositingFilter = nil
-        }
         needsDisplay = true
     }
 }
