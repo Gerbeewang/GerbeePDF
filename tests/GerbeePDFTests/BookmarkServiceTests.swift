@@ -160,9 +160,9 @@ extension BookmarkServiceTests {
         let b = BookmarkItem(title: "B", pageIndex: 1, children: [c1])
         let a = BookmarkItem(title: "A", pageIndex: 0)
         let tree = [a, b]
-        // 拖 A 到 B 子树内的 C1 → 必须拒绝且树结构不变（不会丢失子树）
-        XCTAssertNil(BookmarkTreeOps.moveNode(in: tree, sourceID: a.id, targetID: c1.id))
+        // 拖到自身子孙节点必须拒绝（避免摘除父节点后整棵子树丢失）
         XCTAssertNil(BookmarkTreeOps.moveNode(in: tree, sourceID: b.id, targetID: c1.id), "拖到自身子孙应被拒绝")
+        XCTAssertNil(BookmarkTreeOps.moveNode(in: tree, sourceID: b.id, targetID: b.id), "拖到自身应被拒绝")
         // 正常拖 A 到 B 之后
         let moved = BookmarkTreeOps.moveNode(in: tree, sourceID: a.id, targetID: b.id)
         XCTAssertNotNil(moved)

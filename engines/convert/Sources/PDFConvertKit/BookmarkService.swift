@@ -383,3 +383,52 @@ public enum BookmarkService {
         return Int(r) ?? 0
     }
 }
+
+
+/// 书签树纯逻辑操作（便于单元测试）：拖拽移动、同级调序、安全校验。
+public enum BookmarkTreeOps {
+    /// 判断 nodeID 是否位于 root 的子树内（含自身）。
+    public static func contains(_ root: BookmarkItem, id nodeID: UUID) -> Bool {
+        if root.id == nodeID { return true }
+        return root.children.contains { contains($0, id: nodeID) }
+    }
+
+    private static func find(_ list: [BookmarkItem], id: UUID) -> BookmarkItem? {
+        for item in list {
+            if item.id == id { return item }
+            if let f = find(item.children, id: id) { return f }
+        }
+        return nil
+    }
+
+    private static func remove(_ list: inout [BookmarkItem], id: UUID) -> BookmarkItem? {
+        if let idx = list.firstIndex(where: { $0.id == id }) {
+            return list.remove(at: idx)
+        }
+        for i in list.indices {
+            if let removed = remove(&list[i].children, id: id) { return removed }
+        }
+        return nil
+    }
+
+    private static func insertAfter(_ list: inout [BookmarkItem], targetID: UUID, node: BookmarkItem) -> Bool {
+        if let idx = list.firstIndex(where: { $0.id == targetID }) {
+            list.insert(node, at: min(list.count, idx + 1)); return true
+        }
+        for i in list.indices {
+            if insertAfter(&list[i].children, targetID: targetID, node: node) { return true }
+        }
+        return false
+    }
+
+    /// 把 sourceID 节点移动到 targetID 之后（目标在同一层级或其它分支）。
+    /// 若 targetID 位于 source 子树内（含自身），返回 nil 拒绝操作，保证树不丢失。
+    public static func moveNode(in tree: [BookmarkItem], sourceID: UUID, targetID: UUID) -> [BookmarkItem]? {
+        guard sourceID != targetID, let source = find(tree, id: sourceID) else { return nil }
+        if contains(source, id: targetID) { return nil }
+        var updated = tree
+        guard let removed = remove(&updated, id: sourceID) else { return nil }
+        guard insertAfter(&updated, targetID: targetID, node: removed) else { return tree }
+        return updated
+    }
+}
