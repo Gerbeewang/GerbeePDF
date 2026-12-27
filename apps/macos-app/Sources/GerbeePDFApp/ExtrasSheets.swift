@@ -836,7 +836,7 @@ struct RepairSheet: View {
     private func repair(_ url: URL?) {
         guard let url else { return }
         let isCurrentDoc = (url == state.documentURL)
-        let password = isCurrentDoc ? state.currentPassword : (repairPassword.isEmpty ? nil : repairPassword)
+        let password: String? = isCurrentDoc ? (state.currentPassword ?? (repairPassword.isEmpty ? nil : repairPassword)) : (repairPassword.isEmpty ? nil : repairPassword)
         let page = state.currentPageIndex
         if isCurrentDoc {
             let out = state.makeWorkingSnapshotURL(prefix: "repair")
@@ -878,22 +878,77 @@ struct RepairSheet: View {
 struct FlattenSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @State private var keepTextLayer = false
+    @State private var bakeFormValues = false
+    @State private var keepLinks = false
+    @State private var keepBookmarks = false
+    @State private var keepMetadata = false
+    @State private var keepColorAnnotations = false
+    @State private var beforeImage: NSImage?
+    @State private var afterImage: NSImage?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("拍平批注与表单").font(.title2.bold())
             Text("把所有批注、便签、高亮、签章和可填表单合并进页面内容，输出不可再编辑的文档。").font(.callout).foregroundStyle(.secondary)
             Text("拍平后：批注外观保留、原文字仍可搜索；表单/链接等交互元素被移除，不再能填写。").font(.caption).foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("保留/叠加文本层（扫描件先离线 OCR，保留可搜索）", isOn: $keepTextLayer)
+                Toggle("固化表单当前值到页面内容", isOn: $bakeFormValues)
+                Toggle("保留链接（外观）", isOn: $keepLinks)
+                Toggle("保留书签", isOn: $keepBookmarks)
+                Toggle("保留文档元数据", isOn: $keepMetadata)
+                Toggle("保留彩色批注", isOn: $keepColorAnnotations)
+            }
+            .font(.callout)
+            if let b = beforeImage, let a = afterImage {
+                HStack(spacing: 10) {
+                    previewCard("处理前", b)
+                    previewCard("处理后", a)
+                }
+            }
             HStack {
+                Button("预览对比") { renderPreview() }.controlSize(.small).disabled(state.documentURL == nil)
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("开始拍平") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
             }
-        }.padding(22).frame(width: 500)
+        }.padding(22).frame(width: 560)
+    }
+
+    private func previewCard(_ title: String, _ img: NSImage) -> some View {
+        VStack(spacing: 4) {
+            Text(title).font(.caption).foregroundStyle(.secondary)
+            Image(nsImage: img).resizable().scaledToFit().frame(maxHeight: 130)
+                .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 4))
+        }
+    }
+
+    private func renderPreview() {
+        guard let url = state.documentURL, let page = state.document?.page(at: state.currentPageIndex),
+              let before = PDFExtrasSupport.renderRGB(page: page, dpi: 72, maxPixelDimension: 600) else { return }
+        beforeImage = NSImage(cgImage: before, size: NSSize(width: before.width, height: before.height))
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-flat-preview-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let opts = FlattenOptions(keepTextLayer: keepTextLayer, bakeFormValues: bakeFormValues,
+                                  keepLinks: keepLinks, keepBookmarks: keepBookmarks,
+                                  keepMetadata: keepMetadata, keepColorAnnotations: keepColorAnnotations)
+        do {
+            try FlattenService.flatten(url: url, outputURL: tmp, options: opts, pageIndices: [state.currentPageIndex], password: state.currentPassword)
+            if let doc = try? PDFDocumentService.open(url: tmp), let p = doc.page(at: 0),
+               let after = PDFExtrasSupport.renderRGB(page: p, dpi: 72, maxPixelDimension: 600) {
+                afterImage = NSImage(cgImage: after, size: NSSize(width: after.width, height: after.height))
+            }
+        } catch {
+            state.errorMessage = error.localizedDescription
+        }
     }
 
     private func run() {
         guard let url = state.documentURL else { return }
+        let opts = FlattenOptions(keepTextLayer: keepTextLayer, bakeFormValues: bakeFormValues,
+                                  keepLinks: keepLinks, keepBookmarks: keepBookmarks,
+                                  keepMetadata: keepMetadata, keepColorAnnotations: keepColorAnnotations)
         let out = state.makeWorkingSnapshotURL(prefix: "flatten")
         let password = state.currentPassword
         let page = state.currentPageIndex
@@ -910,7 +965,7 @@ struct FlattenSheet: View {
                 )
             }
         }) { progress in
-            try FlattenService.flatten(url: url, outputURL: out, password: password, progress: progress)
+            try FlattenService.flatten(url: url, outputURL: out, options: opts, password: password, progress: progress)
             return "已拍平（⌘Z 撤销，⌘S 保存）"
         }
     }
@@ -926,9 +981,17 @@ struct ColorSheet: View {
     @State private var contrast: Double = 1
     @State private var saturation: Double = 1
     @State private var dpi: Double = 150
+    @State private var keepVector = true
+    @State private var binarizeOn = false
+    @State private var binarize: Double = 180
+    @State private var backgroundOnly = false
+    @State private var keepColorAnnotations = false
+    @State private var beforeImage: NSImage?
+    @State private var afterImage: NSImage?
+    @State private var previewing = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("颜色与色域").font(.title2.bold())
             Picker("模式", selection: $mode) {
                 ForEach(ColorService.Mode.allCases, id: \.self) { Text($0.displayName).tag($0) }
@@ -938,26 +1001,82 @@ struct ColorSheet: View {
                 HStack { Text("对比度"); Slider(value: $contrast, in: 0.5...2.0).frame(width: 160); Text(String(format: "%.2f", contrast)) }
                 HStack { Text("饱和度"); Slider(value: $saturation, in: 0...2.0).frame(width: 160); Text(String(format: "%.2f", saturation)) }
             }
-            HStack {
-                Text("输出 DPI")
-                Slider(value: $dpi, in: 72...300, step: 6).frame(width: 180)
-                Text("\(Int(dpi))").monospacedDigit()
+            if mode == .grayscale {
+                Toggle("保持矢量（文字仍可选中/搜索，不栅格化整页）", isOn: $keepVector)
+                Toggle("二值化（扫描件纯黑白）", isOn: $binarizeOn)
+                if binarizeOn {
+                    HStack { Text("阈值"); Slider(value: $binarize, in: 50...230, step: 5).frame(width: 160); Text("\(Int(binarize))") }
+                }
             }
-            Text("说明：颜色类处理会逐页栅格化（外观保留，文字变为图像）；需要可搜索文本可随后用 OCR。").font(.caption).foregroundStyle(.secondary)
+            if mode == .invert {
+                Toggle("仅背景反色（文字保持黑色，适合打印）", isOn: $backgroundOnly)
+            }
+            if mode != .cmyk && mode != .adjust {
+                HStack {
+                    Text("输出 DPI")
+                    Slider(value: $dpi, in: 72...300, step: 6).frame(width: 180)
+                    Text("\(Int(dpi))").monospacedDigit()
+                }
+            }
+            Toggle("保留彩色批注", isOn: $keepColorAnnotations)
+            if let b = beforeImage, let a = afterImage {
+                HStack(spacing: 10) {
+                    VStack(spacing: 4) { Text("处理前").font(.caption); Image(nsImage: b).resizable().scaledToFit().frame(maxHeight: 110) }
+                    VStack(spacing: 4) { Text("处理后").font(.caption); Image(nsImage: a).resizable().scaledToFit().frame(maxHeight: 110) }
+                }
+                .background(Color(nsColor: .underPageBackgroundColor))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+            }
             HStack {
+                Button("预览对比") { preview() }.controlSize(.small).disabled(state.documentURL == nil || previewing)
+                if previewing { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("开始转换") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
             }
-        }.padding(22).frame(width: 540)
+        }.padding(22).frame(width: 580)
+    }
+
+    private func options() -> ColorService.Options {
+        ColorService.Options(mode: mode, brightness: CGFloat(brightness),
+                             contrast: CGFloat(contrast), saturation: CGFloat(saturation),
+                             dpi: CGFloat(dpi), keepVector: keepVector,
+                             binarizeThreshold: (mode == .grayscale && binarizeOn) ? UInt8(max(0, min(255, binarize))) : nil,
+                             backgroundOnly: backgroundOnly, keepColorAnnotations: keepColorAnnotations)
+    }
+
+    private func preview() {
+        guard let url = state.documentURL, let page = state.document?.page(at: state.currentPageIndex),
+              let before = PDFExtrasSupport.renderRGB(page: page, dpi: 72, maxPixelDimension: 500) else { return }
+        beforeImage = NSImage(cgImage: before, size: NSSize(width: before.width, height: before.height))
+        let opts = options()
+        let pageIndex = state.currentPageIndex
+        let password = state.currentPassword
+        previewing = true
+        Task.detached(priority: .userInitiated) {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-color-preview-\(UUID().uuidString).pdf")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            var after: NSImage?
+            do {
+                try ColorService.convert(url: url, options: opts, outputURL: tmp, password: password)
+                if let doc = try? PDFDocumentService.open(url: tmp), let p = doc.page(at: min(pageIndex, max(0, doc.pageCount - 1))),
+                   let cg = PDFExtrasSupport.renderRGB(page: p, dpi: 72, maxPixelDimension: 500) {
+                    after = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+                }
+            } catch { }
+            let result = after
+            await MainActor.run {
+                previewing = false
+                if let result { afterImage = result }
+                else { state.errorMessage = "预览生成失败" }
+            }
+        }
     }
 
     private func run() {
         guard let url = state.documentURL else { return }
-        let options = ColorService.Options(mode: mode, brightness: CGFloat(brightness),
-                                           contrast: CGFloat(contrast), saturation: CGFloat(saturation),
-                                           dpi: CGFloat(dpi))
-        let modeName = mode.displayName   // 后台闭包只读局部常量（主线程隔离的视图状态不能跨并发域引用）
+        let opts = options()
+        let modeName = mode.displayName
         let out = state.makeWorkingSnapshotURL(prefix: "color")
         let password = state.currentPassword
         let page = state.currentPageIndex
@@ -974,7 +1093,7 @@ struct ColorSheet: View {
                 )
             }
         }) { progress in
-            try ColorService.convert(url: url, options: options, outputURL: out, password: password, progress: progress)
+            try ColorService.convert(url: url, options: opts, outputURL: out, password: password, progress: progress)
             return "\(modeName)完成（⌘Z 撤销，⌘S 保存）"
         }
     }
@@ -988,26 +1107,64 @@ struct EditMetadataSheet: View {
     @State private var title = ""; @State private var author = ""
     @State private var subject = ""; @State private var keywords = ""
     @State private var creator = ""; @State private var producer = ""
+    @State private var createdDate = Date()
+    @State private var modifiedDate = Date()
+    @State private var hasCreated = false
+    @State private var hasModified = false
     @State private var loaded = false
+    @State private var hasBookmarks = false
+    @State private var batchFiles: [URL] = []
+    @State private var batchMode = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("编辑文档属性").font(.title2.bold())
-            Text("修改 PDF 的元数据（标题、作者、主题、关键词等）。留空则清除对应属性。").font(.caption).foregroundStyle(.secondary)
-            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+            Text("修改 PDF 的元数据（标题、作者、主题、关键词、日期等）。留空则清除对应属性。").font(.caption).foregroundStyle(.secondary)
+            if hasBookmarks {
+                Text("提示：当前文档包含书签，保存时已自动保留书签（若有批注/表单，重建可能影响其交互外观）。")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                 GridRow { Text("标题"); TextField("", text: $title).textFieldStyle(.roundedBorder) }
                 GridRow { Text("作者"); TextField("", text: $author).textFieldStyle(.roundedBorder) }
                 GridRow { Text("主题"); TextField("", text: $subject).textFieldStyle(.roundedBorder) }
                 GridRow { Text("关键词"); TextField("逗号分隔，如 合同, 2026", text: $keywords).textFieldStyle(.roundedBorder) }
                 GridRow { Text("创建器"); TextField("", text: $creator).textFieldStyle(.roundedBorder) }
                 GridRow { Text("生成器"); TextField("", text: $producer).textFieldStyle(.roundedBorder) }
+                GridRow {
+                    Text("创建日期")
+                    HStack {
+                        Toggle("设置", isOn: $hasCreated)
+                        DatePicker("", selection: $createdDate, displayedComponents: .date).labelsHidden().disabled(!hasCreated)
+                    }
+                }
+                GridRow {
+                    Text("修改日期")
+                    HStack {
+                        Toggle("设置", isOn: $hasModified)
+                        DatePicker("", selection: $modifiedDate, displayedComponents: .date).labelsHidden().disabled(!hasModified)
+                    }
+                }
+            }
+            Toggle("批量应用到多个文件…", isOn: $batchMode)
+            if batchMode {
+                HStack {
+                    Button("添加多个文件…") {
+                        let panel = NSOpenPanel()
+                        panel.allowedContentTypes = [.pdf]
+                        panel.allowsMultipleSelection = true
+                        if panel.runModal() == .OK { batchFiles = panel.urls }
+                    }.controlSize(.small)
+                    Text(batchFiles.isEmpty ? "未选择文件" : "已选 \(batchFiles.count) 个文件").font(.caption).foregroundStyle(.secondary)
+                }
             }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("保存属性") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+                Button(batchMode ? "批量保存属性" : "保存属性") { run() }.buttonStyle(.borderedProminent)
+                    .disabled(state.documentURL == nil && !batchMode || (batchMode && batchFiles.isEmpty))
             }
-        }.padding(22).frame(width: 560)
+        }.padding(22).frame(width: 580)
         .onAppear { loadIfNeeded() }
     }
 
@@ -1018,17 +1175,35 @@ struct EditMetadataSheet: View {
             title = m.title; author = m.author; subject = m.subject
             keywords = m.keywords.joined(separator: ", ")
             creator = m.creator; producer = m.producer
+            if let c = m.creationDate { createdDate = c; hasCreated = true }
+            if let d = m.modificationDate { modifiedDate = d; hasModified = true }
         }
+        hasBookmarks = MetadataService.hasBookmarks(url: url, password: state.currentPassword)
     }
 
     private func run() {
-        guard let url = state.documentURL else { return }
         let kws = keywords.split(whereSeparator: { ",;，；".contains($0) })
             .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         let meta = MetadataService.DocumentMetadata(title: title, author: author, subject: subject,
-                                                    keywords: kws, creator: creator, producer: producer)
-        let out = state.makeWorkingSnapshotURL(prefix: "metadata")
+                                                    keywords: kws, creator: creator, producer: producer,
+                                                    creationDate: hasCreated ? createdDate : nil,
+                                                    modificationDate: hasModified ? modifiedDate : nil)
         let password = state.currentPassword
+        if batchMode {
+            let files = batchFiles
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+            panel.prompt = "属性结果输出到此目录"
+            guard panel.runModal() == .OK, let dir = panel.url else { return }
+            dismiss()
+            state.runTask("正在批量保存文档属性…") { progress in
+                let outs = try MetadataService.writeBatch(meta, urls: files, outputDirectory: dir, password: password, progress: progress)
+                return "已批量更新 \(outs.count) 个文件的属性到 \(dir.lastPathComponent)"
+            }
+            return
+        }
+        guard let url = state.documentURL else { return }
+        let out = state.makeWorkingSnapshotURL(prefix: "metadata")
         let page = state.currentPageIndex
         dismiss()
         state.runTask("正在保存文档属性…", onSuccess: { _ in
@@ -1043,9 +1218,106 @@ struct EditMetadataSheet: View {
                 )
             }
         }) { progress in
-            try MetadataService.write(meta, to: url, outputURL: out, password: password)
+            let warnings = try MetadataService.write(meta, to: url, outputURL: out, password: password)
             progress(1)
+            if let w = warnings.first { return "文档属性已更新（\(w.message)）" }
             return "文档属性已更新（⌘Z 撤销，⌘S 保存）"
+        }
+    }
+}
+
+// MARK: - 印前处理链组合面板
+
+struct PrepressChainSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+    @State private var doFlatten = true
+    @State private var keepTextLayer = false
+    @State private var bakeFormValues = true
+    @State private var keepLinks = false
+    @State private var keepBookmarks = true
+    @State private var keepMetadata = true
+    @State private var doColor = true
+    @State private var colorMode: ColorService.Mode = .grayscale
+    @State private var keepVector = true
+    @State private var binarizeOn = false
+    @State private var binarize: Double = 180
+    @State private var backgroundOnly = false
+    @State private var doMetadata = false
+    @State private var title = ""
+    @State private var author = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("印前处理链（一拍平、二转色、三改属性）").font(.title2.bold())
+            Text("把拍平、灰度/反色与修改属性一次执行，输出单个新文件，不修改原文件。").font(.callout).foregroundStyle(.secondary)
+            GroupBox("1. 拍平批注与表单") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("启用拍平", isOn: $doFlatten)
+                    if doFlatten {
+                        Toggle("保留文本层（扫描件 OCR）", isOn: $keepTextLayer)
+                        Toggle("固化表单值", isOn: $bakeFormValues)
+                        Toggle("保留链接外观", isOn: $keepLinks)
+                        Toggle("保留书签", isOn: $keepBookmarks)
+                        Toggle("保留元数据", isOn: $keepMetadata)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            GroupBox("2. 颜色转换") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("启用颜色转换", isOn: $doColor)
+                    if doColor {
+                        Picker("模式", selection: $colorMode) {
+                            ForEach(ColorService.Mode.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                        }.frame(width: 240)
+                        if colorMode == .grayscale {
+                            Toggle("保持矢量（文字可搜索）", isOn: $keepVector)
+                            Toggle("二值化", isOn: $binarizeOn)
+                        }
+                        if colorMode == .invert { Toggle("仅背景反色", isOn: $backgroundOnly) }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            GroupBox("3. 文档属性") {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("启用修改属性", isOn: $doMetadata)
+                    if doMetadata {
+                        HStack { Text("标题"); TextField("", text: $title).textFieldStyle(.roundedBorder) }
+                        HStack { Text("作者"); TextField("", text: $author).textFieldStyle(.roundedBorder) }
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("执行印前处理链") { run() }.buttonStyle(.borderedProminent)
+                    .disabled(state.documentURL == nil || (!doFlatten && !doColor && !doMetadata))
+            }
+        }.padding(22).frame(width: 560)
+    }
+
+    private func run() {
+        guard let url = state.documentURL else { return }
+        let flat: FlattenOptions? = doFlatten ? FlattenOptions(keepTextLayer: keepTextLayer, bakeFormValues: bakeFormValues,
+                                                               keepLinks: keepLinks, keepBookmarks: keepBookmarks,
+                                                               keepMetadata: keepMetadata) : nil
+        let color: ColorService.Options? = doColor ? ColorService.Options(mode: colorMode, keepVector: keepVector,
+                                                                          binarizeThreshold: (colorMode == .grayscale && binarizeOn) ? UInt8(max(0, min(255, binarize))) : nil,
+                                                                          backgroundOnly: backgroundOnly) : nil
+        let meta: MetadataService.DocumentMetadata? = doMetadata ? MetadataService.DocumentMetadata(title: title, author: author) : nil
+        let opts = PrepressChainOptions(flatten: flat, color: color, metadata: meta)
+        let out = state.makeWorkingSnapshotURL(prefix: "prepress")
+        let password = state.currentPassword
+        let page = state.currentPageIndex
+        dismiss()
+        state.runTask("正在执行印前处理链…", onSuccess: { _ in
+            Task { @MainActor in
+                state.openEditedResult(url: out, password: password, actionName: "印前处理链",
+                                       keepingPage: page, keepSaveTarget: true, markUnsaved: true)
+            }
+        }) { progress in
+            try PrepressChainService.run(url: url, outputURL: out, options: opts, password: password, progress: progress)
+            return "印前处理链完成（⌘Z 撤销，⌘S 保存）"
         }
     }
 }

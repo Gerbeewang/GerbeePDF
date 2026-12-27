@@ -59,9 +59,10 @@ func printUsage() {
       poster <pdf> --out <pdf> [--scale 2] [--cols N --rows N] [--overlap 0] [--pages 1-3]
       halve <pdf> --out <pdf> [--vertical]
       repair <pdf> --out <pdf>
-      flatten <pdf> --out <pdf> [--pages 1-3]
-      color <pdf> --mode grayscale|invert|adjust|cmyk --out <pdf> [--brightness 0] [--contrast 1] [--saturation 1] [--dpi 150]
-      metadata <pdf> --out <pdf> [--title T] [--author A] [--subject S] [--keywords "k1,k2"]
+      flatten <pdf> --out <pdf> [--pages 1-3] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--keep-metadata]
+      color <pdf> --mode grayscale|invert|adjust|cmyk --out <pdf> [--keep-vector] [--binarize 180] [--background-only] [--brightness 0] [--contrast 1] [--saturation 1] [--dpi 150]
+      metadata <pdf> --out <pdf> [--title T] [--author A] [--subject S] [--keywords "k1,k2"] [--created YYYY-MM-DD] [--modified YYYY-MM-DD] [--out-dir <目录>]
+      prepress <pdf> --out <pdf> [--flatten] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--grayscale|--invert] [--keep-vector] [--binarize 180] [--background-only] [--title T]
       compare <left.pdf> <right.pdf> [--threshold 0.01]
       import <doc> --out <pdf> [--landscape] [--margin 56] [--font 14]
       workflow <pdf> --out <pdf> --steps "compress:balanced;watermark:机密;grayscale;flatten"
@@ -73,7 +74,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation",
+    "no-rotate", "silent", "print", "no-keep-orientation", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -129,6 +130,23 @@ func parseRect(_ s: String) -> CGRect {
     let p = s.split(separator: ",").compactMap { Double($0) }
     guard p.count == 4 else { return .zero }
     return CGRect(x: p[0], y: p[1], width: p[2], height: p[3])
+}
+
+
+func patchedMetadata(from flags: [String: String], base: MetadataService.DocumentMetadata) -> MetadataService.DocumentMetadata {
+    var m = base
+    if let v = flags["title"] { m.title = v }
+    if let v = flags["author"] { m.author = v }
+    if let v = flags["subject"] { m.subject = v }
+    if let v = flags["keywords"] {
+        m.keywords = v.split(whereSeparator: { ",;，；".contains($0) }).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+    if let v = flags["creator"] { m.creator = v }
+    if let v = flags["producer"] { m.producer = v }
+    let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
+    if let v = flags["created"], let d = f.date(from: v) { m.creationDate = d }
+    if let v = flags["modified"], let d = f.date(from: v) { m.modificationDate = d }
+    return m
 }
 
 func fail(_ msg: String) -> Never {
@@ -493,8 +511,14 @@ case "repair":
 
 case "flatten":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf>") }
+    let options = FlattenOptions(keepTextLayer: switches.contains("keep-text"),
+                                 bakeFormValues: switches.contains("bake-forms"),
+                                 keepLinks: switches.contains("keep-links"),
+                                 keepBookmarks: switches.contains("keep-bookmarks"),
+                                 keepMetadata: switches.contains("keep-metadata"))
     do {
-        try FlattenService.flatten(url: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), pageIndices: flags["pages"].map(parsePageList), password: password)
+        try FlattenService.flatten(url: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath),
+                                   options: options, pageIndices: flags["pages"].map(parsePageList), password: password)
         print("已拍平 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
@@ -502,31 +526,72 @@ case "color":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --mode grayscale|invert|adjust|cmyk --out <pdf>") }
     let modeStr = flags["mode"] ?? "grayscale"
     guard let mode = ColorService.Mode(rawValue: modeStr) else { fail("未知模式: \(modeStr)") }
+    let bin: UInt8? = flags["binarize"].flatMap { UInt8($0) }
     let options = ColorService.Options(mode: mode,
                                        brightness: CGFloat(Double(flags["brightness"] ?? "0") ?? 0),
                                        contrast: CGFloat(Double(flags["contrast"] ?? "1") ?? 1),
                                        saturation: CGFloat(Double(flags["saturation"] ?? "1") ?? 1),
-                                       dpi: CGFloat(Double(flags["dpi"] ?? "150") ?? 150))
+                                       dpi: CGFloat(Double(flags["dpi"] ?? "150") ?? 150),
+                                       keepVector: switches.contains("keep-vector"),
+                                       binarizeThreshold: bin,
+                                       backgroundOnly: switches.contains("background-only"))
     do {
         try ColorService.convert(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
         print("\(mode.displayName)完成 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
 case "metadata":
-    guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf>") }
-    let url = URL(fileURLWithPath: inPath)
+    let url: URL
+    let outPath: String
+    if let inPath = pos.first, let o = flags["out"] {
+        url = URL(fileURLWithPath: inPath); outPath = o
+    } else if let first = pos.first, let outDir = flags["out-dir"] {
+        // 批量模式：gerbeepdf metadata --out-dir ./out a.pdf b.pdf ...
+        url = URL(fileURLWithPath: first); outPath = outDir
+    } else { fail("需要 <pdf> --out <pdf> 或 --out-dir <目录> <pdf...>") }
     do {
-        var m = try MetadataService.read(from: url, password: password)
-        if let v = flags["title"] { m.title = v }
-        if let v = flags["author"] { m.author = v }
-        if let v = flags["subject"] { m.subject = v }
-        if let v = flags["keywords"] {
-            m.keywords = v.split(whereSeparator: { ",;，；".contains($0) }).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        if let outDir = flags["out-dir"], !(flags["out"] != nil) {
+            let inputs = pos.map { URL(fileURLWithPath: $0) }
+            let firstMeta = try MetadataService.read(from: inputs[0], password: password)
+            let meta = patchedMetadata(from: flags, base: firstMeta)
+            let outs = try MetadataService.writeBatch(meta, urls: inputs, outputDirectory: URL(fileURLWithPath: outDir), password: password)
+            for o in outs { print("-> \(o.path)") }
+            print("批量更新文档属性完成 \(outs.count) 个文件")
+        } else {
+            let m = patchedMetadata(from: flags, base: try MetadataService.read(from: url, password: password))
+            let warnings = try MetadataService.write(m, to: url, outputURL: URL(fileURLWithPath: outPath), password: password)
+            for w in warnings { print("提示：\(w.message)") }
+            print("文档属性已更新 -> \(outPath)")
         }
-        if let v = flags["creator"] { m.creator = v }
-        if let v = flags["producer"] { m.producer = v }
-        try MetadataService.write(m, to: url, outputURL: URL(fileURLWithPath: outPath), password: password)
-        print("文档属性已更新 -> \(outPath)")
+    } catch { fail(error.localizedDescription) }
+
+case "prepress":
+    guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf> [--flatten] [--grayscale|--invert] [--title T]") }
+    do {
+        let fmt = DateFormatter(); fmt.dateFormat = "yyyy-MM-dd"
+        var meta: MetadataService.DocumentMetadata?
+        if flags["title"] != nil || flags["author"] != nil || flags["subject"] != nil || flags["keywords"] != nil {
+            var m = try MetadataService.read(from: URL(fileURLWithPath: inPath), password: password)
+            if let v = flags["title"] { m.title = v }
+            if let v = flags["author"] { m.author = v }
+            if let v = flags["subject"] { m.subject = v }
+            if let v = flags["keywords"] { m.keywords = v.split(whereSeparator: { ",;，；".contains($0) }).map { $0.trimmingCharacters(in: .whitespaces) } }
+            meta = m
+        }
+        let flat: FlattenOptions? = switches.contains("flatten") ? FlattenOptions(keepTextLayer: switches.contains("keep-text"),
+                                                                                  bakeFormValues: switches.contains("bake-forms"),
+                                                                                  keepLinks: switches.contains("keep-links"),
+                                                                                  keepBookmarks: switches.contains("keep-bookmarks"),
+                                                                                  keepMetadata: switches.contains("keep-metadata")) : nil
+        let mode: ColorService.Mode? = switches.contains("invert") ? .invert : (switches.contains("grayscale") ? .grayscale : nil)
+        let color: ColorService.Options? = mode.map { ColorService.Options(mode: $0, dpi: CGFloat(Double(flags["dpi"] ?? "150") ?? 150),
+                                                                            keepVector: switches.contains("keep-vector"),
+                                                                            binarizeThreshold: flags["binarize"].flatMap { UInt8($0) },
+                                                                            backgroundOnly: switches.contains("background-only")) }
+        try PrepressChainService.run(url: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath),
+                                     options: .init(flatten: flat, color: color, metadata: meta), password: password)
+        _ = fmt
+        print("印前处理链完成 -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
 case "compare":

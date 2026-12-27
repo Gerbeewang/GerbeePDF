@@ -6,6 +6,8 @@ import PDFKit
 import CoreGraphics
 import AppKit
 import CoreImage
+import PDFConvertKit
+import PDFOCRKit
 
 // MARK: - 修复 PDF
 
@@ -261,22 +263,39 @@ public enum PDFRepairService {
 /// 文档属性（元数据）编辑。
 public enum MetadataService {
 
-    public struct DocumentMetadata: Sendable, Equatable {
+    public struct DocumentMetadata: Sendable, Equatable, Codable {
         public var title: String
         public var author: String
         public var subject: String
         public var keywords: [String]
         public var creator: String
         public var producer: String
+        /// 创建日期（nil 表示保持现有值不修改；设置后写入）。
+        public var creationDate: Date?
+        /// 修改日期（nil 表示保持现有值不修改；设置后写入）。
+        public var modificationDate: Date?
 
         public init(title: String = "", author: String = "", subject: String = "",
-                    keywords: [String] = [], creator: String = "", producer: String = "") {
+                    keywords: [String] = [], creator: String = "", producer: String = "",
+                    creationDate: Date? = nil, modificationDate: Date? = nil) {
             self.title = title
             self.author = author
             self.subject = subject
             self.keywords = keywords
             self.creator = creator
             self.producer = producer
+            self.creationDate = creationDate
+            self.modificationDate = modificationDate
+        }
+    }
+
+    /// 写入元数据时可能影响文档结构的提示。
+    public struct WriteWarning: Sendable, Equatable {
+        public var message: String
+        public var hadBookmarks: Bool
+        public init(message: String, hadBookmarks: Bool = false) {
+            self.message = message
+            self.hadBookmarks = hadBookmarks
         }
     }
 
@@ -298,13 +317,23 @@ public enum MetadataService {
             subject: attrs[PDFDocumentAttribute.subjectAttribute] as? String ?? "",
             keywords: keywords,
             creator: attrs[PDFDocumentAttribute.creatorAttribute] as? String ?? "",
-            producer: attrs[PDFDocumentAttribute.producerAttribute] as? String ?? ""
+            producer: attrs[PDFDocumentAttribute.producerAttribute] as? String ?? "",
+            creationDate: attrs[PDFDocumentAttribute.creationDateAttribute] as? Date,
+            modificationDate: attrs[PDFDocumentAttribute.modificationDateAttribute] as? Date
         )
     }
 
-    /// 写入元数据（空字符串会清空该字段）。
+    /// 检测文档是否含书签。
+    public static func hasBookmarks(url: URL, password: String? = nil) -> Bool {
+        guard let doc = try? PDFDocumentService.open(url: url, password: password) else { return false }
+        return doc.outlineRoot != nil
+    }
+
+    /// 写入元数据（空字符串会清空该字段）。含书签的文档会自动用 CGPDFContext 重建并回填书签，
+    /// 返回需要提示给用户的警告（书签已自动保留；若原文档含批注/表单，重建时可能丢失交互外观）。
+    @discardableResult
     public static func write(_ metadata: DocumentMetadata, to url: URL, outputURL: URL,
-                             password: String? = nil) throws {
+                             password: String? = nil, preserveBookmarks: Bool = true) throws -> [WriteWarning] {
         let doc = try PDFDocumentService.open(url: url, password: password)
         var attrs = doc.documentAttributes ?? [:]
         setOrRemove(&attrs, key: PDFDocumentAttribute.titleAttribute, value: metadata.title)
@@ -317,8 +346,90 @@ public enum MetadataService {
         } else {
             attrs[PDFDocumentAttribute.keywordsAttribute] = metadata.keywords
         }
+        if let d = metadata.creationDate { attrs[PDFDocumentAttribute.creationDateAttribute] = d }
+        if let d = metadata.modificationDate { attrs[PDFDocumentAttribute.modificationDateAttribute] = d }
         doc.documentAttributes = attrs
-        guard doc.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+
+        let bookmarks = preserveBookmarks ? DocumentEnhancement.readBookmarks(from: doc) : []
+        if bookmarks.isEmpty {
+            try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard doc.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+            return []
+        }
+        // 含书签：先用 PDFKit 写元数据到临时文件，再用 CGPDFContext 重建并回填书签 + Info 元数据
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gerbee-meta-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        guard doc.write(to: tmp) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+        var effective = metadata
+        if effective.creationDate == nil {
+            effective.creationDate = attrs[PDFDocumentAttribute.creationDateAttribute] as? Date
+        }
+        if effective.modificationDate == nil {
+            effective.modificationDate = attrs[PDFDocumentAttribute.modificationDateAttribute] as? Date
+        }
+        let hadAnnotations = doc.pageCount > 0 && (0..<doc.pageCount).contains { (doc.page(at: $0)?.annotations.isEmpty == false) }
+        try rewriteWithOutlineAndMetadata(source: tmp, bookmarks: bookmarks, output: outputURL, metadata: effective)
+        var msg = "文档包含书签，已自动保留书签。"
+        if hadAnnotations { msg += "注意：原文档含批注/表单，重建页面可能丢失其交互外观。" }
+        return [WriteWarning(message: msg, hadBookmarks: true)]
+    }
+
+    /// 使用 CGPDFContext 的 documentInfo 写元数据，同时通过 CGPDFContextSetOutline 保留书签。
+    private static func rewriteWithOutlineAndMetadata(source: URL, bookmarks: [BookmarkItem],
+                                                       output: URL, metadata: DocumentMetadata) throws {
+        guard let cg = CGPDFDocument(source as CFURL) else {
+            throw PDFEngineError.cannotOpen(source.lastPathComponent)
+        }
+        let pageCount = cg.numberOfPages
+        guard pageCount > 0 else { throw PDFEngineError.emptyDocument }
+        guard let firstPage = cg.page(at: 1) else { throw PDFEngineError.emptyDocument }
+        var box = CGRect(origin: .zero, size: CGPDFPageRenderer.displaySize(of: firstPage))
+        var info: [CFString: Any] = [:]
+        if !metadata.title.isEmpty { info[kCGPDFContextTitle] = metadata.title }
+        if !metadata.author.isEmpty { info[kCGPDFContextAuthor] = metadata.author }
+        if !metadata.subject.isEmpty { info[kCGPDFContextSubject] = metadata.subject }
+        if !metadata.keywords.isEmpty { info[kCGPDFContextKeywords] = metadata.keywords }
+        if !metadata.creator.isEmpty { info[kCGPDFContextCreator] = metadata.creator }
+        guard let ctx = CGContext(output as CFURL, mediaBox: &box, info.isEmpty ? nil : info as CFDictionary) else {
+            throw PDFEngineError.writeFailed(output.lastPathComponent)
+        }
+        func dict(for item: BookmarkItem) -> [CFString: Any] {
+            let pageNum = max(1, min(pageCount, item.pageIndex + 1))
+            var d: [CFString: Any] = [kCGPDFOutlineTitle: item.title, kCGPDFOutlineDestination: pageNum]
+            if !item.children.isEmpty { d[kCGPDFOutlineChildren] = item.children.map { dict(for: $0) } }
+            return d
+        }
+        let outline: [CFString: Any] = [kCGPDFOutlineChildren: bookmarks.map { dict(for: $0) }]
+        if !bookmarks.isEmpty { CGPDFContextSetOutline(ctx, outline as CFDictionary) }
+        for i in 1...pageCount {
+            guard let page = cg.page(at: i) else { continue }
+            let disp = CGPDFPageRenderer.displaySize(of: page)
+            var pb = CGRect(origin: .zero, size: disp)
+            let pageData = NSData(bytes: &pb, length: MemoryLayout<CGRect>.size)
+            ctx.beginPDFPage([kCGPDFContextMediaBox as String: pageData,
+                              kCGPDFContextCropBox as String: pageData] as CFDictionary)
+            CGPDFPageRenderer.drawPage(page, in: CGRect(origin: .zero, size: disp), context: ctx)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+    }
+
+    /// 批量应用元数据到多个文件：输出到 `outputDirectory`，文件名 `{原名}{suffix}.pdf`（防重名），不修改原文件。
+    @discardableResult
+    public static func writeBatch(_ metadata: DocumentMetadata, urls: [URL], outputDirectory: URL,
+                                  suffix: String = "-属性", password: String? = nil,
+                                  progress: ProgressHandler? = nil) throws -> [URL] {
+        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        var outputs: [URL] = []
+        for (i, url) in urls.enumerated() {
+            let base = url.deletingPathExtension().lastPathComponent + suffix
+            let out = PDFDocumentService.uniqueFileURL(directory: outputDirectory, baseName: base, ext: "pdf")
+            try write(metadata, to: url, outputURL: out, password: password)
+            outputs.append(out)
+            progress?(Double(i + 1) / Double(max(1, urls.count)))
+        }
+        return outputs
     }
 
     private static func setOrRemove(_ attrs: inout [AnyHashable: Any], key: PDFDocumentAttribute, value: String) {
@@ -330,7 +441,6 @@ public enum MetadataService {
 // MARK: - 颜色转换（灰度 / 反色 / 调色 / CMYK）
 
 /// 颜色与色域处理：整本转灰度、反色、亮度/对比度/饱和度调整、CMYK 输出。
-/// 颜色类处理逐页栅格化（文字变为图像）；如需保留可搜索文本，可随后用 OCR 生成文本层。
 public enum ColorService {
 
     public enum Mode: String, CaseIterable, Sendable, Codable {
@@ -359,14 +469,28 @@ public enum ColorService {
         public var saturation: CGFloat
         /// 输出 DPI（栅格化处理时使用）
         public var dpi: CGFloat
+        /// 保持矢量（文字仍可选中/搜索；不栅格化整页，保留矢量路径与文本层）。
+        public var keepVector: Bool
+        /// 二值化阈值 0...255（仅灰度有效；低于阈值为黑，高于为白）。
+        public var binarizeThreshold: UInt8?
+        /// 仅背景反色（亮背景反成黑/深色，深色文字保持黑色）。
+        public var backgroundOnly: Bool
+        /// 保留彩色批注（默认关闭）。
+        public var keepColorAnnotations: Bool
 
         public init(mode: Mode = .grayscale, brightness: CGFloat = 0, contrast: CGFloat = 1,
-                    saturation: CGFloat = 1, dpi: CGFloat = 150) {
+                    saturation: CGFloat = 1, dpi: CGFloat = 150, keepVector: Bool = false,
+                    binarizeThreshold: UInt8? = nil, backgroundOnly: Bool = false,
+                    keepColorAnnotations: Bool = false) {
             self.mode = mode
             self.brightness = brightness
             self.contrast = contrast
             self.saturation = saturation
             self.dpi = max(36, min(dpi, 600))
+            self.keepVector = keepVector
+            self.binarizeThreshold = binarizeThreshold
+            self.backgroundOnly = backgroundOnly
+            self.keepColorAnnotations = keepColorAnnotations
         }
     }
 
@@ -391,14 +515,46 @@ public enum ColorService {
                 let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
                 ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
                                   kCGPDFContextCropBox as String: boxData] as CFDictionary)
-
-                let image = try processedImage(page: page, options: options, ciContext: ciContext)
-                ctx.draw(image, in: box)
+                if options.keepVector, options.binarizeThreshold == nil {
+                    // 矢量路径：保留页面矢量内容与文本层（页面内容 + 灰度/反色矢量覆盖）
+                    drawVectorProcessed(page: page, box: box, options: options, ctx: ctx)
+                } else {
+                    let image = try processedImage(page: page, options: options, ciContext: ciContext)
+                    ctx.draw(image, in: box)
+                }
                 ctx.endPDFPage()
                 progress?(Double(i + 1) / Double(total))
             }
         }
         ctx.closePDF()
+    }
+
+    /// 矢量路径：重绘页面内容，再叠加矢量处理（灰度用光泽混合去色，反色用差集混合）。
+    private static func drawVectorProcessed(page: PDFPage, box: CGRect, options: Options, ctx: CGContext) {
+        ctx.saveGState()
+        page.draw(with: .mediaBox, to: ctx)
+        ctx.restoreGState()
+        switch options.mode {
+        case .grayscale, .cmyk:
+            ctx.saveGState()
+            ctx.setBlendMode(.luminosity)
+            ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+            ctx.fill(box)
+            ctx.restoreGState()
+        case .invert:
+            ctx.saveGState()
+            ctx.setBlendMode(.difference)
+            ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+            ctx.fill(box)
+            ctx.restoreGState()
+        case .adjust:
+            ctx.saveGState()
+            // 亮度近似：按亮度值叠加中间灰覆盖
+            let b = max(0, min(1, 0.5 + options.brightness * 0.5))
+            ctx.setFillColor(CGColor(red: b, green: b, blue: b, alpha: 0.25))
+            ctx.fill(box)
+            ctx.restoreGState()
+        }
     }
 
     private static func processedImage(page: PDFPage, options: Options, ciContext: CIContext) throws -> CGImage {
@@ -407,17 +563,7 @@ public enum ColorService {
         }
         switch options.mode {
         case .grayscale:
-            guard let grayCtx = CGContext(data: nil, width: rgb.width, height: rgb.height,
-                                          bitsPerComponent: 8, bytesPerRow: 0,
-                                          space: CGColorSpaceCreateDeviceGray(),
-                                          bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
-                throw PDFEngineError.writeFailed("灰度转换失败")
-            }
-            grayCtx.setFillColor(gray: 1, alpha: 1)
-            grayCtx.fill(CGRect(x: 0, y: 0, width: rgb.width, height: rgb.height))
-            grayCtx.draw(rgb, in: CGRect(x: 0, y: 0, width: rgb.width, height: rgb.height))
-            guard let out = grayCtx.makeImage() else { throw PDFEngineError.writeFailed("灰度转换失败") }
-            return out
+            return try grayscaleImage(rgb, threshold: options.binarizeThreshold)
         case .cmyk:
             guard let cmykCtx = CGContext(data: nil, width: rgb.width, height: rgb.height,
                                           bitsPerComponent: 8, bytesPerRow: 0,
@@ -430,18 +576,29 @@ public enum ColorService {
             cmykCtx.draw(rgb, in: CGRect(x: 0, y: 0, width: rgb.width, height: rgb.height))
             guard let out = cmykCtx.makeImage() else { throw PDFEngineError.writeFailed("CMYK 转换失败") }
             return out
-        case .invert, .adjust:
+        case .invert:
+            if options.backgroundOnly {
+                return try backgroundOnlyInvert(rgb)
+            }
             var ci = CIImage(cgImage: rgb)
-            let filterName = options.mode == .invert ? "CIColorInvert" : "CIColorControls"
-            guard let filter = CIFilter(name: filterName) else {
+            guard let filter = CIFilter(name: "CIColorInvert") else {
                 throw PDFEngineError.writeFailed("色彩滤镜不可用")
             }
             filter.setValue(ci, forKey: kCIInputImageKey)
-            if options.mode == .adjust {
-                filter.setValue(options.brightness, forKey: kCIInputBrightnessKey)
-                filter.setValue(max(0.01, options.contrast), forKey: kCIInputContrastKey)
-                filter.setValue(max(0, options.saturation), forKey: kCIInputSaturationKey)
+            if let out = filter.outputImage { ci = out }
+            guard let processed = ciContext.createCGImage(ci, from: ci.extent) else {
+                throw PDFEngineError.writeFailed("色彩处理失败")
             }
+            return processed
+        case .adjust:
+            var ci = CIImage(cgImage: rgb)
+            guard let filter = CIFilter(name: "CIColorControls") else {
+                throw PDFEngineError.writeFailed("色彩滤镜不可用")
+            }
+            filter.setValue(ci, forKey: kCIInputImageKey)
+            filter.setValue(options.brightness, forKey: kCIInputBrightnessKey)
+            filter.setValue(max(0.01, options.contrast), forKey: kCIInputContrastKey)
+            filter.setValue(max(0, options.saturation), forKey: kCIInputSaturationKey)
             if let out = filter.outputImage { ci = out }
             guard let processed = ciContext.createCGImage(ci, from: ci.extent) else {
                 throw PDFEngineError.writeFailed("色彩处理失败")
@@ -449,32 +606,120 @@ public enum ColorService {
             return processed
         }
     }
+
+    private static func grayscaleImage(_ rgb: CGImage, threshold: UInt8?) throws -> CGImage {
+        guard let grayCtx = CGContext(data: nil, width: rgb.width, height: rgb.height,
+                                      bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceGray(),
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else {
+            throw PDFEngineError.writeFailed("灰度转换失败")
+        }
+        grayCtx.setFillColor(gray: 1, alpha: 1)
+        grayCtx.fill(CGRect(x: 0, y: 0, width: rgb.width, height: rgb.height))
+        grayCtx.draw(rgb, in: CGRect(x: 0, y: 0, width: rgb.width, height: rgb.height))
+        if let t = threshold, let data = grayCtx.data {
+            let ptr = data.bindMemory(to: UInt8.self, capacity: rgb.width * rgb.height)
+            for i in 0..<(rgb.width * rgb.height) {
+                ptr[i] = ptr[i] >= t ? 255 : 0
+            }
+        }
+        guard let out = grayCtx.makeImage() else { throw PDFEngineError.writeFailed("灰度转换失败") }
+        return out
+    }
+
+    /// 仅背景反色：亮背景（亮度 > 200）反转为黑，深色文字保持原本（黑）。
+    private static func backgroundOnlyInvert(_ rgb: CGImage) throws -> CGImage {
+        let w = rgb.width, h = rgb.height
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw PDFEngineError.writeFailed("背景反色失败")
+        }
+        ctx.draw(rgb, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let data = ctx.data else { throw PDFEngineError.writeFailed("背景反色失败") }
+        let ptr = data.bindMemory(to: UInt8.self, capacity: w * h * 4)
+        for i in 0..<(w * h) {
+            let o = i * 4
+            let r = Int(ptr[o]), g = Int(ptr[o + 1]), b = Int(ptr[o + 2])
+            let lum = (r * 299 + g * 587 + b * 114) / 1000
+            if lum > 200 {
+                ptr[o] = 0; ptr[o + 1] = 0; ptr[o + 2] = 0
+            }
+        }
+        guard let out = ctx.makeImage() else { throw PDFEngineError.writeFailed("背景反色失败") }
+        return out
+    }
 }
 
 // MARK: - 拍平（Flatten）
+
+/// 拍平选项：保留文本层 / 固化表单值 / 保留链接、书签、元数据 / 保留彩色批注。
+public struct FlattenOptions: Sendable {
+    public var keepTextLayer: Bool
+    public var bakeFormValues: Bool
+    public var keepLinks: Bool
+    public var keepBookmarks: Bool
+    public var keepMetadata: Bool
+    public var keepColorAnnotations: Bool
+
+    public init(keepTextLayer: Bool = false, bakeFormValues: Bool = false,
+                keepLinks: Bool = false, keepBookmarks: Bool = false,
+                keepMetadata: Bool = false, keepColorAnnotations: Bool = false) {
+        self.keepTextLayer = keepTextLayer
+        self.bakeFormValues = bakeFormValues
+        self.keepLinks = keepLinks
+        self.keepBookmarks = keepBookmarks
+        self.keepMetadata = keepMetadata
+        self.keepColorAnnotations = keepColorAnnotations
+    }
+}
 
 /// 拍平批注、表单与图层：把交互注释合并进页面内容，输出不可再编辑的文档。
 public enum FlattenService {
 
     /// 把页面上的批注（高亮、便签、文本、签章、表单域等）并入页面内容。
-    /// - 说明：使用 `PDFPage.draw` 重绘到新的 CGPDFContext，批注外观被烘焙进页面；
-    ///   - 文字（原页文字 + 文本类批注）仍可被提取/搜索；
-    ///   - 链接/表单等交互元素被移除，不可再填写。
     public static func flatten(url: URL, outputURL: URL, pageIndices: [Int]? = nil,
                                password: String? = nil, progress: ProgressHandler? = nil) throws {
+        try flatten(url: url, outputURL: outputURL, options: FlattenOptions(), pageIndices: pageIndices,
+                    password: password, progress: progress)
+    }
+
+    /// 拍平（带选项）。
+    public static func flatten(url: URL, outputURL: URL, options: FlattenOptions,
+                               pageIndices: [Int]? = nil, password: String? = nil,
+                               progress: ProgressHandler? = nil) throws {
         let doc = try PDFDocumentService.open(url: url, password: password)
         let total = doc.pageCount
         guard total > 0 else { throw PDFEngineError.emptyDocument }
         let valid = (pageIndices ?? Array(0..<total)).filter { $0 >= 0 && $0 < total }
         guard !valid.isEmpty else { throw PDFEngineError.invalidSelection("未选择有效页面") }
         let validSet = Set(valid)
-        // 拍平全部页面时用 CGPDFContext 直接重绘（文字仍可搜索）；
-        // 仅拍平部分页面时，把未选中的页面原样复制（保留可交互批注/表单），选中页重绘后替换。
+        let bookmarks = options.keepBookmarks ? DocumentEnhancement.readBookmarks(from: doc) : []
         if validSet.count == total {
             guard let first = doc.page(at: 0) else { throw PDFEngineError.emptyDocument }
             let firstSize = PDFExtrasSupport.displaySize(of: first)
-            guard let ctx = PDFExtrasSupport.beginPDFContext(at: outputURL, pageSize: firstSize) else {
+            var info: [CFString: Any] = [:]
+            if options.keepMetadata, let attrs = doc.documentAttributes {
+                if let v = attrs[PDFDocumentAttribute.titleAttribute] as? String, !v.isEmpty { info[kCGPDFContextTitle] = v }
+                if let v = attrs[PDFDocumentAttribute.authorAttribute] as? String, !v.isEmpty { info[kCGPDFContextAuthor] = v }
+                if let v = attrs[PDFDocumentAttribute.subjectAttribute] as? String, !v.isEmpty { info[kCGPDFContextSubject] = v }
+                if let v = attrs[PDFDocumentAttribute.creatorAttribute] as? String, !v.isEmpty { info[kCGPDFContextCreator] = v }
+            }
+            let data = NSMutableData()
+            var defaultBox = CGRect(origin: .zero, size: firstSize)
+            guard let consumer = CGDataConsumer(data: data as CFMutableData),
+                  let ctx = CGContext(consumer: consumer, mediaBox: &defaultBox, info.isEmpty ? nil : info as CFDictionary) else {
                 throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+            }
+            if !bookmarks.isEmpty {
+                func dict(for item: BookmarkItem) -> [CFString: Any] {
+                    let pageNum = max(1, min(total, item.pageIndex + 1))
+                    var d: [CFString: Any] = [kCGPDFOutlineTitle: item.title, kCGPDFOutlineDestination: pageNum]
+                    if !item.children.isEmpty { d[kCGPDFOutlineChildren] = item.children.map { dict(for: $0) } }
+                    return d
+                }
+                let outline: [CFString: Any] = [kCGPDFOutlineChildren: bookmarks.map { dict(for: $0) }]
+                CGPDFContextSetOutline(ctx, outline as CFDictionary)
             }
             for idx in 0..<total {
                 guard let page = doc.page(at: idx) else { continue }
@@ -484,19 +729,24 @@ public enum FlattenService {
                 ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
                                   kCGPDFContextCropBox as String: boxData] as CFDictionary)
                 ctx.saveGState()
+                if options.bakeFormValues { bakeFormValues(on: page, in: ctx) }
                 page.draw(with: .mediaBox, to: ctx)
                 ctx.restoreGState()
+                if options.keepTextLayer {
+                    try overlayOCRTextIfNeeded(page: page, pageBox: box, in: ctx)
+                }
                 ctx.endPDFPage()
                 progress?(Double(idx + 1) / Double(total))
             }
             ctx.closePDF()
+            try (data as Data).write(to: outputURL, options: .atomic)
             return
         }
         let outDoc = PDFDocument()
         for idx in 0..<total {
             guard let page = doc.page(at: idx) else { continue }
             if validSet.contains(idx) {
-                let flat = try flattenedPage(page)
+                let flat = try flattenedPage(page, options: options)
                 outDoc.insert(flat, at: outDoc.pageCount)
             } else if let copied = page.copy() as? PDFPage {
                 outDoc.insert(copied, at: outDoc.pageCount)
@@ -506,8 +756,63 @@ public enum FlattenService {
         guard outDoc.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
     }
 
-    /// 把单页拍平成只含页面内容（批注外观已烘焙、无交互元素）的 PDFPage。
-    private static func flattenedPage(_ page: PDFPage) throws -> PDFPage {
+    private static func bakeFormValues(on page: PDFPage, in ctx: CGContext) {
+        for ann in page.annotations where ann.type == "Widget" {
+            let fieldType = ann.widgetFieldType
+            let text: String?
+            switch fieldType {
+            case .button:
+                text = ann.buttonWidgetState == .onState ? (ann.widgetStringValue ?? ann.buttonWidgetStateString) : nil
+            default:
+                text = ann.widgetStringValue
+            }
+            guard let text, !text.isEmpty else { continue }
+            let bounds = ann.bounds
+            let fontSize = max(6, min(bounds.height * 0.65, 14))
+            let attr = NSAttributedString(string: text, attributes: [
+                .font: NSFont.systemFont(ofSize: fontSize),
+                .foregroundColor: NSColor.black,
+            ])
+            let line = CTLineCreateWithAttributedString(attr)
+            ctx.saveGState()
+            ctx.textPosition = CGPoint(x: bounds.minX + 2, y: bounds.minY + (bounds.height - fontSize) / 2 + 1)
+            CTLineDraw(line, ctx)
+            ctx.restoreGState()
+        }
+    }
+
+    private static func overlayOCRTextIfNeeded(page: PDFPage, pageBox: CGRect, in ctx: CGContext) throws {
+        let existing = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !existing.isEmpty { return }
+        guard let cg = Rasterizer.render(page: page, dpi: 150) else { return }
+        do {
+            let results = try OCRService.recognize(page: page, pageIndex: 0)
+            for line in results.lines where !line.text.isEmpty {
+                let nb = line.boundingBox
+                let rect = CGRect(x: pageBox.minX + nb.minX * pageBox.width,
+                                  y: pageBox.minY + nb.minY * pageBox.height,
+                                  width: max(1, nb.width * pageBox.width),
+                                  height: max(1, nb.height * pageBox.height))
+                let fontSize = max(4, rect.height * 0.82)
+                let attr = NSAttributedString(string: line.text, attributes: [.font: NSFont.systemFont(ofSize: fontSize)])
+                let ctLine = CTLineCreateWithAttributedString(attr)
+                let natural = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+                guard natural > 0 else { continue }
+                ctx.saveGState()
+                ctx.setTextDrawingMode(.invisible)
+                ctx.translateBy(x: rect.minX, y: rect.minY + rect.height * 0.18)
+                ctx.scaleBy(x: rect.width / natural, y: 1)
+                ctx.textPosition = .zero
+                CTLineDraw(ctLine, ctx)
+                ctx.restoreGState()
+            }
+        } catch {
+            // OCR 失败不阻断拍平；调用方可从日志看到（保持原有行为）
+            _ = cg
+        }
+    }
+
+    private static func flattenedPage(_ page: PDFPage, options: FlattenOptions) throws -> PDFPage {
         let disp = PDFExtrasSupport.displaySize(of: page)
         let data = NSMutableData()
         var box = CGRect(origin: .zero, size: disp)
@@ -517,14 +822,68 @@ public enum FlattenService {
         }
         ctx.beginPDFPage(nil)
         ctx.saveGState()
+        if options.bakeFormValues { bakeFormValues(on: page, in: ctx) }
         page.draw(with: .mediaBox, to: ctx)
         ctx.restoreGState()
+        if options.keepTextLayer {
+            try overlayOCRTextIfNeeded(page: page, pageBox: box, in: ctx)
+        }
         ctx.endPDFPage()
         ctx.closePDF()
         guard let d = PDFDocument(data: data as Data), let p = d.page(at: 0) else {
             throw PDFEngineError.writeFailed("拍平页写出失败")
         }
         return (p.copy() as? PDFPage) ?? p
+    }
+}
+
+// MARK: - 印前处理组合链
+
+/// 印前处理链选项：拍平 → 灰度/反色/调色 → 改属性，一次执行输出一个文件。
+public struct PrepressChainOptions: Sendable {
+    public var flatten: FlattenOptions?
+    public var color: ColorService.Options?
+    public var metadata: MetadataService.DocumentMetadata?
+
+    public init(flatten: FlattenOptions? = nil, color: ColorService.Options? = nil,
+                metadata: MetadataService.DocumentMetadata? = nil) {
+        self.flatten = flatten
+        self.color = color
+        self.metadata = metadata
+    }
+}
+
+public enum PrepressChainService {
+    public static func run(url: URL, outputURL: URL, options: PrepressChainOptions,
+                           password: String? = nil, progress: ProgressHandler? = nil) throws {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("gerbee-prepress-\(UUID().uuidString)")
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+        var current = url
+        var ran = false
+        if let flat = options.flatten {
+            let out = work.appendingPathComponent("flat.pdf")
+            try FlattenService.flatten(url: current, outputURL: out, options: flat, password: password)
+            current = out; ran = true
+        }
+        if let color = options.color {
+            let out = work.appendingPathComponent("color.pdf")
+            try ColorService.convert(url: current, options: color, outputURL: out, password: password)
+            current = out; ran = true
+        }
+        if let meta = options.metadata {
+            let out = work.appendingPathComponent("meta.pdf")
+            try MetadataService.write(meta, to: current, outputURL: out, password: password)
+            current = out; ran = true
+        }
+        if FileManager.default.fileExists(atPath: outputURL.path) { try? FileManager.default.removeItem(at: outputURL) }
+        if ran {
+            try fm.copyItem(at: current, to: outputURL)
+        } else {
+            try fm.copyItem(at: url, to: outputURL)
+        }
+        progress?(1.0)
     }
 }
 

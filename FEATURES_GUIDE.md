@@ -60,7 +60,7 @@
 | 书签 | 点「更多」→「书签」→ 点「读取现有书签」或输入新书签标题 → 点「添加到当前页（第 N 页）」→ 点「保存书签」。注意：写入书签会重建 PDF，批注/表单可能丢失，建议先做书签再批注。 |
 | 水印 | 点「更多」→「水印」→ 输入水印文字、字号、透明度、布局（居中斜向 / 平铺 / 四角）、颜色、范围 → 点「添加水印」。 |
 | 页眉页脚 | 点「更多」→「页眉页脚」→ 在页眉 / 页脚的左、中、右输入文字，可用占位符 `{page}` 当前页、`{pages}` 总页数、`{title}` 标题、`{date}` 日期 → 点「应用」。 |
-| 拍平批注与表单 | 点「更多」→「拍平批注表单」→ 点「开始拍平」。批注外观保留、文字仍可搜索，表单/链接等交互元素被移除。 |
+| 拍平批注与表单 | 点「更多」→「拍平批注表单」→ 勾选需要保留的内容（**保留/叠加文本层**：扫描件先离线 OCR 后可搜索；**固化表单当前值**；保留链接外观 / 书签 / 文档元数据 / 彩色批注）→ 可点「预览对比」查看处理前后缩略图 → 点「开始拍平」。批注外观保留、文字仍可搜索，表单/链接等交互元素被移除。 |
 
 ## 六、安全与隐私
 
@@ -70,7 +70,7 @@
 | 解密 PDF | 同一面板选「解密（移除密码）」→ 输入当前打开密码 → 点「执行」，输出无密码的新文件。 |
 | 真涂黑脱敏 | 点「更多」→「真涂黑脱敏」→ 填 X、Y、宽、高（pt，页面左下角为原点，针对当前页）→ 点「执行涂黑」。整页栅格化并覆盖黑块，底层文字不可再提取。 |
 | 清理元数据 | 点「更多」→「清理元数据」，一键清空标题、作者、主题、关键词等文档属性并生成新文件。 |
-| 编辑文档属性 | 点「更多」→「编辑文档属性」→ 填写标题 / 作者 / 主题 / 关键词 / 创建器 / 生成器（留空即清除）→ 点「保存属性」。 |
+| 编辑文档属性 | 点「更多」→「编辑文档属性」→ 填写标题 / 作者 / 主题 / 关键词 / 创建器 / 生成器，可设置**创建日期与修改日期**；文档含书签时会提示并**自动保留书签**；可勾选「批量应用到多个文件…」→ 点「保存属性」。 |
 | 生成可搜索 PDF / 离线 OCR | 点「更多」→「离线 OCR」→ 填识别语言（默认 `zh-Hans,en-US`）、DPI，可勾选去背景增强 → 选「提取文本」或「生成可搜索 PDF」→ 点对应按钮。全程本地 Vision 识别。 |
 
 ## 七、转换、对比与修复
@@ -81,7 +81,8 @@
 | 导入并转为 PDF | 文件菜单 →「导入文档并转为 PDF…」→ 点「选择文件…」选 HTML / Word（.doc/.docx/.odt）/ RTF / 纯文本 / Markdown → 可设纸张方向、页边距、字号、页码 → 点「转换并打开」。 |
 | 对比两个 PDF | 点「更多」→「对比 PDF」（或文件菜单 →「对比两个 PDF…」）→ 点「选择对比文件…」选另一份 PDF → 调整差异阈值 → 点「开始对比」，面板列出每页差异比例与文本差异。 |
 | 修复 PDF | 点「更多」→「修复 PDF」（或文件菜单 →「修复 PDF…」）→ 点「修复当前文档」或「选择损坏文件…」。会先尝试逐页重写，失败时扫描对象重建交叉引用表。 |
-| 颜色与色域 | 点「更多」→「颜色与色域」→ 选模式（转为灰度 / 反色 / 调整色彩 / 转换为 CMYK）→ 调到需要的亮度 / 对比度 / 饱和度与输出 DPI → 点「开始转换」。 |
+| 颜色与色域 | 点「更多」→「颜色与色域」→ 选模式（转为灰度 / 反色 / 调整色彩 / 转换为 CMYK）→ 灰度可勾「**保持矢量**（文字仍可选中/搜索）」与「**二值化**阈值」；反色可勾「**仅背景反色**（文字保持黑色）」→ 可点「预览对比」看前后缩略图 → 调到需要的亮度 / 对比度 / 饱和度与输出 DPI → 点「开始转换」。 |
+| 印前处理链（拍平 + 转色 + 改属性） | 点「更多」→「印前处理链」→ 勾选要组合的步骤（拍平含保留文本层/固化表单/书签/元数据；颜色转换含矢量灰度/二值化/仅背景反色；文档属性）→ 点「执行印前处理链」，一次输出单个新文件。 |
 | 元素体积分析 | 点「更多」→「元素体积分析」，列出文档中体积最大的对象（图片、字体、内容流等），可帮你判断该怎么压缩。 |
 
 ## 八、批量工作流
@@ -146,9 +147,10 @@
 | 海报分块 | `gerbeepdf poster file.pdf --out poster.pdf --scale 2` |
 | 一页拆两半 | `gerbeepdf halve file.pdf --out half.pdf --vertical` |
 | 修复 PDF | `gerbeepdf repair broken.pdf --out fixed.pdf` |
-| 拍平批注表单 | `gerbeepdf flatten file.pdf --out flat.pdf` |
-| 颜色与色域 | `gerbeepdf color file.pdf --mode grayscale --out gray.pdf`（`invert/adjust/cmyk`） |
-| 编辑文档属性 | `gerbeepdf metadata file.pdf --out meta.pdf --title "标题" --author "作者" --keywords "k1,k2"` |
+| 拍平批注表单 | `gerbeepdf flatten file.pdf --out flat.pdf [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--keep-metadata]` |
+| 颜色与色域 | `gerbeepdf color file.pdf --mode grayscale --out gray.pdf [--keep-vector] [--binarize 180] [--background-only]`（`invert/adjust/cmyk`） |
+| 编辑文档属性 | `gerbeepdf metadata file.pdf --out meta.pdf --title "标题" --author "作者" --keywords "k1,k2" --created 2026-01-01 --modified 2026-02-01`（批量：`gerbeepdf metadata --out-dir ./out --title "标题" a.pdf b.pdf`） |
+| 印前处理链 | `gerbeepdf prepress file.pdf --out out.pdf --flatten --keep-text --bake-forms --keep-bookmarks --grayscale --keep-vector --title "标题"` |
 | 对比 PDF | `gerbeepdf compare a.pdf b.pdf` |
 | 导入转 PDF | `gerbeepdf import page.html --out page.pdf` |
 | 批量工作流 | `gerbeepdf workflow file.pdf --out out.pdf --steps "compress:balanced;watermark:机密;flatten"` |

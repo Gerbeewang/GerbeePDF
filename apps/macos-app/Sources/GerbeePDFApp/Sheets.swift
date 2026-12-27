@@ -693,6 +693,7 @@ struct MetadataSheet: View {
                         toolButton("一页拆两半", "rectangle.split.2x1", .green) { st in st.showHalveSheet = true }
                         toolButton("颜色与色域", "paintpalette", .purple) { st in st.showColorSheet = true }
                         toolButton("打印", "printer", .gray) { st in st.showPrintSheet = true }
+                        toolButton("印前处理链", "wand.and.stars", .cyan) { st in st.showPrepressChainSheet = true }
                     }
 
                     sectionHeader("批注、表单与印章")
