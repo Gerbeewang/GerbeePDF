@@ -501,7 +501,13 @@ struct AIExternalSettingsView: View {
     }
 
     private func testProvider(_ provider: AIAPIProvider) {
-        guard let key = providerStore.apiKey(for: provider) else {
+        let keyOptional = AIProviderStore.keyOptional(provider)
+        let key: String
+        if let saved = providerStore.apiKey(for: provider) {
+            key = saved
+        } else if keyOptional {
+            key = ""
+        } else {
             testResults[provider.id] = "尚未在钥匙串中保存 API Key"
             return
         }
@@ -542,6 +548,11 @@ struct AIProviderEditorView: View {
     @State private var fetchingModels = false
     @State private var modelList: [String] = []
     @State private var errorText: String?
+    @State private var presetKey: String = "__custom__"
+
+    private var activePreset: AIProviderPreset? {
+        AIProviderPresets.all.first(where: { $0.name == presetKey })
+    }
 
     private var hasSavedKey: Bool {
         guard let saved = AIProviderStore.shared.config(id: provider.id) else { return false }
@@ -554,23 +565,21 @@ struct AIProviderEditorView: View {
             Divider()
             Form {
                 Section("服务商") {
-                    Picker("服务商预设", selection: Binding(
-                        get: { preset?.name ?? "__custom__" },
-                        set: { name in
-                            guard let p = AIProviderPresets.all.first(where: { $0.name == name }) else { return }
-                            provider.name = p.name
-                            provider.baseURL = p.baseURL
-                            provider.modelID = p.defaultModel
-                            modelList = []
-                        }
-                    )) {
+                    Picker("服务商预设", selection: $presetKey) {
                         ForEach(AIProviderPresets.all) { p in
                             Text(p.name).tag(p.name)
                         }
                         Text("自定义").tag("__custom__")
                     }
-                    if let preset {
-                        Text(preset.note).font(.caption).foregroundStyle(.secondary)
+                    .onChange(of: presetKey) { _, newKey in
+                        guard let p = AIProviderPresets.all.first(where: { $0.name == newKey }) else { return }
+                        provider.name = p.name
+                        provider.baseURL = p.baseURL
+                        provider.modelID = p.defaultModel
+                        modelList = []
+                    }
+                    if let note = activePreset?.note {
+                        Text(note).font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Section("基本信息") {
@@ -593,7 +602,7 @@ struct AIProviderEditorView: View {
                         }
                         .disabled(fetchingModels || provider.modelsEndpoint == nil || (apiKey.isEmpty && !hasSavedKey))
                     }
-                    let suggestions = modelList.isEmpty ? (preset?.suggestedModels ?? []) : modelList
+                    let suggestions = modelList.isEmpty ? (activePreset?.suggestedModels ?? []) : modelList
                     if !suggestions.isEmpty {
                         Picker("选择模型", selection: $provider.modelID) {
                             ForEach(suggestions, id: \.self) { m in Text(m).tag(m) }
@@ -624,6 +633,9 @@ struct AIProviderEditorView: View {
             }.padding()
         }
         .frame(minWidth: 560, minHeight: 480)
+        .onAppear {
+            presetKey = preset?.name ?? AIProviderPresets.all.first(where: { $0.baseURL == provider.baseURL })?.name ?? "__custom__"
+        }
     }
 
     private func save() {
@@ -636,7 +648,7 @@ struct AIProviderEditorView: View {
         if c.endpoint == nil { errorText = "请输入包含 http 或 https 的有效 Base URL"; return }
         if c.modelID.isEmpty { errorText = "请填写 Model ID"; return }
         guard c.maxTokens > 0 else { errorText = "最大 tokens 必须大于 0"; return }
-        let keyOptional = preset?.requiresAPIKey == false
+        let keyOptional = (activePreset?.requiresAPIKey == false) || AIProviderStore.keyOptional(c)
         guard !key.isEmpty || hasSavedKey || keyOptional else { errorText = "新增配置或更换服务地址后，请填写对应的 API Key。"; return }
         do {
             try onSave(c, key)

@@ -36,6 +36,8 @@ struct AIAssistantSheet: View {
     @State private var lastAIError = ""
     @State private var showOnboardingSheet = false
     @State private var showSettings = false
+    @State private var showUploadConfirm = false
+    @State private var pendingSwitchToAPI = false
 
     private let onboardingDoneKey = "GerbeePDF.ai.onboardingDone"
 
@@ -72,7 +74,13 @@ struct AIAssistantSheet: View {
         .sheet(isPresented: $showOnboardingSheet) {
             AIOnboardingSheet(
                 onDownloadLocal: { downloadRecommended() },
-                onConfigureAPI: { showSettings = true },
+                onConfigureAPI: {
+                    UserDefaults.standard.set(true, forKey: onboardingDoneKey)
+                    showOnboardingSheet = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        showSettings = true
+                    }
+                },
                 onQuickExtract: {
                     UserDefaults.standard.set(true, forKey: onboardingDoneKey)
                     showOnboardingSheet = false
@@ -82,6 +90,18 @@ struct AIAssistantSheet: View {
                     showOnboardingSheet = false
                             }
             )
+        }
+        .alert("确认使用在线 API？", isPresented: $showUploadConfirm) {
+            Button("取消", role: .cancel) {
+                pendingSwitchToAPI = false
+            }
+            Button("同意并启用") {
+                providerStore.confirmUpload()
+                pendingSwitchToAPI = false
+                applyEngineSwitch(to: .api)
+            }
+        } message: {
+            Text(ExternalAIUploadGate.confirmationMessage)
         }
         .onAppear { prepare() }
         .onChange(of: state.documentURL) { _, _ in resetForNewDocument() }
@@ -193,14 +213,19 @@ struct AIAssistantSheet: View {
 
     private func switchEngine(to newValue: AIEnginePreference) {
         if newValue == .api && !providerStore.uploadConfirmed {
-            if providerStore.configs.isEmpty {
-                lastAIError = "还没有 API 配置，请先在「AI 设置」中添加。"
+            if providerStore.defaultConfig == nil {
+                lastAIError = "还没有 API 配置，请先在「AI 设置」中添加并填写 API Key。"
                 return
             }
-            providerStore.confirmUpload()
+            pendingSwitchToAPI = true
+            showUploadConfirm = true
+            return
         }
+        applyEngineSwitch(to: newValue)
+    }
+
+    private func applyEngineSwitch(to newValue: AIEnginePreference) {
         if newValue == .local && registry.selectedModel == nil {
-            // 允许先切过去，界面会显示下载引导
             lastAIError = "尚未安装本地模型，可在上方点击「下载本地模型…」或到 AI 设置中安装。"
         } else {
             lastAIError = ""
