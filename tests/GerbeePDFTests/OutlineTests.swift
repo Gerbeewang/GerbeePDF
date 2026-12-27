@@ -223,16 +223,18 @@ extension OutlineTests {
     }
 
     func testPartialOutlineRotatedNonTargetPageNotDoubleRotated() throws {
-        // 2 页 90° 旋转 PDF，只转曲第 1 页，第 2 页应与原页像素一致（不双重旋转）
+        // 2 页含 /Rotate 90 的 PDF，只转曲第 1 页，第 2 页必须单次旋转（不双重旋转/裁切）。
+        // 用右上绿色块 + 左下紫色块 + 中间文字一起校验位置与像素。
         let src = tmp.appendingPathComponent("rot2.pdf")
         var box = CGRect(x: 0, y: 0, width: 400, height: 200)
         let ctx = CGContext(src as CFURL, mediaBox: &box, nil)!
         for i in 0..<2 {
             ctx.beginPDFPage(nil)
             ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(box)
-            ctx.setFillColor(CGColor(red: 0.1, green: 0.3, blue: 0.9, alpha: 1)); ctx.fill(CGRect(x: 20, y: 20, width: 80, height: 60))
-            let attr = NSAttributedString(string: "Rotated page \(i + 1) text", attributes: [.font: NSFont.systemFont(ofSize: 18)])
-            ctx.textPosition = CGPoint(x: 60, y: 140); CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+            ctx.setFillColor(CGColor(red: 0.1, green: 0.7, blue: 0.2, alpha: 1)); ctx.fill(CGRect(x: 300, y: 120, width: 70, height: 60))
+            ctx.setFillColor(CGColor(red: 0.55, green: 0.2, blue: 0.75, alpha: 1)); ctx.fill(CGRect(x: 30, y: 20, width: 60, height: 50))
+            let attr = NSAttributedString(string: "Rotated page \(i + 1) text", attributes: [.font: NSFont.systemFont(ofSize: 16)])
+            ctx.textPosition = CGPoint(x: 140, y: 100); CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
             ctx.endPDFPage()
         }
         ctx.closePDF()
@@ -244,24 +246,127 @@ extension OutlineTests {
         _ = try OutlineService.outline(url: rotated, outputURL: out, options: .init(pageIndices: [0], missingFontPolicy: .approx, verifyPixels: true))
         let beforeDoc = try PDFDocumentService.open(url: rotated)
         let afterDoc = try PDFDocumentService.open(url: out)
-        // 第 2 页未转曲，输出页直接按显示尺寸重建；与原始显示方向逐像素比较（仅允许抗锯齿误差）
         let a = PDFExtrasSupport.renderRGB(page: beforeDoc.page(at: 1)!, dpi: 72)!
         let b = PDFExtrasSupport.renderRGB(page: afterDoc.page(at: 1)!, dpi: 72)!
-        XCTAssertEqual(b.width, a.width, accuracy: 5)
-        XCTAssertEqual(b.height, a.height, accuracy: 5)
-        // 输出页已无 /Rotate（按显示方向重建），按尺寸缩放到同一画布比较；双重旋转会让蓝块位置互换
+        XCTAssertEqual(b.width, a.width, accuracy: 3, "第 2 页输出宽度应与原始显示宽度一致（不能裁切）")
+        XCTAssertEqual(b.height, a.height, accuracy: 3, "第 2 页输出高度应与原始显示高度一致（不能裁切）")
         let ra = NSBitmapImageRep(cgImage: a), rb = NSBitmapImageRep(cgImage: b)
-        var diff = 0, total = 0
         let w = min(ra.pixelsWide, rb.pixelsWide), h = min(ra.pixelsHigh, rb.pixelsHigh)
-        for y in stride(from: 0, to: h, by: 3) {
-            for x in stride(from: 0, to: w, by: 3) {
+        // 统计各色块像素数量与归一化中心，验证位置不偏移、不丢失
+        func stats(_ rep: NSBitmapImageRep, width w: Int, height h: Int, test: (CGFloat, CGFloat, CGFloat) -> Bool) -> (count: Int, cx: Double, cy: Double) {
+            var count = 0, sx = 0.0, sy = 0.0
+            for y in stride(from: 0, to: h, by: 2) {
+                for x in stride(from: 0, to: w, by: 2) {
+                    guard let c = rep.colorAt(x: x, y: y) else { continue }
+                    if test(c.redComponent, c.greenComponent, c.blueComponent) {
+                        count += 1; sx += Double(x) / Double(w); sy += Double(y) / Double(h)
+                    }
+                }
+            }
+            return (count, count > 0 ? sx / Double(count) : -1, count > 0 ? sy / Double(count) : -1)
+        }
+        let greenTest: (CGFloat, CGFloat, CGFloat) -> Bool = { r, g, bl in g > 0.5 && r < 0.4 && bl < 0.4 }
+        let purpleTest: (CGFloat, CGFloat, CGFloat) -> Bool = { r, g, bl in r > 0.35 && r < 0.75 && g < 0.4 && bl > 0.5 }
+        let ag = stats(ra, width: w, height: h, test: greenTest)
+        let bg = stats(rb, width: w, height: h, test: greenTest)
+        let ap = stats(ra, width: w, height: h, test: purpleTest)
+        let bp = stats(rb, width: w, height: h, test: purpleTest)
+        XCTAssertGreaterThan(ag.count, 200, "原页应有绿色块")
+        XCTAssertGreaterThan(ap.count, 200, "原页应有紫色块")
+        XCTAssertGreaterThan(bg.count, 200, "转曲后第 2 页绿色块不应丢失（实际 \(bg.count)，原 \(ag.count)）")
+        XCTAssertGreaterThan(bp.count, 200, "转曲后第 2 页紫色块不应丢失（实际 \(bp.count)，原 \(ap.count)）")
+        XCTAssertEqual(bg.count, ag.count, accuracy: max(8, ag.count / 10), "绿色块像素数量应一致（不能翻折/裁切）")
+        XCTAssertEqual(bp.count, ap.count, accuracy: max(8, ap.count / 10), "紫色块像素数量应一致（不能翻折/裁切）")
+        XCTAssertEqual(bg.cx, ag.cx, accuracy: 0.025, "绿色块水平位置不应偏移")
+        XCTAssertEqual(bg.cy, ag.cy, accuracy: 0.025, "绿色块垂直位置不应偏移")
+        XCTAssertEqual(bp.cx, ap.cx, accuracy: 0.025, "紫色块水平位置不应偏移")
+        XCTAssertEqual(bp.cy, ap.cy, accuracy: 0.025, "紫色块垂直位置不应偏移")
+        // 整体像素差（含文字抗锯齿）应收敛在 3% 内；双重旋转会使色块消失、位置翻转（差异 > 10%）
+        var diff = 0, total = 0, largeDiff = 0
+        for y in stride(from: 0, to: h, by: 2) {
+            for x in stride(from: 0, to: w, by: 2) {
                 guard let ca = ra.colorAt(x: x, y: y), let cb = rb.colorAt(x: x, y: y) else { continue }
                 total += 1
-                if abs(ca.redComponent - cb.redComponent) > 0.15 || abs(ca.greenComponent - cb.greenComponent) > 0.15 || abs(ca.blueComponent - cb.blueComponent) > 0.15 { diff += 1 }
+                let dr = abs(ca.redComponent - cb.redComponent), dg = abs(ca.greenComponent - cb.greenComponent), db = abs(ca.blueComponent - cb.blueComponent)
+                if dr > 0.15 || dg > 0.15 || db > 0.15 { diff += 1 }
+                if dr > 0.3 || dg > 0.3 || db > 0.3 { largeDiff += 1 }
             }
         }
         let ratio = total > 0 ? Double(diff) / Double(total) : 1
-        // 文本抗锯齿与页面显示尺寸归一化会有少量像素差；双重旋转会让蓝块位置整体互换（差异 > 0.25）
-        XCTAssertLessThan(ratio, 0.12, "未转曲的旋转页应与原页显示方向一致（差异比例 \(ratio)）")
+        let largeRatio = total > 0 ? Double(largeDiff) / Double(total) : 1
+        XCTAssertLessThan(ratio, 0.03, "未转曲旋转页应与原页显示方向一致（差异比例 \(ratio)）")
+        XCTAssertLessThan(largeRatio, 0.01, "不应有整块色块/文字翻转（大差异像素比例 \(largeRatio)）")
+    }
+}
+
+extension OutlineTests {
+    /// 构造含两种字体的 PDF：第 1 行 Helvetica（系统已安装），第 2 行 BogusMissingFontXYZ999
+    /// （带 /Encoding /Widths /FontDescriptor 但未嵌入字形，PDFKit 提取文本时会被替换为 Helvetica）。
+    private func makeMissingFontBoxPDF(_ url: URL) throws {
+        var out = Data("%PDF-1.4\n".utf8)
+        var offs: [Int: Int] = [:]
+        func add(_ n: Int, _ body: String, stream: Data? = nil) {
+            offs[n] = out.count
+            out.append(Data("\(n) 0 obj\n".utf8)); out.append(Data(body.utf8))
+            if let s = stream { out.append(Data("\nstream\n".utf8)); out.append(s); out.append(Data("\nendstream".utf8)) }
+            out.append(Data("\nendobj\n".utf8))
+        }
+        add(1, "<< /Type /Catalog /Pages 2 0 R >>")
+        add(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        add(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 4 0 R >>")
+        let content = "BT /F1 14 Tf 40 220 Td (Normal Helvetica Line) Tj ET\nBT /F2 14 Tf 40 180 Td (Missing Font Line) Tj ET"
+        add(4, "<< /Length \(content.utf8.count) >>", stream: Data(content.utf8))
+        add(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+        add(6, "<< /Type /Font /Subtype /Type1 /BaseFont /BogusMissingFontXYZ999 /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 611 278 278 278 469 556 333 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 278 556 500 722 500 500 500 334 260 334 584] /FontDescriptor 7 0 R >>")
+        add(7, "<< /Type /FontDescriptor /FontName /BogusMissingFontXYZ999 /Flags 32 /FontBBox [-166 -225 1000 931] /ItalicAngle 0 /Ascent 718 /Descent -207 /CapHeight 718 /StemV 88 >>")
+        let xref = out.count
+        out.append(Data("xref\n0 8\n0000000000 65535 f \n".utf8))
+        for i in 1...7 {
+            if let o = offs[i] { out.append(Data(String(format: "%010d 00000 n \n", o).utf8)) }
+            else { out.append(Data("0000000000 65535 f \n".utf8)) }
+        }
+        out.append(Data("trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n".utf8))
+        try out.write(to: url)
+    }
+
+    func testMissingFontBoxDrawsGreyPlaceholderForExtractableMissingFont() throws {
+        let src = tmp.appendingPathComponent("missing-fd.pdf")
+        try makeMissingFontBoxPDF(src)
+        XCTAssertFalse(OutlineService.isLikelyInstalledFont("BogusMissingFontXYZ999"))
+        XCTAssertTrue(OutlineService.isLikelyInstalledFont("Helvetica"))
+        let out = tmp.appendingPathComponent("missing-box.pdf")
+        let r = try OutlineService.outline(url: src, outputURL: out, options: .init(missingFontPolicy: .box, verifyPixels: false))
+        XCTAssertEqual(r.missingFonts.map { OutlineService.stripSubsetPrefix($0) }.contains("BogusMissingFontXYZ999"), true)
+        XCTAssertTrue(r.unconvertiblePages.contains(0), "缺失字体行应以占位灰框处理并标记无法转曲")
+        let doc = try PDFDocumentService.open(url: out)
+        XCTAssertFalse((doc.page(at: 0)?.string ?? "").contains("Missing Font Line"), "转曲后不应保留可提取文字")
+        // 渲染后检查：第 1 行（正常 Helvetica）应有黑色字形，第 2 行（缺失字体）应只有灰色占位框、无黑色字形
+        let img = PDFExtrasSupport.renderRGB(page: doc.page(at: 0)!, dpi: 72)!
+        let rep = NSBitmapImageRep(cgImage: img)
+        // 按页面坐标系定位（PDF 坐标 y=220 正常行、y=180 缺失行）
+        var line1Dark = 0, line2Dark = 0, line2Box = 0, line2Gray = 0
+        for y in 0..<rep.pixelsHigh {
+            for x in 30..<min(230, rep.pixelsWide) {
+                guard let c = rep.colorAt(x: x, y: y) else { continue }
+                let rr = c.redComponent, gg = c.greenComponent, bb = c.blueComponent
+                let dark = rr < 0.25 && gg < 0.25 && bb < 0.25
+                let gray = abs(rr - gg) < 0.06 && abs(gg - bb) < 0.06 && rr > 0.3 && rr < 0.82
+                let pngRow = 300 - y
+                if abs(pngRow - 220) <= 16 && dark { line1Dark += 1 }
+                if abs(pngRow - 180) <= 16 {
+                    if dark { line2Dark += 1 }
+                    if gray { line2Gray += 1 }
+                    if rr < 0.97 { line2Box += 1 }
+                }
+            }
+        }
+        XCTAssertGreaterThan(line1Dark, 40, "已安装 Helvetica 行应保留正常矢量转曲（黑色字形），实际 \(line1Dark)")
+        XCTAssertLessThan(line2Dark, 10, "缺失字体行不应绘制黑色/替代字形，实际 \(line2Dark)")
+        XCTAssertGreaterThan(line2Box, 300, "缺失字体行应绘制占位矩形边框，实际非白像素 \(line2Box)")
+        XCTAssertGreaterThan(line2Gray, 20, "缺失字体行应绘制灰色占位方框，实际 \(line2Gray)")
+        // 输出内容流应含描边矩形（re S）且无文本显示操作符
+        let data = try Data(contentsOf: out)
+        let rawText = String(decoding: data, as: UTF8.self)
+        XCTAssertFalse(rawText.contains(" Tj"), "转曲输出不应残留文本操作符")
     }
 }

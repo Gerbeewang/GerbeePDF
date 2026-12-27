@@ -364,3 +364,61 @@ extension ImageExtractEnhancementTests {
         XCTAssertTrue(res.first?.referenced == true)
     }
 }
+
+extension ImageExtractEnhancementTests {
+    /// 页面资源 /XObject << /Am1 图片 /Zm1 无自有 /Resources 的 Form >>，页面仅调用 /Zm1 Do，
+    /// Form 内调用 /Am1 Do。验证 skip-unused / 默认去重 / --no-dedup 均只导出 1 张且不被误标 [未引用]。
+    func testFormInheritedResourcesReferencedOrderAm1BeforeZm1() throws {
+        let pdf = tmp.appendingPathComponent("am1-zm1.pdf")
+        var out = Data("%PDF-1.4\n".utf8)
+        var offsets: [Int: Int] = [:]
+        func addObj(_ num: Int, _ body: String, stream: Data? = nil) {
+            offsets[num] = out.count
+            out.append(Data("\(num) 0 obj\n".utf8))
+            out.append(Data(body.utf8))
+            if let s = stream {
+                out.append(Data("\nstream\n".utf8)); out.append(s); out.append(Data("\nendstream".utf8))
+            }
+            out.append(Data("\nendobj\n".utf8))
+        }
+        let img = Data([UInt8](repeating: 90, count: 4 * 4 * 3))
+        let pageContent = Data("q /Zm1 Do Q\n".utf8)
+        let formStream = Data("q /Am1 Do Q\n".utf8)
+        addObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+        addObj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        addObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Am1 5 0 R /Zm1 6 0 R >> >> /Contents 4 0 R >>")
+        addObj(4, "<< /Length \(pageContent.count) >>", stream: pageContent)
+        addObj(5, "<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length \(img.count) >>", stream: img)
+        addObj(6, "<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Length \(formStream.count) >>", stream: formStream)
+        let xref = out.count
+        out.append(Data("xref\n0 7\n0000000000 65535 f \n".utf8))
+        for i in 1...6 {
+            if let o = offsets[i] { out.append(Data(String(format: "%010d 00000 n \n", o).utf8)) }
+            else { out.append(Data("0000000000 65535 f \n".utf8)) }
+        }
+        out.append(Data("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n".utf8))
+        try out.write(to: pdf)
+
+        // 1) --skip-unused（skipUnreferenced = true）
+        let skipRes = try PDFImageExtractor.extractImages(from: pdf, outputDirectory: tmp.appendingPathComponent("amz-skip"),
+                                                          options: .init(minPixelSize: 1, skipUnreferenced: true))
+        XCTAssertEqual(skipRes.count, 1, "skip-unused 应仅导出 1 张：\(skipRes.map { $0.resourceName })")
+        XCTAssertEqual(skipRes.first?.resourceName, "Am1")
+        XCTAssertTrue(skipRes.first?.referenced == true)
+        XCTAssertFalse(skipRes.first?.note.contains("未引用") ?? false)
+        // 2) 默认去重
+        let defRes = try PDFImageExtractor.extractImages(from: pdf, outputDirectory: tmp.appendingPathComponent("amz-def"),
+                                                         options: .init(minPixelSize: 1))
+        XCTAssertEqual(defRes.count, 1, "默认去重应仅导出 1 张：\(defRes.map { $0.resourceName })")
+        XCTAssertEqual(defRes.first?.resourceName, "Am1")
+        XCTAssertTrue(defRes.first?.referenced == true, "Am1 被 Form 的 /Do 引用，不应误标未引用")
+        XCTAssertFalse(defRes.first?.note.contains("未引用") ?? false, "不应误标 [未引用]：\(defRes.first?.note ?? "")")
+        // 3) --no-dedup（deduplicate = false）：也不应因 Form 继承资源重复遍历而导出 2 张
+        let noDedup = try PDFImageExtractor.extractImages(from: pdf, outputDirectory: tmp.appendingPathComponent("amz-nodedup"),
+                                                          options: .init(minPixelSize: 1, deduplicate: false))
+        XCTAssertEqual(noDedup.count, 1, "--no-dedup 应仅导出 1 张（无重复遍历）：\(noDedup.map { $0.resourceName })")
+        XCTAssertEqual(noDedup.first?.resourceName, "Am1")
+        XCTAssertTrue(noDedup.first?.referenced == true)
+        XCTAssertFalse(noDedup.first?.note.contains("未引用") ?? false)
+    }
+}

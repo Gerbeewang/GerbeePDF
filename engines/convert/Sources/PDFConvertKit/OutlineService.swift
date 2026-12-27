@@ -181,17 +181,24 @@ public enum OutlineService {
                 }
                 if outcome.hadUnresolvableText {
                     unconvertible.append(i)
-                    warnings.append("第 \(i + 1) 页含无法解析的字体编码（可能为 Type3/无 ToUnicode CID），已按近似字体转曲")
+                    if options.missingFontPolicy == .box {
+                        warnings.append("第 \(i + 1) 页含缺失字体，已按策略「占位方框」绘制灰色占位框（其余字体正常转曲）")
+                    } else {
+                        warnings.append("第 \(i + 1) 页含无法解析的字体编码（可能为 Type3/无 ToUnicode CID），已按近似字体转曲")
+                    }
                 }
                 if outcome.hadUnsupportedOperator {
                     warnings.append("第 \(i + 1) 页含未支持的内容流操作符，已尽量保留可见内容（建议对比检查）")
                 }
             } else {
-                // 非目标页：输出页按显示尺寸建立（未写 /Rotate），PDFPage.draw 不会自动应用旋转，
-                // 因此需显式套用页面 transform（与目标页绘制约定一致；仅一次，不叠加）。
+                // 非目标页：输出页已按显示尺寸建立（未写 /Rotate）；改用 CGPDFPageRenderer 显式单次套用 /Rotate 旋转矩阵，
+                // 避免与 PDFPage.draw 的内置旋转变换叠加造成 180° 双重旋转与内容裁切。
                 ctx.saveGState()
-                ctx.concatenate(page.transform(for: .mediaBox))
-                page.draw(with: .mediaBox, to: ctx)
+                if let cgPage = page.pageRef {
+                    CGPDFPageRenderer.drawPage(cgPage, in: box, context: ctx)
+                } else {
+                    page.draw(with: .mediaBox, to: ctx)
+                }
                 ctx.restoreGState()
             }
             ctx.restoreGState()
@@ -252,6 +259,7 @@ public enum OutlineService {
         CGPDFScannerScan(scanner)
         // 用 PDFKit 逐行绘制矢量文字轮廓（位置/字体/颜色准确）
         var hadUnresolvable = false
+        let missingTexts = state.missingFontTexts
         if let whole = page.selection(for: page.bounds(for: .mediaBox)) {
             for line in whole.selectionsByLine() {
                 let raw = line.string ?? ""
@@ -259,8 +267,12 @@ public enum OutlineService {
                 guard !trimmed.isEmpty else { continue }
                 let bounds = line.bounds(for: page)
                 guard bounds.width > 0.5, bounds.height > 0.5 else { continue }
+                let lineMissingFont = missingTexts.contains { missing in
+                    let m = normalizeText(missing), l = normalizeText(trimmed)
+                    return !m.isEmpty && (l == m || l.contains(m) || m.contains(l))
+                }
                 drawPDFKitLineOutline(line: line, bounds: bounds, page: page, options: options, context: ctx,
-                                      hadUnresolvable: &hadUnresolvable)
+                                      hadUnresolvable: &hadUnresolvable, missingFontLine: lineMissingFont)
             }
         }
         return RenderOutcome(hadUnresolvableText: hadUnresolvable,
@@ -296,7 +308,7 @@ public enum OutlineService {
     /// 把 PDFKit 的一行文字按原位置绘制为 CoreText 矢量轮廓（不写入任何可选中文字）。
     private static func drawPDFKitLineOutline(line: PDFSelection, bounds: CGRect, page: PDFPage,
                                               options: Options, context ctx: CGContext,
-                                              hadUnresolvable: inout Bool) {
+                                              hadUnresolvable: inout Bool, missingFontLine: Bool = false) {
         let raw = line.string ?? ""
         let attr = line.attributedString ?? NSAttributedString(string: trimmedOrEmpty(raw), attributes: [
             .font: NSFont.systemFont(ofSize: max(6, bounds.height * 0.75)),
@@ -325,10 +337,13 @@ public enum OutlineService {
             }
             return false
         }()
-        if options.missingFontPolicy == .box && (rawFontMissing && lineFontMissing) {
+        // 缺失字体判定：优先使用内容流扫描得到的原始字体信息（missingFontLine），
+        // 因为 PDFKit 已将可提取的缺失字体替换为系统兜底字体（如 Helvetica），其 CTFont 名不可信。
+        if options.missingFontPolicy == .box && (missingFontLine || (rawFontMissing && lineFontMissing)) {
             ctx.saveGState()
+            ctx.concatenate(page.transform(for: .mediaBox))
             ctx.setStrokeColor(CGColor(gray: 0.5, alpha: 1))
-            ctx.setLineWidth(0.5)
+            ctx.setLineWidth(0.8)
             ctx.stroke(bounds)
             ctx.restoreGState()
             hadUnresolvable = true
@@ -374,6 +389,11 @@ public enum OutlineService {
 
     private static func trimmedOrEmpty(_ s: String) -> String { s }
 
+    private static func normalizeText(_ s: String) -> String {
+        let collapsed = s.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+        return collapsed.lowercased()
+    }
+
     /// 页面字体字典中是否存在系统未安装的字体（用于 .box 策略判定，避免依赖 PDFKit 替换后的字体名）。
     private static func pageHasMissingFont(_ page: PDFPage) -> Bool {
         guard let cgPage = page.pageRef, let pageDict = cgPage.dictionary else { return false }
@@ -381,7 +401,7 @@ public enum OutlineService {
         return fonts.values.contains { !isLikelyInstalledFont($0.baseFont) }
     }
 
-    private static func isLikelyInstalledFont(_ name: String) -> Bool {
+    static func isLikelyInstalledFont(_ name: String) -> Bool {
         let clean = stripSubsetPrefix(name)
         let available = availablePostScriptNames()
         if available.contains(clean) { return true }

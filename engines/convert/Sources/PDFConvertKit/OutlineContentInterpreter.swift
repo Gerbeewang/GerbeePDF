@@ -54,6 +54,8 @@ final class OutlineInterpreterState {
     var lastDrawnGlyphPaths = 0
     /// true: 文本操作符只标记 hadText，不实际绘制（由外部用 PDFKit 精确行位置绘制轮廓）
     var skipTextGlyphs = false
+    /// skipTextGlyphs 时记录由系统未安装字体绘制的文本（供 --missing-font box 判定行）
+    var missingFontTexts: [String] = []
 }
 
 struct PageFontInfo {
@@ -643,9 +645,15 @@ extension OutlineInterpreterState {
     func drawText(_ text: String) {
         hadText = true
         guard !text.isEmpty else { return }
-        if skipTextGlyphs { return }
         let info = fonts[fontKey]
         let baseName = info?.baseFont ?? fontKey
+        if skipTextGlyphs {
+            // 初始扫描阶段记录缺失字体文本（PDFKit 之后会把字体替换成系统兜底字体，无法再靠字体名识别）
+            if !baseName.isEmpty, !OutlineService.isLikelyInstalledFont(baseName) {
+                missingFontTexts.append(text)
+            }
+            return
+        }
         let resolved = OutlineService.resolveFont(named: baseName)
         let combined = textMatrix.concatenating(ctm)
         let scale = hypot(combined.c, combined.d)

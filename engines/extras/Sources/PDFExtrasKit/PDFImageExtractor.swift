@@ -128,11 +128,14 @@ public enum PDFImageExtractor {
 
         for (idx, pageIndex) in indices.enumerated() {
             guard let page = doc.page(at: pageIndex + 1), let dict = page.dictionary else { continue }
-            let referenced = collectReferencedXObjectNames(for: page)
+            let pageReferenced = collectReferencedXObjectNames(for: page)
             guard let resources = inheritedResources(of: dict) else {
                 progress?(Double(idx + 1) / Double(max(1, indices.count)))
                 continue
             }
+            // 先合并「省略自有 /Resources、继承页面资源」的 Form 的 /Do 引用，
+            // 再统一枚举页面资源，避免父层与 Form 重复遍历同一资源字典导致重复导出或 [未引用] 误标。
+            let referenced = mergedReferencedNames(base: pageReferenced, resources: resources, depth: 0)
             var visitedForms = Set<UInt>()
             extractFromResources(resources, pageIndex: pageIndex, options: options,
                                  outputDirectory: outputDirectory, baseName: baseName,
@@ -210,6 +213,38 @@ public enum PDFImageExtractor {
         return box.names
     }
 
+    /// 合并某资源作用域内「继承该资源字典的 Form」内容流的 /Do 引用名。
+    /// 自带 /Resources 的 Form 属于独立作用域，不合并到当前作用域（由其递归提取时单独处理）。
+    private static func mergedReferencedNames(base: Set<String>, resources: CGPDFDictionaryRef,
+                                              depth: Int) -> Set<String> {
+        var result = base
+        guard depth < 12 else { return result }
+        var xobjects: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(resources, "XObject", &xobjects), let xobjects else { return result }
+        let box = StreamBox()
+        CGPDFDictionaryApplyFunction(xobjects, { key, obj, info in
+            guard let info else { return }
+            let b = Unmanaged<StreamBox>.fromOpaque(info).takeUnretainedValue()
+            var stream: CGPDFStreamRef?
+            if CGPDFObjectGetValue(obj, .stream, &stream), let stream {
+                let name = String(cString: key)
+                b.keys.append(name)
+                b.dict[name] = stream
+            }
+        }, Unmanaged.passUnretained(box).toOpaque())
+        for key in box.keys {
+            guard let stream = box.dict[key], let sd = CGPDFStreamGetDictionary(stream) else { continue }
+            var subtypePtr: UnsafePointer<CChar>?
+            guard CGPDFDictionaryGetName(sd, "Subtype", &subtypePtr), let subtypePtr,
+                  String(cString: subtypePtr) == "Form" else { continue }
+            // 只处理省略自有 /Resources、继承当前作用域的 Form
+            var ownResources: CGPDFDictionaryRef?
+            if CGPDFDictionaryGetDictionary(sd, "Resources", &ownResources), ownResources != nil { continue }
+            result.formUnion(collectReferencedNames(inStream: stream, fallbackResources: resources))
+        }
+        return result
+    }
+
     // MARK: - 遍历资源
 
     private static func inheritedResources(of dict: CGPDFDictionaryRef) -> CGPDFDictionaryRef? {
@@ -265,21 +300,21 @@ public enum PDFImageExtractor {
                 let formID = UInt(bitPattern: unsafeBitCast(stream, to: UnsafeRawPointer.self))
                 guard !visitedForms.contains(formID) else { continue }
                 visitedForms.insert(formID)
-                let formReferenced = collectReferencedNames(inStream: stream, fallbackResources: resources)
                 var formResources: CGPDFDictionaryRef?
-                let childResources: CGPDFDictionaryRef?
                 if CGPDFDictionaryGetDictionary(sd, "Resources", &formResources), let formResources {
-                    childResources = formResources
-                } else {
-                    childResources = resources
+                    // Form 自带 /Resources：独立作用域，递归提取其资源（并合并其内部继承型 Form 的引用）
+                    if depth < 12 {
+                        let base = collectReferencedNames(inStream: stream, fallbackResources: formResources)
+                        let effective = mergedReferencedNames(base: base, resources: formResources, depth: depth + 1)
+                        extractFromResources(formResources, pageIndex: pageIndex, options: options,
+                                             outputDirectory: outputDirectory, baseName: baseName,
+                                             counters: &counters, seenHashes: &seenHashes,
+                                             visitedForms: &visitedForms, results: &results,
+                                             referencedNames: effective, depth: depth + 1)
+                    }
                 }
-                if let childResources, depth < 12 {
-                    extractFromResources(childResources, pageIndex: pageIndex, options: options,
-                                         outputDirectory: outputDirectory, baseName: baseName,
-                                         counters: &counters, seenHashes: &seenHashes,
-                                         visitedForms: &visitedForms, results: &results,
-                                         referencedNames: formReferenced, depth: depth + 1)
-                }
+                // 省略自有 /Resources 的 Form 复用当前父资源作用域：
+                // 其 /Do 引用已在进入本作用域前合并到 referencedNames，这里不再递归枚举父资源，避免重复遍历。
                 continue
             }
             guard subtype == "Image" else { continue }
