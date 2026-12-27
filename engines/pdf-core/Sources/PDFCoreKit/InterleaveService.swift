@@ -90,6 +90,11 @@ public enum InterleaveService {
     public static func interleave(odd: URL, even: URL, outputURL: URL, options: Options = Options(),
                                   password: String? = nil, evenPassword: String? = nil,
                                   progress: ProgressHandler? = nil) throws -> Result {
+        // 图片输入：直接作为单页文档处理（支持 PDF 或图片），避免 PDFDocumentService.open 先失败导致图片分支不可达
+        if ImageSupport.isSupportedImage(odd) || ImageSupport.isSupportedImage(even) {
+            return try interleaveWithImages(odd: odd, even: even, outputURL: outputURL, options: options,
+                                            password: password, evenPassword: evenPassword, progress: progress)
+        }
         let oddDoc = try PDFDocumentService.open(url: odd, password: password)
         let evenDoc = try PDFDocumentService.open(url: even, password: evenPassword ?? password)
         let oddTotal = oddDoc.pageCount, evenTotal = evenDoc.pageCount
@@ -106,22 +111,18 @@ public enum InterleaveService {
         for slot in slots {
             let page: PDFPage?
             if let idx = slot.sourceIndex {
-                let sourceURL = slot.isOddSide ? odd : even
-                if ImageSupport.isSupportedImage(sourceURL) {
-                    page = try? PDFPageBuilder.imagePage(url: sourceURL)
-                } else {
-                    let doc = slot.isOddSide ? oddDoc : evenDoc
-                    guard idx >= 0, idx < doc.pageCount, let src = doc.page(at: idx), let copied = copyPage(src) else {
-                        throw PDFEngineError.invalidPageIndex(idx)
-                    }
-                    if slot.rotation != 0 {
-                        copied.rotation = ((copied.rotation + slot.rotation) % 360 + 360) % 360
-                    }
-                    page = copied
+                let doc = slot.isOddSide ? oddDoc : evenDoc
+                guard idx >= 0, idx < doc.pageCount, let src = doc.page(at: idx), let copied = copyPage(src) else {
+                    throw PDFEngineError.invalidPageIndex(idx)
                 }
+                if slot.rotation != 0 {
+                    copied.rotation = ((copied.rotation + slot.rotation) % 360 + 360) % 360
+                }
+                page = copied
             } else {
-                // 空白页：与相邻（同侧）页面同尺寸
-                page = try makeBlankPage(size: blankSize(oddDoc: oddDoc, evenDoc: evenDoc, oddCount: oddTotal, evenCount: evenTotal, slotIndex: slots.firstIndex(of: slot) ?? 0))
+                let size = adjacentSize(oddDoc: oddDoc, evenDoc: evenDoc, oddCount: oddTotal, evenCount: evenTotal,
+                                        slotIndex: slots.firstIndex(of: slot) ?? 0)
+                page = try makeBlankPage(size: size)
             }
             guard let page else { throw PDFEngineError.cannotOpen("无法构造交错页") }
             outDoc.insert(page, at: outDoc.pageCount)
@@ -159,7 +160,15 @@ public enum InterleaveService {
                 }
                 outDoc.insert(copied, at: outDoc.pageCount)
             } else {
-                let size = doc.page(at: 0)?.gerbeeDisplaySize ?? CGSize(width: 595, height: 842)
+                let logical = outDoc.pageCount / 2
+                let sourceIdx: Int?
+                if outDoc.pageCount % 2 == 0 {
+                    sourceIdx = logical < odds.count ? odds[logical] : odds.last
+                } else {
+                    sourceIdx = logical < evens.count ? evens[logical] : evens.last
+                }
+                let size = sourceIdx.flatMap { doc.page(at: $0)?.gerbeeDisplaySize }
+                    ?? doc.page(at: 0)?.gerbeeDisplaySize ?? CGSize(width: 595, height: 842)
                 let page = try makeBlankPage(size: size)
                 outDoc.insert(page, at: outDoc.pageCount)
             }
@@ -171,7 +180,7 @@ public enum InterleaveService {
                       oddCount: slots.filter { $0.isOddSide && $0.sourceIndex != nil }.count,
                       evenCount: slots.filter { !$0.isOddSide && $0.sourceIndex != nil }.count,
                       paddedBlankCount: slots.filter { $0.sourceIndex == nil }.count,
-                      sizeWarnings: [])
+                      sizeWarnings: singleSizeWarnings(doc: doc, oddIndices: odds, evenIndices: evens))
     }
 
     /// 生成指定尺寸的空白页。
@@ -195,23 +204,84 @@ public enum InterleaveService {
         page.copy() as? PDFPage
     }
 
-    private static func blankSize(oddDoc: PDFDocument, evenDoc: PDFDocument, oddCount: Int, evenCount: Int, slotIndex: Int) -> CGSize {
-        // 补页与相邻页（同侧）：优先取该侧最后一页尺寸
-        let isOddSlot = slotIndex % 2 == 0
-        if isOddSlot {
-            return oddDoc.page(at: max(0, oddCount - 1))?.gerbeeDisplaySize ?? (evenDoc.page(at: 0)?.gerbeeDisplaySize ?? CGSize(width: 595, height: 842))
-        } else {
-            return evenDoc.page(at: max(0, evenCount - 1))?.gerbeeDisplaySize ?? (oddDoc.page(at: 0)?.gerbeeDisplaySize ?? CGSize(width: 595, height: 842))
+    /// 两侧至少一侧为图片：每张图片视为 1 页，按相同页序交错写出（支持补白）。
+    private static func interleaveWithImages(odd: URL, even: URL, outputURL: URL, options: Options,
+                                             password: String?, evenPassword: String?, progress: ProgressHandler?) throws -> Result {
+        func loadDocs(_ url: URL, _ pw: String?) throws -> (doc: PDFDocument, pages: Int) {
+            if ImageSupport.isSupportedImage(url) {
+                let page = try PDFPageBuilder.imagePage(url: url)
+                let d = PDFDocument()
+                d.insert(page, at: 0)
+                return (d, 1)
+            }
+            let d = try PDFDocumentService.open(url: url, password: pw)
+            return (d, d.pageCount)
         }
+        let (oddDoc, oddCount) = try loadDocs(odd, password)
+        let (evenDoc, evenCount) = try loadDocs(even, evenPassword ?? password)
+        guard oddCount > 0, evenCount > 0 else { throw PDFEngineError.emptyDocument }
+        let slots = try plan(oddCount: oddCount, evenCount: evenCount, policy: options.uneven, flipBack: options.flipBack)
+        let warnings = sizeWarnings(oddDoc: oddDoc, evenDoc: evenDoc, oddCount: oddCount, evenCount: evenCount)
+        let outDoc = PDFDocument()
+        var blankCount = 0
+        for (si, slot) in slots.enumerated() {
+            if let idx = slot.sourceIndex {
+                let doc = slot.isOddSide ? oddDoc : evenDoc
+                guard let src = doc.page(at: idx), let copied = copyPage(src) else { throw PDFEngineError.invalidPageIndex(idx) }
+                if slot.rotation != 0 { copied.rotation = ((copied.rotation + slot.rotation) % 360 + 360) % 360 }
+                outDoc.insert(copied, at: outDoc.pageCount)
+            } else {
+                let size = adjacentSize(oddDoc: oddDoc, evenDoc: evenDoc, oddCount: oddCount, evenCount: evenCount, slotIndex: si)
+                outDoc.insert(try makeBlankPage(size: size), at: outDoc.pageCount)
+                blankCount += 1
+            }
+            progress?(Double(outDoc.pageCount) / Double(slots.count))
+        }
+        guard outDoc.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+        progress?(1.0)
+        return Result(outputURL: outputURL, pageCount: outDoc.pageCount,
+                      oddCount: slots.filter { $0.isOddSide && $0.sourceIndex != nil }.count,
+                      evenCount: slots.filter { !$0.isOddSide && $0.sourceIndex != nil }.count,
+                      paddedBlankCount: blankCount, sizeWarnings: warnings)
     }
 
-    private static func sizeWarnings(oddDoc: PDFDocument, evenDoc: PDFDocument, oddCount: Int, evenCount: Int) -> [String] {
-        guard oddCount > 0, evenCount > 0,
-              let op = oddDoc.page(at: 0), let ep = evenDoc.page(at: 0) else { return [] }
-        let os = op.gerbeeDisplaySize, es = ep.gerbeeDisplaySize
-        if abs(os.width - es.width) > 1 || abs(os.height - es.height) > 1 {
-            return [String(format: "两侧首页尺寸不一致：奇 %.0f×%.0f pt / 偶 %.0f×%.0f pt，混排打印可能错位", os.width, os.height, es.width, es.height)]
+    private static func adjacentSize(oddDoc: PDFDocument, evenDoc: PDFDocument, oddCount: Int, evenCount: Int, slotIndex: Int) -> CGSize {
+        let isOddSlot = slotIndex % 2 == 0
+        let logicalIndex = slotIndex / 2
+        let doc = isOddSlot ? oddDoc : evenDoc
+        let count = isOddSlot ? oddCount : evenCount
+        let fallback = (isOddSlot ? oddDoc : evenDoc).page(at: 0)?.gerbeeDisplaySize
+            ?? (isOddSlot ? evenDoc : oddDoc).page(at: 0)?.gerbeeDisplaySize
+            ?? CGSize(width: 595, height: 842)
+        if count > 0, logicalIndex >= 0, logicalIndex < doc.pageCount, let p = doc.page(at: logicalIndex) {
+            return p.gerbeeDisplaySize
         }
-        return []
+        return (doc.page(at: max(0, min(count - 1, doc.pageCount - 1)))?.gerbeeDisplaySize) ?? fallback
+    }
+
+    /// 两侧页面尺寸不一致警告：逐页比对配对页（奇侧第 i 页 vs 偶侧第 i 页），列出全部不一致页。
+    private static func sizeWarnings(oddDoc: PDFDocument, evenDoc: PDFDocument, oddCount: Int, evenCount: Int) -> [String] {
+        guard oddCount > 0, evenCount > 0 else { return [] }
+        var warnings: [String] = []
+        for i in 0..<min(oddCount, evenCount) {
+            guard let op = oddDoc.page(at: i), let ep = evenDoc.page(at: i) else { continue }
+            let os = op.gerbeeDisplaySize, es = ep.gerbeeDisplaySize
+            if abs(os.width - es.width) > 1 || abs(os.height - es.height) > 1 {
+                warnings.append(String(format: "第 %d 对页面尺寸不一致：奇 %.0f×%.0f pt / 偶 %.0f×%.0f pt，混排打印可能错位", i + 1, os.width, os.height, es.width, es.height))
+            }
+        }
+        return warnings
+    }
+
+    private static func singleSizeWarnings(doc: PDFDocument, oddIndices: [Int], evenIndices: [Int]) -> [String] {
+        var warnings: [String] = []
+        for i in 0..<min(oddIndices.count, evenIndices.count) {
+            guard let op = doc.page(at: oddIndices[i]), let ep = doc.page(at: evenIndices[i]) else { continue }
+            let os = op.gerbeeDisplaySize, es = ep.gerbeeDisplaySize
+            if abs(os.width - es.width) > 1 || abs(os.height - es.height) > 1 {
+                warnings.append(String(format: "第 %d 对页面尺寸不一致：奇 %.0f×%.0f pt / 偶 %.0f×%.0f pt", i + 1, os.width, os.height, es.width, es.height))
+            }
+        }
+        return warnings
     }
 }

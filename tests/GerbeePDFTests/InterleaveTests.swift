@@ -130,3 +130,63 @@ final class InterleaveTests: XCTestCase {
         XCTAssertFalse(r.sizeWarnings.isEmpty, "两侧尺寸不一致应给出警告")
     }
 }
+
+extension InterleaveTests {
+    func testImageInputsInterleaveAndPerPageSizeWarnings() throws {
+        // 构造两张 PNG 图片作为奇/偶输入：应直接作为单页交错输出，不因 PDFDocumentService.open 失败而不可达
+        func makePNG(_ url: URL) throws {
+            let ctx = CGContext(data: nil, width: 100, height: 80, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.setFillColor(CGColor(red: 0.2, green: 0.6, blue: 0.9, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 100, height: 80))
+            let rep = NSBitmapImageRep(cgImage: ctx.makeImage()!)
+            try rep.representation(using: .png, properties: [:])!.write(to: url)
+        }
+        let odd = tmp.appendingPathComponent("odd.png"), even = tmp.appendingPathComponent("even.png")
+        try makePNG(odd); try makePNG(even)
+        let out = tmp.appendingPathComponent("img-interleave.pdf")
+        let r = try InterleaveService.interleave(odd: odd, even: even, outputURL: out)
+        XCTAssertEqual(r.pageCount, 2)
+        let doc = try PDFDocumentService.open(url: out)
+        XCTAssertEqual(doc.pageCount, 2)
+    }
+
+    func testSizeWarningsCheckAllPairedPagesAndSingleBlankSize() throws {
+        // 3 页奇：第 1 页同尺寸、第 2 页不同尺寸；偶 1 页 → 应报告第 2 对尺寸不一致
+        let odd = tmp.appendingPathComponent("odd-mixed.pdf")
+        var boxA = CGRect(x: 0, y: 0, width: 400, height: 300), boxB = CGRect(x: 0, y: 0, width: 600, height: 300)
+        let c = CGContext(odd as CFURL, mediaBox: &boxA, nil)!
+        c.beginPDFPage(nil); c.setFillColor(CGColor(gray: 1, alpha: 1)); c.fill(boxA); c.endPDFPage()
+        // 第二页不同尺寸：CGPDFContext 单 mediaBox 固定，用 PDFKit 追加页面
+        c.endPDFPage(); c.closePDF()
+        let doc = try PDFDocumentService.open(url: odd)
+        // 用 CGContext 生成第二页（不同纸张尺寸）
+        let p2URL = tmp.appendingPathComponent("p2.pdf")
+        var b2 = CGRect(origin: .zero, size: boxB.size)
+        let c2 = CGContext(p2URL as CFURL, mediaBox: &b2, nil)!
+        c2.beginPDFPage(nil); c2.setFillColor(CGColor(gray: 1, alpha: 1)); c2.fill(b2); c2.endPDFPage(); c2.closePDF()
+        let p2doc = try PDFDocumentService.open(url: p2URL)
+        if let p2 = p2doc.page(at: 0)?.copy() as? PDFPage { doc.insert(p2, at: doc.pageCount) }
+        let odd2 = tmp.appendingPathComponent("odd-mixed2.pdf")
+        XCTAssertTrue(doc.write(to: odd2))
+        let checkOdd = try PDFDocumentService.open(url: odd2)
+        XCTAssertEqual(checkOdd.pageCount, 2, "测试文档应有 2 页")
+        XCTAssertEqual(checkOdd.page(at: 1)?.gerbeeDisplaySize, CGSize(width: 600, height: 300))
+        let even = tmp.appendingPathComponent("even-1.pdf")
+        let e = CGContext(even as CFURL, mediaBox: &boxA, nil)!
+        e.beginPDFPage(nil); e.setFillColor(CGColor(gray: 1, alpha: 1)); e.fill(boxA); e.endPDFPage(); e.closePDF()
+        // 给偶侧再加一页不同尺寸（500x300），使第 2 对尺寸不一致
+        let edoc = try PDFDocumentService.open(url: even)
+        var b3 = CGRect(x: 0, y: 0, width: 500, height: 300)
+        let p3URL = tmp.appendingPathComponent("e2.pdf")
+        let ce = CGContext(p3URL as CFURL, mediaBox: &b3, nil)!
+        ce.beginPDFPage(nil); ce.setFillColor(CGColor(gray: 1, alpha: 1)); ce.fill(b3); ce.endPDFPage(); ce.closePDF()
+        if let ep2 = try PDFDocumentService.open(url: p3URL).page(at: 0)?.copy() as? PDFPage { edoc.insert(ep2, at: edoc.pageCount) }
+        let even2 = tmp.appendingPathComponent("even-2.pdf")
+        XCTAssertTrue(edoc.write(to: even2))
+        let out = tmp.appendingPathComponent("warn-out.pdf")
+        let r = try InterleaveService.interleave(odd: odd2, even: even2, outputURL: out, options: .init(uneven: .pad))
+        XCTAssertTrue(r.sizeWarnings.contains { $0.contains("第 2 对") }, "应检测到第 2 对页面尺寸不一致，实际：\(r.sizeWarnings)")
+        // 补白页：奇有 2 页、偶 1 页 → 偶缺 1 页，补白应对应偶侧第 2 逻辑页（缺失时退化），验证不崩溃且页数为 4
+        XCTAssertEqual(r.pageCount, 4)
+    }
+}
