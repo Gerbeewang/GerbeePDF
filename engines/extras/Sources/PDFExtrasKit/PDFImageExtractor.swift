@@ -70,11 +70,13 @@ public enum PDFImageExtractor {
         public var preserveAlpha: Bool
         /// 跳过未被内容流 /Do 引用的孤立图片对象。
         public var skipUnreferenced: Bool
+        /// 仅导出指定图片 ID（nil = 全部；供 UI 勾选过滤）。
+        public var onlyIDs: Set<String>?
 
         public init(format: ExportImageFormat = .png, jpegQuality: CGFloat = 0.9,
                     minPixelSize: Int = 16, pageIndices: [Int]? = nil, deduplicate: Bool = true,
                     keepOriginalFormat: Bool = false, preserveAlpha: Bool = true,
-                    skipUnreferenced: Bool = false) {
+                    skipUnreferenced: Bool = false, onlyIDs: Set<String>? = nil) {
             self.format = format
             self.jpegQuality = jpegQuality
             self.minPixelSize = minPixelSize
@@ -83,6 +85,7 @@ public enum PDFImageExtractor {
             self.keepOriginalFormat = keepOriginalFormat
             self.preserveAlpha = preserveAlpha
             self.skipUnreferenced = skipUnreferenced
+            self.onlyIDs = onlyIDs
         }
     }
 
@@ -288,14 +291,10 @@ public enum PDFImageExtractor {
             var isMask = false
             if CGPDFDictionaryGetBoolean(sd, "ImageMask", &isMask), isMask { continue }
 
-            // 引用检查：仅当本层资源中有 /Do 引用检查信息时判定
-            let referenced: Bool
-            if referencedInThisResource.isEmpty {
-                referenced = true
-            } else {
-                referenced = referencedInThisResource.contains(key)
-            }
+            // 引用检查：/Do 引用名集合为空表示本资源层没有任何内容流引用 → 视为未引用（孤立对象）
+            let referenced = referencedInThisResource.contains(key)
             if options.skipUnreferenced && !referenced { continue }
+            if let only = options.onlyIDs, !only.contains("p\(pageIndex)-\(key)") { continue }
 
             var fmt = CGPDFDataFormat.raw
             guard let rawData = CGPDFStreamCopyData(stream, &fmt) else { continue }
@@ -346,6 +345,10 @@ public enum PDFImageExtractor {
             }
             if cgImage == nil, let src = CGImageSourceCreateWithData(data as CFData, nil) {
                 cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil)
+            }
+            if let base = cgImage, exportData == nil {
+                // 非原样导出：JPEG / Indexed 解码结果需统一叠加 /SMask alpha，并按 preserveAlpha 决定保留或剥离
+                cgImage = applyAlphaPolicy(base, dict: sd, width: Int(width), height: Int(height), options: options)
             }
             guard let image = cgImage else {
                 let label: String
@@ -597,7 +600,7 @@ public enum PDFImageExtractor {
                 var a = 255
                 if let sm = alphaData, y < sm.h, x < sm.w {
                     a = Int(sm.bytes[y * sm.w + x])
-                } else if let ck = colorKey, compsVal.count >= 2 {
+                } else if let ck = colorKey, comps >= 1, ck.count >= 2 {
                     // ColorKey 数组 [min1 max1 min2 max2 ...]：若所有分量都落在掩码区间 → 透明
                     var masked = true
                     for c in 0..<min(comps, ck.count / 2) {
@@ -616,6 +619,46 @@ public enum PDFImageExtractor {
                        bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
                        provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }
+
+    /// 给已解码图像叠加 /SMask（或 /Mask 色键），再按 preserveAlpha 决定保留还是转为不透明白底。
+    private static func applyAlphaPolicy(_ image: CGImage, dict: CGPDFDictionaryRef, width: Int, height: Int, options: Options) -> CGImage {
+        if !options.preserveAlpha {
+            // 剥离 alpha：合成到白底 RGB
+            guard let ctx = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return image }
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            return ctx.makeImage() ?? image
+        }
+        // 保留透明：解析 /SMask，若原图没有 alpha 通道或不透明则叠加
+        guard let sm = decodeSMask(dict: dict, width: width, height: height) else { return image }
+        let w = image.width, h = image.height
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return image }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        if let data = ctx.data {
+            let ptr = data.bindMemory(to: UInt8.self, capacity: w * h * 4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    // SMask 尺寸与原图一致时按像素取 alpha；否则按比例采最近邻
+                    let sx = min(sm.w - 1, x * sm.w / max(1, w))
+                    let sy = min(sm.h - 1, y * sm.h / max(1, h))
+                    let a = sm.bytes[sy * sm.w + sx]
+                    let idx = (y * w + x) * 4
+                    // 先按预乘格式还原再乘 alpha
+                    let r = Int(ptr[idx]), g = Int(ptr[idx + 1]), b = Int(ptr[idx + 2])
+                    ptr[idx] = UInt8(r * Int(a) / 255)
+                    ptr[idx + 1] = UInt8(g * Int(a) / 255)
+                    ptr[idx + 2] = UInt8(b * Int(a) / 255)
+                    ptr[idx + 3] = a
+                }
+            }
+        }
+        return ctx.makeImage() ?? image
     }
 
     private static func decodeIndexed(data: Data, width: Int, height: Int, lookup: [UInt8],
@@ -652,10 +695,11 @@ public enum PDFImageExtractor {
             }
         }
         guard let provider = CGDataProvider(data: Data(rgba) as CFData) else { return nil }
-        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+        let baseImage = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                        bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
                        provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        return baseImage
     }
 
     /// 解析 /SMask（灰阶 Image XObject）为 alpha 数组。

@@ -92,6 +92,9 @@ struct ExtractImagesSheet: View {
                     .disabled(state.documentURL == nil || (!images.isEmpty && selectedIDs.isEmpty && scanned))
             }
         }.padding(22).frame(width: 720, height: 540)
+        .onDisappear {
+            if let dir = scanDir { try? FileManager.default.removeItem(at: dir) }
+        }
     }
 
     private func options() -> PDFImageExtractor.Options {
@@ -126,18 +129,30 @@ struct ExtractImagesSheet: View {
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
         panel.prompt = "提取到此目录"
         guard panel.runModal() == .OK, let dir = panel.url else { return }
-        let opts = options()
-        let password = state.currentPassword
-        let chosen = selectedIDs.isEmpty ? nil : selectedIDs
-        let alreadyScanned = scanned
+        let baseOpts = options()
+        var chosen: Set<String>? = nil
+        if scanned { chosen = selectedIDs }
+        let opts: PDFImageExtractor.Options
+        if let chosen {
+            if chosen.isEmpty {
+                dismiss()
+                state.errorMessage = "未勾选任何图片"
+                return
+            }
+            var o = baseOpts
+            o.onlyIDs = chosen
+            opts = o
+        } else {
+            opts = baseOpts
+        }
+        let pw = state.currentPassword
         dismiss()
         state.runTask("正在提取内嵌图片…") { progress in
-            let results = try PDFImageExtractor.extractImages(from: url, outputDirectory: dir, options: opts, password: password, progress: progress)
+            let results = try PDFImageExtractor.extractImages(from: url, outputDirectory: dir, options: opts, password: pw, progress: progress)
             let ok = results.filter { $0.fileURL != nil }
             let skipped = results.count - ok.count
             var msg = "已提取 \(ok.count) 张图片到 \(dir.lastPathComponent)"
             if skipped > 0 { msg += "（跳过 \(skipped) 张）" }
-            _ = chosen; _ = alreadyScanned
             return msg
         }
     }

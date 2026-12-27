@@ -249,3 +249,75 @@ final class ImageExtractEnhancementTests: XCTestCase {
         XCTAssertTrue(results.first { $0.resourceName == "B16" }?.bitsPerComponent == 16)
     }
 }
+
+extension ImageExtractEnhancementTests {
+    func testOnlyIDsFilterAndPreserveAlphaToggle() throws {
+        let pdf = tmp.appendingPathComponent("manual.pdf")
+        try Self.buildManualPDF(pdf)
+        // onlyIDs 过滤：仅导出 Im1
+        let outAll = tmp.appendingPathComponent("all")
+        let all = try PDFImageExtractor.extractImages(from: pdf, outputDirectory: outAll, options: .init(minPixelSize: 1))
+        let id1 = try XCTUnwrap(all.first { $0.resourceName == "Im1" }?.id)
+        let outOne = tmp.appendingPathComponent("only")
+        let one = try PDFImageExtractor.extractImages(from: pdf, outputDirectory: outOne, options: .init(minPixelSize: 1, onlyIDs: [id1]))
+        XCTAssertEqual(one.count, 1, "onlyIDs 应只导出勾选项")
+        XCTAssertEqual(one.first?.resourceName, "Im1")
+        // preserveAlpha=false：输出 PNG 不应带透明像素（alpha 0 → 合成白底）
+        let outNoAlpha = tmp.appendingPathComponent("noalpha")
+        let res = try PDFImageExtractor.extractImages(from: pdf, outputDirectory: outNoAlpha, options: .init(format: .png, minPixelSize: 1, preserveAlpha: false))
+        let im1 = try XCTUnwrap(res.first { $0.resourceName == "Im1" && $0.fileURL != nil })
+        let cg = try XCTUnwrap(CGImageSourceCreateImageAtIndex(CGImageSourceCreateWithURL(im1.fileURL! as CFURL, nil)!, 0, nil))
+        let rep = NSBitmapImageRep(cgImage: cg)
+        var transparent = 0
+        for y in 0..<rep.pixelsHigh { for x in 0..<rep.pixelsWide where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 1) < 0.99 { transparent += 1 } }
+        XCTAssertEqual(transparent, 0, "preserveAlpha=false 时不应保留透明像素")
+        // preserveAlpha=true：应保留 SMask 的透明像素（alpha=0 的蓝像素）
+        let outAlpha = tmp.appendingPathComponent("alpha")
+        let resA = try PDFImageExtractor.extractImages(from: pdf, outputDirectory: outAlpha, options: .init(format: .png, minPixelSize: 1, preserveAlpha: true))
+        let im1a = try XCTUnwrap(resA.first { $0.resourceName == "Im1" && $0.fileURL != nil })
+        let cgA = try XCTUnwrap(CGImageSourceCreateImageAtIndex(CGImageSourceCreateWithURL(im1a.fileURL! as CFURL, nil)!, 0, nil))
+        let repA = NSBitmapImageRep(cgImage: cgA)
+        var alphaZero = 0
+        for y in 0..<repA.pixelsHigh { for x in 0..<repA.pixelsWide where (repA.colorAt(x: x, y: y)?.alphaComponent ?? 1) < 0.2 { alphaZero += 1 } }
+        XCTAssertGreaterThan(alphaZero, 0, "preserveAlpha=true 应保留 SMask 透明")
+    }
+
+    func testSkipUnreferencedWithoutDo() throws {
+        // 构造没有任何 /Do 内容流但含图片资源的页面：skipUnreferenced 应将其判为未引用并跳过
+        let pdf = tmp.appendingPathComponent("nodo.pdf")
+        try Self.buildManualPDF(pdf)
+        // buildManualPDF 的页面内容流有 Do，先用正常提取验证 referenced 字段；另构造无 Do 页面
+        let noDo = tmp.appendingPathComponent("nodo2.pdf")
+        var box = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let data = NSMutableData()
+        let ctx = CGDataProvider(data: data) // placeholder
+        _ = ctx
+        // 直接手写一个无 Contents 的页面 + XObject 资源
+        var out = Data("%PDF-1.4\n".utf8)
+        var offs: [Int: Int] = [:]
+        func add(_ n: Int, _ body: String) {
+            offs[n] = out.count
+            out.append(Data("\(n) 0 obj\n\(body)\nendobj\n".utf8))
+        }
+        add(1, "<< /Type /Catalog /Pages 2 0 R >>")
+        add(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        add(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /ImX 5 0 R >> >> >>")
+        // image 4x4 RGB raw 48 bytes
+        let raw = Data([UInt8](repeating: 128, count: 4 * 4 * 3))
+        offs[5] = out.count
+        out.append(Data("5 0 obj\n<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length \(raw.count) >>\nstream\n".utf8))
+        out.append(raw)
+        out.append(Data("\nendstream\nendobj\n".utf8))
+        let xref = out.count
+        out.append(Data("xref\n0 6\n0000000000 65535 f \n".utf8))
+        for n in 1...5 {
+            if let o = offs[n] { out.append(Data(String(format: "%010d 00000 n \n", o).utf8)) }
+            else { out.append(Data("0000000000 65535 f \n".utf8)) }
+        }
+        out.append(Data("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n".utf8))
+        try out.write(to: noDo)
+        let res = try PDFImageExtractor.extractImages(from: noDo, outputDirectory: tmp.appendingPathComponent("nodir"), options: .init(minPixelSize: 1, skipUnreferenced: true))
+        XCTAssertEqual(res.count, 0, "页面无 /Do 引用时 skipUnreferenced 应跳过全部图片")
+        _ = box; _ = pdf
+    }
+}
