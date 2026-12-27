@@ -67,6 +67,23 @@ final class PrepressEnhancementTests: XCTestCase {
         XCTAssertTrue(text.contains("COLOR"), "矢量灰度后文字仍可搜索，实际：\(text)")
         // 不栅格化整页：页面内容仍是矢量（文字可选中）
         XCTAssertFalse(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        // 关键回归：矢量灰度不能把整页洗成纯白；红色块应变成等通道深/中灰
+        let img = PDFExtrasSupport.renderRGB(page: page, dpi: 72)!
+        let rep = NSBitmapImageRep(cgImage: img)
+        var total = 0.0, count = 0, colored = 0, darkGray = 0
+        for y in stride(from: 0, to: img.height, by: 2) {
+            for x in stride(from: 0, to: img.width, by: 2) {
+                guard let c = rep.colorAt(x: x, y: y) else { continue }
+                let r = c.redComponent, g = c.greenComponent, b = c.blueComponent
+                total += (r + g + b) / 3.0; count += 1
+                if abs(r - g) > 0.08 || abs(g - b) > 0.08 { colored += 1 }
+                if r < 0.75 && abs(r - g) < 0.06 && abs(g - b) < 0.06 { darkGray += 1 }
+            }
+        }
+        let avg = total / Double(max(1, count))
+        XCTAssertLessThan(avg, 0.97, "矢量灰度不应把整页洗成纯白（平均亮度 \(avg)）")
+        XCTAssertEqual(colored, 0, "灰度后不应残留彩色像素")
+        XCTAssertGreaterThan(darkGray, 50, "原深色/彩色图形应变为深灰")
     }
 
     func testRasterGrayscaleBinarize() throws {

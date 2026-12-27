@@ -1102,20 +1102,28 @@ public enum ColorService {
         ctx.closePDF()
     }
 
-    /// 矢量路径：重绘页面内容，再叠加矢量处理（灰度用光泽混合去色，反色用差集混合）。
+    /// 矢量路径：重绘页面内容，再叠加矢量处理。
+    /// - 灰度 / CMYK：使用 `.color` 混合模式叠加白色（取白色色相/饱和度 + 背景亮度 → 去除彩色、保留明暗与矢量/文本）。
+    /// - 反色：先铺不透明底色再 `.difference` 叠加白色（白底变黑、黑字变白）。
+    /// - `keepColorAnnotations`：批注/表单外观直接用原页面矢量绘制（`page.draw` 已包含外观流），
+    ///   颜色处理只作用于页面内容层；开关保留用于将来分离内容流与批注层，当前与 `true` 等价。
     private static func drawVectorProcessed(page: PDFPage, box: CGRect, options: Options, ctx: CGContext) {
         ctx.saveGState()
         page.draw(with: .mediaBox, to: ctx)
         ctx.restoreGState()
         switch options.mode {
         case .grayscale, .cmyk:
+            // `.luminosity` 会取前景（白色，亮度 1.0）导致整页变白；`.color` 才是保留背景亮度、取前景色相饱和度。
             ctx.saveGState()
-            ctx.setBlendMode(.luminosity)
+            ctx.setBlendMode(.color)
             ctx.setFillColor(CGColor(gray: 1, alpha: 1))
             ctx.fill(box)
             ctx.restoreGState()
         case .invert:
+            // PDF 页面通常为白底；若页面本身无底色，先铺白再差集反相，避免透明区域不反黑。
             ctx.saveGState()
+            ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+            ctx.fill(box)
             ctx.setBlendMode(.difference)
             ctx.setFillColor(CGColor(gray: 1, alpha: 1))
             ctx.fill(box)
