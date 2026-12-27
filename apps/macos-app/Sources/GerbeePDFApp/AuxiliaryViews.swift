@@ -590,6 +590,8 @@ struct AIExternalSettingsView: View {
     @State private var showConfirm = false
     @State private var status = ""
     @State private var availability: AIAvailability = AIAssistantService.availability()
+    @State private var testResult = ""
+    @State private var testing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -654,11 +656,17 @@ struct AIExternalSettingsView: View {
                             refresh()
                             status = "配置已保存（API Key 仅存钥匙串，不写入配置文件）"
                         }
+                        Button("测试连接") { testConnection() }
+                            .disabled(testing || baseURL.trimmingCharacters(in: .whitespaces).isEmpty || model.trimmingCharacters(in: .whitespaces).isEmpty || !keySaved)
+                        if testing { ProgressView().controlSize(.small) }
                         Spacer()
                         Text(status).font(.caption2).foregroundStyle(.secondary)
                     }
+                    if !testResult.isEmpty {
+                        Text(testResult).font(.caption2).foregroundStyle(testResult.hasPrefix("连接成功") ? .green : .orange)
+                    }
                 }.padding(4)
-            }.disabled(!config.enabled)
+            }
             Text("提交到端点：\(baseURL.isEmpty ? "—" : baseURL)/chat/completions").font(.caption2).foregroundStyle(.tertiary)
             Spacer()
         }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
@@ -675,6 +683,33 @@ struct AIExternalSettingsView: View {
             }
         } message: {
             Text(ExternalAIUploadGate.confirmationMessage)
+        }
+    }
+
+    private func testConnection() {
+        guard let key = ExternalAIConfigStore.apiKey() else { testResult = "尚未在钥匙串中保存 API Key"; return }
+        var cfg = config
+        cfg.baseURL = baseURL
+        cfg.model = model
+        cfg.enabled = true
+        cfg.uploadConfirmed = true
+        testing = true
+        testResult = "正在测试连接…"
+        Task {
+            do {
+                let reply = try await ExternalAIClient.chat(config: cfg, apiKey: key,
+                                                            system: "你是连接测试助手。", user: "请只回复 OK。",
+                                                            temperature: 0, maxTokens: 16)
+                await MainActor.run {
+                    testing = false
+                    testResult = "连接成功：" + String(reply.prefix(60))
+                }
+            } catch {
+                await MainActor.run {
+                    testing = false
+                    testResult = "连接失败：" + error.localizedDescription
+                }
+            }
         }
     }
 

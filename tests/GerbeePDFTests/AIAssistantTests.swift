@@ -272,3 +272,64 @@ extension AIAssistantTests {
         XCTAssertTrue(t.hasSuffix("…"))
     }
 }
+
+extension AIAssistantTests {
+    func testSemanticLanguageDetectionEnglishAndChinese() {
+        XCTAssertEqual(DocumentIndexer.detectLanguage(query: "What is the total revenue in 2026?"), .english)
+        XCTAssertEqual(DocumentIndexer.detectLanguage(query: "2026年营收是多少？"), .simplifiedChinese)
+        let chunks = [
+            DocumentChunk(pageIndex: 0, text: "The total revenue was 1234 in 2026.", heading: "Finance", order: 0),
+            DocumentChunk(pageIndex: 1, text: "本公司总部位于北京，主营业务为软件研发。", heading: "Overview", order: 1),
+        ]
+        let en = DocumentIndexer.semanticSearch(query: "total revenue", in: chunks, topK: 1)
+        XCTAssertFalse(en.isEmpty)
+        XCTAssertEqual(en.first?.chunk.pageIndex, 0)
+    }
+
+    func testAsyncErrorsReportedAndEngineAttribution() async throws {
+        let pdf = tmp.appendingPathComponent("report.pdf")
+        try Self.makeDocPDF(pdf)
+        let layout = try LayoutAnalyzer.analyze(url: pdf)
+        let chunks = DocumentIndexer.chunk(layout: layout)
+        // 已确认但端点不可达：应通过 onError 暴露失败原因，并保持抽取式引擎标注
+        let confirmed = ExternalAIConfig(enabled: true, baseURL: "http://127.0.0.1:1/v1", model: "m", uploadConfirmed: true)
+        let box = ErrorCapture()
+        let a = await AIAssistantService.answerAsync(question: "2026年营收是多少？", chunks: chunks,
+                                                     config: confirmed, externalAPIKey: "sk-x",
+                                                     onError: { msg in box.append(msg) })
+        XCTAssertEqual(a.engine, .extractive)
+        XCTAssertFalse(box.text.isEmpty, "外部 API 失败原因应通过 onError 暴露")
+        XCTAssertTrue(box.text.contains("外部 API"), box.text)
+        // 未确认上传：不得调用外部 API，也不应报外部失败
+        let unconfirmed = ExternalAIConfig(enabled: true, baseURL: "http://127.0.0.1:1/v1", model: "m", uploadConfirmed: false)
+        let box2 = ErrorCapture()
+        let b = await AIAssistantService.answerAsync(question: "2026年营收是多少？", chunks: chunks,
+                                                     config: unconfirmed, externalAPIKey: "sk-x",
+                                                     onError: { msg in box2.append(msg) })
+        XCTAssertEqual(b.engine, .extractive)
+        XCTAssertTrue(box2.text.isEmpty, "未确认上传时不应尝试外部调用，实际：\(box2.text)")
+    }
+
+    func testAICLIWriteBookmarksLosslessKeepsAnnotations() throws {
+        // 模拟 AI 目录写书签：BookmarkService.writeLossless 应保留原批注
+        let pdf = tmp.appendingPathComponent("annot.pdf")
+        try Self.makeDocPDF(pdf)
+        let doc = try PDFDocumentService.open(url: pdf)
+        let ann = PDFAnnotation(bounds: CGRect(x: 50, y: 100, width: 100, height: 30), forType: .highlight, withProperties: nil)
+        doc.page(at: 0)?.addAnnotation(ann)
+        let annotated = tmp.appendingPathComponent("annot2.pdf")
+        XCTAssertTrue(doc.write(to: annotated))
+        let out = tmp.appendingPathComponent("annot-bm.pdf")
+        let toc = [BookmarkItem(title: "第一章", pageIndex: 0), BookmarkItem(title: "第二章", pageIndex: 1)]
+        let r = try BookmarkService.writeLossless(toc, to: annotated, outputURL: out)
+        XCTAssertEqual(r.bookmarkCount, 2)
+        XCTAssertGreaterThanOrEqual(r.preservedAnnotationCount, 1, "无损写书签应保留批注")
+    }
+}
+
+private final class ErrorCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var msgs: [String] = []
+    func append(_ m: String) { lock.lock(); msgs.append(m); lock.unlock() }
+    var text: String { lock.lock(); defer { lock.unlock() }; return msgs.joined(separator: " | ") }
+}

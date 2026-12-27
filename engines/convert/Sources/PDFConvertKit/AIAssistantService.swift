@@ -125,8 +125,11 @@ public enum DocumentIndexer {
 
     /// 语义向量检索（NLEmbedding.sentenceEmbedding 可用时使用，否则退回关键词检索）。
     public static func semanticSearch(query: String, in chunks: [DocumentChunk], topK: Int = 5,
-                                      language: NLLanguage = .simplifiedChinese) -> [RetrievalHit] {
-        if let embedding = NLEmbedding.sentenceEmbedding(for: language) ?? NLEmbedding.sentenceEmbedding(for: .english),
+                                      language: NLLanguage? = nil) -> [RetrievalHit] {
+        let detectedLang: NLLanguage = language ?? detectLanguage(query: query + " " + chunks.prefix(3).map { $0.text }.joined(separator: " "))
+        if let embedding = NLEmbedding.sentenceEmbedding(for: detectedLang)
+            ?? NLEmbedding.sentenceEmbedding(for: .simplifiedChinese)
+            ?? NLEmbedding.sentenceEmbedding(for: .english),
            let qVec = embedding.vector(for: query) {
             var scored: [(DocumentChunk, Double)] = []
             for c in chunks {
@@ -153,6 +156,18 @@ public enum DocumentIndexer {
             }
         }
         return search(query: query, in: chunks, topK: topK)
+    }
+
+    /// 根据查询/文档文本动态选择词向量语言（中文 → simplifiedChinese，其余英文优先）。
+    static func detectLanguage(query: String) -> NLLanguage {
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(query)
+        let lang = recognizer.dominantLanguage
+        switch lang {
+        case .simplifiedChinese, .traditionalChinese: return .simplifiedChinese
+        case .english: return .english
+        default: return lang ?? .english
+        }
     }
 
     static func tokenize(_ text: String) -> [String] {
@@ -512,7 +527,8 @@ public extension AIAssistantService {
     static func answerAsync(question: String, chunks: [DocumentChunk], topK: Int = 4,
                             config: ExternalAIConfig = ExternalAIConfigStore.load(),
                             externalAPIKey: String? = nil,
-                            allowExternal: Bool = true) async -> AIAnswer {
+                            allowExternal: Bool = true,
+                            onError: (@Sendable (String) -> Void)? = nil) async -> AIAnswer {
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
             return AIAnswer(question: question, answer: "请输入问题。", citations: [], engine: .extractive, grounded: false)
@@ -530,10 +546,13 @@ public extension AIAssistantService {
         if availability().engine == .foundationModels {
             #if canImport(FoundationModels)
             if #available(macOS 26.0, *) {
-                if let text = try? await FoundationModelsBridge.generate(instructions: AIAssistantPrompts.qaInstructions,
-                                                                         prompt: prompt) {
+                do {
+                    let text = try await FoundationModelsBridge.generate(instructions: AIAssistantPrompts.qaInstructions,
+                                                                        prompt: prompt)
                     return AIAnswer(question: q, answer: text, citations: fallback.citations,
                                     engine: .foundationModels, grounded: true)
+                } catch {
+                    onError?("本地模型生成失败，已降级：\(error.localizedDescription)")
                 }
             }
             #endif
@@ -541,11 +560,14 @@ public extension AIAssistantService {
         // 2) 外部 API（必须开启 + 已确认上传 + Key 就绪）
         if allowExternal && ExternalAIUploadGate.isReady(config: config, hasAPIKey: externalAPIKey != nil || ExternalAIConfigStore.hasAPIKey()),
            let key = externalAPIKey ?? ExternalAIConfigStore.apiKey() {
-            if let text = try? await ExternalAIClient.chat(config: config, apiKey: key,
+            do {
+                let text = try await ExternalAIClient.chat(config: config, apiKey: key,
                                                            system: AIAssistantPrompts.qaInstructions,
-                                                           user: prompt, temperature: 0.2) {
+                                                           user: prompt, temperature: 0.2)
                 return AIAnswer(question: q, answer: text, citations: fallback.citations,
                                 engine: .externalAPI, grounded: true)
+            } catch {
+                onError?("外部 API 调用失败，已降级为本地抽取式：\(error.localizedDescription)")
             }
         }
         // 3) 抽取式兜底
@@ -590,7 +612,8 @@ public extension AIAssistantService {
     static func summarizeAsync(chunks: [DocumentChunk], maxSections: Int = 12,
                                config: ExternalAIConfig = ExternalAIConfigStore.load(),
                                externalAPIKey: String? = nil,
-                               allowExternal: Bool = true) async -> AISummary {
+                               allowExternal: Bool = true,
+                               onError: (@Sendable (String) -> Void)? = nil) async -> AISummary {
         let baseline = summarize(chunks: chunks, maxSections: maxSections)
         let useFM = availability().engine == .foundationModels
         let key = externalAPIKey ?? ExternalAIConfigStore.apiKey()
@@ -607,17 +630,21 @@ public extension AIAssistantService {
             if useFM {
                 #if canImport(FoundationModels)
                 if #available(macOS 26.0, *) {
-                    summaryText = try? await FoundationModelsBridge.generate(
-                        instructions: AIAssistantPrompts.summaryInstructions,
-                        prompt: AIAssistantPrompts.sectionPrompt(heading: sec.heading, text: promptText))
+                    do {
+                        summaryText = try await FoundationModelsBridge.generate(
+                            instructions: AIAssistantPrompts.summaryInstructions,
+                            prompt: AIAssistantPrompts.sectionPrompt(heading: sec.heading, text: promptText))
+                    } catch { onError?("本地模型章节摘要失败：\(error.localizedDescription)") }
                 }
                 #endif
             }
             if summaryText == nil, useExternal, let key {
-                summaryText = try? await ExternalAIClient.chat(
-                    config: config, apiKey: key, system: AIAssistantPrompts.summaryInstructions,
-                    user: AIAssistantPrompts.sectionPrompt(heading: sec.heading, text: promptText),
-                    temperature: 0.2, maxTokens: 256)
+                do {
+                    summaryText = try await ExternalAIClient.chat(
+                        config: config, apiKey: key, system: AIAssistantPrompts.summaryInstructions,
+                        user: AIAssistantPrompts.sectionPrompt(heading: sec.heading, text: promptText),
+                        temperature: 0.2, maxTokens: 256)
+                } catch { onError?("外部 API 章节摘要失败：\(error.localizedDescription)") }
             }
             var updated = sec
             if let s = summaryText, !s.isEmpty { updated.summary = s }
@@ -630,22 +657,26 @@ public extension AIAssistantService {
         if useFM {
             #if canImport(FoundationModels)
             if #available(macOS 26.0, *) {
-                abstractText = try? await FoundationModelsBridge.generate(
-                    instructions: AIAssistantPrompts.summaryInstructions,
-                    prompt: AIAssistantPrompts.summaryPrompt(text: promptText, maxChars: 240))
+                do {
+                    abstractText = try await FoundationModelsBridge.generate(
+                        instructions: AIAssistantPrompts.summaryInstructions,
+                        prompt: AIAssistantPrompts.summaryPrompt(text: promptText, maxChars: 240))
+                } catch { onError?("本地模型全文摘要失败：\(error.localizedDescription)") }
             }
             #endif
         }
         if abstractText == nil, useExternal, let key {
-            abstractText = try? await ExternalAIClient.chat(
-                config: config, apiKey: key, system: AIAssistantPrompts.summaryInstructions,
-                user: AIAssistantPrompts.summaryPrompt(text: promptText, maxChars: 240),
-                temperature: 0.2, maxTokens: 256)
+            do {
+                abstractText = try await ExternalAIClient.chat(
+                    config: config, apiKey: key, system: AIAssistantPrompts.summaryInstructions,
+                    user: AIAssistantPrompts.summaryPrompt(text: promptText, maxChars: 240),
+                    temperature: 0.2, maxTokens: 256)
+            } catch { onError?("外部 API 全文摘要失败：\(error.localizedDescription)") }
         }
         if let a = abstractText, !a.isEmpty { abstract = a }
-        let usedEngine: AIEngineKind = useFM ? .foundationModels : .externalAPI
-        // 若所有生成都失败（引擎结果与原抽取式完全一致），保持引擎标注为 extractive
+        // 仅在确实产生生成内容时才标注对应引擎；全部失败则保持 extractive
         let changed = abstract != baseline.abstract || zip(sections, baseline.sections).contains { $0.summary != $1.summary }
+        let usedEngine: AIEngineKind = useFM ? .foundationModels : .externalAPI
         return AISummary(title: baseline.title, abstract: abstract, sections: sections,
                          engine: changed ? usedEngine : .extractive)
     }

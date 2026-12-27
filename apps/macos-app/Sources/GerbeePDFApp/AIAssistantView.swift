@@ -23,6 +23,7 @@ struct AIAssistantSheet: View {
     @State private var useOCR = false
     @State private var generating = false
     @State private var externalReady = false
+    @State private var lastAIError = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -46,6 +47,9 @@ struct AIAssistantSheet: View {
                 Spacer()
                 Button("关闭") { dismiss() }
             }.font(.callout)
+            if !lastAIError.isEmpty {
+                Text(lastAIError).font(.caption2).foregroundStyle(.orange).lineLimit(2)
+            }
             Divider()
             switch tab {
             case 0: qaView
@@ -145,11 +149,66 @@ struct AIAssistantSheet: View {
                 Text("点击「识别目录」，从版面标题层级生成目录树，可写入 PDF 书签。").font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(Array(toc.enumerated()), id: \.offset) { _, item in
-                    outlineRows(item, depth: 0)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(toc) { item in tocEditableRows(item, depth: 0) }
+                    }
                 }.frame(maxHeight: .infinity)
             }
         }
+    }
+
+    /// 可编辑目录行（递归用 AnyView 擦除类型）：标题与页码可直接修改，点击可跳转页面。
+    private func tocEditableRows(_ item: TOCOutline, depth: Int) -> AnyView {
+        AnyView(VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Spacer().frame(width: CGFloat(depth) * 14)
+                TextField("标题", text: bindingForTitle(id: item.id, value: item.title))
+                    .textFieldStyle(.plain).font(depth == 0 ? .callout.bold() : .caption)
+                Text("第")
+                TextField("页", text: bindingForPage(id: item.id, value: "\(item.pageIndex + 1)"))
+                    .textFieldStyle(.roundedBorder).font(.caption2).frame(width: 40)
+                Text("页").font(.caption2)
+                Button {
+                    state.currentPageIndex = item.pageIndex
+                    NotificationCenter.default.post(name: .gerbeeJumpToPage, object: item.pageIndex)
+                } label: { Image(systemName: "arrow.right.circle") }.buttonStyle(.borderless).font(.caption2)
+            }
+            ForEach(item.children) { child in tocEditableRows(child, depth: depth + 1) }
+        })
+    }
+
+    private func bindingForTitle(id: UUID, value: String) -> Binding<String> {
+        Binding(get: { findTOC(id, in: toc)?.title ?? value }, set: { newValue in updateTOC(id) { $0.title = newValue } })
+    }
+
+    private func bindingForPage(id: UUID, value: String) -> Binding<String> {
+        Binding(get: {
+            if let t = findTOC(id, in: toc) { return "\(t.pageIndex + 1)" }
+            return value
+        }, set: { newValue in
+            if let p = Int(newValue) { updateTOC(id) { $0.pageIndex = max(0, p - 1) } }
+        })
+    }
+
+    private func findTOC(_ id: UUID, in items: [TOCOutline]) -> TOCOutline? {
+        for it in items {
+            if it.id == id { return it }
+            if let f = findTOC(id, in: it.children) { return f }
+        }
+        return nil
+    }
+
+    private func updateTOC(_ id: UUID, _ mutate: (inout TOCOutline) -> Void) {
+        func walk(_ list: inout [TOCOutline]) -> Bool {
+            for i in list.indices {
+                if list[i].id == id { mutate(&list[i]); return true }
+                if walk(&list[i].children) { return true }
+            }
+            return false
+        }
+        var copy = toc
+        if walk(&copy) { toc = copy }
     }
 
     private func outlineRows(_ item: TOCOutline, depth: Int) -> AnyView {
@@ -237,9 +296,11 @@ struct AIAssistantSheet: View {
             generating = true
             let snapshot = chunks
             Task {
-                let a = await AIAssistantService.answerAsync(question: q, chunks: snapshot)
+                let errorBox = AIErrorBox()
+                let a = await AIAssistantService.answerAsync(question: q, chunks: snapshot, onError: { msg in errorBox.append(msg) })
                 await MainActor.run {
                     history.append(a)
+                    lastAIError = errorBox.text
                     question = ""
                     generating = false
                     refreshAvailability()
@@ -254,9 +315,11 @@ struct AIAssistantSheet: View {
             generating = true
             let snapshot = chunks
             Task {
-                let s = await AIAssistantService.summarizeAsync(chunks: snapshot)
+                let errorBox = AIErrorBox()
+                let s = await AIAssistantService.summarizeAsync(chunks: snapshot, onError: { msg in errorBox.append(msg) })
                 await MainActor.run {
                     summary = s
+                    lastAIError = errorBox.text
                     generating = false
                     refreshAvailability()
                 }
@@ -301,10 +364,21 @@ struct AIAssistantSheet: View {
         func toItems(_ items: [TOCOutline]) -> [BookmarkItem] {
             items.map { BookmarkItem(title: $0.title, pageIndex: $0.pageIndex, children: toItems($0.children)) }
         }
+        let pw = state.currentPassword
         do {
-            try DocumentEnhancement.writeBookmarks(toItems(toc), to: url, outputURL: out, password: state.currentPassword)
-            exportMessage = "书签已写入：\(out.lastPathComponent)"
+            // 无损写入：保留批注/表单/元数据（替代会丢失批注的 DocumentEnhancement.writeBookmarks）
+            let r = try BookmarkService.writeLossless(toItems(toc), to: url, outputURL: out, password: pw)
+            exportMessage = "书签已写入：\(out.lastPathComponent)（\(r.bookmarkCount) 条，保留批注 \(r.preservedAnnotationCount)）"
             state.showToast(exportMessage)
         } catch { state.errorMessage = error.localizedDescription }
     }
+}
+
+
+/// 收集异步生成过程中的降级/失败提示（线程安全）。
+final class AIErrorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var messages: [String] = []
+    func append(_ msg: String) { lock.lock(); messages.append(msg); lock.unlock() }
+    var text: String { lock.lock(); defer { lock.unlock() }; return Array(Set(messages)).sorted().joined(separator: "；") }
 }
