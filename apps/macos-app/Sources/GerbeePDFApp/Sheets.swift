@@ -310,18 +310,26 @@ struct CompressSheet: View {
     @State private var targetMB: Double = 5
     @State private var targetKB: Double = 0
     @State private var keepResult = true
+    @State private var exactMode = false
+    @State private var tolerance: Double = 2
+    @State private var strictBelow = false
+    @State private var keepText = true
+    @State private var preferQuality = true
+    @State private var resultSummary = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("压缩 PDF").font(.title2.bold())
-            Picker("压缩档位", selection: $preset) {
-                ForEach(CompressionPreset.allCases, id: \.self) { Text($0.displayName).tag($0) }
-            }.pickerStyle(.radioGroup)
-            Text(preset.detail).font(.caption).foregroundStyle(.secondary)
-                .padding(.leading, 22)
-            Divider()
-            Toggle("按目标体积自动调整", isOn: $useTarget)
-            if useTarget {
+            Toggle("精确目标体积（±\(Int(tolerance))% 求解，连续调节 DPI 与质量）", isOn: $exactMode)
+            if !exactMode {
+                Picker("压缩档位", selection: $preset) {
+                    ForEach(CompressionPreset.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                }.pickerStyle(.radioGroup)
+                Text(preset.detail).font(.caption).foregroundStyle(.secondary).padding(.leading, 22)
+                Divider()
+                Toggle("按目标体积自动调整", isOn: $useTarget)
+            }
+            if useTarget || exactMode {
                 HStack {
                     Text("目标")
                     TextField("5", value: $targetMB, format: .number)
@@ -331,28 +339,56 @@ struct CompressSheet: View {
                         .textFieldStyle(.roundedBorder).frame(width: 80)
                     Text("KB")
                 }
-                Text("会从所选档位开始逐级增强压缩，直到达到目标体积或到达极限档位。").font(.caption).foregroundStyle(.secondary)
             }
-            Text("说明：轻度及以上档位会把页面重编码为 JPEG（默认保留隐藏文本层，仍可搜索/选中；无损档保留文本与矢量）。")
-                .font(.caption).foregroundStyle(.secondary)
+            if exactMode {
+                HStack {
+                    Text("误差策略")
+                    Picker("", selection: $strictBelow) {
+                        Text("±\(Int(tolerance))%").tag(false)
+                        Text("严格 ≤ 目标").tag(true)
+                    }.labelsHidden().frame(width: 150)
+                    Text("容差 %")
+                    TextField("2", value: $tolerance, format: .number).frame(width: 46)
+                }
+                HStack {
+                    Toggle("保留文本层（仍可搜索）", isOn: $keepText)
+                    Picker("优先级", selection: $preferQuality) {
+                        Text("清晰优先").tag(true); Text("体积优先").tag(false)
+                    }.frame(width: 180)
+                }.font(.callout)
+                Text("连续参数二分求解：先固定 DPI 二分 JPEG 质量，仍超标再二分 DPI（72–600）；每轮整本渲染评估。达不到目标时会给出最小可达体积与建议。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("说明：轻度及以上档位会把页面重编码为 JPEG（默认保留隐藏文本层，仍可搜索/选中；无损档保留文本与矢量）。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if !resultSummary.isEmpty {
+                Text(resultSummary).font(.caption.monospaced()).foregroundStyle(.secondary)
+            }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("开始压缩") { runCompress() }.buttonStyle(.borderedProminent)
                     .disabled(state.documentURL == nil)
             }
-        }.padding(22).frame(width: 520)
+        }.padding(22).frame(width: 560)
     }
 
     private func runCompress() {
         guard let url = state.documentURL else { return }
         let out = state.makeWorkingSnapshotURL(prefix: "compress")
-        let target: Int64? = useTarget ? Int64(max(0, targetMB * 1024 * 1024 + targetKB * 1024)) : nil
+        let target: Int64? = (useTarget || exactMode) ? Int64(max(0, targetMB * 1024 * 1024 + targetKB * 1024)) : nil
         let pr = preset
         let password = state.currentPassword
         let page = state.currentPageIndex
+        let exact = exactMode
+        let opts = SizeTargetSolver.Options(targetBytes: target ?? 1, tolerancePercent: tolerance,
+                                            strictBelow: strictBelow, preferQuality: preferQuality,
+                                            keepTextLayer: keepText, password: password)
+        let keep = keepResult
+        _ = keep
         dismiss()
-        state.runTask("正在压缩…", onSuccess: { _ in
+        state.runTask(exact ? "正在精确求解目标体积…" : "正在压缩…", onSuccess: { _ in
             Task { @MainActor in
                 state.openEditedResult(
                     url: out,
@@ -364,6 +400,13 @@ struct CompressSheet: View {
                 )
             }
         }) { progress in
+            if exact {
+                guard target != nil, target! > 0 else { throw PDFEngineError.invalidSelection("请填写有效的目标体积") }
+                let r = try SizeTargetSolver.solve(inputURL: url, outputURL: out, options: opts, progress: progress)
+                var msg = "精确压缩：\(PDFCompressor.formatBytes(r.originalBytes)) → \(PDFCompressor.formatBytes(r.finalBytes))（目标 \(PDFCompressor.formatBytes(r.targetBytes))，误差 \(String(format: "%+.1f", r.errorPercent))%，DPI \(Int(r.usedDPI))，质量 \(String(format: "%.2f", r.usedQuality))，耗时 \(String(format: "%.1f", r.elapsed))s）"
+                if !r.note.isEmpty { msg += "；\(r.note)" }
+                return msg
+            }
             let r = try PDFCompressor.compress(.init(inputURL: url, outputURL: out, preset: pr, targetBytes: target, password: password), progress: progress)
             var msg = "压缩完成：\(PDFCompressor.formatBytes(r.originalBytes)) → \(PDFCompressor.formatBytes(r.compressedBytes))（节省 \(String(format: "%.0f", r.savedPercent))%，⌘Z 撤销，⌘S 保存）"
             if !r.note.isEmpty { msg += "；\(r.note)" }

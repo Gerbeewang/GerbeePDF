@@ -36,7 +36,7 @@
 | 功能 | 怎么使用（使用教程） |
 |---|---|
 | 导出为图片 | 工具栏点「导出图片」→ 选格式（PNG / JPG）→ 拖 DPI 滑块（72–600）→ 选 JPEG 质量 → 选范围（当前页 / 选中页 / 全部页面）→ 可勾选灰度、透明背景 → 点「选择输出目录并导出」。 |
-| 压缩 PDF | 工具栏点「压缩」→ 选档位（无损 / 轻度 / 均衡 / 强力 / 极限）→ 可勾选「按目标体积自动调整」并填 MB / KB → 点「开始压缩」。结果保存为 `原文件名-压缩.pdf`；若压缩后反而更大，会保留原文件并提示。 |
+| 压缩 PDF | 工具栏点「压缩」→ 选档位（无损 / 轻度 / 均衡 / 强力 / 极限）→ 可勾选「按目标体积自动调整」并填 MB / KB；或勾选「**精确目标体积**（±2% 求解）」并设误差策略（±% / 严格 ≤ 目标）、容差、是否保留文本层与优先级（清晰 / 体积）→ 点「开始压缩」。精确模式会连续调节 JPEG 质量与 DPI 二分求解，达成目标时显示误差 / DPI / 质量 / 耗时；达不到时给出最小可达体积与建议；若压缩后反而更大，保留原文件并提示。 |
 | 提取内嵌图片 | 点「更多」→「提取内嵌图片」→ 选输出格式（PNG / JPG / TIFF / **保持原始格式**（JPEG 逐字节原样导出））、最小像素过滤、去重（记录重复图片全部页码）、保留透明（/SMask 与 /Mask 色键）、跳过未引用对象 → 点「扫描图片列表」查看缩略图/页码/尺寸/格式/位深/色彩空间/是否被引用（可勾选）→ 点「选择输出目录并导出」。支持 1/2/4/16 位与 Indexed 索引色；JPEG2000/JBIG2 等不支持的编码会在清单标注「不支持的编码，已跳过」。 |
 
 ## 四、页面版面（v0.2.0 新增）
@@ -133,7 +133,7 @@
 | 奇偶页交错合并 | `gerbeepdf interleave odd.pdf even.pdf --out out.pdf [--flip-back] [--uneven pad|truncate|error]`；单文件：`gerbeepdf interleave one.pdf --split --out out.pdf [--odd-pages 1,3] [--even-pages 2,4]` |
 | 删页 / 旋转 / 提取 / 重排 | `gerbeepdf delete file.pdf --pages 2,4 --out out.pdf`；`gerbeepdf rotate file.pdf --pages 1 --degrees 90 --out out.pdf`；`gerbeepdf extract file.pdf --pages 1,3 --out out.pdf`；`gerbeepdf reorder file.pdf --order 3,1,2 --out out.pdf` |
 | 导出图片 | `gerbeepdf images file.pdf --out ./imgs --format jpg --dpi 150` |
-| 压缩 | `gerbeepdf compress file.pdf --out small.pdf --preset balanced --target 2MB` |
+| 压缩 | `gerbeepdf compress file.pdf --out small.pdf --preset balanced --target 2MB`；精确目标：`gerbeepdf compress file.pdf --out small.pdf --exact 2MB [--tolerance 2%] [--strict-below] [--keep-text] [--priority size|quality]` |
 | 打印（打印版 / 另存为 PDF） | `gerbeepdf print file.pdf --out print.pdf --pages 1-3 --fit fit --paper a4 --landscape --margins 10,10,10,10 --copies 2`（`--fit fit|width|actual|custom --scale 80`、`--no-rotate`；CLI 静默打印默认关闭） |
 | 水印 / 页眉页脚 | `gerbeepdf watermark file.pdf --text "机密" --out wm.pdf`；`gerbeepdf headerfooter file.pdf --out hf.pdf --header "左|中|右" --footer "左|中|右"` |
 | 加密 / 解密 | `gerbeepdf encrypt file.pdf --password secret --out enc.pdf`；`gerbeepdf decrypt enc.pdf --password secret --out dec.pdf` |

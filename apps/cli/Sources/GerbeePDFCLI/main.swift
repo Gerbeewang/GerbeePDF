@@ -37,6 +37,7 @@ func printUsage() {
     导出/压缩:
       images <pdf> --out <目录> [--format png|jpg] [--dpi 150] [--pages 1-3] [--transparent] [--grayscale]
       compress <pdf> --out <pdf> [--preset lossless|light|balanced|strong|extreme] [--target 2MB]
+      compress <pdf> --out <pdf> --exact 2MB [--tolerance 2%] [--strict-below] [--keep-text] [--priority size|quality]
       print <pdf> --out <pdf> [--pages all|current|1-3,5] [--paper a4|a3|a5|letter|legal|WxH] [--portrait|--landscape] [--fit fit|width|actual|custom] [--scale 100] [--margins top,bottom,left,right] [--copies 1] [--no-rotate] [--printer <名称>]
 
     P1:
@@ -77,7 +78,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "exact", "strict-below", "keep-text", "priority", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -307,17 +308,41 @@ case "images":
 case "compress":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("用法: gerbeepdf compress <pdf> --out <pdf>") }
     let preset = CompressionPreset(rawValue: flags["preset"] ?? "balanced") ?? .balanced
-    var target: Int64?
-    if let t = flags["target"] {
+    func parseSize(_ t: String) -> Int64? {
         let s = t.uppercased().replacingOccurrences(of: " ", with: "")
-        if s.hasSuffix("MB"), let v = Double(s.dropLast(2)) { target = Int64(v * 1024 * 1024) }
-        else if s.hasSuffix("KB"), let v = Double(s.dropLast(2)) { target = Int64(v * 1024) }
-        else if let v = Int64(s) { target = v }
+        if s.hasSuffix("MB"), let v = Double(s.dropLast(2)) { return Int64(v * 1024 * 1024) }
+        if s.hasSuffix("KB"), let v = Double(s.dropLast(2)) { return Int64(v * 1024) }
+        if let v = Int64(s) { return v }
+        return nil
     }
+    var target: Int64?
+    if let t = flags["target"] { target = parseSize(t) }
     do {
-        let r = try PDFCompressor.compress(.init(inputURL: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), preset: preset, targetBytes: target, password: password))
-        print("\(PDFCompressor.formatBytes(r.originalBytes)) -> \(PDFCompressor.formatBytes(r.compressedBytes))（节省 \(String(format: "%.1f", r.savedPercent))%，档位 \(r.usedPreset.rawValue)）")
-        if !r.note.isEmpty { print(r.note) }
+        if let exactRaw = flags["exact"] {
+            // 精确目标体积求解（±tolerance%，默认 ±2%）
+            guard let exactBytes = parseSize(exactRaw) else { fail("--exact 目标体积格式无效：\(exactRaw)") }
+            let tolRaw = (flags["tolerance"] ?? "2%").replacingOccurrences(of: "%", with: "")
+            let tolerance = Double(tolRaw) ?? 2.0
+            let preferQuality = (flags["priority"] ?? "quality").lowercased() != "size"
+            let opts = SizeTargetSolver.Options(
+                targetBytes: exactBytes, tolerancePercent: tolerance,
+                strictBelow: switches.contains("strict-below"),
+                preferQuality: preferQuality,
+                keepTextLayer: switches.contains("keep-text") || flags["keep-text"] == "1",
+                password: password)
+            let r = try SizeTargetSolver.solve(inputURL: URL(fileURLWithPath: inPath),
+                                               outputURL: URL(fileURLWithPath: outPath),
+                                               options: opts) { p in
+                FileHandle.standardError.write(Data("进度 \(Int(p * 100))%\r".utf8))
+            }
+            print("\(PDFCompressor.formatBytes(r.originalBytes)) -> \(PDFCompressor.formatBytes(r.finalBytes))（目标 \(PDFCompressor.formatBytes(r.targetBytes))，误差 \(String(format: "%+.1f", r.errorPercent))%，DPI \(Int(r.usedDPI))，质量 \(String(format: "%.2f", r.usedQuality))，耗时 \(String(format: "%.2f", r.elapsed))s，迭代 \(r.iterations) 次）")
+            print(r.reached ? "结果：已达成目标" : "结果：未达成目标")
+            if !r.note.isEmpty { print(r.note) }
+        } else {
+            let r = try PDFCompressor.compress(.init(inputURL: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), preset: preset, targetBytes: target, password: password))
+            print("\(PDFCompressor.formatBytes(r.originalBytes)) -> \(PDFCompressor.formatBytes(r.compressedBytes))（节省 \(String(format: "%.1f", r.savedPercent))%，档位 \(r.usedPreset.rawValue)）")
+            if !r.note.isEmpty { print(r.note) }
+        }
     } catch { fail(error.localizedDescription) }
 
 case "print":
