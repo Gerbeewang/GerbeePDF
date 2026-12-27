@@ -160,3 +160,48 @@ final class ImpositionEnhancementTests: XCTestCase {
         XCTAssertEqual(LengthUnit.mm.toPoints(10), 28.3465, accuracy: 0.001)
     }
 }
+
+extension ImpositionEnhancementTests {
+    func testPosterPreviewMatchesOutputGeometry() throws {
+        let src = tmp.appendingPathComponent("poster-src.pdf")
+        try Self.makePDF(src, pages: 1)
+        let pageSize = CGSize(width: 595, height: 842)
+        let opts = PageLayoutService.PosterOptions(scale: 2, drawBorder: true)
+        let pv = ImpositionPreview.poster(sourceSize: pageSize, options: opts)
+        XCTAssertEqual(pv.columns, 2)
+        XCTAssertEqual(pv.rows, 2)
+        XCTAssertEqual(pv.totalTiles, 4)
+        XCTAssertEqual(pv.stepX, 595, accuracy: 0.001)
+        XCTAssertEqual(pv.stepY, 842, accuracy: 0.001)
+        // 第 1 块（左上）位于虚拟页顶部：(0, scaledH - tileH) = (0, 842)
+        XCTAssertEqual(pv.virtualRect(tileIndex: 0), CGRect(x: 0, y: 842, width: 595, height: 842))
+        // 第 4 块（右下）位于 (595, 0)
+        XCTAssertEqual(pv.virtualRect(tileIndex: 3), CGRect(x: 595, y: 0, width: 595, height: 842))
+        // 与实际输出页数一致
+        let out = tmp.appendingPathComponent("poster-out.pdf")
+        let r = try PageLayoutService.makePoster(url: src, options: opts, outputURL: out)
+        XCTAssertEqual(r.columns, pv.columns)
+        XCTAssertEqual(r.rows, pv.rows)
+        XCTAssertEqual(r.pageCount, pv.totalTiles)
+        // 自定义行列与重叠
+        let custom = ImpositionPreview.poster(sourceSize: pageSize, options: .init(scale: 1.5, columns: 3, rows: 2, overlap: 10))
+        XCTAssertEqual(custom.columns, 3)
+        XCTAssertEqual(custom.rows, 2)
+        XCTAssertEqual(custom.stepX, 595 - 10, accuracy: 0.001)
+        XCTAssertEqual(custom.virtualRect(tileIndex: 1).minX, 585, accuracy: 0.001)
+    }
+
+    func testHalvePreviewMatchesOutputRects() {
+        let size = CGSize(width: 400, height: 300)
+        let v = ImpositionPreview.halve(sourceSize: size, vertical: true)
+        XCTAssertTrue(v.vertical)
+        XCTAssertEqual(v.firstRect, CGRect(x: 0, y: 0, width: 200, height: 300))
+        XCTAssertEqual(v.secondRect, CGRect(x: 200, y: 0, width: 200, height: 300))
+        XCTAssertEqual(v.outputSize, CGSize(width: 200, height: 300))
+        let h = ImpositionPreview.halve(sourceSize: size, vertical: false)
+        // 横切：第 1 页为上半页（y 从 h/2 开始），第 2 页为下半页（y=0），与 halvePages 输出顺序一致
+        XCTAssertEqual(h.firstRect, CGRect(x: 0, y: 150, width: 400, height: 150))
+        XCTAssertEqual(h.secondRect, CGRect(x: 0, y: 0, width: 400, height: 150))
+        XCTAssertEqual(h.outputSize, CGSize(width: 400, height: 150))
+    }
+}

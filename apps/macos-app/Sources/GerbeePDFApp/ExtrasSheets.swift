@@ -912,16 +912,34 @@ struct PosterSheet: View {
     @State private var overlap: Double = 0
     @State private var drawBorder = true
 
+    private var pageSize: CGSize {
+        guard let doc = state.document, let page = doc.page(at: state.currentPageIndex) else {
+            return CGSize(width: 595, height: 842)
+        }
+        return PDFExtrasSupport.displaySize(of: page)
+    }
+
+    private var currentOptions: PageLayoutService.PosterOptions {
+        PageLayoutService.PosterOptions(scale: CGFloat(scale),
+                                        columns: autoGrid ? nil : max(1, columns),
+                                        rows: autoGrid ? nil : max(1, rows),
+                                        overlap: CGFloat(overlap), drawBorder: drawBorder)
+    }
+
+    private var preview: PosterPreview {
+        ImpositionPreview.poster(sourceSize: pageSize, options: currentOptions)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("海报分块（大图拼接打印）").font(.title2.bold())
             Text("把每页放大后切成多块，每块打印到一张纸上，拼接成海报。").font(.callout).foregroundStyle(.secondary)
             HStack {
                 Text("放大倍数")
                 Slider(value: $scale, in: 1.5...6, step: 0.5).frame(width: 180)
                 Text(String(format: "%.1f×", scale)).monospacedDigit()
+                Toggle("按放大倍数自动计算行列", isOn: $autoGrid)
             }
-            Toggle("按放大倍数自动计算行列", isOn: $autoGrid)
             if !autoGrid {
                 HStack {
                     Text("列"); TextField("2", value: $columns, format: .number).frame(width: 50)
@@ -930,23 +948,23 @@ struct PosterSheet: View {
             }
             HStack {
                 Text("分块重叠"); TextField("0", value: $overlap, format: .number).frame(width: 60); Text("pt（便于拼接）")
+                Toggle("绘制分块边框", isOn: $drawBorder)
             }
-            Toggle("绘制分块边框", isOn: $drawBorder)
+            Text("分块预览（\(preview.columns) 列 × \(preview.rows) 行 = \(preview.totalTiles) 块；源页 \(Int(pageSize.width))×\(Int(pageSize.height)) pt，放大后 \(Int(preview.scaledSize.width))×\(Int(preview.scaledSize.height)) pt）")
+                .font(.caption).foregroundStyle(.secondary)
+            PosterPreviewCanvas(preview: preview).frame(height: 200)
             Text("提示：自动模式下，放大 2 倍通常得到 2×2 = 4 块（A4 原页 → 4 张 A4 拼成 A2）。").font(.caption).foregroundStyle(.secondary)
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("生成海报分块") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
             }
-        }.padding(22).frame(width: 540)
+        }.padding(22).frame(width: 600, height: 520)
     }
 
     private func run() {
         guard let url = state.documentURL else { return }
-        let options = PageLayoutService.PosterOptions(scale: CGFloat(scale),
-                                                      columns: autoGrid ? nil : max(1, columns),
-                                                      rows: autoGrid ? nil : max(1, rows),
-                                                      overlap: CGFloat(overlap), drawBorder: drawBorder)
+        let options = currentOptions
         let out = state.makeWorkingSnapshotURL(prefix: "poster")
         let password = state.currentPassword
         dismiss()
@@ -968,6 +986,46 @@ struct PosterSheet: View {
     }
 }
 
+/// 海报分块预览：在缩放后的源页框上叠加列/行网格与每块序号（按行优先，顶部在第一行）。
+struct PosterPreviewCanvas: View {
+    let preview: PosterPreview
+
+    var body: some View {
+        GeometryReader { geo in
+            let avail = CGSize(width: geo.size.width, height: geo.size.height)
+            let margin: CGFloat = 12
+            let fitScale = min((avail.width - margin * 2) / max(1, preview.scaledSize.width),
+                               (avail.height - margin * 2) / max(1, preview.scaledSize.height))
+            let drawW = preview.scaledSize.width * fitScale
+            let drawH = preview.scaledSize.height * fitScale
+            let ox = (avail.width - drawW) / 2
+            let oy = (avail.height - drawH) / 2
+            ZStack(alignment: .topLeading) {
+                Rectangle().fill(Color.white)
+                    .frame(width: drawW, height: drawH)
+                    .position(x: ox + drawW / 2, y: oy + drawH / 2)
+                    .shadow(radius: 1)
+                // 每块 tile 映射到虚拟页面的视图坐标
+                ForEach(0..<max(1, preview.totalTiles), id: \.self) { idx in
+                    let v = preview.virtualRect(tileIndex: idx)
+                    // 显示坐标（左下原点）→ 缩放后视图坐标（左上原点）
+                    let vx = ox + v.minX * fitScale
+                    let vy = oy + (preview.scaledSize.height - v.maxY) * fitScale
+                    let vw = min(v.width, preview.scaledSize.width - v.minX) * fitScale
+                    let vh = min(v.height, preview.scaledSize.height - v.minY) * fitScale
+                    Rectangle()
+                        .stroke(Color.accentColor.opacity(0.85), lineWidth: 1)
+                        .frame(width: max(1, vw), height: max(1, vh))
+                        .overlay(Text("\(idx + 1)").font(.caption2.monospacedDigit()).foregroundStyle(Color.accentColor))
+                        .position(x: vx + vw / 2, y: vy + vh / 2)
+                }
+            }
+        }
+        .background(Color(nsColor: .underPageBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+}
+
 // MARK: - 一页拆两半
 
 struct HalveSheet: View {
@@ -975,20 +1033,34 @@ struct HalveSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var vertical = true
 
+    private var pageSize: CGSize {
+        guard let doc = state.document, let page = doc.page(at: state.currentPageIndex) else {
+            return CGSize(width: 595, height: 842)
+        }
+        return PDFExtrasSupport.displaySize(of: page)
+    }
+
+    private var preview: HalvePreview {
+        ImpositionPreview.halve(sourceSize: pageSize, vertical: vertical)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("一页拆两半").font(.title2.bold())
             Text("把每页按中线拆成两页（适合把 A3 扫描件拆成两页 A4，或把长图切成两半）。").font(.callout).foregroundStyle(.secondary)
             Picker("拆分方向", selection: $vertical) {
                 Text("左右对半（竖切）").tag(true)
                 Text("上下对半（横切）").tag(false)
             }.pickerStyle(.segmented)
+            Text("拆分预览（原页 1 拆为 2 页，输出每页 \(Int(preview.outputSize.width))×\(Int(preview.outputSize.height)) pt）")
+                .font(.caption).foregroundStyle(.secondary)
+            HalvePreviewCanvas(preview: preview).frame(height: 190)
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("拆分为两页/原页") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
             }
-        }.padding(22).frame(width: 480)
+        }.padding(22).frame(width: 540, height: 420)
     }
 
     private func run() {
@@ -1012,6 +1084,60 @@ struct HalveSheet: View {
             try PageLayoutService.halvePages(url: url, vertical: v, outputURL: out, password: password, progress: progress)
             return "已拆半（⌘Z 撤销，⌘S 保存）"
         }
+    }
+}
+
+/// 一页拆两半预览：源页框 + 分割线 + 两半的序号标记（1 / 2，显示坐标左下原点）。
+struct HalvePreviewCanvas: View {
+    let preview: HalvePreview
+
+    var body: some View {
+        GeometryReader { geo in
+            let avail = CGSize(width: geo.size.width, height: geo.size.height)
+            let margin: CGFloat = 12
+            let fitScale = min((avail.width - margin * 2) / max(1, preview.sourceSize.width),
+                               (avail.height - margin * 2) / max(1, preview.sourceSize.height))
+            let w = preview.sourceSize.width * fitScale
+            let h = preview.sourceSize.height * fitScale
+            let ox = (avail.width - w) / 2
+            let oy = (avail.height - h) / 2
+            let first = CGRect(x: ox + preview.firstRect.minX * fitScale,
+                               y: oy + (preview.sourceSize.height - preview.firstRect.maxY) * fitScale,
+                               width: preview.firstRect.width * fitScale,
+                               height: preview.firstRect.height * fitScale)
+            let second = CGRect(x: ox + preview.secondRect.minX * fitScale,
+                                y: oy + (preview.sourceSize.height - preview.secondRect.maxY) * fitScale,
+                                width: preview.secondRect.width * fitScale,
+                                height: preview.secondRect.height * fitScale)
+            ZStack(alignment: .topLeading) {
+                Rectangle().fill(Color.white).frame(width: w, height: h)
+                    .position(x: ox + w / 2, y: oy + h / 2)
+                    .shadow(radius: 1)
+                Rectangle().fill(Color.accentColor.opacity(0.18))
+                    .frame(width: first.width, height: first.height)
+                    .overlay(Text("第 1 页").font(.caption).foregroundStyle(Color.accentColor))
+                    .position(x: first.midX, y: first.midY)
+                Rectangle().fill(Color.orange.opacity(0.18))
+                    .frame(width: second.width, height: second.height)
+                    .overlay(Text("第 2 页").font(.caption).foregroundStyle(Color.orange))
+                    .position(x: second.midX, y: second.midY)
+                // 分割线
+                Path { p in
+                    if preview.vertical {
+                        p.move(to: CGPoint(x: ox + w / 2, y: oy))
+                        p.addLine(to: CGPoint(x: ox + w / 2, y: oy + h))
+                    } else {
+                        p.move(to: CGPoint(x: ox, y: oy + h / 2))
+                        p.addLine(to: CGPoint(x: ox + w, y: oy + h / 2))
+                    }
+                }.stroke(Color.red, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                Rectangle().stroke(Color.secondary.opacity(0.6), lineWidth: 1)
+                    .frame(width: w, height: h)
+                    .position(x: ox + w / 2, y: oy + h / 2)
+            }
+        }
+        .background(Color(nsColor: .underPageBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 }
 

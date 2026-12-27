@@ -99,4 +99,73 @@ public struct ImpositionPreview: Sendable, Equatable {
         return ImpositionPreview(sheets: sheets, paperSize: sheetSize, pagesPerSheet: perSheet,
                                  totalSourcePages: totalPages)
     }
+
+
+    /// 纯函数：海报分块预览（与 `PageLayoutService.makePoster` 使用同一套列/行/步进公式）。
+    public static func poster(sourceSize: CGSize, options: PageLayoutService.PosterOptions) -> PosterPreview {
+        let tile = options.tileSize ?? sourceSize
+        let scaledW = max(1, sourceSize.width * options.scale)
+        let scaledH = max(1, sourceSize.height * options.scale)
+        let stepX = max(1, tile.width - options.overlap)
+        let stepY = max(1, tile.height - options.overlap)
+        let cols = options.columns ?? max(1, Int(ceil(max(0, scaledW - options.overlap) / stepX)))
+        let rows = options.rows ?? max(1, Int(ceil(max(0, scaledH - options.overlap) / stepY)))
+        return PosterPreview(sourceSize: sourceSize, scaledSize: CGSize(width: scaledW, height: scaledH),
+                             tileSize: tile, columns: cols, rows: rows, scale: options.scale,
+                             overlap: options.overlap, stepX: stepX, stepY: stepY)
+    }
+
+    /// 纯函数：一页拆两半预览（与 `PageLayoutService.halvePages` 的裁剪矩形一致）。
+    public static func halve(sourceSize: CGSize, vertical: Bool) -> HalvePreview {
+        let w = max(1, sourceSize.width), h = max(1, sourceSize.height)
+        if vertical {
+            return HalvePreview(sourceSize: sourceSize, vertical: true,
+                                firstRect: CGRect(x: 0, y: 0, width: w / 2, height: h),
+                                secondRect: CGRect(x: w / 2, y: 0, width: w / 2, height: h),
+                                outputSize: CGSize(width: w / 2, height: h))
+        }
+        return HalvePreview(sourceSize: sourceSize, vertical: false,
+                            firstRect: CGRect(x: 0, y: h / 2, width: w, height: h / 2),
+                            secondRect: CGRect(x: 0, y: 0, width: w, height: h / 2),
+                            outputSize: CGSize(width: w, height: h / 2))
+    }
+}
+
+/// 海报分块预览模型：源页放大后按列/行切块，每块输出一张 tileSize 的纸。
+public struct PosterPreview: Sendable, Equatable {
+    public var sourceSize: CGSize
+    public var scaledSize: CGSize
+    public var tileSize: CGSize
+    public var columns: Int
+    public var rows: Int
+    public var scale: CGFloat
+    public var overlap: CGFloat
+    public var stepX: CGFloat
+    public var stepY: CGFloat
+
+    public var totalTiles: Int { columns * rows }
+
+    /// 第 (row, col) 块在放大后虚拟页面上的裁剪矩形（显示坐标系，原点左下；
+    /// row 0 为顶部一行，与 `PageLayoutService.makePoster` 的 vy 计算一致）。
+    public func virtualRect(row: Int, col: Int) -> CGRect {
+        let vx = CGFloat(col) * stepX
+        let vy = scaledSize.height - CGFloat(row) * stepY - tileSize.height
+        return CGRect(x: vx, y: vy, width: tileSize.width, height: tileSize.height)
+    }
+
+    /// 块序号（按行优先，从 0 开始）对应的虚拟矩形。
+    public func virtualRect(tileIndex: Int) -> CGRect {
+        virtualRect(row: tileIndex / max(1, columns), col: tileIndex % max(1, columns))
+    }
+}
+
+/// 一页拆两半预览模型。
+public struct HalvePreview: Sendable, Equatable {
+    public var sourceSize: CGSize
+    public var vertical: Bool
+    /// 第一张输出页对应的源页裁剪矩形（显示坐标，左下原点）。
+    public var firstRect: CGRect
+    /// 第二张输出页对应的源页裁剪矩形。
+    public var secondRect: CGRect
+    public var outputSize: CGSize
 }
