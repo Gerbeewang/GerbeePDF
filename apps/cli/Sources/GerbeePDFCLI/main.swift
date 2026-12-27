@@ -1147,12 +1147,22 @@ case "workflow":
         case "images": steps.append(.exportImages(format: .png, dpi: 150))
         case "word": steps.append(.exportWordEditable)
         case "rename":
-            // rename:<rule>:<template>[:<conflict>]，如 rename:invoice:{发票号码}_{开票日期:yyyyMMdd}:suffix
-            let segs = arg.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+            // rename:<rule>:<template>[:<conflict>]，模板本身可能含 `:`（如 {开票日期:yyyyMMdd}），
+            // 因此先把末尾的 suffix/skip 拆出，再拆首段 rule，剩余整体作为模板。
+            var segs = arg.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            var conflict = "suffix"
+            if segs.count > 2, let last = segs.last, last == "suffix" || last == "skip" {
+                conflict = last
+                segs.removeLast()
+            }
             let rule = segs.first?.isEmpty == false ? segs[0] : "invoice"
-            let template = segs.count > 1 && !segs[1].isEmpty ? segs[1] : "{发票号码}_{开票日期:yyyyMMdd}"
-            let conflict = segs.count > 2 && !segs[2].isEmpty ? segs[2] : "suffix"
-            steps.append(.rename(ruleID: rule, template: template, conflict: conflict))
+            let template: String
+            if segs.count > 1 {
+                template = segs.dropFirst().joined(separator: ":")
+            } else {
+                template = "{发票号码}_{开票日期:yyyyMMdd}"
+            }
+            steps.append(.rename(ruleID: rule, template: template.isEmpty ? "{发票号码}_{开票日期:yyyyMMdd}" : template, conflict: conflict))
         case "extractfields", "extract-fields":
             let segs = arg.split(separator: ":", maxSplits: 1).map(String.init)
             steps.append(.extractFields(ruleID: segs.first?.isEmpty == false ? segs[0] : "invoice",
@@ -1185,7 +1195,7 @@ case "workflow":
     do {
         let r = try PDFWorkflowRunner.run(inputURL: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), steps: steps, password: password)
         for line in r.log { print(line) }
-        print("工作流完成 -> \(outPath)")
+        print("工作流完成 -> \(r.finalURL.path)")
     } catch { fail(error.localizedDescription) }
 
 case "rename-from":
