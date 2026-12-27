@@ -35,6 +35,7 @@ func printUsage() {
     导出/压缩:
       images <pdf> --out <目录> [--format png|jpg] [--dpi 150] [--pages 1-3] [--transparent] [--grayscale]
       compress <pdf> --out <pdf> [--preset lossless|light|balanced|strong|extreme] [--target 2MB]
+      print <pdf> --out <pdf> [--pages all|current|1-3,5] [--paper a4|a3|a5|letter|legal|WxH] [--portrait|--landscape] [--fit fit|width|actual|custom] [--scale 100] [--margins top,bottom,left,right] [--copies 1] [--no-rotate] [--printer <名称>]
 
     P1:
       watermark <pdf> --text "机密" --out <pdf>
@@ -72,6 +73,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
+    "no-rotate", "silent", "print",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -264,6 +266,23 @@ case "compress":
         let r = try PDFCompressor.compress(.init(inputURL: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), preset: preset, targetBytes: target, password: password))
         print("\(PDFCompressor.formatBytes(r.originalBytes)) -> \(PDFCompressor.formatBytes(r.compressedBytes))（节省 \(String(format: "%.1f", r.savedPercent))%，档位 \(r.usedPreset.rawValue)）")
         if !r.note.isEmpty { print(r.note) }
+    } catch { fail(error.localizedDescription) }
+
+case "print":
+    guard let inPath = pos.first, let outPath = flags["out"] else { fail("用法: gerbeepdf print <pdf> --out <pdf> [--pages 1-3] ...") }
+    let url = URL(fileURLWithPath: inPath)
+    do {
+        let orientation: String? = switches.contains("landscape") ? "landscape" : (switches.contains("portrait") ? "portrait" : nil)
+        let parsed = try PrintCLIArguments.parse(pageRange: flags["pages"], fit: flags["fit"], scale: flags["scale"],
+                                                 paper: flags["paper"], margins: flags["margins"], copies: flags["copies"],
+                                                 orientation: orientation, autoRotate: !switches.contains("no-rotate"),
+                                                 silent: switches.contains("silent"), printerName: flags["printer"])
+        let r = try PrintPreparation.preparePDF(url: url, config: parsed.config, outputURL: URL(fileURLWithPath: outPath), password: password)
+        print("已生成打印版 PDF（\(r.pageCount) 页，源自 \(r.sourcePageCount) 页）-> \(outPath)")
+        // CLI 静默打印默认关闭：不直接向打印机发送任务，只生成打印版文件并提示
+        if parsed.silent {
+            print("提示：已指定 --silent，但 CLI 静默打印默认关闭；请使用系统打印队列或打开 \(outPath) 后打印。")
+        }
     } catch { fail(error.localizedDescription) }
 
 case "watermark":

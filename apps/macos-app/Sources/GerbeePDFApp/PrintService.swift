@@ -7,26 +7,14 @@ import PDFExtrasKit
 import AppKit
 
 /// 打印服务：Cmd+P 与工具栏打印入口。
-/// 提供三种打印路径：
-/// 1) 直接打印当前文档（系统打印面板，可选页码范围/份数/纸型缩放）；
+/// 提供以下打印路径：
+/// 1) 直接打印当前文档（GerbeePDF 打印选项 → 系统打印面板，可选页范围/份数/纸型/边距/缩放）；
 /// 2) 先做 N 合 1 拼版再打印（省纸）；
-/// 3) 先导入 HTML/Word/文本/Markdown 转 PDF 再打印。
+/// 3) 直接「另存为 PDF」而不调用打印机（复用同一份打印配置，保证结果与预览一致）。
 @MainActor
 public enum PrintService {
 
-    public enum ScalingMode: String, CaseIterable, Sendable {
-        case fitPage
-        case fitWidth
-        case actualSize
-
-        public var displayName: String {
-            switch self {
-            case .fitPage: return "适应纸张（整页等比缩放）"
-            case .fitWidth: return "适应宽度"
-            case .actualSize: return "实际大小（100%）"
-            }
-        }
-    }
+    public typealias ScalingMode = PrintConfig.Scaling
 
     /// 打印控制台：集中处理打印命令，方便 Cmd+P / 菜单 / 按钮共用。
     @MainActor
@@ -46,8 +34,11 @@ public enum PrintService {
         /// 否则优先用已解锁的 currentDocument，避免加密文档在非阅读态打印失败。
         @objc public func printCurrentDocument(_ sender: Any?) {
             if let view = currentPDFView, let doc = view.document {
-                let info = defaultPrintInfo(for: doc)
-                view.print(with: info, autoRotate: true, pageScaling: scaling(for: info))
+                let config = PrintConfig()
+                let prepared = prepareForView(view: view, doc: doc, config: config)
+                let info = makePrintInfo(config: config, document: doc)
+                view.print(with: info, autoRotate: config.autoRotate, pageScaling: scaling(for: config, sourcePageCount: doc.pageCount, prepared: prepared))
+                cleanup(prepared)
             } else if let doc = currentDocument {
                 PrintService.print(document: doc, jobTitle: currentDocumentURL?.deletingPathExtension().lastPathComponent)
             } else if let url = currentDocumentURL, let doc = PDFDocument(url: url), !doc.isLocked {
@@ -55,32 +46,156 @@ public enum PrintService {
             }
         }
 
-        private func defaultPrintInfo(for doc: PDFDocument) -> NSPrintInfo {
-            let info = NSPrintInfo.shared.copy() as! NSPrintInfo
-            if let title = doc.documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String, !title.isEmpty {
-                info.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = nil
+        /// 按配置打开系统打印面板（有 PDFView 时保留批注外观；否则用 document.printOperation）。
+        /// - 返回 true 表示已发起打印（非另存为）。
+        @discardableResult
+        public func printConfigured(config: PrintConfig, jobTitle: String? = nil,
+                                    saveAs: URL? = nil) -> Bool {
+            if let saveURL = saveAs {
+                return PrintService.saveAsPDF(config: config, to: saveURL)
             }
+            if let view = currentPDFView, let doc = view.document {
+                let prepared = prepareForView(view: view, doc: doc, config: config)
+                let info = makePrintInfo(config: config, document: doc)
+                if let url = currentDocumentURL {
+                    info.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = url
+                }
+                let mode = scaling(for: config, sourcePageCount: doc.pageCount, prepared: prepared)
+                view.print(with: info, autoRotate: config.autoRotate, pageScaling: mode)
+                cleanup(prepared)
+                return true
+            }
+            if let doc = currentDocument ?? currentDocumentURL.flatMap({ PDFDocument(url: $0) }) {
+                let info = makePrintInfo(config: config, document: doc)
+                if let op = doc.printOperation(for: info, scalingMode: scaling(for: config, sourcePageCount: doc.pageCount, prepared: nil),
+                                               autoRotate: config.autoRotate) {
+                    if let jobTitle, !jobTitle.isEmpty { op.jobTitle = jobTitle }
+                    op.showsPrintPanel = true
+                    op.showsProgressPanel = true
+                    op.run()
+                    return true
+                }
+            }
+            return false
+        }
+
+        private func makePrintInfo(config: PrintConfig, document: PDFDocument) -> NSPrintInfo {
+            let info = NSPrintInfo.shared.copy() as! NSPrintInfo
             info.horizontalPagination = .fit
             info.verticalPagination = .fit
             info.isHorizontallyCentered = true
             info.isVerticallyCentered = true
+            // 纸张与方向
+            if let paper = config.paper == .original ? nil : (config.paper == .custom ? config.customPaperSize : config.paper.portraitSize) {
+                let size = resolvedPaperSize(paper: paper, orientation: config.orientation,
+                                             document: document)
+                info.paperSize = size
+                info.orientation = size.width > size.height ? .landscape : .portrait
+            }
+            // 四边距
+            info.leftMargin = config.margins.left
+            info.rightMargin = config.margins.right
+            info.topMargin = config.margins.top
+            info.bottomMargin = config.margins.bottom
+            // 份数
+            info.dictionary()[NSPrintInfo.AttributeKey.copies] = NSNumber(value: max(1, config.copies))
+            // 缩放（自定义百分比 / 实际大小走 scalingFactor；适应纸张/宽度交给 PDFPrintScalingMode）
+            switch config.scaling {
+            case .actualSize:
+                info.scalingFactor = 1.0
+            case .custom:
+                info.scalingFactor = max(0.05, min(config.customScalePercent / 100.0, 5.0))
+            case .fitPage, .fitWidth:
+                break
+            }
             return info
         }
 
-        private func scaling(for info: NSPrintInfo) -> PDFPrintScalingMode {
-            .pageScaleToFit
+        private func resolvedPaperSize(paper: CGSize, orientation: PrintConfig.Orientation,
+                                       document: PDFDocument) -> CGSize {
+            let isWide = paper.width > paper.height
+            let portrait = isWide ? CGSize(width: paper.height, height: paper.width) : paper
+            let landscape = CGSize(width: portrait.height, height: portrait.width)
+            switch orientation {
+            case .portrait: return portrait
+            case .landscape: return landscape
+            case .auto:
+                let firstDisp = document.page(at: 0).map { PrintPreparation.displaySize(of: $0) } ?? portrait
+                return firstDisp.width > firstDisp.height ? landscape : portrait
+            }
+        }
+
+        /// 若配置需要非默认页范围 / 纸张 / 边距 / 缩放，先用 PrintPreparation 生成临时 PDF，
+        /// 再用其进行打印，保证与预览和另存为 PDF 结果一致。
+        private func prepareForView(view: PDFView, doc: PDFDocument, config: PrintConfig) -> URL? {
+            guard let url = currentDocumentURL else { return nil }
+            let needsPreparation = !config.isDefaultForDirectPrint
+            guard needsPreparation else { return nil }
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("gerbee-print-\(UUID().uuidString).pdf")
+            do {
+                _ = try PrintPreparation.preparePDF(url: url, config: config, outputURL: tmp)
+                if let preparedDoc = PDFDocument(url: tmp) {
+                    view.document = preparedDoc
+                }
+                return tmp
+            } catch {
+                return nil
+            }
+        }
+
+        private func cleanup(_ url: URL?) {
+            guard let url else { return }
+            if let doc = currentDocument ?? currentDocumentURL.flatMap({ PDFDocument(url: $0) }) {
+                currentPDFView?.document = doc
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+
+        private func scaling(for config: PrintConfig, sourcePageCount: Int, prepared: URL?) -> PDFPrintScalingMode {
+            switch config.scaling {
+            case .fitPage: return .pageScaleToFit
+            case .fitWidth: return .pageScaleToFit
+            case .actualSize: return .pageScaleNone
+            case .custom: return .pageScaleNone
+            }
         }
     }
 
     /// 打印已构建好的 PDF 文档（带系统打印面板）。
     public static func print(document: PDFDocument, jobTitle: String? = nil,
-                             scalingMode: PDFPrintScalingMode = .pageScaleToFit) {
+                             scalingMode: PDFPrintScalingMode = .pageScaleToFit,
+                             config: PrintConfig? = nil) {
         let info = NSPrintInfo.shared.copy() as! NSPrintInfo
         info.horizontalPagination = .fit
         info.verticalPagination = .fit
         info.isHorizontallyCentered = true
         info.isVerticallyCentered = true
-        if let op = document.printOperation(for: info, scalingMode: scalingMode, autoRotate: true) {
+        if let config {
+            if let paper = config.paper == .original ? nil : (config.paper == .custom ? config.customPaperSize : config.paper.portraitSize) {
+                info.paperSize = paper
+                info.orientation = paper.width > paper.height ? .landscape : .portrait
+            }
+            info.leftMargin = config.margins.left
+            info.rightMargin = config.margins.right
+            info.topMargin = config.margins.top
+            info.bottomMargin = config.margins.bottom
+            info.dictionary()[NSPrintInfo.AttributeKey.copies] = NSNumber(value: max(1, config.copies))
+            if config.scaling == .actualSize { info.scalingFactor = 1.0 }
+            if config.scaling == .custom { info.scalingFactor = max(0.05, min(config.customScalePercent / 100.0, 5.0)) }
+        }
+        let mode: PDFPrintScalingMode
+        if let config {
+            switch config.scaling {
+            case .fitPage, .fitWidth: mode = scalingMode == .pageScaleToFit ? .pageScaleToFit : scalingMode
+            case .actualSize, .custom: mode = .pageScaleNone
+            }
+        } else {
+            mode = scalingMode
+        }
+        if let op = document.printOperation(for: info, scalingMode: mode, autoRotate: true) {
             if let jobTitle, !jobTitle.isEmpty { op.jobTitle = jobTitle }
             op.showsPrintPanel = true
             op.showsProgressPanel = true
@@ -92,6 +207,25 @@ public enum PrintService {
     public static func print(url: URL, scalingMode: PDFPrintScalingMode = .pageScaleToFit) {
         guard let doc = PDFDocument(url: url) else { return }
         print(document: doc, jobTitle: url.deletingPathExtension().lastPathComponent, scalingMode: scalingMode)
+    }
+
+    /// 「另存为 PDF」：不弹打印机对话框，直接把按配置排版后的结果写到指定文件。
+    @discardableResult
+    public static func saveAsPDF(config: PrintConfig, to outputURL: URL, password: String? = nil) -> Bool {
+        guard let url = Console.shared.currentDocumentURL else { return false }
+        do {
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("gerbee-saveprint-\(UUID().uuidString).pdf")
+            _ = try PrintPreparation.preparePDF(url: url, config: config, outputURL: tmp, password: password)
+            try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: outputURL.path) {
+                try FileManager.default.removeItem(at: outputURL)
+            }
+            try FileManager.default.moveItem(at: tmp, to: outputURL)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// 把 N 合 1 拼版后的结果输出到临时文件并打印（不污染用户文件夹）。
@@ -111,6 +245,14 @@ public enum PrintService {
         } catch {
             return nil
         }
+    }
+}
+
+extension PrintConfig {
+    /// 默认「直接打印当前文档」配置：整本、适应纸张、原始纸张尺寸、无额外边距、1 份。
+    var isDefaultForDirectPrint: Bool {
+        pageRange == .all && scaling == .fitPage && paper == .original && orientation == .auto
+            && margins == .zero && copies == 1
     }
 }
 

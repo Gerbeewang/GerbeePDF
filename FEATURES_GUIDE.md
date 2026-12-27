@@ -94,7 +94,7 @@
 
 | 功能 | 怎么使用（使用教程） |
 |---|---|
-| 打印当前文档 | 按 `⌘P`（文件菜单 →「打印…」），打开系统打印对话框，可选打印机、页码范围、份数、纸型缩放。 |
+| 打印当前文档（含打印选项面板） | 按 `⌘P`（文件菜单 →「打印…」）或工具栏「打印」打开打印面板：可预设**页范围**（全部 / 当前页 / 选中页 / 自定义如 `1-3,5`）、**缩放三档**（适应纸张 / 适应宽度 / 实际大小 / 自定义百分比）、**纸张**（原尺寸 / A4 / A3 / A5 / Letter / Legal / 自定义）、**方向**（自动 / 纵向 / 横向）、**四边页边距**、**份数**与**自动旋转**；输出可选「打印机」（弹系统打印面板）或「另存为 PDF」直接保存新文件。加密文档未解锁时可在面板顶部输入打开密码。 |
 | N 合 1 拼版后打印 | 工具栏点「打印」→ 选「N 合 1 拼版后打印（省纸）」→ 填每行 × 每列、纸张方向 → 点「打印…」，自动生成拼版并弹出系统打印对话框。 |
 
 ## 十、系统右键菜单（macOS Finder / Windows 资源管理器）
@@ -130,6 +130,7 @@
 | 删页 / 旋转 / 提取 / 重排 | `gerbeepdf delete file.pdf --pages 2,4 --out out.pdf`；`gerbeepdf rotate file.pdf --pages 1 --degrees 90 --out out.pdf`；`gerbeepdf extract file.pdf --pages 1,3 --out out.pdf`；`gerbeepdf reorder file.pdf --order 3,1,2 --out out.pdf` |
 | 导出图片 | `gerbeepdf images file.pdf --out ./imgs --format jpg --dpi 150` |
 | 压缩 | `gerbeepdf compress file.pdf --out small.pdf --preset balanced --target 2MB` |
+| 打印（打印版 / 另存为 PDF） | `gerbeepdf print file.pdf --out print.pdf --pages 1-3 --fit fit --paper a4 --landscape --margins 10,10,10,10 --copies 2`（`--fit fit|width|actual|custom --scale 80`、`--no-rotate`；CLI 静默打印默认关闭） |
 | 水印 / 页眉页脚 | `gerbeepdf watermark file.pdf --text "机密" --out wm.pdf`；`gerbeepdf headerfooter file.pdf --out hf.pdf --header "左|中|右" --footer "左|中|右"` |
 | 加密 / 解密 | `gerbeepdf encrypt file.pdf --password secret --out enc.pdf`；`gerbeepdf decrypt enc.pdf --password secret --out dec.pdf` |
 | 清理元数据 | `gerbeepdf clean-meta file.pdf --out clean.pdf` |

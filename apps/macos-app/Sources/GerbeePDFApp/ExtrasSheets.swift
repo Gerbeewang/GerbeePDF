@@ -996,15 +996,115 @@ struct PrintSheet: View {
     @State private var rows = 1
     @State private var landscape = false
 
+    // GerbeePDF 打印选项
+    @State private var rangeKind = 0 // 0 全部 1 当前页 2 选中页 3 自定义
+    @State private var customRange = ""
+    @State private var scaling: PrintConfig.Scaling = .fitPage
+    @State private var customScalePercent: Double = 100
+    @State private var paper: PrintPaper = .original
+    @State private var paperOrientation: PrintConfig.Orientation = .auto
+    @State private var customPaperW: Double = 595
+    @State private var customPaperH: Double = 842
+    @State private var marginTop: Double = 0
+    @State private var marginBottom: Double = 0
+    @State private var marginLeft: Double = 0
+    @State private var marginRight: Double = 0
+    @State private var copies = 1
+    @State private var autoRotate = true
+    @State private var outputTarget = 0 // 0 打印机 1 另存为 PDF
+
+    private var selectedPageCount: Int { state.selectedPages.count }
+
+    private var config: PrintConfig {
+        let range: PrintConfig.PageRange
+        switch rangeKind {
+        case 1: range = .current(state.currentPageIndex)
+        case 2: range = .pages(state.selectedPages.sorted().isEmpty ? [state.currentPageIndex] : state.selectedPages.sorted())
+        case 3: range = .custom(customRange)
+        default: range = .all
+        }
+        return PrintConfig(pageRange: range, scaling: scaling, customScalePercent: CGFloat(customScalePercent),
+                           paper: paper, customPaperSize: paper == .custom ? CGSize(width: customPaperW, height: customPaperH) : nil,
+                           orientation: paperOrientation,
+                           margins: PrintMargins(top: CGFloat(marginTop), bottom: CGFloat(marginBottom),
+                                                 left: CGFloat(marginLeft), right: CGFloat(marginRight)),
+                           copies: max(1, copies), autoRotate: autoRotate)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("打印").font(.title2.bold())
-            Text("使用系统打印对话框（⌘P 也可直接打印当前文档）。").font(.callout).foregroundStyle(.secondary)
+            Text("使用系统打印对话框（⌘P 可直接打印当前文档；这里可预设页范围 / 缩放 / 纸张 / 边距 / 份数，或另存为 PDF）。")
+                .font(.callout).foregroundStyle(.secondary)
+            SecureField("加密 PDF 的打开密码（若当前文档已解锁可留空）", text: Binding(
+                get: { state.currentPassword ?? "" },
+                set: { state.currentPassword = $0.isEmpty ? nil : $0 }))
+                .textFieldStyle(.roundedBorder).frame(width: 320)
             Picker("打印方式", selection: $mode) {
                 Text("直接打印当前文档").tag(0)
                 Text("N 合 1 拼版后打印（省纸）").tag(1)
-            }.pickerStyle(.radioGroup)
-            if mode == 1 {
+            }.pickerStyle(.segmented)
+
+            if mode == 0 {
+                Divider()
+                HStack {
+                    Text("页范围")
+                    Picker("", selection: $rangeKind) {
+                        Text("全部").tag(0)
+                        Text("当前页（第 \(state.currentPageIndex + 1) 页）").tag(1)
+                        Text("选中页（\(selectedPageCount) 页）").tag(2)
+                        Text("自定义").tag(3)
+                    }.labelsHidden()
+                    if rangeKind == 3 {
+                        TextField("如 1-3,5", text: $customRange).textFieldStyle(.roundedBorder).frame(width: 110)
+                    }
+                }
+                HStack {
+                    Text("缩放")
+                    Picker("", selection: $scaling) {
+                        ForEach(PrintConfig.Scaling.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                    }.labelsHidden().frame(width: 210)
+                    if scaling == .custom {
+                        TextField("100", value: $customScalePercent, format: .number).frame(width: 56)
+                        Text("%")
+                    }
+                }
+                HStack {
+                    Text("纸张")
+                    Picker("", selection: $paper) {
+                        ForEach(PrintPaper.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                    }.labelsHidden().frame(width: 210)
+                    if paper == .custom {
+                        TextField("595", value: $customPaperW, format: .number).frame(width: 56)
+                        Text("×")
+                        TextField("842", value: $customPaperH, format: .number).frame(width: 56)
+                        Text("pt")
+                    }
+                }
+                HStack {
+                    Text("方向")
+                    Picker("", selection: $paperOrientation) {
+                        ForEach(PrintConfig.Orientation.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                    }.labelsHidden().frame(width: 160)
+                    Text("份数")
+                    TextField("1", value: $copies, format: .number).frame(width: 44)
+                    Toggle("自动旋转", isOn: $autoRotate)
+                }
+                HStack {
+                    Text("边距（pt）")
+                    Text("上"); TextField("0", value: $marginTop, format: .number).frame(width: 46)
+                    Text("下"); TextField("0", value: $marginBottom, format: .number).frame(width: 46)
+                    Text("左"); TextField("0", value: $marginLeft, format: .number).frame(width: 46)
+                    Text("右"); TextField("0", value: $marginRight, format: .number).frame(width: 46)
+                }
+                HStack {
+                    Text("输出")
+                    Picker("", selection: $outputTarget) {
+                        Text("打印机").tag(0)
+                        Text("另存为 PDF").tag(1)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 180)
+                }
+            } else {
                 HStack {
                     Text("每行"); TextField("2", value: $columns, format: .number).frame(width: 50)
                     Text("页 × 每列"); TextField("1", value: $rows, format: .number).frame(width: 50)
@@ -1017,22 +1117,19 @@ struct PrintSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("打印…") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+                Button(outputTarget == 1 && mode == 0 ? "另存为 PDF…" : "打印…") { run() }
+                    .buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
             }
-        }.padding(22).frame(width: 480)
+        }.padding(22).frame(width: 590)
     }
 
     private func run() {
         guard let url = state.documentURL else { return }
         let m = mode, c = max(1, columns), r = max(1, rows), land = landscape
-        dismiss()
+        let cfg = config
         let password = state.currentPassword
-        if m == 0 {
-            Task { @MainActor in
-                PrintService.Console.shared.printCurrentDocument(nil)
-            }
-        } else {
-            // 生成拼版后打印（后台处理，避免阻塞 UI）；打印完成后清理临时文件
+        if m == 1 {
+            dismiss()
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-print-\(UUID().uuidString).pdf")
             state.runTask("正在生成打印版…", onSuccess: { _ in
                 Task { @MainActor in
@@ -1044,6 +1141,39 @@ struct PrintSheet: View {
                 try PageLayoutService.nUp(url: url, options: .init(columns: c, rows: r, landscape: land,
                                                                    drawBorder: true), outputURL: tmp, password: password, progress: progress)
                 return "已生成打印版"
+            }
+            return
+        }
+        if outputTarget == 1 {
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.pdf]
+            panel.canCreateDirectories = true
+            panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "-打印.pdf"
+            panel.directoryURL = url.deletingLastPathComponent()
+            guard panel.runModal() == .OK, let saveURL = panel.url else { return }
+            dismiss()
+            state.runTask("正在生成 PDF…") { progress in
+                let r = try PrintPreparation.preparePDF(url: url, config: cfg, outputURL: saveURL, password: password, progress: progress)
+                return "已另存为 PDF（\(r.pageCount) 页）：\(saveURL.lastPathComponent)"
+            }
+            return
+        }
+        dismiss()
+        if cfg.isDefaultForDirectPrint {
+            Task { @MainActor in
+                PrintService.Console.shared.printCurrentDocument(nil)
+            }
+        } else {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-print-\(UUID().uuidString).pdf")
+            state.runTask("正在准备打印…", onSuccess: { _ in
+                Task { @MainActor in
+                    PrintService.print(url: tmp)
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    try? FileManager.default.removeItem(at: tmp)
+                }
+            }) { progress in
+                let res = try PrintPreparation.preparePDF(url: url, config: cfg, outputURL: tmp, password: password, progress: progress)
+                return "已准备 \(res.pageCount) 页打印版"
             }
         }
     }
