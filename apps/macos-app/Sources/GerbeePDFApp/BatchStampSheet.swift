@@ -30,6 +30,9 @@ struct BatchStampSheet: View {
     @State private var running = false
     @State private var previewImage: NSImage?
     @State private var stampRectsPreview: [CGRect] = []
+    @State private var showOverwriteConfirm = false
+    @State private var previewPageIndex = 0
+    @State private var previewPageSize = CGSize(width: 595, height: 842)
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -85,15 +88,31 @@ struct BatchStampSheet: View {
                 if running { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("开始批量盖章") { run() }.buttonStyle(.borderedProminent)
+                Button("开始批量盖章") { confirmIfNeededThenRun() }.buttonStyle(.borderedProminent)
                     .disabled(files.isEmpty || seals.isEmpty || running)
             }
             if let img = previewImage {
                 HStack(alignment: .top, spacing: 10) {
-                    Image(nsImage: img).resizable().scaledToFit().frame(maxHeight: 180)
-                        .background(Color.white).clipShape(RoundedRectangle(cornerRadius: 4))
+                    GeometryReader { geo in
+                        let scale = min(geo.size.width / max(1, previewPageSize.width), geo.size.height / max(1, previewPageSize.height))
+                        let drawW = previewPageSize.width * scale
+                        let drawH = previewPageSize.height * scale
+                        ZStack(alignment: .topLeading) {
+                            Image(nsImage: img).resizable().scaledToFit().frame(width: drawW, height: drawH)
+                                .background(Color.white)
+                            ForEach(Array(stampRectsPreview.enumerated()), id: \.offset) { _, r in
+                                // PDF 坐标为左下原点；SwiftUI 左上原点，垂直翻转
+                                let x = (r.minX) * scale
+                                let y = (previewPageSize.height - r.maxY) * scale
+                                Rectangle()
+                                    .stroke(Color.red, lineWidth: 2)
+                                    .frame(width: max(2, r.width * scale), height: max(2, r.height * scale))
+                                    .offset(x: x, y: y)
+                            }
+                        }
+                    }.frame(width: 260, height: 180)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("预览：章位置（红框示意）").font(.caption).foregroundStyle(.secondary)
+                        Text("预览：第 \(previewPageIndex + 1) 页 · 章位置（红框示意）").font(.caption).foregroundStyle(.secondary)
                         ForEach(Array(stampRectsPreview.enumerated()), id: \.offset) { i, r in
                             Text("第 \(i + 1) 枚章：x=\(Int(r.minX)) y=\(Int(r.minY)) w=\(Int(r.width)) h=\(Int(r.height)) pt").font(.caption2)
                         }
@@ -116,6 +135,12 @@ struct BatchStampSheet: View {
                 }.frame(minHeight: 90, maxHeight: 150)
             }
         }.padding(22).frame(width: 680, height: 560)
+        .alert("确认覆盖已有文件？", isPresented: $showOverwriteConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("覆盖并开始", role: .destructive) { run() }
+        } message: {
+            Text("已勾选「覆盖已有文件」：输出目录中同名的盖章结果将被直接替换，无法恢复。请确认后再继续。")
+        }
     }
 
     private func pickFiles() {
@@ -154,26 +179,36 @@ struct BatchStampSheet: View {
         guard let first = files.first else { return }
         let placements = buildPlacements()
         let pw = state.currentPassword
+        let choice = pageChoice
         previewImage = nil
         stampRectsPreview = []
         DispatchQueue.global(qos: .userInitiated).async {
-            defer { DispatchQueue.main.async { } }
-            guard let doc = try? PDFDocumentService.open(url: first, password: pw),
-                  let page = doc.page(at: min(max(0, doc.pageCount - 1), 0)) else { return }
+            guard let doc = try? PDFDocumentService.open(url: first, password: pw), doc.pageCount > 0 else { return }
+            let selector = (try? BatchStampService.PageSelector.parse(choice, total: doc.pageCount)) ?? .last
+            let pages = (try? selector.resolve(total: doc.pageCount)) ?? [0]
+            let pageIndex = pages.first ?? 0
+            guard pageIndex >= 0, pageIndex < doc.pageCount, let page = doc.page(at: pageIndex) else { return }
+            let pageSize = page.gerbeeDisplaySize
             var rects: [CGRect] = []
             for p in placements {
                 guard let seal = try? SealRenderer.loadSeal(url: p.imageURL) else { continue }
-                if let r = BatchStampService.resolveRect(placement: p, seal: seal, page: page, pageIndex: 0) {
+                if let r = BatchStampService.resolveRect(placement: p, seal: seal, page: page, pageIndex: pageIndex) {
                     rects.append(r)
                 }
             }
-            guard let cg = PDFExtrasSupport.renderRGB(page: page, dpi: 72, maxPixelDimension: 600) else { return }
+            guard let cg = PDFExtrasSupport.renderRGB(page: page, dpi: 96, maxPixelDimension: 800) else { return }
             let ns = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
             DispatchQueue.main.async {
                 previewImage = ns
                 stampRectsPreview = rects
+                previewPageIndex = pageIndex
+                previewPageSize = pageSize
             }
         }
+    }
+
+    private func confirmIfNeededThenRun() {
+        if overwrite { showOverwriteConfirm = true } else { run() }
     }
 
     private func run() {
@@ -183,9 +218,10 @@ struct BatchStampSheet: View {
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
         panel.prompt = "盖章结果输出到此目录"
         guard panel.runModal() == .OK, let dir = panel.url else { return }
+        let pw = state.currentPassword
         let opts = BatchStampService.Options(placements: placements, outputDirectory: dir,
                                              suffix: "-盖章", overwrite: overwrite,
-                                             allowOCRForKey: allowOCR, password: nil)
+                                             allowOCRForKey: allowOCR, password: pw)
         let inputs = files
         running = true
         DispatchQueue.global(qos: .userInitiated).async {

@@ -171,3 +171,36 @@ final class BatchStampTests: XCTestCase {
         } else { XCTFail("应为绝对坐标") }
     }
 }
+
+extension BatchStampTests {
+    func testPreviewPageSelectionResolvesRequestedPage() throws {
+        let src = tmp.appendingPathComponent("two-pages.pdf")
+        try Self.makePDF(src, pages: 2)
+        let doc = try PDFDocumentService.open(url: src)
+        // 模拟 BatchStampSheet.preview 的选择逻辑：pageChoice=first → 第 0 页；last → 第 1 页
+        let firstSel = try BatchStampService.PageSelector.parse("first", total: doc.pageCount)
+        let lastSel = try BatchStampService.PageSelector.parse("last", total: doc.pageCount)
+        XCTAssertEqual(try firstSel.resolve(total: doc.pageCount), [0])
+        XCTAssertEqual(try lastSel.resolve(total: doc.pageCount), [1])
+        // 红框几何：resolveRect 在请求页上应位于页面范围内
+        let placements = [BatchStampService.SealPlacement(imageURL: sealURL, anchor: .nineGrid(grid: .bottomTrailing, margin: CGSize(width: 20, height: 20)), pages: lastSel, size: CGSize(width: 100, height: 0), lockAspect: true)]
+        let seal = try SealRenderer.loadSeal(url: sealURL)
+        let r = try XCTUnwrap(BatchStampService.resolveRect(placement: placements[0], seal: seal, page: doc.page(at: 1)!, pageIndex: 1))
+        XCTAssertTrue(CGRect(origin: .zero, size: doc.page(at: 1)!.gerbeeDisplaySize).contains(r), "红框应位于预览页内")
+    }
+
+    func testBatchStampBatchPassesPasswordAndOverwriteOption() throws {
+        // 加密文档批量盖章：password 必须传递，否则失败
+        let src = tmp.appendingPathComponent("enc-stamp.pdf")
+        try Self.makePDF(src, pages: 1)
+        let enc = tmp.appendingPathComponent("enc-stamp-enc.pdf")
+        try DocumentEnhancement.encrypt(url: src, userPassword: "pw", ownerPassword: nil, outputURL: enc)
+        let placement = BatchStampService.SealPlacement(imageURL: sealURL, anchor: .nineGrid(grid: .center, margin: .zero), pages: .all, size: CGSize(width: 80, height: 0), lockAspect: true)
+        let outDir = tmp.appendingPathComponent("enc-out")
+        let res = BatchStampService.stampBatch(urls: [enc], options: .init(placements: [placement], outputDirectory: outDir, overwrite: false, password: "pw"))
+        XCTAssertEqual(res.count, 1)
+        XCTAssertTrue(res[0].success, res[0].error ?? "")
+        let d = try PDFDocumentService.open(url: URL(fileURLWithPath: res[0].outputPath), password: "pw")
+        XCTAssertEqual(d.pageCount, 1)
+    }
+}
