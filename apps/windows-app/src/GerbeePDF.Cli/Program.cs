@@ -125,9 +125,9 @@ GerbeePDF {GerbeeAppInfo.Version} 本地离线 PDF 工具（Windows x64）
   --version                          显示版本号
   ocr-langs                          列出系统已安装的 Windows 离线 OCR 语言包
   info / text / search               查看信息 / 提取文本 / 全文搜索
-  summary <pdf> --out summary.md     本地摘要
+  summary <pdf> --out summary.md     摘要（--engine local|api --model path.gguf --ocr）
   toc <pdf> --out toc.md             生成目录（支持 --write-bookmarks out.pdf）
-  ask <pdf> --question "..."         本地问答（支持 --top 4 --json）
+  ask <pdf> --question "..."         问答（--top 4 --json --engine local|api --model path.gguf）
   md <pdf> --out out.md              导出 Markdown（--table md|html|plain --no-page-comments）
   table <pdf> --out out.csv          表格导出（--format csv|xls|json --no-merge-pages --sheet-per-table）
   kv <pdf> --out out.json            键值导出（--rule invoice|contract|waybill|title --format json|csv|xls）
@@ -239,12 +239,60 @@ GerbeePDF {GerbeeAppInfo.Version} 本地离线 PDF 工具（Windows x64）
 
     private static int RunSummary(List<string> pos, Dictionary<string, string> flags, string? password)
     {
-        if (pos.Count < 1 || !flags.TryGetValue("out", out var outPath)) return Fail("用法: summary <pdf> --out summary.md");
+        if (pos.Count < 1 || !flags.TryGetValue("out", out var outPath)) return Fail("用法: summary <pdf> --out summary.md [--engine local|api] [--model path.gguf] [--ocr]");
         var pages = flags.TryGetValue("pages", out var p) ? PageRangeParser.ParseIndices(p) : null;
-        var res = PdfAIAssistantService.SummarizeLocal(PdfRenderService.ExtractText(pos[0], pages, password));
+        var engine = (flags.GetValueOrDefault("engine") ?? "").ToLowerInvariant();
+        var modelPath = flags.GetValueOrDefault("model");
+        if (!string.IsNullOrWhiteSpace(modelPath))
+            RegisterCliModel(modelPath!);
+        var hasLocal = AiLocalModelRegistry.Shared.SelectedModel is not null;
+        AiPreference? pref = engine switch
+        {
+            "local" => AiPreference.Local,
+            "api" => AiPreference.Api,
+            "extractive" or "none" => null,
+            _ => hasLocal ? AiPreference.Local : null
+        };
+        AiSummaryResult res;
+        if (pref is not null)
+        {
+            var extracted = ExtractForCli(pos[0], password, pages);
+            res = AiDocumentSummarizer.SummarizeDocumentAsync(extracted.FullText, Path.GetFileNameWithoutExtension(pos[0]),
+                extracted.PageCount, pref.Value, null,
+                onError: msg => Console.Error.WriteLine("提示：" + msg)).GetAwaiter().GetResult();
+        }
+        else
+        {
+            res = PdfAIAssistantService.SummarizeLocal(PdfRenderService.ExtractText(pos[0], pages, password));
+        }
         File.WriteAllText(outPath, res.SummaryMarkdown, Encoding.UTF8);
-        Console.WriteLine($"摘要已导出 -> {outPath}");
+        Console.WriteLine($"摘要完成：{res.KeyPoints.Count} 个要点（引擎：{AiEngineRouter.EngineDisplayName(AiDocumentSummarizer.ToEngineKindWin(res.Engine))}）-> {outPath}");
         return 0;
+    }
+
+    private static void RegisterCliModel(string modelPath)
+    {
+        if (!File.Exists(modelPath)) return;
+        var inspected = AiLocalModelRegistry.Inspect(modelPath);
+        if (inspected is not null)
+        {
+            AiLocalModelRegistry.Shared.Register(inspected);
+            AiLocalModelRegistry.Shared.SetSelected(inspected.Id);
+        }
+    }
+
+    private static AiDocumentText ExtractForCli(string pdfPath, string? password, IReadOnlyList<int>? pages)
+    {
+        return AiDocumentTextExtractor.Extract(pdfPath, password, pages,
+            ocrPageProvider: idx =>
+            {
+                try
+                {
+                    var r = WindowsOcrService.Recognize(pdfPath, [idx], new OcrOptions(Dpi: 180), password);
+                    return r.FirstOrDefault()?.Text ?? "";
+                }
+                catch { return null; }
+            });
     }
 
     private static int RunToc(List<string> pos, Dictionary<string, string> flags, string? password)
@@ -260,9 +308,30 @@ GerbeePDF {GerbeeAppInfo.Version} 本地离线 PDF 工具（Windows x64）
 
     private static int RunAsk(List<string> pos, Dictionary<string, string> flags, HashSet<string> switches, string? password)
     {
-        if (pos.Count < 1 || !flags.TryGetValue("question", out var q)) return Fail("用法: ask <pdf> --question \"问题\" [--top 4] [--json]");
+        if (pos.Count < 1 || !flags.TryGetValue("question", out var q)) return Fail("用法: ask <pdf> --question \"问题\" [--top 4] [--json] [--engine local|api] [--model path.gguf]");
         var top = Math.Max(1, int.TryParse(flags.GetValueOrDefault("top", "4"), out var t) ? t : 4);
-        var res = PdfAIAssistantService.AnswerLocal(PdfRenderService.ExtractText(pos[0], null, password), q, top);
+        var engine = (flags.GetValueOrDefault("engine") ?? "").ToLowerInvariant();
+        var modelPath = flags.GetValueOrDefault("model");
+        if (!string.IsNullOrWhiteSpace(modelPath)) RegisterCliModel(modelPath!);
+        var hasLocal = AiLocalModelRegistry.Shared.SelectedModel is not null;
+        AiPreference? pref = engine switch
+        {
+            "local" => AiPreference.Local,
+            "api" => AiPreference.Api,
+            "extractive" or "none" => null,
+            _ => hasLocal ? AiPreference.Local : null
+        };
+        AiAnswerResult res;
+        if (pref is not null)
+        {
+            var extracted = ExtractForCli(pos[0], password, null);
+            res = AiDocumentSummarizer.AnswerDocumentAsync(q, extracted.FullText, Path.GetFileNameWithoutExtension(pos[0]),
+                pref.Value, null, onError: msg => Console.Error.WriteLine("提示：" + msg)).GetAwaiter().GetResult();
+        }
+        else
+        {
+            res = PdfAIAssistantService.AnswerLocal(PdfRenderService.ExtractText(pos[0], null, password), q, top);
+        }
         if (switches.Contains("json"))
         {
             Console.WriteLine(JsonSerializer.Serialize(new
@@ -270,7 +339,7 @@ GerbeePDF {GerbeeAppInfo.Version} 本地离线 PDF 工具（Windows x64）
                 question = res.Question,
                 answer = res.Answer,
                 grounded = res.Grounded,
-                engine = res.Engine.ToString().ToLowerInvariant(),
+                engine = AiEngineRouter.EngineName(AiDocumentSummarizer.ToEngineKindWin(res.Engine)),
                 citations = res.Citations.Select(c => new { pageIndex = c.PageIndex, snippet = c.Snippet })
             }, new JsonSerializerOptions { WriteIndented = true }));
         }
@@ -278,6 +347,7 @@ GerbeePDF {GerbeeAppInfo.Version} 本地离线 PDF 工具（Windows x64）
         {
             Console.WriteLine(res.Answer);
             foreach (var c in res.Citations) Console.WriteLine($"  [第 {c.PageIndex + 1} 页] {c.Snippet}");
+            Console.WriteLine($"（引擎：{AiEngineRouter.EngineDisplayName(AiDocumentSummarizer.ToEngineKindWin(res.Engine))}）");
         }
         return 0;
     }

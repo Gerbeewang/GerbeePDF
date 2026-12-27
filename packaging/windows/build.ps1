@@ -134,10 +134,48 @@ Write-Host "==> dotnet publish GerbeePDF.Desktop (win-x64 self-contained)"
 dotnet publish $DesktopProj -c Release -r win-x64 --self-contained true -o $DesktopStage
 if ($LASTEXITCODE -ne 0) { throw "GerbeePDF.Desktop 发布失败" }
 
+# 2.5 本地大模型运行时：LLMHelper + llama.cpp（Windows CPU x64）
+Write-Host "==> 构建 LLMHelper（本地大模型推理组件）"
+$HelperProj = Join-Path $Root 'apps\windows-app\src\LLMHelper\LLMHelper.csproj'
+$HelperStage = Join-Path $BuildRoot 'stage-llmhelper'
+New-Item -ItemType Directory -Path $HelperStage -Force | Out-Null
+dotnet publish $HelperProj -c Release -r win-x64 --self-contained true -o $HelperStage
+if ($LASTEXITCODE -ne 0) { throw "LLMHelper 构建失败" }
+
+$LlmVendor = Join-Path $Root 'Vendor\llm-win\win-cpu-x64'
+if (-not (Test-Path -LiteralPath (Join-Path $LlmVendor 'llama-server.exe'))) {
+    Write-Host "==> 下载 llama.cpp Windows 运行库（b13068 cpu-x64）"
+    $LlmZip = Join-Path $BuildRoot 'llama-win-cpu-x64.zip'
+    $LlmUrl = 'https://github.com/ggml-org/llama.cpp/releases/download/b13068/llama-b13068-bin-win-cpu-x64.zip'
+    New-Item -ItemType Directory -Path $LlmVendor -Force | Out-Null
+    Invoke-WebRequest -Uri $LlmUrl -OutFile $LlmZip -UseBasicParsing
+    & tar.exe -xf $LlmZip -C $LlmVendor
+    if ($LASTEXITCODE -ne 0) { throw "llama.cpp 运行库解压失败" }
+}
+
 # 合并同一套 .NET 8 运行时，先放 CLI，再放 Desktop 保证主应用资源完整
 Write-Host "==> 合并发布目录（共享 .NET 8 运行时与 pdfium.dll）"
 Copy-Item -Path (Join-Path $CliStage '*') -Destination $MergedStage -Recurse -Force
 Copy-Item -Path (Join-Path $DesktopStage '*') -Destination $MergedStage -Recurse -Force
+# 复制 LLMHelper 与 llama.cpp 运行库到发布目录（主程序/CLI 均在同一目录）
+$MergedHelpers = Join-Path $MergedStage 'Helpers'
+New-Item -ItemType Directory -Path $MergedHelpers -Force | Out-Null
+# 发布目录已包含 self-contained 的 LLMHelper.exe 及其 .NET 运行时与依赖 dll；按白名单复制避免覆盖主程序 e_sqlite3 等依赖
+foreach ($f in @('LLMHelper.exe','LLMHelper.dll','LLMHelper.runtimeconfig.json','LLMHelper.deps.json')) {
+    $src = Join-Path $HelperStage $f
+    if (Test-Path -LiteralPath $src) {
+        Copy-Item -LiteralPath $src -Destination $MergedStage -Force
+        Copy-Item -LiteralPath $src -Destination $MergedHelpers -Force
+    }
+}
+Copy-Item -Path (Join-Path $LlmVendor '*') -Destination $MergedStage -Force
+Copy-Item -LiteralPath (Join-Path $LlmVendor 'LICENSE') -Destination (Join-Path $MergedStage 'LICENSE.llama.cpp') -Force -ErrorAction SilentlyContinue
+if (-not (Test-Path -LiteralPath (Join-Path $MergedStage 'llama-server.exe'))) {
+    throw "发布目录缺少 llama-server.exe（本地大模型运行库）"
+}
+if (-not (Test-Path -LiteralPath (Join-Path $MergedStage 'LLMHelper.exe'))) {
+    throw "发布目录缺少 LLMHelper.exe"
+}
 
 # 3. 架构与关键文件硬校验
 Write-Host "==> 校验关键二进制与共享资源"

@@ -177,7 +177,7 @@ internal static class MoreAndEnhancementDialogs
             ("表格/键值导出", "导出 CSV / Excel XML / JSON", MoreToolAction.StructuredData, true),
             ("按内文重命名", "提取发票号/日期/标题批量改名", MoreToolAction.RenameByContent, false),
             ("按清单改名", "导入 CSV/TSV 或粘贴表格改名", MoreToolAction.RenameFromList, false),
-            ("AI 助手", "本地优先问答/摘要/智能目录", MoreToolAction.AiAssistant, true),
+            ("AI 助手", "本地大模型/在线 API · 问答/总结/智能目录", MoreToolAction.AiAssistant, true),
             ("外观与暗黑模式", "浅色/深色主题与夜间反色/纸灰滤镜", MoreToolAction.Appearance, false),
             ("诊断与修复 PDF", "检测结构问题并支持导出诊断 JSON", MoreToolAction.RepairV1, false),
             ("右键菜单管理", "一键启用 Windows 资源管理器菜单", MoreToolAction.ExplorerMenu, false),

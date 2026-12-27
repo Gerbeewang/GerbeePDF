@@ -37,6 +37,12 @@ GPL/AGPL 传染风险或体积过大的转换/OCR 引擎一律不进入主仓库
 | `Microsoft.NET.Test.Sdk` / `xunit` / `xunit.runner.visualstudio` | `17.13.0` / `2.9.3` / `2.8.2` | https://www.nuget.org/ | MIT / Apache-2.0 | 否 | 仅用于测试工程，不随安装包分发 |
 | Inno Setup 6（打包工具） | 6.x | https://jrsoftware.org/isinfo.php | Inno Setup License | 否 | 仅用于生成 Windows 安装包 `Setup.exe`，允许免费分发 |
 
+
+### Windows / macOS 本地大模型运行时（AI 助手）
+| 名称 | 版本 | 来源 URL | 授权 | 是否修改 | 说明 |
+|---|---|---|---|---|---|
+| llama.cpp（`LLMHelper` 进程封装） | b13068 | https://github.com/ggml-org/llama.cpp/releases/tag/b13068 | MIT | 否 | 本地 GGUF 大模型推理（macOS 使用 Metal/CPU 动态库；Windows 使用 llama.cpp 官方 CPU x64 预编译运行时 + `LLMHelper.exe`）。模型权重不随仓库或安装包分发，由用户在应用内下载或导入；模型按各自 Hugging Face 卡片许可（本项目目录中的 Qwen3.5 系列为 Apache-2.0）。 |
+
 ## 可选扩展包 / 外部工具（不随主仓库分发）
 
 | 名称 | 用途 | 典型授权 | 集成方式 |

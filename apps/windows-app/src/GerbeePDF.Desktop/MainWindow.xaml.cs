@@ -2281,6 +2281,29 @@ public partial class MainWindow : FluentWindow
         }
     }
 
+    private void OnAiAssistantClick(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var path = _session.ActiveWorkingPath;
+            var pw = _session.CurrentPassword;
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            {
+                MessageBox.Show(this, "请先打开一个 PDF 文档再使用 AI 助手。", "AI 助手", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            V1FeatureDialogs.ShowAiAssistantDialog(this, path, pw,
+                pIdx => ScrollToPage(pIdx),
+                bms => StageInPlaceEdit($"AI 生成书签（{bms.Count} 项）", (s, d, pw2, _) => PdfBookmarkService.WriteLossless(bms, s, d, pw2)));
+        }
+        catch (Exception ex)
+        {
+            File.AppendAllText(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GerbeePDF", "ai-error.log"),
+                $"[{DateTime.Now:O}] {ex}{Environment.NewLine}");
+            MessageBox.Show(this, "打开 AI 助手失败：" + ex.Message, "AI 助手", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
     // MARK: - 「更多」25 项工具统一分发
 
     private void OnMoreToolsClick(object sender, RoutedEventArgs e)
@@ -2748,6 +2771,13 @@ public partial class MainWindow : FluentWindow
                 break;
             case Key.E when shift:
                 if (_session.HasDocument) OnEditTextClick(this, new RoutedEventArgs());
+                e.Handled = true;
+                break;
+            case Key.A when shift:
+                if (_session.HasDocument)
+                    V1FeatureDialogs.ShowAiAssistantDialog(this, _session.ActiveWorkingPath!, _session.CurrentPassword,
+                        pIdx => ScrollToPage(pIdx),
+                        bms => StageInPlaceEdit($"AI 生成书签（{bms.Count} 项）", (s, d, pw, _) => PdfBookmarkService.WriteLossless(bms, s, d, pw)));
                 e.Handled = true;
                 break;
             case Key.Z when !inTextInput:

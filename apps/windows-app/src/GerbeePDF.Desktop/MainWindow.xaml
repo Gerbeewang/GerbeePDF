@@ -84,6 +84,7 @@
                     <Button x:Name="BtnEditText" Style="{StaticResource ToolbarBtn}" Content="编辑文字" ToolTip="交互式编辑 PDF 已有文字与字体 (Ctrl+Shift+E)" IsEnabled="False" Click="OnEditTextClick" />
                     <Button x:Name="BtnPrint" Style="{StaticResource ToolbarBtn}" Content="打印" ToolTip="打印或 N 合 1 拼版打印 (Ctrl+P)" IsEnabled="False" Click="OnPrintClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="更多 ▾" ToolTip="查看全部 26 项 PDF 离线工具" Click="OnMoreToolsClick" />
+                    <Button Style="{StaticResource ToolbarBtn}" Content="AI 助手" ToolTip="AI 助手（Ctrl+Shift+A）：本地模型 / 在线 API 总结与问答" Click="OnAiAssistantClick" />
 
                     <Border Width="1" Height="18" Background="#DCE1E9" Margin="6,0" />
 

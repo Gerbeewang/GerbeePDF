@@ -13,7 +13,8 @@ namespace GerbeePDF.Core;
 public enum AiEngineKind
 {
     Extractive,
-    ExternalApi
+    ExternalApi,
+    LocalLlm
 }
 
 public sealed record AiCitation(int PageIndex, string Snippet);

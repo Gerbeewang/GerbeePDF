@@ -16,7 +16,7 @@ namespace GerbeePDF.Desktop.Dialogs;
 /// v1.0 路线图全部新增 Windows WPF 对话框（#1/#2/#3/#4/#5/#7/#8/#10/#11/#12/#13/#14/#15/#16/#18/#20）。
 /// 复用 DialogHelpers 统一视觉规范，保持零额外第三方依赖。
 /// </summary>
-internal static class V1FeatureDialogs
+internal static partial class V1FeatureDialogs
 {
     private static string? PickOpenPdf(Window owner, string title = "选择 PDF 文件")
     {
@@ -585,84 +585,8 @@ internal static class V1FeatureDialogs
         win.ShowDialog();
     }
 
-    // MARK: - #13 AI 助手
-    public static void ShowAiAssistantDialog(Window owner, string pdfPath, string? password = null, Action<int>? jumpToPage = null, Action<List<BookmarkItem>>? onWriteBookmarks = null)
-    {
-        var win = DialogHelpers.CreateDialog(owner, "AI 助手（本地优先）", 700, 580, resizable: true);
-        var pages = PdfRenderService.ExtractText(pdfPath, null, password);
-        var qBox = DialogHelpers.MakeTextBox("");
-        var outBox = new TextBox { Height = 260, IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        var cfg = PdfAIAssistantService.LoadConfig();
-        var enableApi = new CheckBox { Content = "启用外部 OpenAI 兼容 API（默认关闭，开启需确认上传片段）", IsChecked = cfg.Enabled && cfg.UploadConsentGranted, Margin = new Thickness(0, 6, 0, 4) };
-        var baseUrlBox = DialogHelpers.MakeTextBox(cfg.BaseUrl);
-        var modelBox = DialogHelpers.MakeTextBox(cfg.Model);
-        var keyBox = new PasswordBox { Padding = new Thickness(6, 4, 6, 4) };
-        keyBox.Password = PdfAIAssistantService.DecryptSecret(cfg.EncryptedApiKey);
-
-        var askBtn = DialogHelpers.MakePrimaryButton("提问", async (_, _) =>
-        {
-            if (string.IsNullOrWhiteSpace(qBox.Text)) return;
-            var warn = "";
-            var ans = await PdfAIAssistantService.AnswerAsync(pages, qBox.Text, cfg, msg => warn = msg);
-            var cites = string.Join("\n", ans.Citations.Select(c => $"  [第 {c.PageIndex + 1} 页] {c.Snippet}"));
-            outBox.Text = $"[{ans.Engine}] {ans.Answer}\n\n出处引用：\n{cites}" + (string.IsNullOrEmpty(warn) ? "" : $"\n\n⚠ {warn}");
-        });
-        var sumBtn = DialogHelpers.MakeSecondaryButton("生成摘要", async (_, _) =>
-        {
-            var warn = "";
-            var s = await PdfAIAssistantService.SummarizeAsync(pages, cfg, msg => warn = msg);
-            outBox.Text = $"[{s.Engine}]\n{s.SummaryMarkdown}" + (string.IsNullOrEmpty(warn) ? "" : $"\n\n⚠ {warn}");
-        });
-        var tocBtn = DialogHelpers.MakeSecondaryButton("智能目录 → 书签", (_, _) =>
-        {
-            var bms = PdfBookmarkService.GenerateFromHeadings(pdfPath, password);
-            if (bms.Count == 0) { outBox.Text = "未检测到明显标题层级，请检查文档或先执行 OCR。"; return; }
-            outBox.Text = "已生成目录：\n" + PdfBookmarkService.ExportToText(bms, false);
-            onWriteBookmarks?.Invoke(bms);
-        });
-        var saveCfgBtn = DialogHelpers.MakeSecondaryButton("保存 API 配置", (_, _) =>
-        {
-            if (enableApi.IsChecked == true && !cfg.UploadConsentGranted &&
-                MessageBox.Show(win, "启用外部 API 将把相关文本片段发送至所填接口地址，是否同意？", "上传确认", MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
-                return;
-            cfg.BaseUrl = baseUrlBox.Text.Trim();
-            cfg.Model = modelBox.Text.Trim();
-            cfg.EncryptedApiKey = PdfAIAssistantService.EncryptSecret(keyBox.Password);
-            cfg.Enabled = enableApi.IsChecked == true;
-            cfg.UploadConsentGranted = enableApi.IsChecked == true;
-            PdfAIAssistantService.SaveConfig(cfg);
-            MessageBox.Show(win, "AI 配置已保存（Key 已 AES-GCM 加密存储）。", "已保存");
-        });
-        var testBtn = DialogHelpers.MakeSecondaryButton("测试连接", async (_, _) =>
-        {
-            var tempCfg = new ExternalAiConfig { BaseUrl = baseUrlBox.Text.Trim(), Model = modelBox.Text.Trim(), Enabled = true, UploadConsentGranted = true };
-            var (ok, msg) = await PdfAIAssistantService.TestConnectionAsync(tempCfg, keyBox.Password);
-            MessageBox.Show(win, msg, ok ? "连接成功" : "连接失败");
-        });
-
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 8) };
-        actions.Children.Add(askBtn);
-        sumBtn.Margin = new Thickness(8, 0, 0, 0); actions.Children.Add(sumBtn);
-        tocBtn.Margin = new Thickness(8, 0, 0, 0); actions.Children.Add(tocBtn);
-
-        var apiRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
-        apiRow.Children.Add(saveCfgBtn);
-        testBtn.Margin = new Thickness(8, 0, 0, 0); apiRow.Children.Add(testBtn);
-
-        var body = new StackPanel();
-        body.Children.Add(DialogHelpers.MakeLabeledRow("输入问题", qBox));
-        body.Children.Add(actions);
-        body.Children.Add(outBox);
-        body.Children.Add(enableApi);
-        body.Children.Add(DialogHelpers.MakeLabeledRow("Base URL", baseUrlBox));
-        body.Children.Add(DialogHelpers.MakeLabeledRow("模型名称", modelBox));
-        body.Children.Add(DialogHelpers.MakeLabeledRow("API Key", keyBox));
-        body.Children.Add(apiRow);
-
-        var close = DialogHelpers.MakeSecondaryButton("关闭", (_, _) => win.Close());
-        win.Content = DialogHelpers.CreatePinnedDialogLayout("AI 助手（本地优先）", "默认使用本地检索抽取回答并附页码出处；外部 API 默认关闭且可随时测试连接。", body, [close]);
-        win.ShowDialog();
-    }
+    // MARK: - #13 AI 助手（本地大模型 / 在线 API）
+    // 完整实现见 AiAssistantDialog.cs（partial 类），与 macOS 版对齐。
 
     // MARK: - #10 批量工作流升级版
     public static void ShowBatchWorkflowV1Dialog(Window owner, string? defaultPdf = null, string? password = null)

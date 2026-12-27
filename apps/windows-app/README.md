@@ -17,6 +17,7 @@
 | `apps/windows-app/src/GerbeePDF.Ocr/` | 离线 OCR 模块 | 对接 `Windows.Media.Ocr` 系统原生离线识别；无语言包时优雅降级不崩启动 |
 | `apps/windows-app/src/GerbeePDF.Desktop/` | WPF 主程序 (`GerbeePDF.exe`) | `.NET 8 + WPF + WPF-UI` Fluent 界面、PDFium 虚拟滚动阅读与工具面板 |
 | `apps/windows-app/src/GerbeePDF.Cli/` | 命令行伴侣 (`gerbeepdf-cli.exe`) | 受 Windows NTFS 大小写不敏感限制，固定命名 `gerbeepdf-cli.exe` 避免与 `GerbeePDF.exe` 冲突 |
+| `apps/windows-app/src/LLMHelper/` | 本地大模型推理组件 (`LLMHelper.exe`) | 托管 llama.cpp `llama-server.exe`，stdin/stdout JSON 协议按需加载 GGUF，空闲退出释放内存 |
 | `apps/windows-app/tests/GerbeePDF.Core.Tests/` | xUnit 单元与端到端冒烟测试 | 覆盖版本同步、更新白名单、PDFsharp/PdfPig/PDFium 链路及 OCR 容错 |
 | `packaging/windows/` | Windows 打包资产 | `build.ps1`、`GerbeePDF.iss`（Inno Setup 6）、`AppIcon.ico`、签名钩子说明 |
 | `assets/` | 双端共享静态资源 | 打赏收款码 `assets/donate-qr-placeholder/`（运行时读取，不硬编码） |
@@ -34,6 +35,7 @@
 | PDF 结构读写 / 合并 / 加密 / 拼版 | **`PDFsharp-WPF`** | **严格锁定 `6.2.4`** | **MIT（仅限 ≤ 6.2.4）** | **红线警告：6.5.0+ 已切换为 AGPL-3.0 / 商业双许可，严禁升级！** |
 | 文本定位 / 内嵌提图 / 体积分析 | **`PdfPig`** (`UglyToad.PdfPig`) | `0.1.12` | Apache-2.0 | 纯托管 C#，无原生依赖 |
 | 离线 OCR | **`Windows.Media.Ocr`** | Windows OS 内置 | 系统组件 | 零再分发负担；缺失语言包时提示用户到「Windows 设置 → 语言」安装 |
+| 本地大模型推理 | **llama.cpp b13068**（Windows CPU x64） | 官方预编译运行时 | MIT | `LLMHelper.exe` 托管 `llama-server.exe`；模型权重不随包分发，由用户在应用内下载/导入 |
 | 图像编解码与压缩重编码 | **Windows WIC** (`System.Windows.Media.Imaging`) | Windows OS 内置 | 系统组件 | **禁止引入 `SixLabors.ImageSharp`**（商业分割许可）；复杂滤镜必要时可选 MIT 的 `SkiaSharp` |
 | 安装包打包 | **Inno Setup 6** (`ISCC.exe`) | 6.x | Inno Setup License | 产出 `GerbeePDF-Windows-x64-Setup.exe`，支持免 UAC 按用户安装与 HKCU 右键菜单 |
 | 可选外部工具（不进主仓） | LibreOffice (`soffice.exe`) / Tesseract | 运行时检测本机路径 | MPL-2.0 / Apache-2.0 | 与 macOS 一致，未安装仅给引导；**严禁将 Poppler / Ghostscript / MuPDF / iText 打进主仓** |

@@ -44,6 +44,9 @@ internal static class SettingsAndAboutDialogs
             Margin = new Thickness(0, 12, 0, 0),
             LineHeight = 20
         });
+        var aiSettingsBtn = DialogHelpers.MakeSecondaryButton("AI 助手设置（本地模型 / 在线 API）…", (_, _) => V1FeatureDialogs.ShowAiSettingsDialog(win));
+        aiSettingsBtn.Margin = new Thickness(0, 12, 0, 0);
+        genPanel.Children.Add(aiSettingsBtn);
         tabs.Items.Add(new TabItem { Header = "通用", Content = genPanel });
 
         // Tab 2: 资源管理器右键菜单
