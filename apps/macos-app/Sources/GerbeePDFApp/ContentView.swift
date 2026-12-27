@@ -354,6 +354,7 @@ struct ContentView: View {
         .sheet(isPresented: $state.showInvoicePackSheet) { InvoicePackSheet() }
         .sheet(isPresented: $state.showRenameFromListSheet) { RenameFromListSheet() }
         .sheet(isPresented: $state.showOutlineSheet) { OutlineSheet() }
+        .sheet(isPresented: $state.showWorkflowBatchSheet) { WorkflowBatchSheet() }
         .alert("提示", isPresented: Binding(get: { state.errorMessage != nil }, set: { if !$0 { state.errorMessage = nil } })) {
             Button("好") { state.errorMessage = nil }
         } message: { Text(state.errorMessage ?? "") }

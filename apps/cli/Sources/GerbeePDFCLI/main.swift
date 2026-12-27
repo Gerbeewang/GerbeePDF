@@ -81,6 +81,7 @@ func printUsage() {
       compare <left.pdf> <right.pdf> [--mode both|text|visual] [--threshold 0.01] [--pages 1-10] [--dpi 150] [--pair index|smart] [--no-denoise] [--shift 1] [--ocr] [--out report.md] [--json report.json] [--pdf-highlight report.pdf]
       import <doc> --out <pdf> [--landscape] [--paper a4|a3|a5|letter|legal|210x297mm] [--margin 56] [--margin 10mm] [--font 14] [--scale 1.0] [--html-engine webkit|text] [--libreoffice] [--fit contain|original|cover] [--retry] [--out-dir <目录>]
       workflow <pdf> --out <pdf> --steps "compress:balanced;watermark:机密;grayscale;flatten"
+      run <workflow.json> <输入文件或目录...> --out <输出目录> [--dry-run] [--jobs 4] [--continue-on-error] [--retry] [--report report.csv|report.json] [--template invoice|contract|scan|outline]
       rename-from <list.csv> <目录或文件...> [--match order|key|field] [--key-col 名称] [--field-col 发票号码] [--rule invoice] [--template "{序号:3}_{客户}"] [--dry-run] [--apply] [--undo] [--csv map.csv]
       rename <文件或目录...> [--rule invoice|contract|waybill|title] [--template "{发票号码}_{开票日期:yyyyMMdd}"] [--regex "字段=正则"] [--dry-run] [--apply] [--conflict suffix|skip] [--force] [--undo] [--csv map.csv]
     """)
@@ -91,7 +92,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "no-trim", "no-summary", "no-label", "from-toc", "from-headings", "lossless", "exact", "strict-below", "keep-text", "priority", "images", "no-page-comments", "overwrite", "no-merge-pages", "sheet-per-table", "no-verify", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "no-trim", "no-summary", "no-label", "from-toc", "from-headings", "lossless", "exact", "strict-below", "keep-text", "images", "no-page-comments", "overwrite", "no-merge-pages", "sheet-per-table", "no-verify", "dry-run", "continue-on-error", "retry", "recursive", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -1231,6 +1232,57 @@ case "rename":
         } else {
             print("试运行：未修改任何文件（加 --apply 执行）")
         }
+    } catch { fail(error.localizedDescription) }
+
+case "run":
+    do {
+        // 读取工作流 JSON 或内置模板，收集输入，批量运行（支持 dry-run / 并发 / 失败策略 / 重试 / 报告）
+        let inputs: [URL]
+        let workflow: WorkflowDefinition
+        if let tmpl = flags["template"] {
+            let defs = WorkflowDefinition.builtInTemplates
+            guard let def = defs.first(where: { $0.name.localizedCaseInsensitiveContains(tmpl) }) ?? defs.first(where: { defName in defName.name.lowercased().hasPrefix(tmpl.lowercased()) }) else {
+                fail("未知模板：\(tmpl)（可用：\(defs.map { $0.name }.joined(separator: " / "))）")
+            }
+            workflow = def
+            guard let outDir = flags["out"] else { fail("需要 --out <输出目录>") }
+            inputs = WorkflowBatchRunner.collectInputs(paths: pos.map { URL(fileURLWithPath: $0) }, recursive: switches.contains("recursive"))
+            _ = outDir
+        } else {
+            guard pos.count >= 1 else { fail("用法: gerbeepdf run <workflow.json> <输入文件或目录...> --out <输出目录> [--dry-run] [--jobs 4]") }
+            let jsonURL = URL(fileURLWithPath: pos[0])
+            let data = try Data(contentsOf: jsonURL)
+            workflow = try WorkflowStore.importJSON(data)
+            inputs = WorkflowBatchRunner.collectInputs(paths: pos.dropFirst().map { URL(fileURLWithPath: $0) }, recursive: switches.contains("recursive"))
+        }
+        guard let outDir = flags["out"] else { fail("需要 --out <输出目录>") }
+        guard !inputs.isEmpty else { fail("未找到输入 PDF 文件") }
+        let naming = flags["naming"].flatMap { WorkflowDefinition.OutputNamingPolicy(rawValue: $0) } ?? workflow.outputNaming
+        let options = WorkflowBatchRunner.RunOptions(outputDirectory: URL(fileURLWithPath: outDir), naming: naming,
+                                                     continueOnError: !switches.contains("stop-on-error") && (switches.contains("continue-on-error") || workflow.continueOnError),
+                                                     retryFailedOnce: switches.contains("retry"),
+                                                     maxConcurrency: max(1, Int(flags["jobs"] ?? "1") ?? 1),
+                                                     dryRun: switches.contains("dry-run"), password: password)
+        if options.dryRun {
+            for line in WorkflowBatchRunner.dryRunPlan(inputs: inputs, workflow: workflow, options: options) { print(line) }
+            break
+        }
+        let summary = WorkflowBatchRunner.run(inputs: inputs, workflow: workflow, options: options) { event in
+            if case .fileFinished(_, let r) = event.kind {
+                let name = URL(fileURLWithPath: r.inputPath).lastPathComponent
+                print((r.success ? "OK  " : "FAIL ") + name + (r.error.map { "：\($0)" } ?? " -> \(r.outputPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "-")") + String(format: "（%.2fs）", r.duration))
+            }
+        }
+        print("批量工作流完成：成功 \(summary.succeeded) / \(summary.total)，失败 \(summary.failed)，耗时 \(String(format: "%.2f", summary.duration))s" + (summary.cancelled ? "（已取消）" : ""))
+        if let rp = flags["report"] {
+            if rp.lowercased().hasSuffix(".json") {
+                try summary.jsonReport().write(toFile: rp, atomically: true, encoding: .utf8)
+            } else {
+                try summary.csvReport().write(toFile: rp, atomically: true, encoding: .utf8)
+            }
+            print("报告 -> \(rp)")
+        }
+        if summary.failed > 0 && summary.succeeded == 0 { exit(1) }
     } catch { fail(error.localizedDescription) }
 
 default:

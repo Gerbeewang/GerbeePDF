@@ -154,6 +154,7 @@ final class AppState: ObservableObject {
     @Published var showInvoicePackSheet = false
     @Published var showRenameFromListSheet = false
     @Published var showOutlineSheet = false
+    @Published var showWorkflowBatchSheet = false
 
     // 任务队列（并发请求排队执行，不丢弃）
     private struct QueuedTask {

@@ -11,8 +11,8 @@ import PDFOCRKit
 /// 内置步骤涵盖：压缩、水印、页眉页脚、元数据、灰度/反色、拍平、导出图片、OCR、Word 导出。
 public enum PDFWorkflowRunner {
 
-    /// 工作流步骤。
-    public enum Step: Sendable, Equatable {
+    /// 工作流步骤（#10 起支持 Codable 持久化 + 新步骤）。
+    public enum Step: Sendable, Equatable, Codable {
         case compress(preset: CompressionPreset, targetBytes: Int64?)
         case watermark(text: String, opacity: Double, layout: WatermarkOptions.Layout)
         case headerFooter(header: String, footer: String)
@@ -23,6 +23,19 @@ public enum PDFWorkflowRunner {
         case ocr
         case exportImages(format: ExportImageFormat, dpi: CGFloat)
         case exportWordEditable
+        // #10 新增步骤（复用 #2 / #13 / #15 / #20 / 核心能力）
+        case rename(ruleID: String, template: String, conflict: String)
+        case extractFields(ruleID: String, format: String)
+        case stamp(sealPath: String, position: String, marginMM: Double, page: String, sizeMM: Double)
+        case repair(strength: String)
+        case merge(inputs: [String])
+        case split(mode: String, n: Int)
+        case encrypt(password: String)
+        case decrypt(password: String)
+        case redact(page: Int, rect: String)
+        case outline(missingFont: String)
+        case move(destination: String)
+        case copy(destination: String)
 
         public var title: String {
             switch self {
@@ -36,6 +49,140 @@ public enum PDFWorkflowRunner {
             case .ocr: return "OCR 可搜索文本"
             case .exportImages(let f, let d): return "导出图片（\(f.displayName) \(Int(d))DPI）"
             case .exportWordEditable: return "导出可编辑 Word（RTF）"
+            case .rename(let rule, let tpl, _): return "按内容重命名（\(rule)：\(tpl)）"
+            case .extractFields(let rule, let fmt): return "提取字段（\(rule) → \(fmt)）"
+            case .stamp(_, let pos, let margin, let page, let size):
+                return "盖章（\(pos)，距边 \(Int(margin))mm，\(page)，\(Int(size))mm）"
+            case .repair(let s): return "修复 PDF（\(s)）"
+            case .merge(let inputs): return "合并（\(inputs.count) 个输入）"
+            case .split(let mode, let n): return "拆分（\(mode)\(mode == "n" ? " \(n)" : "")）"
+            case .encrypt: return "加密 PDF"
+            case .decrypt: return "解密 PDF"
+            case .redact(let page, _): return "真涂黑（第 \(page) 页）"
+            case .outline(let m): return "文字转曲（缺失字体：\(m)）"
+            case .move(let d): return "移动到 \(d)"
+            case .copy(let d): return "复制到 \(d)"
+            }
+        }
+
+        /// 该步骤是否会产生文件副作用（非 PDF 主流程），供 UI 提示选择输出目录。
+        public var producesExternalFiles: Bool {
+            switch self {
+            case .exportImages, .exportWordEditable, .extractFields, .split, .move, .copy, .merge: return true
+            default: return false
+            }
+        }
+
+        // MARK: Codable（kind + params 结构化表示，便于持久化与向后兼容）
+
+        private enum CodingKeys: String, CodingKey {
+            case kind
+            case preset, targetBytes, text, opacity, layout, header, footer
+            case title, author, subject, keywords
+            case format, dpi
+            case ruleID, template, conflict, sealPath, position, marginMM, page, sizeMM
+            case strength, inputs, mode, n, password, rect, missingFont, destination
+        }
+
+        private enum Kind: String, Codable {
+            case compress, watermark, headerFooter, setMetadata, grayscale, invert, flatten, ocr
+            case exportImages, exportWordEditable, rename, extractFields, stamp, repair, merge, split
+            case encrypt, decrypt, redact, outline, move, copy
+        }
+
+        public func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            switch self {
+            case .compress(let preset, let targetBytes):
+                try c.encode(Kind.compress, forKey: .kind); try c.encode(preset, forKey: .preset); try c.encode(targetBytes, forKey: .targetBytes)
+            case .watermark(let text, let opacity, let layout):
+                try c.encode(Kind.watermark, forKey: .kind); try c.encode(text, forKey: .text); try c.encode(opacity, forKey: .opacity)
+                try c.encode(layout.rawValue, forKey: .layout)
+            case .headerFooter(let header, let footer):
+                try c.encode(Kind.headerFooter, forKey: .kind); try c.encode(header, forKey: .header); try c.encode(footer, forKey: .footer)
+            case .setMetadata(let title, let author, let subject, let keywords):
+                try c.encode(Kind.setMetadata, forKey: .kind); try c.encode(title, forKey: .title); try c.encode(author, forKey: .author)
+                try c.encode(subject, forKey: .subject); try c.encode(keywords, forKey: .keywords)
+            case .grayscale: try c.encode(Kind.grayscale, forKey: .kind)
+            case .invert: try c.encode(Kind.invert, forKey: .kind)
+            case .flatten: try c.encode(Kind.flatten, forKey: .kind)
+            case .ocr: try c.encode(Kind.ocr, forKey: .kind)
+            case .exportImages(let format, let dpi):
+                try c.encode(Kind.exportImages, forKey: .kind); try c.encode(format, forKey: .format); try c.encode(Double(dpi), forKey: .dpi)
+            case .exportWordEditable: try c.encode(Kind.exportWordEditable, forKey: .kind)
+            case .rename(let ruleID, let template, let conflict):
+                try c.encode(Kind.rename, forKey: .kind); try c.encode(ruleID, forKey: .ruleID); try c.encode(template, forKey: .template); try c.encode(conflict, forKey: .conflict)
+            case .extractFields(let ruleID, let format):
+                try c.encode(Kind.extractFields, forKey: .kind); try c.encode(ruleID, forKey: .ruleID); try c.encode(format, forKey: .format)
+            case .stamp(let sealPath, let position, let marginMM, let page, let sizeMM):
+                try c.encode(Kind.stamp, forKey: .kind); try c.encode(sealPath, forKey: .sealPath); try c.encode(position, forKey: .position)
+                try c.encode(marginMM, forKey: .marginMM); try c.encode(page, forKey: .page); try c.encode(sizeMM, forKey: .sizeMM)
+            case .repair(let strength): try c.encode(Kind.repair, forKey: .kind); try c.encode(strength, forKey: .strength)
+            case .merge(let inputs): try c.encode(Kind.merge, forKey: .kind); try c.encode(inputs, forKey: .inputs)
+            case .split(let mode, let n): try c.encode(Kind.split, forKey: .kind); try c.encode(mode, forKey: .mode); try c.encode(n, forKey: .n)
+            case .encrypt(let password): try c.encode(Kind.encrypt, forKey: .kind); try c.encode(password, forKey: .password)
+            case .decrypt(let password): try c.encode(Kind.decrypt, forKey: .kind); try c.encode(password, forKey: .password)
+            case .redact(let page, let rect): try c.encode(Kind.redact, forKey: .kind); try c.encode(page, forKey: .page); try c.encode(rect, forKey: .rect)
+            case .outline(let missingFont): try c.encode(Kind.outline, forKey: .kind); try c.encode(missingFont, forKey: .missingFont)
+            case .move(let destination): try c.encode(Kind.move, forKey: .kind); try c.encode(destination, forKey: .destination)
+            case .copy(let destination): try c.encode(Kind.copy, forKey: .kind); try c.encode(destination, forKey: .destination)
+            }
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let kind = try c.decode(Kind.self, forKey: .kind)
+            switch kind {
+            case .compress:
+                self = .compress(preset: try c.decodeIfPresent(CompressionPreset.self, forKey: .preset) ?? .balanced,
+                                 targetBytes: try c.decodeIfPresent(Int64.self, forKey: .targetBytes))
+            case .watermark:
+                let layoutRaw = try c.decodeIfPresent(String.self, forKey: .layout) ?? "center"
+                self = .watermark(text: try c.decodeIfPresent(String.self, forKey: .text) ?? "机密",
+                                  opacity: try c.decodeIfPresent(Double.self, forKey: .opacity) ?? 0.25,
+                                  layout: WatermarkOptions.Layout(rawValue: layoutRaw) ?? .center)
+            case .headerFooter:
+                self = .headerFooter(header: try c.decodeIfPresent(String.self, forKey: .header) ?? "",
+                                     footer: try c.decodeIfPresent(String.self, forKey: .footer) ?? "")
+            case .setMetadata:
+                self = .setMetadata(title: try c.decodeIfPresent(String.self, forKey: .title) ?? "",
+                                    author: try c.decodeIfPresent(String.self, forKey: .author) ?? "",
+                                    subject: try c.decodeIfPresent(String.self, forKey: .subject) ?? "",
+                                    keywords: try c.decodeIfPresent(String.self, forKey: .keywords) ?? "")
+            case .grayscale: self = .grayscale
+            case .invert: self = .invert
+            case .flatten: self = .flatten
+            case .ocr: self = .ocr
+            case .exportImages:
+                self = .exportImages(format: try c.decodeIfPresent(ExportImageFormat.self, forKey: .format) ?? .png,
+                                     dpi: CGFloat(try c.decodeIfPresent(Double.self, forKey: .dpi) ?? 150))
+            case .exportWordEditable: self = .exportWordEditable
+            case .rename:
+                self = .rename(ruleID: try c.decodeIfPresent(String.self, forKey: .ruleID) ?? "invoice",
+                               template: try c.decodeIfPresent(String.self, forKey: .template) ?? "{发票号码}",
+                               conflict: try c.decodeIfPresent(String.self, forKey: .conflict) ?? "suffix")
+            case .extractFields:
+                self = .extractFields(ruleID: try c.decodeIfPresent(String.self, forKey: .ruleID) ?? "invoice",
+                                      format: try c.decodeIfPresent(String.self, forKey: .format) ?? "json")
+            case .stamp:
+                self = .stamp(sealPath: try c.decodeIfPresent(String.self, forKey: .sealPath) ?? "",
+                              position: try c.decodeIfPresent(String.self, forKey: .position) ?? "bottom-right",
+                              marginMM: try c.decodeIfPresent(Double.self, forKey: .marginMM) ?? 15,
+                              page: try c.decodeIfPresent(String.self, forKey: .page) ?? "last",
+                              sizeMM: try c.decodeIfPresent(Double.self, forKey: .sizeMM) ?? 40)
+            case .repair: self = .repair(strength: try c.decodeIfPresent(String.self, forKey: .strength) ?? "standard")
+            case .merge: self = .merge(inputs: try c.decodeIfPresent([String].self, forKey: .inputs) ?? [])
+            case .split:
+                self = .split(mode: try c.decodeIfPresent(String.self, forKey: .mode) ?? "each",
+                              n: try c.decodeIfPresent(Int.self, forKey: .n) ?? 1)
+            case .encrypt: self = .encrypt(password: try c.decodeIfPresent(String.self, forKey: .password) ?? "")
+            case .decrypt: self = .decrypt(password: try c.decodeIfPresent(String.self, forKey: .password) ?? "")
+            case .redact:
+                self = .redact(page: try c.decodeIfPresent(Int.self, forKey: .page) ?? 1,
+                               rect: try c.decodeIfPresent(String.self, forKey: .rect) ?? "40,700,200,40")
+            case .outline: self = .outline(missingFont: try c.decodeIfPresent(String.self, forKey: .missingFont) ?? "approx")
+            case .move: self = .move(destination: try c.decodeIfPresent(String.self, forKey: .destination) ?? "")
+            case .copy: self = .copy(destination: try c.decodeIfPresent(String.self, forKey: .destination) ?? "")
             }
         }
     }
@@ -174,6 +321,75 @@ public enum PDFWorkflowRunner {
                 try WordExporter.export(url: current, to: out, strategy: .editable, password: password, progress: stepProgress)
                 produced.append(out)
                 log.append("导出可编辑 Word（RTF）：\(out.lastPathComponent)")
+
+            case .rename, .extractFields, .stamp, .repair, .merge, .split, .encrypt, .decrypt, .redact, .outline, .move, .copy:
+                // 单文件兼容入口：新步骤通过批量运行器完整实现；此处对新步骤执行可独立的部分（或抛错提示使用批量 run）
+                let out = isLast ? outputURL : intermediate
+                switch step {
+                case .repair(let strength):
+                    let s: RepairReport.Strength = strength == "light" ? .light : (strength == "salvage" ? .salvage : .standard)
+                    _ = try PDFRepairService.repair(url: current, outputURL: out, options: .init(strength: s, password: password), progress: stepProgress)
+                    current = out
+                    log.append("修复 PDF（\(s.displayName)）")
+                case .encrypt(let pw):
+                    try DocumentEnhancement.encrypt(url: current, userPassword: pw, ownerPassword: nil, outputURL: out, password: password)
+                    current = out
+                    log.append("加密 PDF")
+                case .decrypt(let pw):
+                    try DocumentEnhancement.decrypt(url: current, password: pw.isEmpty ? (password ?? "") : pw, outputURL: out)
+                    current = out
+                    log.append("解密 PDF")
+                case .outline(let missingFont):
+                    _ = try OutlineService.outline(url: current, outputURL: out, options: .init(missingFontPolicy: OutlineService.MissingFontPolicy.parse(missingFont)), password: password, progress: stepProgress)
+                    current = out
+                    log.append("文字转曲")
+                case .stamp(let sealPath, let position, let marginMM, let page, let sizeMM):
+                    let (placement, _) = try BatchStampService.parseCLIPlacement(seal: URL(fileURLWithPath: sealPath), pos: position, margin: "\(marginMM)mm", page: page, size: "\(sizeMM)mm", keyword: nil, keywordSide: nil, keywordGap: nil, absRect: nil)
+                    _ = try BatchStampService.stamp(url: current, outputURL: out, placements: [placement], password: password)
+                    current = out
+                    log.append("盖章完成")
+                case .rename(let ruleID, let template, let conflict):
+                    let ruleSet = FieldRuleSet.byID(ruleID) ?? .invoice
+                    let targetURL = PDFDocumentService.uniqueFileURL(directory: outputURL.deletingLastPathComponent(),
+                                                                      baseName: FileNameTemplate.makeBaseName(template: template, fields: [:], originalBaseName: baseName, index: 1), ext: "pdf")
+                    let plan = try RenameEngine.plan(urls: [current], options: .init(ruleSet: ruleSet, template: template, conflictPolicy: conflict == "skip" ? .skip : .appendSuffix), password: password)
+                    if let item = plan.first, item.isReady {
+                        try FileManager.default.moveItem(at: current, to: item.newURL)
+                        current = item.newURL
+                        log.append("已重命名：\(item.newName)")
+                    } else {
+                        try FileManager.default.copyItem(at: current, to: out)
+                        current = out
+                        log.append("字段不足，未重命名（保留原文件名）")
+                    }
+                    _ = targetURL
+                case .extractFields(let ruleID, let format):
+                    let ruleSet = FieldRuleSet.byID(ruleID) ?? .invoice
+                    let ext = try ContentFieldExtractor.extract(url: current, rules: ruleSet.rules, password: password)
+                    let side = PDFDocumentService.uniqueFileURL(directory: outputURL.deletingLastPathComponent(), baseName: baseName + "-字段", ext: format == "csv" ? "csv" : "json")
+                    if format == "csv" {
+                        let rows = [["字段", "值", "页码", "置信度"]] + ext.fields.values.sorted { $0.name < $1.name }.map { [$0.name, $0.value, "\($0.pageIndex + 1)", String(format: "%.2f", $0.confidence)] }
+                        try TabularExport.csvString(rows: rows).write(to: side, atomically: true, encoding: .utf8)
+                    } else {
+                        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                        try enc.encode(ext).write(to: side)
+                    }
+                    produced.append(side)
+                    try FileManager.default.copyItem(at: current, to: out)
+                    current = out
+                    log.append("字段已提取：\(side.lastPathComponent)")
+                case .redact(let pageNum, let rectStr):
+                    let p = rectStr.split(separator: ",").compactMap { Double($0) }
+                    let rect = p.count == 4 ? CGRect(x: p[0], y: p[1], width: p[2], height: p[3]) : CGRect(x: 40, y: 700, width: 200, height: 40)
+                    try DocumentEnhancement.redact(url: current, rectsByPage: [max(0, pageNum - 1): [rect]], outputURL: out, password: password)
+                    current = out
+                    log.append("已涂黑第 \(pageNum) 页")
+                case .merge, .split, .move, .copy:
+                    throw PDFEngineError.unsupported("步骤「\(step.title)」需要多文件上下文，请使用批量运行器 runBatch")
+                default:
+                    try FileManager.default.copyItem(at: current, to: out)
+                    current = out
+                }
             }
         }
 

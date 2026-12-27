@@ -886,7 +886,7 @@ struct MetadataSheet: View {
                         toolButton("对比 PDF", "arrow.left.arrow.right", .blue) { st in st.showCompareSheet = true }
                         toolButton("修复 PDF", "wrench.and.screwdriver", .yellow) { st in st.showRepairSheet = true }
                         toolButton("元素体积分析", "chart.pie", .pink) { st in st.showVolumeSheet = true }
-                        toolButton("批量工作流", "gearshape.2", .indigo) { st in st.showWorkflowSheet = true }
+                        toolButton("批量工作流", "gearshape.2", .indigo) { st in st.showWorkflowBatchSheet = true }
                         toolButton("批量重命名", "pencil.and.outline", .mint) { st in st.showRenameSheet = true }
                         toolButton("奇偶交错合并", "arrow.left.arrow.right.square", .indigo) { st in st.showInterleaveSheet = true }
                         toolButton("导出 Markdown", "doc.richtext", .teal) { st in st.showMarkdownExportSheet = true }
