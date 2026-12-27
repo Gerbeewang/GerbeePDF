@@ -63,7 +63,7 @@ func printUsage() {
       color <pdf> --mode grayscale|invert|adjust|cmyk --out <pdf> [--keep-vector] [--binarize 180] [--background-only] [--brightness 0] [--contrast 1] [--saturation 1] [--dpi 150]
       metadata <pdf> --out <pdf> [--title T] [--author A] [--subject S] [--keywords "k1,k2"] [--created YYYY-MM-DD] [--modified YYYY-MM-DD] [--out-dir <目录>]
       prepress <pdf> --out <pdf> [--flatten] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--grayscale|--invert] [--keep-vector] [--binarize 180] [--background-only] [--title T]
-      compare <left.pdf> <right.pdf> [--threshold 0.01]
+      compare <left.pdf> <right.pdf> [--mode both|text|visual] [--threshold 0.01] [--pages 1-10] [--dpi 150] [--pair index|smart] [--no-denoise] [--shift 1] [--ocr] [--out report.md] [--json report.json] [--pdf-highlight report.pdf]
       import <doc> --out <pdf> [--landscape] [--margin 56] [--font 14]
       workflow <pdf> --out <pdf> --steps "compress:balanced;watermark:机密;grayscale;flatten"
     """)
@@ -74,7 +74,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -595,15 +595,44 @@ case "prepress":
     } catch { fail(error.localizedDescription) }
 
 case "compare":
-    guard pos.count >= 2 else { fail("用法: gerbeepdf compare <left.pdf> <right.pdf>") }
+    guard pos.count >= 2 else { fail("用法: gerbeepdf compare <left.pdf> <right.pdf> [--threshold 0.01] [--mode both|text|visual] [--out report.md] [--json report.json]") }
     do {
-        let r = try PDFCompareService.compare(left: URL(fileURLWithPath: pos[0]), right: URL(fileURLWithPath: pos[1]),
-                                              threshold: Double(flags["threshold"] ?? "0.01") ?? 0.01,
-                                              password: password,
-                                              rightPassword: flags["right-password"])
-        print("共 \(r.totalPages) 页：一致 \(r.identicalPages) 页，差异 \(r.changedPages) 页")
+        let leftURL = URL(fileURLWithPath: pos[0]), rightURL = URL(fileURLWithPath: pos[1])
+        let mode: CompareOptions.Mode = (flags["mode"]?.lowercased() == "text") ? .text : (flags["mode"]?.lowercased() == "visual" ? .visual : .both)
+        let options = CompareOptions(mode: mode,
+                                     dpi: CGFloat(Double(flags["dpi"] ?? "72") ?? 72),
+                                     threshold: Double(flags["threshold"] ?? "0.01") ?? 0.01,
+                                     pairByIndex: (flags["pair"] ?? "index") == "index",
+                                     denoise: !switches.contains("no-denoise"),
+                                     ignoreShift: Int(flags["shift"] ?? "0") ?? 0,
+                                     ocrScans: switches.contains("ocr"),
+                                     detailedTextDiff: true)
+        let r = try PDFCompareService.compare(left: leftURL, right: rightURL, options: options,
+                                              password: password, rightPassword: flags["right-password"])
+        print("共 \(r.totalPages) 页：一致 \(r.identicalPages) 页，差异 \(r.changedPages) 页\(r.usedSmartPairing ? "（智能配对）" : "")")
         for d in r.differences {
             print("第 \(d.pageIndex + 1) 页: \(d.status) \(d.percentText)  \(d.textSummary)")
+            for td in d.textDiffs {
+                switch td.kind {
+                case .added: print("  + \(td.newText ?? "")")
+                case .removed: print("  - \(td.oldText ?? "")")
+                case .changed: print("  ~ \(td.oldText ?? "") -> \(td.newText ?? "")")
+                }
+            }
+        }
+        if let mdPath = flags["out"] {
+            let md = DiffReportWriter.markdown(result: r, leftName: leftURL.lastPathComponent, rightName: rightURL.lastPathComponent)
+            try md.write(to: URL(fileURLWithPath: mdPath), atomically: true, encoding: .utf8)
+            print("Markdown 报告 -> \(mdPath)")
+        }
+        if let jsonPath = flags["json"] {
+            let data = try DiffReportWriter.jsonData(result: r, leftName: leftURL.lastPathComponent, rightName: rightURL.lastPathComponent)
+            try data.write(to: URL(fileURLWithPath: jsonPath))
+            print("JSON 报告 -> \(jsonPath)")
+        }
+        if let pdfPath = flags["pdf-highlight"] {
+            try DiffReportWriter.highlightPDF(rightURL: rightURL, result: r, outputURL: URL(fileURLWithPath: pdfPath), password: flags["right-password"] ?? password)
+            print("高亮 PDF 报告 -> \(pdfPath)")
         }
     } catch { fail(error.localizedDescription) }
 

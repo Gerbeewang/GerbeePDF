@@ -1342,12 +1342,25 @@ struct CompareSheet: View {
     @State private var otherURL: URL?
     @State private var otherPassword: String = ""
     @State private var threshold: Double = 0.01
+    @State private var mode: CompareOptions.Mode = .both
+    @State private var pairSmart = true
+    @State private var denoise = true
+    @State private var ignoreShift = 0
+    @State private var ocrScans = false
+    @State private var dpi: Double = 96
     @State private var result: PDFCompareService.CompareResult?
+    @State private var viewMode = 0 // 0 并排 1 叠加 2 掩码
+    @State private var selectedPage: Int = 0
+    @State private var leftImage: NSImage?
+    @State private var rightImage: NSImage?
+    @State private var maskImage: NSImage?
+    @State private var overlayImage: NSImage?
+    @State private var isComparing = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("对比两个 PDF").font(.title2.bold())
-            Text("以当前文档为基准，选择另一份 PDF 逐页比较差异（像素 + 文本）。").font(.callout).foregroundStyle(.secondary)
+            Text("以当前文档为基准，选择另一份 PDF 逐页比较差异（文字行级/字符级 + 视觉差异掩码）。").font(.callout).foregroundStyle(.secondary)
             HStack {
                 Text("基准：\(state.documentURL == nil ? "未打开" : state.displayFileName)").lineLimit(1)
                 Spacer()
@@ -1357,26 +1370,89 @@ struct CompareSheet: View {
             if otherURL != nil {
                 SecureField("对比文件密码（若加密则填）", text: $otherPassword).textFieldStyle(.roundedBorder).frame(width: 260)
             }
-            HStack { Text("差异阈值"); Slider(value: $threshold, in: 0.001...0.05).frame(width: 160); Text(String(format: "%.1f%%", threshold * 100)) }
+            HStack {
+                Picker("模式", selection: $mode) {
+                    ForEach(CompareOptions.Mode.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                }.pickerStyle(.segmented).frame(width: 240)
+                Toggle("智能配对（按内容相似度）", isOn: $pairSmart)
+                Toggle("抗噪去锯齿", isOn: $denoise)
+                Toggle("扫描件 OCR 对比", isOn: $ocrScans)
+            }.font(.caption)
+            HStack {
+                Text("差异阈值")
+                Slider(value: $threshold, in: 0.001...0.05).frame(width: 130)
+                Text(String(format: "%.1f%%", threshold * 100)).frame(width: 48)
+                Text("容忍位移")
+                Stepper(value: $ignoreShift, in: 0...2) { Text("\(ignoreShift)px") }.controlSize(.small)
+                Text("DPI")
+                TextField("96", value: $dpi, format: .number).frame(width: 46)
+            }.font(.caption)
             if let r = result {
                 Divider()
-                Text("共 \(r.totalPages) 页：一致 \(r.identicalPages) 页，有差异 \(r.changedPages) 页（左 \(r.leftPageCount) 页 / 右 \(r.rightPageCount) 页）").font(.headline)
-                List(r.differences) { d in
-                    HStack {
-                        Text("第 \(d.pageIndex + 1) 页").frame(width: 70, alignment: .leading)
-                        Text(d.status).frame(width: 130, alignment: .leading)
-                        Text(d.percentText).monospacedDigit().frame(width: 60, alignment: .trailing)
-                        Text(d.textSummary).foregroundStyle(.secondary).lineLimit(1)
-                    }.font(.caption)
-                }.frame(minHeight: 140)
+                Text("共 \(r.totalPages) 页：一致 \(r.identicalPages) 页，有差异 \(r.changedPages) 页（左 \(r.leftPageCount) 页 / 右 \(r.rightPageCount) 页）\(r.usedSmartPairing ? " · 智能配对" : "")").font(.headline)
+                HStack(alignment: .top, spacing: 10) {
+                    List(Array(r.allPages.enumerated()), id: \.offset) { idx, d in
+                        Button {
+                            selectedPage = idx
+                            renderCompareImages()
+                        } label: {
+                            HStack {
+                                Text("第 \(d.pageIndex + 1) 页").frame(width: 56, alignment: .leading)
+                                Text(d.status).frame(width: 110, alignment: .leading)
+                                Text(d.percentText).monospacedDigit().frame(width: 52, alignment: .trailing)
+                                Text(d.textSummary).foregroundStyle(.secondary).lineLimit(1)
+                            }.font(.caption)
+                        }.buttonStyle(.plain)
+                    }.frame(minHeight: 170)
+                    VStack(spacing: 6) {
+                        Picker("", selection: $viewMode) {
+                            Text("并排").tag(0); Text("叠加").tag(1); Text("掩码").tag(2)
+                        }.labelsHidden().pickerStyle(.segmented).frame(width: 170)
+                            .onChange(of: viewMode) { _, _ in renderCompareImages() }
+                        if viewMode == 2 {
+                            if let m = maskImage { Image(nsImage: m).resizable().scaledToFit().frame(maxHeight: 140) }
+                            else { Text("掩码（红=旧有/绿=新增/黄=变化）").font(.caption2).foregroundStyle(.secondary) }
+                        } else if viewMode == 1 {
+                            if let o = overlayImage { Image(nsImage: o).resizable().scaledToFit().frame(maxHeight: 140) }
+                            else { Color.clear.frame(height: 100) }
+                        } else {
+                            HStack(spacing: 4) {
+                                if let l = leftImage { Image(nsImage: l).resizable().scaledToFit().frame(maxHeight: 140) }
+                                if let ri = rightImage { Image(nsImage: ri).resizable().scaledToFit().frame(maxHeight: 140) }
+                            }
+                        }
+                        if let d = r.allPages.indices.contains(selectedPage) ? r.allPages[selectedPage] : nil {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(Array(d.textDiffs.enumerated()), id: \.offset) { _, td in
+                                        Group {
+                                            switch td.kind {
+                                            case .added: Text("+ \(td.newText ?? "")").foregroundStyle(.green)
+                                            case .removed: Text("- \(td.oldText ?? "")").foregroundStyle(.red)
+                                            case .changed: Text("~ \(td.oldText ?? "") → \(td.newText ?? "")").foregroundStyle(.orange)
+                                            }
+                                        }.font(.caption2).lineLimit(2)
+                                    }
+                                }
+                            }.frame(height: 60)
+                        }
+                    }.frame(width: 210)
+                }.frame(height: 210)
+                HStack {
+                    Button("导出 Markdown…") { exportReport(kind: 0, result: r) }.controlSize(.small)
+                    Button("导出 JSON…") { exportReport(kind: 1, result: r) }.controlSize(.small)
+                    Button("导出高亮 PDF…") { exportReport(kind: 2, result: r) }.controlSize(.small)
+                    Spacer()
+                    if isComparing { ProgressView().controlSize(.small) }
+                }
             }
             HStack {
                 Spacer()
                 Button("关闭") { dismiss() }
                 Button("开始对比") { run() }.buttonStyle(.borderedProminent)
-                    .disabled(state.documentURL == nil || otherURL == nil)
+                    .disabled(state.documentURL == nil || otherURL == nil || isComparing)
             }
-        }.padding(22).frame(width: 620, height: 440)
+        }.padding(22).frame(width: 760, height: 620)
     }
 
     private func pick() {
@@ -1388,20 +1464,85 @@ struct CompareSheet: View {
 
     private func run() {
         guard let left = state.documentURL, let right = otherURL else { return }
-        let th = threshold
+        let opts = CompareOptions(mode: mode, dpi: CGFloat(dpi), threshold: threshold,
+                                  pairByIndex: !pairSmart, denoise: denoise,
+                                  ignoreShift: ignoreShift, ocrScans: ocrScans,
+                                  detailedTextDiff: true)
         let password = state.currentPassword
-        let rightPassword = otherPassword.isEmpty ? nil : otherPassword
+        let rpw: String? = otherPassword.isEmpty ? nil : otherPassword
+        isComparing = true
         state.runTask("正在对比文档…", onSuccess: { _ in
             if let r = CompareResultBox.shared.take() {
                 self.result = r
+                self.selectedPage = 0
+                self.renderCompareImages()
+                self.isComparing = false
             }
         }) { progress in
-            let r = try PDFCompareService.compare(left: left, right: right, threshold: th,
-                                                  password: password, rightPassword: rightPassword,
-                                                  progress: progress)
-            // 同步回调在后台线程执行：把结果写入线程安全的盒子，由 onSuccess 在主线程取回
+            let r = try PDFCompareService.compare(left: left, right: right, options: opts,
+                                                  password: password, rightPassword: rpw, progress: progress)
             CompareResultBox.shared.store(r)
             return "对比完成：\(r.changedPages) 页有差异 / 共 \(r.totalPages) 页"
+        }
+    }
+
+    private func renderCompareImages() {
+        guard let r = result, r.allPages.indices.contains(selectedPage),
+              let left = state.documentURL, let right = otherURL else { return }
+        let d = r.allPages[selectedPage]
+        let lp = d.leftPageIndex, rp = d.rightPageIndex
+        let password = state.currentPassword
+        let rpw: String? = otherPassword.isEmpty ? nil : otherPassword
+        Task.detached(priority: .userInitiated) {
+            var li: NSImage?, ri: NSImage?, mi: NSImage?, oi: NSImage?
+            if let lpIdx = lp, let doc = try? PDFDocumentService.open(url: left, password: password),
+               lpIdx >= 0, lpIdx < doc.pageCount, let p = doc.page(at: lpIdx),
+               let cg = PDFExtrasSupport.renderRGB(page: p, dpi: 72, maxPixelDimension: 500) {
+                li = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+            if let rpIdx = rp, let doc = try? PDFDocumentService.open(url: right, password: rpw ?? password),
+               rpIdx >= 0, rpIdx < doc.pageCount, let p = doc.page(at: rpIdx),
+               let cg = PDFExtrasSupport.renderRGB(page: p, dpi: 72, maxPixelDimension: 500) {
+                ri = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+            if let data = d.maskPNG, let img = NSImage(data: data) { mi = img }
+            if let data = d.overlayPNG, let img = NSImage(data: data) { oi = img }
+            let l = li, rr = ri, m = mi, o = oi
+            await MainActor.run {
+                leftImage = l; rightImage = rr; maskImage = m; overlayImage = o
+            }
+        }
+    }
+
+    private func exportReport(kind: Int, result r: PDFCompareService.CompareResult) {
+        guard let left = state.documentURL, let right = otherURL else { return }
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        if kind == 0 {
+            panel.allowedContentTypes = [.plainText]
+            panel.nameFieldStringValue = "对比报告.md"
+        } else if kind == 1 {
+            panel.allowedContentTypes = [.json]
+            panel.nameFieldStringValue = "对比报告.json"
+        } else {
+            panel.allowedContentTypes = [.pdf]
+            panel.nameFieldStringValue = "对比高亮.pdf"
+        }
+        guard panel.runModal() == .OK, let out = panel.url else { return }
+        let password = state.currentPassword
+        let rpw: String? = otherPassword.isEmpty ? nil : otherPassword
+        state.runTask("正在导出对比报告…") { _ in
+            switch kind {
+            case 0:
+                let md = DiffReportWriter.markdown(result: r, leftName: left.lastPathComponent, rightName: right.lastPathComponent)
+                try md.write(to: out, atomically: true, encoding: .utf8)
+            case 1:
+                let data = try DiffReportWriter.jsonData(result: r, leftName: left.lastPathComponent, rightName: right.lastPathComponent)
+                try data.write(to: out)
+            default:
+                try DiffReportWriter.highlightPDF(rightURL: right, result: r, outputURL: out, password: rpw ?? password)
+            }
+            return "对比报告已导出：\(out.lastPathComponent)"
         }
     }
 }
