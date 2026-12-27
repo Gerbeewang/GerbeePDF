@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Json;
 using System.Windows;
 using GerbeePDF.Core;
+using Wpf.Ui.Appearance;
 
 namespace GerbeePDF.Desktop;
 
@@ -35,6 +36,12 @@ public partial class App : Application
 
         _mainWindow = new MainWindow();
         MainWindow = _mainWindow;
+        var savedTheme = PdfAppearanceService.Load().Theme;
+        ApplicationThemeManager.Apply(savedTheme == AppAppearanceMode.Dark
+            ? ApplicationTheme.Dark
+            : (savedTheme == AppAppearanceMode.Light
+                ? ApplicationTheme.Light
+                : (ApplicationThemeManager.GetSystemTheme() == SystemTheme.Dark ? ApplicationTheme.Dark : ApplicationTheme.Light)));
         _mainWindow.Show();
 
         if (createdNew)

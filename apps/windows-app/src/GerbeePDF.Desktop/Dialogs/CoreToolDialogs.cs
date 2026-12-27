@@ -345,7 +345,7 @@ internal static class CoreToolDialogs
         return result;
     }
 
-    public sealed record CompressChoice(CompressionPreset Preset, long? TargetBytes, bool KeepTextLayer);
+    public sealed record CompressChoice(CompressionPreset Preset, long? TargetBytes, bool KeepTextLayer, bool ExactTarget = false);
 
     public static CompressChoice? ShowCompressDialog(Window owner, long currentFileSize)
     {
@@ -377,17 +377,18 @@ internal static class CoreToolDialogs
         }
 
         var targetCheck = new CheckBox { Content = "按目标体积自动降档调整", Margin = new Thickness(0, 10, 0, 6) };
+        var exactCheck = new CheckBox { Content = "精确逼近目标体积（±2% 连续二分求解）", IsChecked = true, Margin = new Thickness(24, 0, 0, 6), IsEnabled = false };
         var targetBox = DialogHelpers.MakeTextBox("2", 80);
         var unitCombo = new ComboBox { Width = 72, Margin = new Thickness(8, 0, 0, 0) };
         unitCombo.Items.Add("MB");
         unitCombo.Items.Add("KB");
         unitCombo.SelectedIndex = 0;
-        var targetPanel = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(24, 0, 0, 10), IsEnabled = false };
+        var targetPanel = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(24, 0, 0, 6), IsEnabled = false };
         targetPanel.Children.Add(new TextBlock { Text = "目标大小：", VerticalAlignment = VerticalAlignment.Center });
         targetPanel.Children.Add(targetBox);
         targetPanel.Children.Add(unitCombo);
-        targetCheck.Checked += (_, _) => targetPanel.IsEnabled = true;
-        targetCheck.Unchecked += (_, _) => targetPanel.IsEnabled = false;
+        targetCheck.Checked += (_, _) => { targetPanel.IsEnabled = true; exactCheck.IsEnabled = true; };
+        targetCheck.Unchecked += (_, _) => { targetPanel.IsEnabled = false; exactCheck.IsEnabled = false; };
 
         var keepTextCheck = new CheckBox
         {
@@ -398,6 +399,7 @@ internal static class CoreToolDialogs
 
         body.Children.Add(targetCheck);
         body.Children.Add(targetPanel);
+        body.Children.Add(exactCheck);
         body.Children.Add(keepTextCheck);
 
         var cancel = DialogHelpers.MakeSecondaryButton("取消", (_, _) => win.Close());
@@ -415,7 +417,7 @@ internal static class CoreToolDialogs
                     return;
                 }
             }
-            result = new CompressChoice(chosen, target, keepTextCheck.IsChecked == true);
+            result = new CompressChoice(chosen, target, keepTextCheck.IsChecked == true, targetCheck.IsChecked == true && exactCheck.IsChecked == true);
             win.DialogResult = true;
             win.Close();
         });
@@ -513,15 +515,16 @@ internal static class CoreToolDialogs
         return result;
     }
 
-    public sealed record PrintChoice(bool IsNUp, NUpOptions? NUpOptions);
+    public sealed record PrintChoice(bool IsNUp, NUpOptions? NUpOptions, PrintConfiguration? SaveAsPdfConfig = null, string? SaveAsPdfPath = null);
 
-    public static PrintChoice? ShowPrintModeDialog(Window owner)
+    public static PrintChoice? ShowPrintModeDialog(Window owner, string? defaultAnchor = null)
     {
         PrintChoice? result = null;
-        var win = DialogHelpers.CreateDialog(owner, "打印 PDF", 470, 360);
+        var win = DialogHelpers.CreateDialog(owner, "打印与排版 PDF", 520, 480);
 
-        var rbNormal = new RadioButton { Content = "普通打印（打开 Windows 系统打印对话框）", IsChecked = true, Margin = new Thickness(0, 4, 0, 10) };
+        var rbNormal = new RadioButton { Content = "普通打印（打开 Windows 系统打印对话框）", IsChecked = true, Margin = new Thickness(0, 4, 0, 8) };
         var rbNUp = new RadioButton { Content = "N 合 1 拼版后打印（省纸模式）", Margin = new Thickness(0, 4, 0, 8) };
+        var rbSavePdf = new RadioButton { Content = "按排版参数另存为 PDF（页范围 / 缩放 / 纸张 / 边距 / 份数）", Margin = new Thickness(0, 4, 0, 8) };
 
         var colsBox = DialogHelpers.MakeTextBox("2", 60);
         var rowsBox = DialogHelpers.MakeTextBox("2", 60);
@@ -529,7 +532,7 @@ internal static class CoreToolDialogs
         var borderCheck = new CheckBox { Content = "绘制页框", IsChecked = true, Margin = new Thickness(0, 2, 0, 4) };
         var numCheck = new CheckBox { Content = "显示原页码", Margin = new Thickness(0, 2, 0, 4) };
 
-        var nupPanel = new StackPanel { Margin = new Thickness(24, 0, 0, 0), IsEnabled = false };
+        var nupPanel = new StackPanel { Margin = new Thickness(24, 0, 0, 8), IsEnabled = false };
         var gridRow = new StackPanel { Orientation = Orientation.Horizontal };
         gridRow.Children.Add(new TextBlock { Text = "每行 ", VerticalAlignment = VerticalAlignment.Center });
         gridRow.Children.Add(colsBox);
@@ -541,22 +544,80 @@ internal static class CoreToolDialogs
         nupPanel.Children.Add(borderCheck);
         nupPanel.Children.Add(numCheck);
 
-        rbNormal.Checked += (_, _) => nupPanel.IsEnabled = false;
-        rbNUp.Checked += (_, _) => nupPanel.IsEnabled = true;
+        var rangeBox = DialogHelpers.MakeTextBox("all", 140);
+        var paperCombo = new ComboBox { Width = 120, Padding = new Thickness(6, 3, 6, 3) };
+        paperCombo.Items.Add("a4"); paperCombo.Items.Add("a3"); paperCombo.Items.Add("a5"); paperCombo.Items.Add("letter"); paperCombo.Items.Add("original");
+        paperCombo.SelectedIndex = 0;
+        var scaleCombo = new ComboBox { Width = 130, Padding = new Thickness(6, 3, 6, 3) };
+        scaleCombo.Items.Add("适合页面"); scaleCombo.Items.Add("适合宽度"); scaleCombo.Items.Add("实际大小"); scaleCombo.Items.Add("自定义 %");
+        scaleCombo.SelectedIndex = 0;
+        var customPctBox = DialogHelpers.MakeTextBox("100", 60);
+        var marginBox = DialogHelpers.MakeTextBox("0mm", 70);
+        var copiesBox = DialogHelpers.MakeTextBox("1", 60);
+        var autoRotCheck = new CheckBox { Content = "自动旋转适配纸张方向", IsChecked = true, Margin = new Thickness(0, 4, 0, 2) };
+
+        var pdfPanel = new StackPanel { Margin = new Thickness(24, 0, 0, 4), IsEnabled = false };
+        pdfPanel.Children.Add(DialogHelpers.MakeLabeledRow("页范围", rangeBox, 80));
+        pdfPanel.Children.Add(DialogHelpers.MakeLabeledRow("纸张", paperCombo, 80));
+        var scaleRow = new StackPanel { Orientation = Orientation.Horizontal };
+        scaleRow.Children.Add(scaleCombo);
+        scaleRow.Children.Add(new TextBlock { Text = " 比例% ", VerticalAlignment = VerticalAlignment.Center });
+        scaleRow.Children.Add(customPctBox);
+        pdfPanel.Children.Add(DialogHelpers.MakeLabeledRow("缩放", scaleRow, 80));
+        var mcRow = new StackPanel { Orientation = Orientation.Horizontal };
+        mcRow.Children.Add(marginBox);
+        mcRow.Children.Add(new TextBlock { Text = "  份数 ", VerticalAlignment = VerticalAlignment.Center });
+        mcRow.Children.Add(copiesBox);
+        pdfPanel.Children.Add(DialogHelpers.MakeLabeledRow("四边距", mcRow, 80));
+        pdfPanel.Children.Add(autoRotCheck);
+
+        rbNormal.Checked += (_, _) => { nupPanel.IsEnabled = false; pdfPanel.IsEnabled = false; };
+        rbNUp.Checked += (_, _) => { nupPanel.IsEnabled = true; pdfPanel.IsEnabled = false; };
+        rbSavePdf.Checked += (_, _) => { nupPanel.IsEnabled = false; pdfPanel.IsEnabled = true; };
 
         var body = new StackPanel();
         body.Children.Add(rbNormal);
         body.Children.Add(rbNUp);
         body.Children.Add(nupPanel);
+        body.Children.Add(rbSavePdf);
+        body.Children.Add(pdfPanel);
 
         var cancel = DialogHelpers.MakeSecondaryButton("取消", (_, _) => win.Close());
-        var go = DialogHelpers.MakePrimaryButton("打印…", (_, _) =>
+        var go = DialogHelpers.MakePrimaryButton("继续…", (_, _) =>
         {
             if (rbNUp.IsChecked == true)
             {
                 var c = int.TryParse(colsBox.Text, out var cv) ? Math.Clamp(cv, 1, 6) : 2;
                 var r = int.TryParse(rowsBox.Text, out var rv) ? Math.Clamp(rv, 1, 6) : 2;
                 result = new PrintChoice(true, new NUpOptions(c, r, Landscape: landCheck.IsChecked == true, DrawBorder: borderCheck.IsChecked == true, ShowPageNumbers: numCheck.IsChecked == true));
+            }
+            else if (rbSavePdf.IsChecked == true)
+            {
+                var suggested = string.IsNullOrEmpty(defaultAnchor) ? "打印排版.pdf" : Path.GetFileNameWithoutExtension(defaultAnchor) + "-打印.pdf";
+                var outPath = DialogHelpers.PickSavePdf(win, "另存为排版 PDF", suggested);
+                if (outPath is null) return;
+                var sm = scaleCombo.SelectedIndex switch
+                {
+                    1 => PrintScaleMode.FitWidth,
+                    2 => PrintScaleMode.Actual,
+                    3 => PrintScaleMode.Custom,
+                    _ => PrintScaleMode.Fit
+                };
+                var pct = double.TryParse(customPctBox.Text, out var pv) ? Math.Clamp(pv, 10, 400) : 100.0;
+                var mPt = PdfLengthUnitExtensions.ParseToPoints(marginBox.Text.Trim(), PdfLengthUnit.Mm) ?? 0;
+                var copies = int.TryParse(copiesBox.Text, out var cpv) ? Math.Clamp(cpv, 1, 99) : 1;
+                var cfg = new PrintConfiguration(
+                    PageRangeSpec: rangeBox.Text.Trim(),
+                    ScaleMode: sm,
+                    CustomScalePercent: pct,
+                    PaperSpec: paperCombo.SelectedItem?.ToString() ?? "a4",
+                    MarginTopPt: mPt,
+                    MarginBottomPt: mPt,
+                    MarginLeftPt: mPt,
+                    MarginRightPt: mPt,
+                    Copies: copies,
+                    AutoRotate: autoRotCheck.IsChecked == true);
+                result = new PrintChoice(false, null, cfg, outPath);
             }
             else
             {
@@ -567,8 +628,8 @@ internal static class CoreToolDialogs
         });
 
         win.Content = DialogHelpers.CreatePinnedDialogLayout(
-            "打印当前文档",
-            "可直接打印，或先自动 N 合 1 拼版再调用系统打印对话框。",
+            "打印 / 排版另存 PDF",
+            "可直接打印、先自动 N 合 1 拼版再打印，或按自定义页范围/缩放/纸张/边距另存为 PDF。",
             body,
             [cancel, go]);
         win.ShowDialog();

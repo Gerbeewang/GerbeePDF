@@ -1,6 +1,6 @@
 # GerbeePDF 功能使用教程
 
-> 适用版本：v0.4.0（macOS Universal 与 Windows x64 双端全功能齐平）。所有功能均本地离线运行，不上传文件、不需要账号。
+> 适用版本：v1.0.0（macOS Universal 与 Windows x64 双端全功能齐平）。所有功能均本地离线运行，不上传文件、不需要账号。
 > 快捷键对照：macOS 使用 `⌘`（如 `⌘O`/`⌘S`/`⌘Z`/`⌃⌘F`/`⇧⌘E`），Windows 使用 `Ctrl`（如 `Ctrl+O`/`Ctrl+S`/`Ctrl+Z`/`F11` 全屏/`Ctrl+Shift+E`）。
 > 下文从打开 GerbeePDF 开始：打开 App 后点击工具栏「打开」或把 PDF / 图片拖进窗口，即可看到左侧缩略图侧栏与中间阅读区。
 

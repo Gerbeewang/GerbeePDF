@@ -38,7 +38,21 @@ public enum MoreToolAction
     ColorConvert,
     AnalyzeElements,
     Workflow,
-    ExplorerMenu
+    ExplorerMenu,
+    Interleave,
+    Bleed,
+    Outline,
+    StraddleSeal,
+    BatchStamp,
+    InvoicePack,
+    MarkdownExport,
+    StructuredData,
+    RenameByContent,
+    RenameFromList,
+    AiAssistant,
+    Appearance,
+    BatchWorkflowV1,
+    RepairV1
 }
 
 /// <summary>
@@ -152,6 +166,20 @@ internal static class MoreAndEnhancementDialogs
             ("颜色与色域", "灰度 / 反色 / 调色 / CMYK", MoreToolAction.ColorConvert, true),
             ("元素体积分析", "定位最大图片/字体/内容流", MoreToolAction.AnalyzeElements, true),
             ("批量工作流", "串行组合压缩/水印/OCR 等步骤", MoreToolAction.Workflow, true),
+            ("批量工作流（高级）", "模板、多文件并发与失败重试", MoreToolAction.BatchWorkflowV1, false),
+            ("奇偶交错合并", "单面打印奇偶正面背面合并", MoreToolAction.Interleave, false),
+            ("出血与裁切线", "扩出血、TrimBox/BleedBox 与印前标记", MoreToolAction.Bleed, true),
+            ("文字转曲", "转为矢量轮廓，避免印刷缺字", MoreToolAction.Outline, true),
+            ("骑缝章", "跨页切分透明章图盖装订边", MoreToolAction.StraddleSeal, true),
+            ("批量盖章", "多文件九宫格/关键词批量盖章", MoreToolAction.BatchStamp, false),
+            ("发票识别拼版", "识别号码/金额，裁白边拼版汇总", MoreToolAction.InvoicePack, false),
+            ("导出 Markdown", "标题/段落/列表/表格结构化导出", MoreToolAction.MarkdownExport, true),
+            ("表格/键值导出", "导出 CSV / Excel XML / JSON", MoreToolAction.StructuredData, true),
+            ("按内文重命名", "提取发票号/日期/标题批量改名", MoreToolAction.RenameByContent, false),
+            ("按清单改名", "导入 CSV/TSV 或粘贴表格改名", MoreToolAction.RenameFromList, false),
+            ("AI 助手", "本地优先问答/摘要/智能目录", MoreToolAction.AiAssistant, true),
+            ("外观与暗黑模式", "浅色/深色主题与夜间反色/纸灰滤镜", MoreToolAction.Appearance, false),
+            ("诊断与修复 PDF", "检测结构问题并支持导出诊断 JSON", MoreToolAction.RepairV1, false),
             ("右键菜单管理", "一键启用 Windows 资源管理器菜单", MoreToolAction.ExplorerMenu, false),
         ]);
 

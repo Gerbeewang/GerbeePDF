@@ -337,9 +337,37 @@ public sealed record DocumentMetadata(
     string Creator = "",
     string Producer = "");
 
+public enum CropMode
+{
+    Hard,
+    Box
+}
+
 public sealed record CropOptions(
     PdfRectPt Rect,
-    IReadOnlyList<int>? PageIndices = null);
+    IReadOnlyList<int>? PageIndices = null,
+    CropMode Mode = CropMode.Hard);
+
+public enum ContentFitMode
+{
+    Contain,
+    Cover,
+    Stretch,
+    None
+}
+
+public enum ContentAlignment
+{
+    Center,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight
+}
 
 public enum PageSizePreset
 {
@@ -365,7 +393,10 @@ public sealed record ResizeOptions(
     bool ScaleContent = true,
     double Margin = 0,
     bool KeepOrientation = true,
-    PageOrientationOverride? Orientation = null);
+    PageOrientationOverride? Orientation = null,
+    ContentFitMode Fit = ContentFitMode.Contain,
+    ContentAlignment Alignment = ContentAlignment.Center,
+    int ExtraRotationDegrees = 0);
 
 public sealed record NUpOptions(
     int Columns = 2,
@@ -376,7 +407,11 @@ public sealed record NUpOptions(
     double Gap = 8,
     double Margin = 24,
     bool DrawBorder = true,
-    bool ShowPageNumbers = false);
+    bool ShowPageNumbers = false,
+    bool DrawCropMarks = false,
+    bool DrawRegistration = false,
+    bool AutoRotate = false,
+    IReadOnlyList<int>? PageIndices = null);
 
 public sealed record BookletOptions(
     double PaperWidthPt = 595.28,
@@ -384,7 +419,13 @@ public sealed record BookletOptions(
     bool Landscape = true,
     double Gap = 0,
     double Margin = 0,
-    bool DrawBorder = false);
+    bool DrawBorder = false,
+    int PerSheet = 2,
+    bool DrawFoldLine = false,
+    bool DrawCropMarks = false,
+    bool DrawRegistration = false,
+    bool AutoRotate = false,
+    IReadOnlyList<int>? PageIndices = null);
 
 public sealed record PosterOptions(
     double Scale = 2.0,

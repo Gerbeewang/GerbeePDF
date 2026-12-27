@@ -679,6 +679,7 @@ public partial class MainWindow : FluentWindow
         // 后台逐页异步渲染（高倍率时仅对当前及相邻页使用高 DPI，防止内存飙升）
         var focusPage = _currentPageIndex;
         var zoomNow = _zoom;
+        var displayMode = PdfAppearanceService.Load().PdfMode;
         var order = Enumerable.Range(0, _pageCount)
             .OrderBy(i => Math.Abs(i - focusPage))
             .ToList();
@@ -697,6 +698,10 @@ public partial class MainWindow : FluentWindow
                     var renderDpi = isNear ? Math.Clamp(110.0 * zoomNow, 72.0, 480.0) : 110.0;
                     var maxDim = isNear ? (zoomNow > 2.2 ? 4200 : 3200) : 1800;
                     var data = PdfRenderService.RenderPageToBgra(bytes, pIdx, renderDpi, false, false, maxDim, pw);
+                    if (displayMode != PdfDisplayFilterMode.Original)
+                    {
+                        data = PdfAppearanceService.ApplyDisplayFilter(data, displayMode);
+                    }
                     var bs = PdfRenderService.ToFrozenBitmapSource(data, 96.0);
                     Dispatcher.BeginInvoke(() =>
                     {
@@ -2140,6 +2145,22 @@ public partial class MainWindow : FluentWindow
         var pw = _session.CurrentPassword;
         var dst = _session.AllocateTempOutputPath("compress");
 
+        if (choice.ExactTarget && choice.TargetBytes.HasValue)
+        {
+            _ = RunBusyTaskAsync($"正在精确压缩到 {ByteSizeFormatter.Format(choice.TargetBytes.Value)}…", async progress =>
+                await Task.Run(() => PdfSizeTargetSolver.Solve(
+                    src, dst,
+                    new SizeTargetOptions(choice.TargetBytes.Value, KeepTextLayer: choice.KeepTextLayer, Password: pw),
+                    progress)),
+            sr =>
+            {
+                _session.CommitEditSnapshot(dst, $"精确压缩（目标 {ByteSizeFormatter.Format(sr.TargetBytes)}）", null);
+                ReloadActiveSnapshot(preservePageIndex: true);
+                SetStatus($"精确压缩：{ByteSizeFormatter.Format(sr.OriginalBytes)} → {ByteSizeFormatter.Format(sr.FinalBytes)}（误差 {sr.ErrorPercent:+0.0;-0.0;0}%）· {sr.Message}");
+            });
+            return;
+        }
+
         _ = RunBusyTaskAsync($"正在压缩（{choice.Preset.DisplayName()}）…", async progress =>
         {
             res = await Task.Run(() => PdfDocumentOperations.Compress(
@@ -2231,10 +2252,24 @@ public partial class MainWindow : FluentWindow
     private void OnPrintClick(object sender, RoutedEventArgs e)
     {
         if (!_session.HasDocument) return;
-        var choice = CoreToolDialogs.ShowPrintModeDialog(this);
+        var choice = CoreToolDialogs.ShowPrintModeDialog(this, _session.OutputAnchorPath ?? _session.DisplayFileName);
         if (choice is null) return;
         try
         {
+            if (choice.SaveAsPdfConfig is not null && !string.IsNullOrEmpty(choice.SaveAsPdfPath))
+            {
+                var selected = _selectedPages.OrderBy(i => i).ToList();
+                PdfPrintPreparation.PrepareToPdf(
+                    _session.ActiveWorkingPath!,
+                    choice.SaveAsPdfPath,
+                    choice.SaveAsPdfConfig,
+                    _session.CurrentPassword,
+                    _currentPageIndex,
+                    selected);
+                SetStatus($"已按打印排版参数另存为 PDF：{choice.SaveAsPdfPath}");
+                DialogHelpers.RevealInExplorer(choice.SaveAsPdfPath);
+                return;
+            }
             var ok = choice.IsNUp && choice.NUpOptions is not null
                 ? PrintService.PrintNUp(_session.ActiveWorkingPath!, choice.NUpOptions, _session.DisplayFileName, _session.CurrentPassword)
                 : PrintService.PrintPdf(_session.ActiveWorkingPath!, _session.DisplayFileName, _session.CurrentPassword);
@@ -2285,7 +2320,7 @@ public partial class MainWindow : FluentWindow
                 var current = PdfEnhancementService.ReadBookmarks(_session.ActiveWorkingPath!, _session.CurrentPassword);
                 var updated = MoreAndEnhancementDialogs.ShowBookmarksDialog(this, current, _currentPageIndex, _pageCount);
                 if (updated is not null)
-                    StageInPlaceEdit($"保存书签（{updated.Count} 项）", (s, d, pw, _) => PdfEnhancementService.WriteBookmarks(updated, s, d, pw));
+                    StageInPlaceEdit($"保存书签（{updated.Count} 项）", (s, d, pw, _) => PdfBookmarkService.WriteLossless(updated, s, d, pw));
                 break;
             }
             case MoreToolAction.FormsAndStamp:
@@ -2411,12 +2446,12 @@ public partial class MainWindow : FluentWindow
                 var src = _session.ActiveWorkingPath!;
                 var pw = _session.CurrentPassword;
                 _ = RunBusyTaskAsync("正在提取内嵌图片…", async p =>
-                    await Task.Run(() => PdfExtrasService.ExtractEmbeddedImages(src, r.OutputDirectory, r.Options, pw, p)),
+                    await Task.Run(() => PdfImageExtractorService.Extract(src, r.OutputDirectory, r.Options, pw, p)),
                     imgs =>
                     {
                         SetStatus($"共提取 {imgs.Count} 张内嵌图片到 {r.OutputDirectory}");
                         if (imgs.Count > 0) DialogHelpers.RevealInExplorer(r.OutputDirectory);
-                        else MessageBox.Show(this, "当前文档未检测到符合尺寸过滤条件的可解码内嵌图片。", "完成", MessageBoxButton.OK, MessageBoxImage.Information);
+                        else MessageBox.Show(this, "当前文档未检测到符合过滤条件的可解码内嵌图片。", "完成", MessageBoxButton.OK, MessageBoxImage.Information);
                     });
                 break;
             }
@@ -2487,6 +2522,82 @@ public partial class MainWindow : FluentWindow
             }
             case MoreToolAction.ExplorerMenu:
                 SettingsAndAboutDialogs.ShowSettingsWindow(this, _prefs, initialTabIndex: 1);
+                break;
+
+            case MoreToolAction.Interleave:
+                V1FeatureDialogs.ShowInterleaveDialog(this, _session.ActiveWorkingPath, _session.CurrentPassword);
+                break;
+
+            case MoreToolAction.Bleed:
+            {
+                var opt = V1FeatureDialogs.ShowBleedDialog(this);
+                if (opt is not null)
+                    StageInPlaceEdit("出血位与裁切线", (s, d, pw, _) => PdfMarkDrawer.ApplyBleed(s, d, opt, pw));
+                break;
+            }
+            case MoreToolAction.Outline:
+            {
+                var opt = V1FeatureDialogs.ShowOutlineDialog(this, _currentPageIndex, selected, _pageCount);
+                if (opt is not null)
+                    StageInPlaceEdit("文字转曲（Create Outlines）", (s, d, pw, p) => PdfOutlineService.Outline(s, d, opt, pw, p));
+                break;
+            }
+            case MoreToolAction.StraddleSeal:
+            {
+                var opt = V1FeatureDialogs.ShowStraddleSealDialog(this, _pageCount);
+                if (opt is not null)
+                    StageInPlaceEdit("盖骑缝章", (s, d, pw, _) => PdfSealAndStampService.ApplyStraddleSeal(s, d, opt, pw));
+                break;
+            }
+            case MoreToolAction.BatchStamp:
+                V1FeatureDialogs.ShowBatchStampDialog(this, _session.ActiveWorkingPath, _session.CurrentPassword);
+                break;
+
+            case MoreToolAction.InvoicePack:
+                V1FeatureDialogs.ShowInvoicePackDialog(this, _session.ActiveWorkingPath, _session.CurrentPassword);
+                break;
+
+            case MoreToolAction.MarkdownExport:
+                if (_session.ActiveWorkingPath is not null)
+                    V1FeatureDialogs.ShowMarkdownExportDialog(this, _session.ActiveWorkingPath, _session.CurrentPassword);
+                break;
+
+            case MoreToolAction.StructuredData:
+                if (_session.ActiveWorkingPath is not null)
+                    V1FeatureDialogs.ShowStructuredDataDialog(this, _session.ActiveWorkingPath, _session.CurrentPassword);
+                break;
+
+            case MoreToolAction.RenameByContent:
+                V1FeatureDialogs.ShowRenameByContentDialog(this, _session.ActiveWorkingPath, _session.CurrentPassword);
+                break;
+
+            case MoreToolAction.RenameFromList:
+                V1FeatureDialogs.ShowRenameFromListDialog(this, _session.CurrentPassword);
+                break;
+
+            case MoreToolAction.AiAssistant:
+                if (_session.ActiveWorkingPath is not null)
+                    V1FeatureDialogs.ShowAiAssistantDialog(this, _session.ActiveWorkingPath, _session.CurrentPassword,
+                        pIdx => ScrollToPage(pIdx),
+                        bms => StageInPlaceEdit($"AI 生成书签（{bms.Count} 项）", (s, d, pw, _) => PdfBookmarkService.WriteLossless(bms, s, d, pw)));
+                break;
+
+            case MoreToolAction.Appearance:
+            {
+                var next = V1FeatureDialogs.ShowAppearanceDialog(this);
+                if (next is not null)
+                {
+                    if (_session.ActiveWorkingPath is not null) BuildReaderPages();
+                    SetStatus($"外观已更新：{next.Theme} / 页面滤镜：{next.PdfMode}");
+                }
+                break;
+            }
+            case MoreToolAction.BatchWorkflowV1:
+                V1FeatureDialogs.ShowBatchWorkflowV1Dialog(this, _session.ActiveWorkingPath, _session.CurrentPassword);
+                break;
+
+            case MoreToolAction.RepairV1:
+                V1FeatureDialogs.ShowRepairV1Dialog(this, _session.ActiveWorkingPath, _session.CurrentPassword);
                 break;
         }
     }
