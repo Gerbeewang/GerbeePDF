@@ -65,6 +65,7 @@ func printUsage() {
       repair <pdf> --out <pdf> [--diagnose-only] [--report report.json] [--strength light|standard|salvage] [--allow-permission-bypass] [--deskew] [--password pw]
       flatten <pdf> --out <pdf> [--pages 1-3] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--keep-metadata]
       color <pdf> --mode grayscale|invert|adjust|cmyk --out <pdf> [--keep-vector] [--binarize 180] [--background-only] [--brightness 0] [--contrast 1] [--saturation 1] [--dpi 150]
+      stamp <pdf...> --seal seal.png --out <目录或pdf> [--pos bottom-right|center|top-left|...] [--margin 15mm] [--page last|first|all|odd|even|1-3] [--size 40mm] [--keyword 签章 --keyword-side right --keyword-gap 5mm] [--rect x,y,w,h] [--overwrite] [--ocr]
       straddle-seal <pdf> --seal seal.png --out <pdf> [--edge left|right|top] [--width 40mm] [--height 40mm] [--offset 5mm] [--pages all|odd|even|first|last|1-10]
       bleed <pdf> --out <pdf> [--bleed 3mm] [--mode extend|marks] [--fill edge|scale|white] [--marks crop,fold,register,colorbar,info] [--fold-at 105mm] [--mark-area 5mm]
       metadata <pdf> --out <pdf> [--title T] [--author A] [--subject S] [--keywords "k1,k2"] [--created YYYY-MM-DD] [--modified YYYY-MM-DD] [--out-dir <目录>]
@@ -81,7 +82,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "exact", "strict-below", "keep-text", "priority", "images", "no-page-comments", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "exact", "strict-below", "keep-text", "priority", "images", "no-page-comments", "overwrite", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -683,6 +684,41 @@ case "color":
     do {
         try ColorService.convert(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
         print("\(mode.displayName)完成 -> \(outPath)")
+    } catch { fail(error.localizedDescription) }
+
+case "stamp":
+    guard pos.count >= 1, let sealPath = flags["seal"], let outArg = flags["out"] else {
+        fail("用法: gerbeepdf stamp <pdf...> --seal seal.png --out <目录或pdf> [--pos bottom-right] [--margin 15mm] [--page last] [--size 40mm]")
+    }
+    do {
+        let (placement, selector) = try BatchStampService.parseCLIPlacement(
+            seal: URL(fileURLWithPath: sealPath), pos: flags["pos"], margin: flags["margin"],
+            page: flags["page"], size: flags["size"], keyword: flags["keyword"],
+            keywordSide: flags["keyword-side"], keywordGap: flags["keyword-gap"], absRect: flags["rect"])
+        let outURL = URL(fileURLWithPath: outArg)
+        var isDir: ObjCBool = false
+        let outIsDir = FileManager.default.fileExists(atPath: outURL.path, isDirectory: &isDir) ? isDir.boolValue
+            : pos.count > 1 || !outArg.lowercased().hasSuffix(".pdf")
+        let inputs = pos.map { URL(fileURLWithPath: $0) }
+        if inputs.count == 1 && !outIsDir {
+            // 单文件输出到指定 PDF 路径
+            let count = try BatchStampService.stamp(url: inputs[0], outputURL: outURL, placements: [placement],
+                                                    password: password, allowOCRForKey: switches.contains("ocr"))
+            print("盖章完成：\(count) 页 -> \(outArg)")
+        } else {
+            let options = BatchStampService.Options(placements: [placement], outputDirectory: outURL,
+                                                    suffix: "-盖章", overwrite: switches.contains("overwrite"),
+                                                    allowOCRForKey: switches.contains("ocr"), password: password)
+            let results = BatchStampService.stampBatch(urls: inputs, options: options)
+            for r in results {
+                if r.success { print("OK  \(URL(fileURLWithPath: r.inputPath).lastPathComponent) -> \(URL(fileURLWithPath: r.outputPath).lastPathComponent)（\(r.stampedPageCount) 页）") }
+                else { print("FAIL \(URL(fileURLWithPath: r.inputPath).lastPathComponent)：\(r.error ?? "未知错误")") }
+            }
+            let ok = results.filter { $0.success }.count
+            print("批量盖章完成：成功 \(ok) 个，失败 \(results.count - ok) 个")
+            if ok == 0 { exit(1) }
+        }
+        _ = selector
     } catch { fail(error.localizedDescription) }
 
 case "straddle-seal":

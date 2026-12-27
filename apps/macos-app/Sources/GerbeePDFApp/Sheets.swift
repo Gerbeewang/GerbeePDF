@@ -775,6 +775,7 @@ struct MetadataSheet: View {
                         toolButton("导出 Markdown", "doc.richtext", .teal) { st in st.showMarkdownExportSheet = true }
                         toolButton("出血与裁切线", "square.dashed", .orange) { st in st.showBleedSheet = true }
                         toolButton("骑缝章", "seal", .red) { st in st.showStraddleSealSheet = true }
+                        toolButton("批量盖章", "seal.fill", .pink) { st in st.showBatchStampSheet = true }
                     }
                 }
                 .padding(.trailing, 8)
