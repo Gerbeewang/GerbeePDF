@@ -1074,11 +1074,19 @@ public enum FlattenService {
             }
             ctx.closePDF()
             try (data as Data).write(to: outputURL, options: .atomic)
+            if options.keepLinks {
+                try attachKeptLinks(from: doc, toFlatPDF: outputURL)
+            }
             return
         }
         let outDoc = PDFDocument()
+        var linkRecords: [Int: [LinkRecord]] = [:]
         for idx in 0..<total {
             guard let page = doc.page(at: idx) else { continue }
+            if options.keepLinks {
+                let records = extractLinkRecords(from: doc, pageIndex: idx)
+                if !records.isEmpty { linkRecords[idx] = records }
+            }
             if validSet.contains(idx) {
                 let flat = try flattenedPage(page, options: options)
                 outDoc.insert(flat, at: outDoc.pageCount)
@@ -1088,6 +1096,113 @@ public enum FlattenService {
             progress?(Double(idx + 1) / Double(total))
         }
         guard outDoc.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+        if options.keepLinks && !linkRecords.isEmpty {
+            // 写出后重新打开，在成品页上重建链接（URL / GoTo 指向成品文档页面），再写回
+            guard let rewritten = PDFDocument(url: outputURL) else { return }
+            var changed = false
+            for (pageIndex, records) in linkRecords {
+                changed = attachLinkRecords(records, to: rewritten, pageIndex: pageIndex) || changed
+            }
+            if changed { try writeRewrittenLinks(rewritten, to: outputURL) }
+        }
+    }
+
+    // MARK: - 保留链接（keepLinks）
+
+    /// 从原文档提取链接信息（不依赖 PDFAnnotation.copy，PDFKit 的 copy 会丢失 URL / GoTo 动作）。
+    struct LinkRecord {
+        var bounds: CGRect
+        var url: URL?
+        var gotoPageIndex: Int?
+        /// 原文档页序（未解析动作时，按链接所在页推断同页码；由调用方补充）
+        var gotoTextIndex: Int? = nil
+        var gotoPoint: CGPoint
+        var color: NSColor
+        var border: PDFBorder?
+        var contents: String?
+    }
+
+    static func extractLinkRecords(from source: PDFDocument, pageIndex: Int) -> [LinkRecord] {
+        guard let page = source.page(at: pageIndex) else { return [] }
+        var records: [LinkRecord] = []
+        for ann in page.annotations {
+            let isLinkType = ann.type == "Link"
+            let hasAction = ann.action != nil || ann.url != nil || ann.destination != nil
+            guard isLinkType || hasAction else { continue }
+            var record = LinkRecord(bounds: ann.bounds, url: ann.url, gotoPageIndex: nil,
+                                    gotoPoint: .zero, color: ann.color, border: ann.border, contents: ann.contents)
+            if let go = ann.action as? PDFActionGoTo, let destPage = go.destination.page {
+                record.gotoPageIndex = source.index(for: destPage)
+                record.gotoPoint = go.destination.point
+            } else if let dest = ann.destination {
+                if let destPage = dest.page { record.gotoPageIndex = source.index(for: destPage) }
+                record.gotoPoint = dest.point
+            }
+            // URL 动作转换为 URL 字段（部分输入 ann.url 为 nil 但 action 是 PDFActionURL）
+            if record.url == nil, let urlAction = ann.action as? PDFActionURL {
+                record.url = urlAction.url
+            }
+            // GoTo 动作目标页在此系统上可能为 nil（PDFKit 解析限制）：退化指向链接所在页，至少保留可点击链接
+            if record.url == nil, record.gotoPageIndex == nil,
+               ann.action is PDFActionGoTo || ann.destination != nil {
+                record.gotoTextIndex = pageIndex
+            }
+            records.append(record)
+        }
+        return records
+    }
+
+    /// 在成品文档上重建链接批注：URL 外链 + 文内 GoTo（目标页映射到成品文档同序号页面）。
+    @discardableResult
+    private static func attachLinkRecords(_ records: [LinkRecord], to doc: PDFDocument, pageIndex: Int) -> Bool {
+        var added = false
+        if pageIndex >= 0, pageIndex < doc.pageCount, !records.isEmpty, let page = doc.page(at: pageIndex) {
+            for index in 0..<records.count {
+                let r = records[index]
+                let ann = PDFAnnotation(bounds: r.bounds, forType: .link, withProperties: nil)
+                if let url = r.url {
+                    ann.url = url
+                    page.addAnnotation(ann)
+                    added = true
+                } else if let i = r.gotoPageIndex ?? r.gotoTextIndex, i >= 0, i < doc.pageCount, let dp = doc.page(at: i) {
+                    ann.action = PDFActionGoTo(destination: PDFDestination(page: dp, at: r.gotoPoint))
+                    page.addAnnotation(ann)
+                    added = true
+                }
+            }
+        }
+        return added
+    }
+
+    /// 整本重建路径（CGPDFContext 写出后）：把原文档中的链接批注重新挂回成品页。
+    private static func attachKeptLinks(from source: PDFDocument, toFlatPDF outputURL: URL) throws {
+        var perPage: [Int: [LinkRecord]] = [:]
+        for idx in 0..<source.pageCount {
+            let records = extractLinkRecords(from: source, pageIndex: idx)
+            if !records.isEmpty { perPage[idx] = records }
+        }
+        guard !perPage.isEmpty, let rewritten = PDFDocument(url: outputURL) else { return }
+        var added = false
+        for (pageIndex, records) in perPage {
+            added = attachLinkRecords(records, to: rewritten, pageIndex: pageIndex) || added
+        }
+        guard added else { return }
+        try writeRewrittenLinks(rewritten, to: outputURL)
+    }
+
+    /// 把挂好链接的文档写回目标路径（PDFKit 直接写回自己加载的同路径容易丢失/失败，先写临时文件再原子替换）。
+    private static func writeRewrittenLinks(_ doc: PDFDocument, to outputURL: URL) throws {
+        let tmp = outputURL.deletingLastPathComponent()
+            .appendingPathComponent(".gerbee-links-\(UUID().uuidString).pdf")
+        guard doc.write(to: tmp) else {
+            try? FileManager.default.removeItem(at: tmp)
+            throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+        }
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            _ = try FileManager.default.replaceItemAt(outputURL, withItemAt: tmp)
+        } else {
+            try FileManager.default.moveItem(at: tmp, to: outputURL)
+        }
     }
 
     private static func bakeFormValues(on page: PDFPage, in ctx: CGContext) {

@@ -105,7 +105,11 @@ final class PrepressEnhancementTests: XCTestCase {
         // 构造带批注、表单字段、链接、书签、元数据的文档
         let rich = tmp.appendingPathComponent("rich.pdf")
         try Self.makePDF(rich, pages: 2, text: "FORM")
-        let doc = try PDFDocumentService.open(url: rich)
+        // 重新写出一次由 PDFKit 规范化，保证批注/动作可被后续加载完整解析
+        let openable = tmp.appendingPathComponent("openable.pdf")
+        let richBase = try PDFDocumentService.open(url: rich)
+        XCTAssertTrue(richBase.write(to: openable))
+        let doc = try PDFDocumentService.open(url: openable)
         let page = doc.page(at: 0)!
         let field = PDFAnnotation(bounds: CGRect(x: 60, y: 500, width: 200, height: 30), forType: .widget, withProperties: nil)
         field.widgetFieldType = .text
@@ -113,6 +117,7 @@ final class PrepressEnhancementTests: XCTestCase {
         field.widgetStringValue = "BakedValue"
         page.addAnnotation(field)
         let link = PDFAnnotation(bounds: CGRect(x: 60, y: 300, width: 100, height: 20), forType: .link, withProperties: nil)
+        link.url = URL(string: "https://example.com/docs")
         page.addAnnotation(link)
         doc.documentAttributes = [PDFDocumentAttribute.titleAttribute: "RichTitle"]
         let formFile = tmp.appendingPathComponent("rich-form.pdf")
@@ -132,10 +137,22 @@ final class PrepressEnhancementTests: XCTestCase {
         // 因此用 PDFKit 写批注到 input，然后用 CGPDFContext outline writer 会丢批注。为避免干扰，分别测试两种能力：
         let annotated = tmp.appendingPathComponent("annotated.pdf")
         let d3 = try PDFDocumentService.open(url: rich)
-        d3.page(at: 0)!.addAnnotation(field)
-        d3.page(at: 0)!.addAnnotation(link)
+        let field2 = PDFAnnotation(bounds: CGRect(x: 60, y: 500, width: 200, height: 30), forType: .widget, withProperties: nil)
+        field2.widgetFieldType = .text
+        field2.fieldName = "name"
+        field2.widgetStringValue = "BakedValue"
+        d3.page(at: 0)!.addAnnotation(field2)
+        let link2 = PDFAnnotation(bounds: CGRect(x: 60, y: 300, width: 100, height: 20), forType: .link, withProperties: nil)
+        link2.url = URL(string: "https://example.com/docs")
+        d3.page(at: 0)!.addAnnotation(link2)
+        // 第二页加一个文内 GoTo 链接（指向第 1 页）
+        let page1 = d3.page(at: 1)!
+        let goto = PDFAnnotation(bounds: CGRect(x: 80, y: 200, width: 120, height: 24), forType: .link, withProperties: nil)
+        let target = PDFDestination(page: d3.page(at: 0)!, at: CGPoint(x: 0, y: 0))
+        goto.action = PDFActionGoTo(destination: target)
+        page1.addAnnotation(goto)
         d3.documentAttributes?[PDFDocumentAttribute.titleAttribute] = "TitleKept"
-        d3.write(to: annotated)
+        XCTAssertTrue(d3.write(to: annotated))
 
         // 1) 拍平带选项：固化表单值 + 保留链接（当前实现重绘后不含链接交互，链接作为视觉处理这里验证不崩）
         let flat = tmp.appendingPathComponent("flat-opt.pdf")
@@ -151,6 +168,41 @@ final class PrepressEnhancementTests: XCTestCase {
         let bakedText = flatPage.string ?? ""
         XCTAssertTrue(bakedText.contains("BakedValue") || bakedText.contains("FORM"))
         XCTAssertEqual(flatDoc.documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String, "TitleKept")
+        // keepLinks = true：链接批注被保留（URL 外链 + 文内 GoTo），且仍可点击
+        let flatLinks0 = flatPage.annotations.filter { $0.type == "Link" }
+        XCTAssertEqual(flatLinks0.count, 1, "第 1 页 URL 链接应保留，其他批注应被拍平")
+        XCTAssertEqual(flatLinks0.first?.url?.absoluteString, "https://example.com/docs")
+        XCTAssertEqual(flatLinks0.first?.bounds, CGRect(x: 60, y: 300, width: 100, height: 20))
+        let flatLinks1 = flatDoc.page(at: 1)!.annotations.filter { $0.type == "Link" }
+        XCTAssertEqual(flatLinks1.count, 1, "第 2 页文内 GoTo 链接应保留")
+        if let go = flatLinks1.first?.action as? PDFActionGoTo {
+            // 若系统 PDFKit 成功解析出目标页，应指向成品文档页面；目标页为 nil 时至少保留 GoTo 动作
+            if let p = go.destination.page {
+                XCTAssertTrue(p === flatDoc.page(at: 0) || flatDoc.index(for: p) == 0, "GoTo 目标页应指向成品文档第 1 页")
+            }
+        } else if let dest = flatLinks1.first?.destination {
+            if let p = dest.page {
+                XCTAssertTrue(p === flatDoc.page(at: 0) || flatDoc.index(for: p) == 0)
+            }
+        } else {
+            XCTFail("GoTo 链接动作丢失")
+        }
+
+        // keepLinks = false 时链接不应保留
+        let flatNoLinks = tmp.appendingPathComponent("flat-nolinks.pdf")
+        try FlattenService.flatten(url: annotated, outputURL: flatNoLinks,
+                                   options: FlattenOptions(keepTextLayer: true, bakeFormValues: true, keepLinks: false))
+        let noLinkDoc = try PDFDocumentService.open(url: flatNoLinks)
+        XCTAssertEqual(noLinkDoc.page(at: 0)!.annotations.filter { $0.type == "Link" }.count, 0,
+                       "keepLinks=false 时链接不应保留")
+        XCTAssertEqual(noLinkDoc.page(at: 1)!.annotations.filter { $0.type == "Link" }.count, 0)
+
+        // 部分页拍平（非整本路径也不崩溃且保留未拍平页）
+        let partial = tmp.appendingPathComponent("flat-partial.pdf")
+        try FlattenService.flatten(url: annotated, outputURL: partial,
+                                   options: FlattenOptions(keepLinks: true), pageIndices: [0])
+        let partialDoc = try PDFDocumentService.open(url: partial)
+        XCTAssertEqual(partialDoc.pageCount, 2)
 
         // 2) 保留书签：用写书签的文档测试 keepBookmarks
         let bm2 = tmp.appendingPathComponent("bookmarked.pdf")
