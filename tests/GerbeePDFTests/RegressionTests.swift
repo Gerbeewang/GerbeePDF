@@ -506,7 +506,8 @@ final class RegressionTests: XCTestCase {
         let out = tmp.appendingPathComponent("land.pdf")
         let opts = PageLayoutService.ResizeOptions(targetPreset: .a4, orientation: .landscape)
         try PageLayoutService.changePageSize(url: src, options: opts, outputURL: out)
-        let size = try PDFDocumentService.open(url: out).page(at: 0)!.bounds(for: .mediaBox).size
+        let doc = try PDFDocumentService.open(url: out)
+        let size = doc.page(at: 0)!.bounds(for: .mediaBox).size
         XCTAssertGreaterThan(size.width, size.height, "--landscape 应输出横向")
     }
 

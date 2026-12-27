@@ -231,7 +231,8 @@ extension BleedTests {
         let opts = BleedService.Options(bleed: b, mode: .extend, fillMode: .edgeExtend,
                                         marks: .init(cropMarks: true), markArea: mark)
         _ = try BleedService.apply(url: srcFull, outputURL: out, options: opts)
-        let page = try PDFDocumentService.open(url: out).page(at: 0)!
+        let bleedDoc = try PDFDocumentService.open(url: out)
+        let page = bleedDoc.page(at: 0)!
         let img = PDFExtrasSupport.renderRGB(page: page, dpi: 72)!
         let rep = NSBitmapImageRep(cgImage: img)
         let scale: CGFloat = 1.0
@@ -268,7 +269,8 @@ extension BleedTests {
         let opts = BleedService.Options(bleed: b, mode: .extend, fillMode: .scaleOverflow,
                                         marks: .init(cropMarks: true), markArea: mark)
         _ = try BleedService.apply(url: srcFull, outputURL: out, options: opts)
-        let page = try PDFDocumentService.open(url: out).page(at: 0)!
+        let bleedDoc = try PDFDocumentService.open(url: out)
+        let page = bleedDoc.page(at: 0)!
         let img = PDFExtrasSupport.renderRGB(page: page, dpi: 72)!
         let rep = NSBitmapImageRep(cgImage: img)
         let mediaH = page.bounds(for: .mediaBox).height

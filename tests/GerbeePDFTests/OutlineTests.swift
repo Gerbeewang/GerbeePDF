@@ -167,8 +167,10 @@ extension OutlineTests {
         let out = tmp.appendingPathComponent("img-out.pdf")
         let r = try OutlineService.outline(url: src, outputURL: out, options: .init(verifyPixels: true, pixelDiffThreshold: 0.05))
         XCTAssertGreaterThan(r.maxPixelDiff, -1)
-        let before = NSBitmapImageRep(cgImage: PDFExtrasSupport.renderRGB(page: try PDFDocumentService.open(url: src).page(at: 0)!, dpi: 72)!)
-        let after = NSBitmapImageRep(cgImage: PDFExtrasSupport.renderRGB(page: try PDFDocumentService.open(url: out).page(at: 0)!, dpi: 72)!)
+        let beforeDoc = try PDFDocumentService.open(url: src)
+        let before = NSBitmapImageRep(cgImage: PDFExtrasSupport.renderRGB(page: beforeDoc.page(at: 0)!, dpi: 72)!)
+        let outlineDoc = try PDFDocumentService.open(url: out)
+        let after = NSBitmapImageRep(cgImage: PDFExtrasSupport.renderRGB(page: outlineDoc.page(at: 0)!, dpi: 72)!)
         // 底部（位图 y 较大处）应为红，顶部应为蓝，转曲前后一致
         let topY = 100, bottomY = before.pixelsHigh - 100, cx = before.pixelsWide / 2
         XCTAssertGreaterThan(after.colorAt(x: after.pixelsWide/2, y: topY)!.blueComponent, 0.7, "顶部应为蓝（图片未倒置）")

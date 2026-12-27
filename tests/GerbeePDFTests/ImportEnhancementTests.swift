@@ -59,7 +59,8 @@ final class ImportEnhancementTests: XCTestCase {
         let pages = try PDFImportService.importToPDF(inputURL: html, outputURL: out,
                                                      options: .init(htmlEngine: .text))
         XCTAssertEqual(pages, 1)
-        let text = try PDFDocumentService.open(url: out).page(at: 0)?.string ?? ""
+        let doc = try PDFDocumentService.open(url: out)
+        let text = doc.page(at: 0)?.string ?? ""
         XCTAssertTrue(text.contains("标题"))
     }
 
@@ -108,7 +109,8 @@ final class ImportEnhancementTests: XCTestCase {
         let out = tmp.appendingPathComponent("doc.pdf")
         let pages = try PDFImportService.importToPDF(inputURL: md, outputURL: out)
         XCTAssertGreaterThanOrEqual(pages, 1)
-        let text = try PDFDocumentService.open(url: out).page(at: 0)?.string ?? ""
+        let doc = try PDFDocumentService.open(url: out)
+        let text = doc.page(at: 0)?.string ?? ""
         XCTAssertTrue(text.contains("标题一"))
         XCTAssertTrue(text.contains("引用第一行"))
         XCTAssertTrue(text.contains("张三") && text.contains("2000"), "Markdown 表格内容应渲染")
@@ -155,7 +157,8 @@ final class ImportEnhancementTests: XCTestCase {
                                                      options: .init(pageSize: CGSize(width: 419.53, height: 595.28),
                                                                     margin: 20, fontSize: 14, scale: 1.5))
         XCTAssertEqual(pages, 1)
-        let size = try PDFDocumentService.open(url: out).page(at: 0)!.bounds(for: .mediaBox).size
+        let doc = try PDFDocumentService.open(url: out)
+        let size = doc.page(at: 0)!.bounds(for: .mediaBox).size
         XCTAssertEqual(size.width, 419.53, accuracy: 1)
         XCTAssertEqual(size.height, 595.28, accuracy: 1)
         XCTAssertEqual(LengthUnit.parsePoints("10mm") ?? 0, 28.3465, accuracy: 0.001)
