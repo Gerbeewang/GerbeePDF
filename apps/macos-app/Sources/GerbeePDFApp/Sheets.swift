@@ -872,7 +872,7 @@ struct MetadataSheet: View {
                     sectionHeader("安全与隐私")
                     LazyVGrid(columns: gridColumns, spacing: 10) {
                         toolButton("加密 / 解密", "lock", .blue) { st in st.showEncryptSheet = true }
-                        toolButton("真涂黑脱敏", "rectangle.fill", .black) { st in st.showRedactSheet = true }
+                        toolButton("真涂黑脱敏", "rectangle.fill", .primary) { st in st.showRedactSheet = true }
                         toolButton("清理元数据", "eraser", .orange) { st in runClearMetadata(st) }
                         toolButton("编辑文档属性", "tag", .cyan) { st in st.showEditMetadataSheet = true }
                         toolButton("离线 OCR", "text.viewfinder", .green) { st in st.showOCRCSheet = true }
