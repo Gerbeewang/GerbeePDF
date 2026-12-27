@@ -85,14 +85,14 @@ extension AppearanceTests {
         // 展示层滤镜辅助逻辑验证：CIFilter 构造全部非 nil（compactMap 后数量正确）
         let modes: [GerbeePDFDisplayMode] = [.original, .inverted, .grayscale, .paperGray]
         for mode in modes {
-            let filters: [CIFilter] = {
+            let filters: [CIFilter] = ({
                 switch mode {
                 case .original: return []
                 case .inverted: return [CIFilter(name: "CIColorInvert")].compactMap { $0 }
                 case .grayscale: return [CIFilter(name: "CIColorControls", parameters: [kCIInputSaturationKey: 0])].compactMap { $0 }
                 case .paperGray: return [CIFilter(name: "CIColorControls", parameters: [kCIInputSaturationKey: 0.2, kCIInputBrightnessKey: 0.15])].compactMap { $0 }
                 }
-            }
+            })()
             if mode == .original { XCTAssertTrue(filters.isEmpty) }
             else { XCTAssertFalse(filters.isEmpty) }
         }
