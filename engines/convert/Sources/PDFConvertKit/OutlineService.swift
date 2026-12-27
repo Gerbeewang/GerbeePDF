@@ -139,7 +139,7 @@ public enum OutlineService {
             throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
         }
         var unconvertible: [Int] = []
-        let rasterizedPages: [Int] = []
+        var rasterizedPages: [Int] = []
         var warnings: [String] = []
         var maxDiff = 0.0
 
@@ -152,7 +152,33 @@ public enum OutlineService {
                               kCGPDFContextCropBox as String: boxData] as CFDictionary)
             ctx.saveGState()
             if targets.contains(i) {
-                let outcome = renderOutlinedPage(page: page, options: options, context: ctx)
+                var outcome: RenderOutcome
+                if options.missingFontPolicy == .rasterize && !(fontsOnPage(page).isEmpty) {
+                    // rasterize 策略：直接栅格化整页（保留版式，非矢量），明确标注
+                    if let cg = Rasterizer.render(page: page, dpi: 200, maxPixelDimension: 3000) {
+                        ctx.draw(cg, in: box)
+                        rasterizedPages.append(i)
+                        outcome = RenderOutcome(hadUnresolvableText: false, hadUnsupportedOperator: false)
+                    } else {
+                        outcome = renderOutlinedPage(page: page, options: options, context: ctx)
+                    }
+                } else {
+                    outcome = renderOutlinedPage(page: page, options: options, context: ctx)
+                    if outcome.hadUnresolvableText && options.missingFontPolicy == .rasterize,
+                       let cg = Rasterizer.render(page: page, dpi: 200, maxPixelDimension: 3000) {
+                        // 近似字体也无法覆盖时，直接覆盖为栅格化页面（此时 ctx 已有旧内容，用重绘覆盖）
+                        ctx.saveGState()
+                        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+                        ctx.fill(box)
+                        ctx.draw(cg, in: box)
+                        ctx.restoreGState()
+                        rasterizedPages.append(i)
+                    }
+                }
+                if options.keepInvisibleTextLayer && !rasterizedPages.contains(i) {
+                    // 叠加不可见原文文本层（可搜索/复制，但不显示）
+                    drawInvisibleTextLayer(page: page, box: box, context: ctx)
+                }
                 if outcome.hadUnresolvableText {
                     unconvertible.append(i)
                     warnings.append("第 \(i + 1) 页含无法解析的字体编码（可能为 Type3/无 ToUnicode CID），已按近似字体转曲")
@@ -161,7 +187,13 @@ public enum OutlineService {
                     warnings.append("第 \(i + 1) 页含未支持的内容流操作符，已尽量保留可见内容（建议对比检查）")
                 }
             } else {
+                // 非目标页：按显示尺寸用页面自身 transform 正确绘制（旋转页不形变/不裁切）
+                let target = CGRect(origin: .zero, size: disp)
+                ctx.saveGState()
+                ctx.concatenate(page.transform(for: .mediaBox))
                 page.draw(with: .mediaBox, to: ctx)
+                ctx.restoreGState()
+                _ = target
             }
             ctx.restoreGState()
             ctx.endPDFPage()
@@ -236,6 +268,32 @@ public enum OutlineService {
                              hadUnsupportedOperator: state.hadUnsupported)
     }
 
+    /// 叠加不可见文本层（渲染模式 3：不显示但可搜索/复制）。
+    private static func drawInvisibleTextLayer(page: PDFPage, box: CGRect, context ctx: CGContext) {
+        guard let whole = page.selection(for: page.bounds(for: .mediaBox)) else { return }
+        let transform = page.transform(for: .mediaBox)
+        ctx.saveGState()
+        for line in whole.selectionsByLine() {
+            let text = (line.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let b = line.bounds(for: page)
+            guard b.width > 0.5, b.height > 0.5 else { continue }
+            let attr = line.attributedString ?? NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: max(6, b.height * 0.75))])
+            let ctLine = CTLineCreateWithAttributedString(attr as CFAttributedString)
+            let natural = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+            guard natural > 0.1 else { continue }
+            ctx.saveGState()
+            ctx.concatenate(transform)
+            ctx.setTextDrawingMode(.invisible)
+            ctx.translateBy(x: b.minX, y: b.minY + b.height * 0.15)
+            ctx.scaleBy(x: max(0.05, b.width / natural), y: 1)
+            ctx.textPosition = .zero
+            CTLineDraw(ctLine, ctx)
+            ctx.restoreGState()
+        }
+        ctx.restoreGState()
+    }
+
     /// 把 PDFKit 的一行文字按原位置绘制为 CoreText 矢量轮廓（不写入任何可选中文字）。
     private static func drawPDFKitLineOutline(line: PDFSelection, bounds: CGRect, page: PDFPage,
                                               options: Options, context ctx: CGContext,
@@ -254,7 +312,8 @@ public enum OutlineService {
         // 处理缺失字体策略：检测 attributedString 中的字体是否系统可用（PDFKit 可能返回已替换字体名）
         let firstFontName = (attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.fontName ?? ""
         let hasCJK = raw.unicodeScalars.contains { $0.value > 0x2E80 }
-        if options.missingFontPolicy == .box && !isLikelyInstalledFont(firstFontName) {
+        let rawFontMissing = !isLikelyInstalledFont(firstFontName)
+        if options.missingFontPolicy == .box && (rawFontMissing || pageHasMissingFont(page)) {
             ctx.saveGState()
             ctx.setStrokeColor(CGColor(gray: 0.5, alpha: 1))
             ctx.setLineWidth(0.5)
@@ -268,6 +327,8 @@ public enum OutlineService {
         let scaleX = bounds.width / natural
         // 基线位置：PDFKit 的 bounds 是文字包围盒，绘制时基线取 bounds.minY + 约 0.15 行高
         ctx.saveGState()
+        // PDFKit 的 bounds 用页面显示坐标，需要叠加页面旋转/变换以对齐显示画布
+        ctx.concatenate(page.transform(for: .mediaBox))
         ctx.translateBy(x: bounds.minX, y: bounds.minY + bounds.height * 0.15)
         ctx.scaleBy(x: max(0.05, scaleX), y: 1.0)
         let runs = (CTLineGetGlyphRuns(ctLine) as? [CTRun]) ?? []
@@ -299,6 +360,13 @@ public enum OutlineService {
     }
 
     private static func trimmedOrEmpty(_ s: String) -> String { s }
+
+    /// 页面字体字典中是否存在系统未安装的字体（用于 .box 策略判定，避免依赖 PDFKit 替换后的字体名）。
+    private static func pageHasMissingFont(_ page: PDFPage) -> Bool {
+        guard let cgPage = page.pageRef, let pageDict = cgPage.dictionary else { return false }
+        let fonts = parsePageFonts(resources: inheritedResources(of: pageDict))
+        return fonts.values.contains { !isLikelyInstalledFont($0.baseFont) }
+    }
 
     private static func isLikelyInstalledFont(_ name: String) -> Bool {
         let clean = stripSubsetPrefix(name)

@@ -174,7 +174,7 @@ enum OutlineInterpreter {
         OutlineInterpreter.set(table, "v") { scanner, info in
             guard let st = OutlineInterpreter.state(info), let v = OutlineInterpreter.popNumbers(scanner, 4) else { return }
             let p2 = CGPoint(x: v[0], y: v[1]), p3 = CGPoint(x: v[2], y: v[3])
-            st.path.addQuadCurve(to: p3, control: p2); st.currentPoint = p3
+            st.path.addCurve(to: p3, control1: st.currentPoint, control2: p2); st.currentPoint = p3
         }
         OutlineInterpreter.set(table, "y") { scanner, info in
             guard let st = OutlineInterpreter.state(info), let v = OutlineInterpreter.popNumbers(scanner, 4) else { return }
@@ -211,6 +211,9 @@ enum OutlineInterpreter {
         }
         OutlineInterpreter.set(table, "n") { _, info in
             guard let st = OutlineInterpreter.state(info) else { return }
+            if st.clipPending {
+                OutlineInterpreter.applyClip(st)
+            }
             st.path = CGMutablePath(); st.clipPending = false
         }
         OutlineInterpreter.set(table, "W") { _, info in
@@ -391,17 +394,27 @@ enum OutlineInterpreter {
         if stroke {
             st.ctx.addPath(path)
             st.ctx.setStrokeColor(st.strokeColor)
-            st.ctx.setLineWidth(max(0.01, st.lineWidth * max(0.01, hypot(st.ctm.a, st.ctm.b) > 0 ? 1 : 1)))
+            st.ctx.setLineWidth(max(0.01, st.lineWidth))
             st.ctx.setLineCap(st.lineCap); st.ctx.setLineJoin(st.lineJoin)
             st.ctx.strokePath()
         }
+        st.ctx.restoreGState()
+        // 裁剪操作符 W/W* 需在路径绘制后的持久 GState 中应用（在 save/restore 内 clip 会立即失效）
         if st.clipPending {
-            st.ctx.addPath(path)
-            if st.clipRuleEvenOdd { st.ctx.clip(using: .evenOdd) } else { st.ctx.clip() }
+            applyClip(st)
             st.clipPending = false
         }
-        st.ctx.restoreGState()
         st.path = CGMutablePath()
+    }
+
+    /// 把当前路径作为裁剪区应用到持久 GState（直到 PDF 的 Q 恢复）。直接作用于 ctx 当前状态，
+    /// 不包在 save/restore 里，否则 clip 会立即失效。
+    private static func applyClip(_ st: S) {
+        var transform = st.ctm.concatenating(st.pageToDisplay)
+        if let clipped = st.path.copy(using: &transform) {
+            st.ctx.addPath(clipped)
+            if st.clipRuleEvenOdd { st.ctx.clip(using: .evenOdd) } else { st.ctx.clip() }
+        }
     }
 
     private static func popColorComponents(_ scanner: CGPDFScannerRef, _ info: UnsafeMutableRawPointer?, stroke: Bool, symbol: Bool) {
@@ -486,6 +499,7 @@ enum OutlineInterpreter {
             let savedCTM = st.ctm
             st.ctm = matrix.concatenating(st.ctm)
             st.depth += 1
+            let savedResources = st.resources
             var formRes: CGPDFDictionaryRef?
             if CGPDFDictionaryGetDictionary(sd, "Resources", &formRes), let fr = formRes { st.resources = fr }
             let cs = CGPDFContentStreamCreateWithStream(stream, st.resources ?? resources, unsafeBitCast(0, to: CGPDFContentStreamRef.self))
@@ -495,6 +509,7 @@ enum OutlineInterpreter {
             CGPDFScannerRelease(scanner)
             CGPDFOperatorTableRelease(table)
             CGPDFContentStreamRelease(cs)
+            st.resources = savedResources
             st.depth -= 1
             st.ctm = savedCTM
             return
@@ -508,7 +523,7 @@ enum OutlineInterpreter {
         guard let raw = CGPDFStreamCopyData(stream, &fmt) else { return }
         let data = raw as Data
         var cg: CGImage?
-        if fmt.rawValue == CGPDFDataFormat.jpegEncoded.rawValue || fmt.rawValue == CGPDFDataFormat.jpegEncoded.rawValue {
+        if fmt.rawValue == CGPDFDataFormat.jpegEncoded.rawValue || fmt.rawValue == CGPDFDataFormat.JPEG2000.rawValue {
             if let src = CGImageSourceCreateWithData(data as CFData, nil) {
                 cg = CGImageSourceCreateImageAtIndex(src, 0, nil)
             }
@@ -524,10 +539,7 @@ enum OutlineInterpreter {
         st.ctx.saveGState()
         st.ctx.concatenate(st.pageToDisplay)
         st.ctx.concatenate(st.ctm)
-        let rect = CGRect(x: 0, y: 0, width: 1, height: 1)
-        // 图像在单位方形中：翻转 y（图像坐标自上而下，PDF 自下而上）
-        st.ctx.translateBy(x: rect.minX, y: rect.maxY)
-        st.ctx.scaleBy(x: 1, y: -1)
+        // Quartz 以左下原点绘制图像，与 PDF 图像坐标系一致，无需翻转（翻转会导致上下颠倒）
         st.ctx.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         st.ctx.restoreGState()
     }

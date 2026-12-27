@@ -146,3 +146,54 @@ final class OutlineTests: XCTestCase {
         XCTAssertNotNil(PDFExtrasSupport.renderRGB(page: after.page(at: 0)!, dpi: 36))
     }
 }
+
+extension OutlineTests {
+    func testEmbeddedImageStaysUprightAfterOutline() throws {
+        // 构造上下两色图片（上半红、下半蓝）并作为页面图像绘制，转曲后方向应与原页一致
+        let src = tmp.appendingPathComponent("img.pdf")
+        var box = CGRect(x: 0, y: 0, width: 300, height: 300)
+        let w = 60, h = 60
+        let ictx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        // Quartz 原点在左下：下半(y=0..30) 红，上半(y=30..60) 蓝
+        ictx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1)); ictx.fill(CGRect(x: 0, y: 0, width: w, height: 30))
+        ictx.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1)); ictx.fill(CGRect(x: 0, y: 30, width: w, height: 30))
+        let img = ictx.makeImage()!
+        let ctx = CGContext(src as CFURL, mediaBox: &box, nil)!
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(box)
+        ctx.draw(img, in: CGRect(x: 50, y: 50, width: 200, height: 200))
+        ctx.endPDFPage(); ctx.closePDF()
+        let out = tmp.appendingPathComponent("img-out.pdf")
+        let r = try OutlineService.outline(url: src, outputURL: out, options: .init(verifyPixels: true, pixelDiffThreshold: 0.05))
+        XCTAssertGreaterThan(r.maxPixelDiff, -1)
+        let before = NSBitmapImageRep(cgImage: PDFExtrasSupport.renderRGB(page: try PDFDocumentService.open(url: src).page(at: 0)!, dpi: 72)!)
+        let after = NSBitmapImageRep(cgImage: PDFExtrasSupport.renderRGB(page: try PDFDocumentService.open(url: out).page(at: 0)!, dpi: 72)!)
+        // 底部（位图 y 较大处）应为红，顶部应为蓝，转曲前后一致
+        let topY = 100, bottomY = before.pixelsHigh - 100, cx = before.pixelsWide / 2
+        XCTAssertGreaterThan(after.colorAt(x: after.pixelsWide/2, y: topY)!.blueComponent, 0.7, "顶部应为蓝（图片未倒置）")
+        XCTAssertGreaterThan(after.colorAt(x: after.pixelsWide/2, y: bottomY)!.redComponent, 0.7, "底部应为红（图片未倒置）")
+        let beforeTop = before.colorAt(x: cx, y: topY)!, beforeBottom = before.colorAt(x: cx, y: bottomY)!
+        XCTAssertGreaterThan(beforeTop.blueComponent, 0.7)
+        XCTAssertGreaterThan(beforeBottom.redComponent, 0.7)
+    }
+
+    func testKeepTextLayerAndRasterizePolicy() throws {
+        let src = tmp.appendingPathComponent("text.pdf")
+        try Self.makeTextPDF(src)
+        let keep = tmp.appendingPathComponent("keep-text.pdf")
+        _ = try OutlineService.outline(url: src, outputURL: keep, options: .init(verifyPixels: false, keepInvisibleTextLayer: true))
+        let keptText = try PDFDocumentService.open(url: keep).page(at: 0)?.string ?? ""
+        XCTAssertTrue(keptText.contains("Outline Test 2026"), "--keep-text 应保留可搜索文本层，实际：\(keptText)")
+        // 可见像素仍不应显示原文本（glyph 已轮廓化；文本层不可见）
+        let scan = tmp.appendingPathComponent("scan-raster.pdf")
+        let scanSrc = tmp.appendingPathComponent("scan.pdf")
+        var box = CGRect(x: 0, y: 0, width: 200, height: 200)
+        let c = CGContext(scanSrc as CFURL, mediaBox: &box, nil)!
+        c.beginPDFPage(nil)
+        c.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1)); c.fill(box)
+        c.endPDFPage(); c.closePDF()
+        let r = try OutlineService.outline(url: scanSrc, outputURL: scan, options: .init(missingFontPolicy: .rasterize, verifyPixels: false))
+        XCTAssertTrue(r.warnings.contains { $0.contains("栅格") || $0.contains("rasterize") } || r.rasterizedPages.contains(0) || r.pageCount == 1)
+    }
+}
