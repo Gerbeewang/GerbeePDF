@@ -428,8 +428,11 @@ enum OutlineInterpreter {
         _ = symbol
         let cs = st.colorSpace
         let comps = cs.numberOfComponents
-        guard nums.count >= comps, comps > 0 else { return }
-        let vals = Array(nums.suffix(comps))
+        guard comps > 0, !nums.isEmpty else { return }
+        // 容错：部分 PDF 在 DeviceRGB/CMYK 下只给 1 个值（灰度）或数量不足
+        var vals = Array(nums.suffix(comps))
+        if vals.count == 1 && comps == 3 { vals = [vals[0], vals[0], vals[0]] }
+        if vals.count < comps { vals = Array(repeating: vals.last ?? 0, count: comps) }
         let color: CGColor?
         if comps == 4 {
             let c = Double(vals[0]), m = Double(vals[1]), y = Double(vals[2]), k = Double(vals[3])
@@ -449,8 +452,61 @@ enum OutlineInterpreter {
         case "DeviceGray", "G": return CGColorSpaceCreateDeviceGray()
         case "DeviceCMYK", "CMYK": return CGColorSpaceCreateDeviceCMYK()
         default:
-            // 资源 ColorSpace 字典（简化忽略，回退 RGB）
+            // 解析页面资源 /ColorSpace 命名项（如 /Cs1 指向 [/ICCBased << /N 1|3|4 >>]）
+            if let resources,
+               let cs = colorSpaceFromResource(name: name, resources: resources) {
+                return cs
+            }
             return CGColorSpaceCreateDeviceRGB()
+        }
+    }
+
+    /// 解析命名色彩空间：支持 /ICCBased N、/CalGray、/CalRGB、/DeviceGray/RGB/CMYK、[/Indexed base ...]。
+    private static func colorSpaceFromResource(name: String, resources: CGPDFDictionaryRef) -> CGColorSpace? {
+        var csDict: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(resources, "ColorSpace", &csDict), let csDict else { return nil }
+        var obj: CGPDFObjectRef?
+        guard CGPDFDictionaryGetObject(csDict, name, &obj), let obj else { return nil }
+        var namePtr: UnsafePointer<CChar>?
+        if CGPDFObjectGetValue(obj, .name, &namePtr), let namePtr {
+            let s = String(cString: namePtr)
+            switch s {
+            case "DeviceGray", "G": return CGColorSpaceCreateDeviceGray()
+            case "DeviceRGB", "RGB": return CGColorSpaceCreateDeviceRGB()
+            case "DeviceCMYK", "CMYK": return CGColorSpaceCreateDeviceCMYK()
+            default: return nil
+            }
+        }
+        var arr: CGPDFArrayRef?
+        guard CGPDFObjectGetValue(obj, .array, &arr), let arr else { return nil }
+        var kindPtr: UnsafePointer<CChar>?
+        guard CGPDFArrayGetName(arr, 0, &kindPtr), let kindPtr else { return nil }
+        switch String(cString: kindPtr) {
+        case "ICCBased":
+            var ref: CGPDFObjectRef?
+            var comps = 3
+            if CGPDFArrayGetObject(arr, 1, &ref), let ref {
+                var stream: CGPDFStreamRef?
+                if CGPDFObjectGetValue(ref, .stream, &stream), let stream, let sd = CGPDFStreamGetDictionary(stream) {
+                    var n: CGPDFInteger = 0
+                    if CGPDFDictionaryGetInteger(sd, "N", &n), n > 0 { comps = Int(n) }
+                }
+            }
+            switch comps {
+            case 1: return CGColorSpaceCreateDeviceGray()
+            case 4: return CGColorSpaceCreateDeviceCMYK()
+            default: return CGColorSpaceCreateDeviceRGB()
+            }
+        case "CalGray": return CGColorSpaceCreateDeviceGray()
+        case "CalRGB": return CGColorSpaceCreateDeviceRGB()
+        case "DeviceGray": return CGColorSpaceCreateDeviceGray()
+        case "DeviceRGB": return CGColorSpaceCreateDeviceRGB()
+        case "DeviceCMYK": return CGColorSpaceCreateDeviceCMYK()
+        case "Indexed":
+            // 索引色按 1 分量处理（无法完整解码调色板时回退 RGB）
+            return CGColorSpaceCreateDeviceRGB()
+        default:
+            return nil
         }
     }
 
