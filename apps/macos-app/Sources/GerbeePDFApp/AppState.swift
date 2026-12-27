@@ -102,6 +102,10 @@ final class AppState: ObservableObject {
     // 任务状态
     @Published var isBusy = false
     @Published var busyMessage = ""
+    /// 当前运行任务的取消标记（线程安全；供精确求解等长任务检查）
+    let activeTaskToken = CancellationToken()
+    func cancelActiveTask() { activeTaskToken.cancel() }
+    nonisolated func isActiveTaskCancelled() -> Bool { activeTaskToken.isCancelled }
     @Published var progress: Double = 0
     @Published var toast: String?
     @Published var errorMessage: String?
@@ -756,6 +760,7 @@ final class AppState: ObservableObject {
     private func startTask(_ message: String, onSuccess: (@MainActor (String) -> Void)?,
                            onFailure: (@MainActor (String) -> Void)?,
                            operation: @escaping @Sendable (@escaping ProgressHandler) throws -> String) {
+        activeTaskToken.reset()
         isBusy = true
         busyMessage = message
         progress = 0
@@ -874,4 +879,14 @@ final class AppState: ObservableObject {
         let path = url.standardizedFileURL.path
         return path.hasPrefix(tmp) || path.hasPrefix("/private/tmp/") || path.hasPrefix("/tmp/")
     }
+}
+
+
+/// 跨线程取消标记（锁保护）。
+final class CancellationToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    func reset() { lock.lock(); cancelled = false; lock.unlock() }
+    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
 }

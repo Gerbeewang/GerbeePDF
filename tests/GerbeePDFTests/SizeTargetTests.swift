@@ -133,3 +133,14 @@ final class SizeTargetTests: XCTestCase {
         }
     }
 }
+
+extension SizeTargetTests {
+    func testCancellationThrows() throws {
+        let src = tmp.appendingPathComponent("noisy.pdf")
+        try Self.makeNoisyPDF(src, pages: 1, side: 300)
+        let opts = SizeTargetSolver.Options(targetBytes: 100_000, isCancelled: { true })
+        XCTAssertThrowsError(try SizeTargetSolver.solve(inputURL: src, outputURL: tmp.appendingPathComponent("cancel.pdf"), options: opts)) { err in
+            guard case PDFEngineError.cancelled = err else { return XCTFail("应抛出 cancelled，实际：\(err)") }
+        }
+    }
+}

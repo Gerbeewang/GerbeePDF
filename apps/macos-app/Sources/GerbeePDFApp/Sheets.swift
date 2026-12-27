@@ -374,6 +374,7 @@ struct CompressSheet: View {
         }.padding(22).frame(width: 560)
     }
 
+
     private func runCompress() {
         guard let url = state.documentURL else { return }
         let out = state.makeWorkingSnapshotURL(prefix: "compress")
@@ -382,9 +383,11 @@ struct CompressSheet: View {
         let password = state.currentPassword
         let page = state.currentPageIndex
         let exact = exactMode
+        let token = state.activeTaskToken
         let opts = SizeTargetSolver.Options(targetBytes: target ?? 1, tolerancePercent: tolerance,
                                             strictBelow: strictBelow, preferQuality: preferQuality,
-                                            keepTextLayer: keepText, password: password)
+                                            keepTextLayer: keepText, password: password,
+                                            isCancelled: { token.isCancelled })
         let keep = keepResult
         _ = keep
         dismiss()

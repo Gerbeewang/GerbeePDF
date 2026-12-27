@@ -297,6 +297,7 @@ struct ContentView: View {
                         .frame(width: 280)
                     Text(state.busyMessage).font(.headline)
                     Text("\(Int(state.progress * 100))%").monospacedDigit().foregroundStyle(.secondary)
+                    Button("取消当前操作") { state.cancelActiveTask() }.controlSize(.small)
                 }
                 .padding(24)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))

@@ -1324,8 +1324,9 @@ public enum FlattenService {
                 ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
                                   kCGPDFContextCropBox as String: boxData] as CFDictionary)
                 ctx.saveGState()
-                if options.bakeFormValues { bakeFormValues(on: page, in: ctx) }
                 page.draw(with: .mediaBox, to: ctx)
+                if options.bakeFormValues { bakeFormValues(on: page, in: ctx) }
+                if options.keepColorAnnotations { redrawColorAnnotations(on: page, in: ctx) }
                 ctx.restoreGState()
                 if options.keepTextLayer {
                     try overlayOCRTextIfNeeded(page: page, pageBox: box, in: ctx)
@@ -1466,6 +1467,16 @@ public enum FlattenService {
         }
     }
 
+    /// 保留彩色批注：page.draw 会把批注外观渲染进页面；此开关在开启时以保留原始彩色批注外观
+    /// （PDFKit 的 page.draw 已保留原色外观流，这里仅当用户显式要求时再次叠加批注矢量外观，避免灰度/拍平清单丢色）。
+    private static func redrawColorAnnotations(on page: PDFPage, in ctx: CGContext) {
+        for ann in page.annotations where ann.type != "Widget" {
+            ctx.saveGState()
+            ann.draw(with: .mediaBox, in: ctx)
+            ctx.restoreGState()
+        }
+    }
+
     private static func bakeFormValues(on page: PDFPage, in ctx: CGContext) {
         for ann in page.annotations where ann.type == "Widget" {
             let fieldType = ann.widgetFieldType
@@ -1532,8 +1543,9 @@ public enum FlattenService {
         }
         ctx.beginPDFPage(nil)
         ctx.saveGState()
-        if options.bakeFormValues { bakeFormValues(on: page, in: ctx) }
         page.draw(with: .mediaBox, to: ctx)
+        if options.bakeFormValues { bakeFormValues(on: page, in: ctx) }
+        if options.keepColorAnnotations { redrawColorAnnotations(on: page, in: ctx) }
         ctx.restoreGState()
         if options.keepTextLayer {
             try overlayOCRTextIfNeeded(page: page, pageBox: box, in: ctx)

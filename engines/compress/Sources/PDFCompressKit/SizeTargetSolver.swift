@@ -31,11 +31,13 @@ public enum SizeTargetSolver {
         /// 最大迭代次数（每阶段）与总时间预算（秒）
         public var maxIterations: Int
         public var timeBudget: TimeInterval
+        /// 可选取消回调（每轮评估前检查；命中后抛出 PDFEngineError.cancelled）
+        public var isCancelled: (@Sendable () -> Bool)?
 
         public init(targetBytes: Int64, tolerancePercent: Double = 2.0, strictBelow: Bool = false,
                     preferQuality: Bool = true, keepTextLayer: Bool = false, password: String? = nil,
                     minDPI: CGFloat = 72, maxDPI: CGFloat = 600, maxIterations: Int = 12,
-                    timeBudget: TimeInterval = 120) {
+                    timeBudget: TimeInterval = 120, isCancelled: (@Sendable () -> Bool)? = nil) {
             self.targetBytes = max(1, targetBytes)
             self.tolerancePercent = max(0, tolerancePercent)
             self.strictBelow = strictBelow
@@ -46,6 +48,7 @@ public enum SizeTargetSolver {
             self.maxDPI = max(minDPI, maxDPI)
             self.maxIterations = max(2, maxIterations)
             self.timeBudget = max(5, timeBudget)
+            self.isCancelled = isCancelled
         }
     }
 
@@ -88,8 +91,13 @@ public enum SizeTargetSolver {
         defer { try? fm.removeItem(at: work) }
 
         var iterations = 0
+        func checkCancelled() throws {
+            if options.isCancelled?() == true { throw PDFEngineError.cancelled }
+        }
+        try checkCancelled()
         // 单次评估：按 (dpi, quality) 渲染+编码整本，返回输出 PDF 字节数
         func evaluate(dpi: CGFloat, quality: CGFloat, to url: URL) throws -> Int64 {
+            try checkCancelled()
             iterations += 1
             try PDFCompressor.rasterizeCompress(doc: doc, dpi: dpi, jpegQuality: quality,
                                                 outputURL: url, keepTextLayer: options.keepTextLayer)
@@ -138,7 +146,9 @@ public enum SizeTargetSolver {
             // 当前 DPI 无法达标 → 阶段 2：降低 DPI 直到达标（二分 DPI）
             let lowD = options.minDPI
             let highD = dpi
-            let bytesAtMinD = (try? evaluate(dpi: lowD, quality: qMin, to: workFile)) ?? bytesAtMinQ
+            let bytesAtMinD: Int64
+            do { bytesAtMinD = try evaluate(dpi: lowD, quality: qMin, to: workFile) }
+            catch { throw error }
             record(bytes: bytesAtMinD, dpi: lowD, quality: qMin)
             if bytesAtMinD > Int64(upperLimit) {
                 // 即使最低 DPI + 最低质量也超标：返回最小可达
@@ -200,6 +210,7 @@ public enum SizeTargetSolver {
             let b = try evaluate(dpi: options.minDPI, quality: qMin, to: workFile)
             chosen = (b, options.minDPI, qMin)
         }
+        try checkCancelled()
         // 按最终参数重新输出到目标路径（若最后一次评估的参数即 chosen，可直接复制；为稳妥重新生成一次）
         let finalBytes: Int64
         if chosen.bytes > 0 {
