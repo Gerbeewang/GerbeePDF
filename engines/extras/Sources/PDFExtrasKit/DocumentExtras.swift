@@ -941,6 +941,9 @@ public enum MetadataService {
         if bookmarks.isEmpty {
             try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             guard doc.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+            if metadata.creationDate != nil || metadata.modificationDate != nil {
+                patchInfoDates(in: outputURL, creationDate: metadata.creationDate, modificationDate: metadata.modificationDate)
+            }
             return []
         }
         // 含书签：先用 PDFKit 写元数据到临时文件，再用 CGPDFContext 重建并回填书签 + Info 元数据
@@ -957,9 +960,95 @@ public enum MetadataService {
         }
         let hadAnnotations = doc.pageCount > 0 && (0..<doc.pageCount).contains { (doc.page(at: $0)?.annotations.isEmpty == false) }
         try rewriteWithOutlineAndMetadata(source: tmp, bookmarks: bookmarks, output: outputURL, metadata: effective)
+        if effective.creationDate != nil || effective.modificationDate != nil {
+            patchInfoDates(in: outputURL, creationDate: effective.creationDate, modificationDate: effective.modificationDate)
+        }
         var msg = "文档包含书签，已自动保留书签。"
         if hadAnnotations { msg += "注意：原文档含批注/表单，重建页面可能丢失其交互外观。" }
         return [WriteWarning(message: msg, hadBookmarks: true)]
+    }
+
+    /// 通过标准 PDF 增量更新修补 `/Info` 字典中的 `/CreationDate` 与 `/ModDate`
+    /// （修复 macOS 15 PDFKit `doc.write(to:)` 与 `CGPDFContext` 覆盖/忽略自定义创建日期的问题，无损保留书签与批注）。
+    private static func patchInfoDates(in url: URL, creationDate: Date?, modificationDate: Date?) {
+        guard creationDate != nil || modificationDate != nil,
+              var data = try? Data(contentsOf: url),
+              let latin = String(data: data, encoding: .isoLatin1) else { return }
+
+        func pdfDate(_ d: Date) -> String {
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.timeZone = TimeZone(secondsFromGMT: 0)
+            fmt.dateFormat = "'D:'yyyyMMddHHmmss'Z'"
+            return fmt.string(from: d)
+        }
+
+        // 查找最后一个 startxref 与经典 trailer 字典
+        guard let sxRange = latin.range(of: "startxref", options: .backwards) else { return }
+        let afterSx = latin[sxRange.upperBound...]
+        guard let prevXRefStr = afterSx.split(whereSeparator: { $0.isWhitespace }).first,
+              let prevXRef = Int(prevXRefStr) else { return }
+        guard let trRange = latin[..<sxRange.lowerBound].range(of: "trailer", options: .backwards),
+              let dOpen = latin[trRange.upperBound...].range(of: "<<"),
+              let dClose = latin[dOpen.upperBound...].range(of: ">>") else { return }
+        let trailerDict = String(latin[dOpen.upperBound..<dClose.lowerBound])
+
+        func intMatch(_ pattern: String, in text: String) -> Int? {
+            guard let re = try? NSRegularExpression(pattern: pattern),
+                  let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                  let r = Range(m.range(at: 1), in: text) else { return nil }
+            return Int(text[r])
+        }
+        guard let sizeVal = intMatch(#"/Size\s+(\d+)"#, in: trailerDict),
+              let rootVal = intMatch(#"/Root\s+(\d+)\s+0\s+R"#, in: trailerDict) else { return }
+
+        let existingInfoNum = intMatch(#"/Info\s+(\d+)\s+0\s+R"#, in: trailerDict)
+        let targetInfoNum = existingInfoNum ?? sizeVal
+        let newSize = existingInfoNum == nil ? sizeVal + 1 : sizeVal
+
+        // 提取原 /Info 字典正文（若存在）
+        var infoBody = ""
+        if let infoNum = existingInfoNum,
+           let objRe = try? NSRegularExpression(pattern: "(?:^|\\r|\\n)\(infoNum)\\s+0\\s+obj\\s*<<([\\s\\S]*?)>>\\s*endobj") {
+            let matches = objRe.matches(in: latin, range: NSRange(latin.startIndex..., in: latin))
+            if let last = matches.last, let r = Range(last.range(at: 1), in: latin) {
+                infoBody = String(latin[r])
+            }
+        }
+
+        // 移除已有 /CreationDate 与 /ModDate 后写入新值
+        func stripKey(_ key: String, from body: inout String) {
+            let pattern = "/\(key)\\s*(?:\\([^)]*\\)|<[0-9A-Fa-f]*>)"
+            if let re = try? NSRegularExpression(pattern: pattern) {
+                body = re.stringByReplacingMatches(in: body, range: NSRange(body.startIndex..., in: body), withTemplate: "")
+            }
+        }
+        if let c = creationDate {
+            stripKey("CreationDate", from: &infoBody)
+            infoBody += " /CreationDate (\(pdfDate(c)))"
+        }
+        if let m = modificationDate {
+            stripKey("ModDate", from: &infoBody)
+            infoBody += " /ModDate (\(pdfDate(m)))"
+        }
+
+        if !data.isEmpty && data.last != 0x0A { data.append(0x0A) }
+        let objOffset = data.count
+        let objStr = "\(targetInfoNum) 0 obj\n<< \(infoBody.trimmingCharacters(in: .whitespacesAndNewlines)) >>\nendobj\n"
+        guard let objData = objStr.data(using: .isoLatin1) else { return }
+        data.append(objData)
+        let xrefOffset = data.count
+        let xrefStr = String(format: "xref\n%d 1\n%010d 00000 n \ntrailer\n<< /Size %d /Root %d 0 R /Info %d 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n",
+                             targetInfoNum, objOffset, newSize, rootVal, targetInfoNum, prevXRef, xrefOffset)
+        guard let xrefData = xrefStr.data(using: .isoLatin1) else { return }
+        data.append(xrefData)
+        // 写到临时文件并校验可打开后再覆盖原文件，确保安全
+        let tmp = url.deletingLastPathComponent().appendingPathComponent(".gerbee-meta-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        if (try? data.write(to: tmp)) != nil, CGPDFDocument(tmp as CFURL) != nil {
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.moveItem(at: tmp, to: url)
+        }
     }
 
     /// 使用 CGPDFContext 的 documentInfo 写元数据，同时通过 CGPDFContextSetOutline 保留书签。
