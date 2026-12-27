@@ -1,3 +1,6 @@
+# Local LLM runtime dependencies (scripts/bootstrap-llm.sh); do not commit
+Vendor/
+
 # macOS
 .DS_Store
 *.swp
@@ -36,3 +39,4 @@ apps/windows-app/.vs/
 # 本地代码审计报告（仅本地留存，不上传 GitHub）
 audit/
 BUG_AUDIT_REPORT.md
+*.gguf

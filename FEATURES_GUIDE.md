@@ -89,7 +89,7 @@
 | 颜色与色域 | 点「更多」→「颜色与色域」→ 选模式（转为灰度 / 反色 / 调整色彩 / 转换为 CMYK）→ 灰度可勾「**保持矢量**（文字仍可选中/搜索）」与「**二值化**阈值」；反色可勾「**仅背景反色**（文字保持黑色）」→ 可点「预览对比」看前后缩略图 → 调到需要的亮度 / 对比度 / 饱和度与输出 DPI → 点「开始转换」。 |
 | 印前处理链（拍平 + 转色 + 改属性） | 点「更多」→「印前处理链」→ 勾选要组合的步骤（拍平含保留文本层/固化表单/书签/元数据；颜色转换含矢量灰度/二值化/仅背景反色；文档属性）→ 点「执行印前处理链」，一次输出单个新文件。 |
 | 元素体积分析 | 点「更多」→「元素体积分析」，列出文档中体积最大的对象（图片、字体、内容流等），可帮你判断该怎么压缩。 |
-| AI 助手（问答 / 总结 / 智能目录） | 点「更多」→「AI 助手」：**本地优先**（macOS 26+ 且系统模型可用时用 Apple 设备端 FoundationModels 生成，否则自动降级为本地抽取式兜底，不联网；外部 API 默认关闭）。可「加载/索引文档内容」（扫描件可勾 OCR）→ ① **AI 问答**：输入问题，回答只依据文档片段并附页码出处（点击引用跳转），文档外问题明确拒答；② **长文档总结**：按章节生成摘要与要点，可导出 Markdown；③ **智能目录**：从标题层级生成目录树，点击跳转，可「写入书签并另存为…」。如需外部 API：系统设置 →「AI 助手」中勾选启用会弹出首次上传确认，配置 Base URL / 模型，API Key 仅保存到系统钥匙串。 |
+| AI 助手（本地大模型 / 在线 API 问答与总结） | 点「更多」→「AI 助手」（或按 `⇧⌘A`）。**首次使用**会弹出引导：可一键下载推荐本地模型（Qwen3.5-4B，约 3GB，全程离线）；不想安装可直接选「去配置 API…」或「暂不设置」。顶部切换 **本地模型 / 在线 API**，同一行可选择已安装的本地 GGUF 模型或已配置的 API。打开 PDF 后**自动提取文字**（文本层优先，扫描页自动用 Apple Vision OCR；也可点「重新提取文档文字」）→ ① **AI 问答**：整份文档喂给大模型，回答带页码引用（点击跳转）；② **长文档总结**：由大模型生成「一句话总结 / 核心要点 / 分章概述 / 结论」并可导出 Markdown，超长文档先分块总结再汇总；③ **智能目录**：从标题层级生成目录树，可编辑并「写入书签并另存为…」。**AI 设置**（助手顶部按钮）：本地模型下载/导入/切换/删除（内置 Qwen3.5-4B/4B-Q8/9B、Qwen3-4B，支持导入任意 GGUF；模型存于 `~/Library/Application Support/GerbeePDF/LLMModels`，独立于 App）；在线 API 多配置（内置 OpenAI、DeepSeek、通义千问、硅基流动、智谱 GLM、Kimi、OpenRouter、MiniMax、本地 Ollama 预设，选预设自动填 Base URL 与推荐模型，可「获取列表」、测试连接、设默认；首次启用需确认上传，API Key 仅存系统钥匙串）；推理参数（上下文 / 温度 / 最大 tokens / GPU 层数）与内存管理（空闲自动退出推理进程，可立即释放内存）。 |
 | 发票识别与拼版 | 点「更多」→「发票识别拼版」→ 添加 PDF/文件夹 → 点「识别发票」查看每张类型（专票/普票/电子发票/行程单）、发票号、日期、金额（可手工修正）→ 选每张张数（2/4/6/8）、纸张（A4/A5）、方向、排序（原顺序/金额/日期）、裁白边/汇总行/发票标签 → 点「生成拼版 PDF…」。横向发票会自动旋转，页脚显示本页合计与总计。 |
 | 表格与键值结构化导出 | 点「更多」→「表格/键值导出」→ 选「表格导出」或「键值对导出」→ 选格式（CSV / Excel 2003 XML(.xls) / JSON）、范围、是否 OCR 与跨页合并（键值可选发票/合同/运单规则）→ 点「识别表格 / 提取键值」→ 表格可逐格修改列名/删行 → 点「导出…」。CSV 带 UTF-8 BOM 兼容 Excel 中文；JSON 保留合并单元格 rowspan/colspan 与来源页码。 |
 
@@ -163,7 +163,7 @@
 | 小册子 | `gerbeepdf booklet file.pdf --out booklet.pdf [--per-sheet 2|4] [--paper a4] [--landscape] [--marks] [--fold] [--pages 1-8]` |
 | 海报分块 | `gerbeepdf poster file.pdf --out poster.pdf --scale 2` |
 | 一页拆两半 | `gerbeepdf halve file.pdf --out half.pdf --vertical` |
-| AI 摘要 / 目录 / 问答 | `gerbeepdf summary file.pdf --out summary.md`；`gerbeepdf toc file.pdf --out toc.md [--write-bookmarks out.pdf]`；`gerbeepdf ask file.pdf --question "营收多少"` |
+| AI 摘要 / 目录 / 问答 | `gerbeepdf summary file.pdf --out summary.md [--engine local|api] [--model path.gguf] [--ocr]`；`gerbeepdf toc file.pdf --out toc.md [--write-bookmarks out.pdf]`；`gerbeepdf ask file.pdf --question "营收多少" [--engine local|api] [--model path.gguf] [--json]`（安装本地模型后默认走本地大模型） |
 | 出血位与裁切线 | `gerbeepdf bleed file.pdf --out out.pdf [--bleed 3mm] [--mode extend|marks] [--fill edge|scale|white] [--marks crop,fold,register,colorbar,info] [--fold-at 105mm] [--mark-area 5mm]` |
 | 修复 PDF | `gerbeepdf repair broken.pdf --out fixed.pdf [--diagnose-only] [--strength light|standard|salvage] [--report report.json] [--deskew] [--allow-permission-bypass]` |
 | 拍平批注表单 | `gerbeepdf flatten file.pdf --out flat.pdf [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--keep-metadata]` |

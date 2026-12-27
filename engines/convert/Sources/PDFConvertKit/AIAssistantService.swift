@@ -5,9 +5,6 @@ import PDFCoreKit
 import PDFKit
 import NaturalLanguage
 import CoreGraphics
-#if canImport(FoundationModels)
-import FoundationModels
-#endif
 
 // MARK: - 检索与索引（本地、纯 Swift）
 
@@ -210,20 +207,7 @@ public enum DocumentIndexer {
 
 // MARK: - AI 问答 / 总结 / 目录
 
-/// AI 引擎类型（本地模型 / 外部 API / 抽取式兜底）。
-public enum AIEngineKind: String, Codable, Sendable {
-    case foundationModels
-    case externalAPI
-    case extractive
-
-    public var displayName: String {
-        switch self {
-        case .foundationModels: return "Apple 本地模型（FoundationModels）"
-        case .externalAPI: return "外部 API（用户配置）"
-        case .extractive: return "本地抽取式兜底"
-        }
-    }
-}
+// AIEngineKind 定义在 AIEngineRouter.swift（localLLM / externalAPI；extractive 仅作内部兜底）。
 
 public struct AIAvailability: Sendable, Equatable {
     public var available: Bool
@@ -255,6 +239,8 @@ public struct AISummary: Codable, Sendable, Equatable {
     public var abstract: String
     public var sections: [SectionSummary]
     public var engine: AIEngineKind
+    /// 要点列表（大模型总结时生成；抽取式兜底时为空，UI 可回退到章节要点）
+    public var keyPoints: [String] = []
     public struct SectionSummary: Codable, Sendable, Equatable {
         public var heading: String
         public var pageIndex: Int
@@ -279,26 +265,17 @@ public struct TOCOutline: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// 本地优先 AI 助手服务：
-/// - macOS 26+ 且系统模型可用时使用 FoundationModels（用 `#if canImport(FoundationModels)` + `@available(macOS 26.0, *)` 隔离）；
-/// - 否则自动降级为纯本地抽取式（NLTagger + 词频句子打分）；
-/// - 外部 API 默认关闭，不自动联网。
+/// AI 助手服务：
+/// - 两种用户可见引擎：本地 GGUF 大模型（离线）与在线 API（OpenAI 兼容，需用户确认上传）；
+/// - 两者都不可用或调用失败时，内部自动降级为本地抽取式兜底（不作为用户可选引擎）。
 public enum AIAssistantService {
 
-    /// 当前可用引擎检测。
+    /// 当前引擎可用性（兼容旧接口）：AI 助手仅使用「本地 GGUF 模型」与「在线 API」两种引擎；
+    /// 只有两者都不可用时才由内部抽取式兜底，不再使用 Apple 设备端模型。
     public static func availability() -> AIAvailability {
-        #if canImport(FoundationModels)
-        if #available(macOS 26.0, *) {
-            // 运行期再次检查系统模型可用性（设备/地区/语言）
-            let check = FoundationModelsBridge.systemAvailability()
-            if check.available {
-                return AIAvailability(available: true, reason: "系统本地模型可用（全程离线）", engine: .foundationModels)
-            } else {
-                return AIAvailability(available: false, reason: check.reason + "；已降级为本地抽取式", engine: .extractive)
-            }
-        }
-        #endif
-        return AIAvailability(available: false, reason: "当前系统不满足 FoundationModels（需 macOS 26+）；使用本地抽取式兜底", engine: .extractive)
+        return AIAvailability(available: false,
+                              reason: "请在 AI 助手中安装本地模型或切换到在线 API",
+                              engine: .extractive)
     }
 
     /// 本地抽取式问答：返回基于文档的抽取句 + 页码引用；与问题无关时明确拒答。
@@ -508,26 +485,28 @@ public enum AIAssistantService {
     }
 }
 
-// MARK: - 异步生成（FoundationModels → 外部 API → 抽取式兜底）
+// MARK: - 异步生成（本地 GGUF / Apple 设备端 → 在线 API → 抽取式兜底）
 
 public extension AIAssistantService {
 
-    /// 生成引擎选择与状态描述。
+    /// 生成引擎选择与状态描述（兼容旧接口）。
     static func resolvedEngine(config: ExternalAIConfig = ExternalAIConfigStore.load()) -> (engine: AIEngineKind, reason: String) {
-        let av = availability()
-        if av.engine == .foundationModels { return (.foundationModels, av.reason) }
         if ExternalAIUploadGate.isReady(config: config, hasAPIKey: ExternalAIConfigStore.hasAPIKey()) {
-            return (.externalAPI, "Apple 本地模型不可用（\(av.reason)）；使用已确认的外部 API")
+            return (.externalAPI, "使用已确认的在线 API")
         }
-        return (.extractive, av.reason)
+        return (.extractive, "尚未安装本地模型或配置在线 API")
     }
 
-    /// 异步回答：优先 FoundationModels，其次已确认的外部 API，最后抽取式兜底；
-    /// 任何生成失败都自动降级到抽取式（不崩溃、不静默联网）。
+    /// 异步回答：
+    /// - 新路径（`owner`/`preference` 非空）：按用户在 AI 助手中的引擎选择（本地 GGUF / 在线 API / Apple 设备端）调用真实大模型；
+    /// - 旧路径（兼容测试与旧调用）：优先 FoundationModels，其次已确认的外部 API，最后抽取式兜底；
+    /// - 任何生成失败都会通过 `onError` 上报并自动降级到抽取式（不崩溃、不静默联网）。
     static func answerAsync(question: String, chunks: [DocumentChunk], topK: Int = 4,
                             config: ExternalAIConfig = ExternalAIConfigStore.load(),
                             externalAPIKey: String? = nil,
                             allowExternal: Bool = true,
+                            preference: AIEnginePreference? = nil,
+                            providerID: UUID? = nil,
                             onError: (@Sendable (String) -> Void)? = nil) async -> AIAnswer {
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
@@ -542,22 +521,23 @@ public extension AIAssistantService {
         let fallback = extractedAnswer(question: q, hits: hits)
         let prompt = AIAssistantPrompts.qaPrompt(question: q, hits: hits)
 
-        // 1) FoundationModels 本地模型
-        if availability().engine == .foundationModels {
-            #if canImport(FoundationModels)
-            if #available(macOS 26.0, *) {
-                do {
-                    let text = try await FoundationModelsBridge.generate(instructions: AIAssistantPrompts.qaInstructions,
-                                                                        prompt: prompt)
-                    return AIAnswer(question: q, answer: text, citations: fallback.citations,
-                                    engine: .foundationModels, grounded: true)
-                } catch {
-                    onError?("本地模型生成失败，已降级：\(error.localizedDescription)")
-                }
+        // 新路径：遵循用户明确选择的引擎（含本地 GGUF 大模型），失败报错后再尝试其他真实引擎，最终抽取式兜底
+        if let preference {
+            do {
+                let result = try await AIEngineRouter.generate(
+                    AIGenerateRequest(system: AIAssistantPrompts.qaInstructions,
+                                      user: prompt, temperature: 0.2, maxTokens: 1024,
+                                      providerID: providerID),
+                    preference: preference, providerID: providerID, onError: onError)
+                return AIAnswer(question: q, answer: result.text, citations: fallback.citations,
+                                engine: result.engine, grounded: true)
+            } catch {
+                onError?(error.localizedDescription)
+                return fallback
             }
-            #endif
         }
-        // 2) 外部 API（必须开启 + 已确认上传 + Key 就绪）
+
+        // 兼容旧路径（无 preference 时）：已确认上传的外部 API → 抽取式兜底
         if allowExternal && ExternalAIUploadGate.isReady(config: config, hasAPIKey: externalAPIKey != nil || ExternalAIConfigStore.hasAPIKey()),
            let key = externalAPIKey ?? ExternalAIConfigStore.apiKey() {
             do {
@@ -608,115 +588,438 @@ public extension AIAssistantService {
         return AIAnswer(question: q, answer: answerText, citations: citations, engine: .extractive, grounded: true)
     }
 
-    /// 异步长文档总结：章节摘要 + 全文摘要，优先本地模型 / 已确认外部 API，失败自动降级抽取式。
+    /// 旧版分章节摘要（按 chunks 的 heading 分组）：仅在线 API 增强或抽取式基线（兼容旧调用）。
     static func summarizeAsync(chunks: [DocumentChunk], maxSections: Int = 12,
                                config: ExternalAIConfig = ExternalAIConfigStore.load(),
                                externalAPIKey: String? = nil,
                                allowExternal: Bool = true,
                                onError: (@Sendable (String) -> Void)? = nil) async -> AISummary {
         let baseline = summarize(chunks: chunks, maxSections: maxSections)
-        let useFM = availability().engine == .foundationModels
         let key = externalAPIKey ?? ExternalAIConfigStore.apiKey()
         let useExternal = allowExternal && ExternalAIUploadGate.isReady(config: config, hasAPIKey: key != nil)
-        guard useFM || useExternal else { return baseline }
+        guard useExternal, let key else { return baseline }
 
         var sections: [AISummary.SectionSummary] = []
         var generatedBy: AIEngineKind?
         for sec in baseline.sections {
-            // 找到对应章节文本（按 heading 匹配 chunk）
             let text = chunks.filter { $0.heading == sec.heading && $0.text != $0.heading }
                 .map { $0.text }.joined(separator: "\n")
             let promptText = AIAssistantPrompts.truncate(text.isEmpty ? sec.summary : text, maxChars: 2400)
-            var summaryText: String?
-            if useFM {
-                #if canImport(FoundationModels)
-                if #available(macOS 26.0, *) {
-                    do {
-                        summaryText = try await FoundationModelsBridge.generate(
-                            instructions: AIAssistantPrompts.summaryInstructions,
-                            prompt: AIAssistantPrompts.sectionPrompt(heading: sec.heading, text: promptText))
-                        if summaryText != nil { generatedBy = .foundationModels }
-                    } catch { onError?("本地模型章节摘要失败：\(error.localizedDescription)") }
-                }
-                #endif
+            do {
+                let summaryText = try await ExternalAIClient.chat(
+                    config: config, apiKey: key, system: AIAssistantPrompts.summaryInstructions,
+                    user: AIAssistantPrompts.sectionPrompt(heading: sec.heading, text: promptText),
+                    temperature: 0.2, maxTokens: 256)
+                var updated = sec
+                if !summaryText.isEmpty { updated.summary = summaryText; generatedBy = .externalAPI }
+                sections.append(updated)
+            } catch {
+                onError?("外部 API 章节摘要失败：\(error.localizedDescription)")
+                sections.append(sec)
             }
-            if summaryText == nil, useExternal, let key {
-                do {
-                    summaryText = try await ExternalAIClient.chat(
-                        config: config, apiKey: key, system: AIAssistantPrompts.summaryInstructions,
-                        user: AIAssistantPrompts.sectionPrompt(heading: sec.heading, text: promptText),
-                        temperature: 0.2, maxTokens: 256)
-                    if summaryText != nil, generatedBy == nil { generatedBy = .externalAPI }
-                } catch { onError?("外部 API 章节摘要失败：\(error.localizedDescription)") }
-            }
-            var updated = sec
-            if let s = summaryText, !s.isEmpty { updated.summary = s }
-            sections.append(updated)
         }
         var abstract = baseline.abstract
         let joined = sections.map { "\($0.heading)：\($0.summary)" }.joined(separator: "\n")
         let promptText = AIAssistantPrompts.truncate(joined.isEmpty ? chunks.map { $0.text }.joined(separator: " ") : joined, maxChars: 2400)
-        var abstractText: String?
-        if useFM {
-            #if canImport(FoundationModels)
-            if #available(macOS 26.0, *) {
-                do {
-                    abstractText = try await FoundationModelsBridge.generate(
-                        instructions: AIAssistantPrompts.summaryInstructions,
-                        prompt: AIAssistantPrompts.summaryPrompt(text: promptText, maxChars: 240))
-                } catch { onError?("本地模型全文摘要失败：\(error.localizedDescription)") }
-            }
-            #endif
+        do {
+            let abstractText = try await ExternalAIClient.chat(
+                config: config, apiKey: key, system: AIAssistantPrompts.summaryInstructions,
+                user: AIAssistantPrompts.summaryPrompt(text: promptText, maxChars: 240),
+                temperature: 0.2, maxTokens: 256)
+            if !abstractText.isEmpty { abstract = abstractText; if generatedBy == nil { generatedBy = .externalAPI } }
+        } catch {
+            onError?("外部 API 全文摘要失败：\(error.localizedDescription)")
         }
-        if abstractText == nil, useExternal, let key {
-            do {
-                abstractText = try await ExternalAIClient.chat(
-                    config: config, apiKey: key, system: AIAssistantPrompts.summaryInstructions,
-                    user: AIAssistantPrompts.summaryPrompt(text: promptText, maxChars: 240),
-                    temperature: 0.2, maxTokens: 256)
-                if abstractText != nil, generatedBy == nil { generatedBy = .externalAPI }
-            } catch { onError?("外部 API 全文摘要失败：\(error.localizedDescription)") }
-        }
-        if let a = abstractText, !a.isEmpty { abstract = a }
-        // 按实际成功生成内容的引擎标注；全部失败则保持 extractive
-        let changed = abstract != baseline.abstract || zip(sections, baseline.sections).contains { $0.summary != $1.summary }
-        let usedEngine: AIEngineKind? = changed ? generatedBy : nil
         return AISummary(title: baseline.title, abstract: abstract, sections: sections,
-                         engine: usedEngine ?? .extractive)
+                         engine: generatedBy ?? .extractive, keyPoints: baseline.keyPoints)
     }
-}
 
-// MARK: - FoundationModels 可选隔离桥接
+    // MARK: - 新：把整份 PDF 文本喂给大模型（本地 GGUF / 在线 API / Apple 设备端）
 
-#if canImport(FoundationModels)
-@available(macOS 26.0, *)
-enum FoundationModelsBridge {
-    static func systemAvailability() -> (available: Bool, reason: String) {
-        let model = SystemLanguageModel.default
-        switch model.availability {
-        case .available: return (true, "可用")
-        case .unavailable(let reason):
-            switch reason {
-            case .deviceNotEligible: return (false, "设备不支持")
-            case .appleIntelligenceNotEnabled: return (false, "Apple Intelligence 未开启")
-            case .modelNotReady: return (false, "模型尚未就绪")
-            @unknown default: return (false, "模型不可用")
+    /// 把任意长文本按长度切成不超过 `maxChars` 的块（优先在换行处切，避免截断句子）。
+    static func splitIntoChunks(_ text: String, maxChars: Int) -> [String] {
+        guard maxChars > 200, text.count > maxChars else { return [text] }
+        var chunks: [String] = []
+        var current = ""
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let lineStr = String(line)
+            if current.count + lineStr.count + 1 > maxChars, !current.isEmpty {
+                chunks.append(current)
+                current = ""
             }
+            if lineStr.count > maxChars {
+                // 超长单行：按字符切
+                var rest = lineStr
+                while rest.count > maxChars {
+                    let end = rest.index(rest.startIndex, offsetBy: maxChars)
+                    chunks.append(String(rest[..<end]))
+                    rest = String(rest[end...])
+                }
+                current += rest
+            } else {
+                current += (current.isEmpty ? "" : "\n") + lineStr
+            }
+        }
+        if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { chunks.append(current) }
+        return chunks.isEmpty ? [text] : chunks
+    }
+
+    /// 面向大模型的总结提示词（要求真正的理解型摘要、分章节、要点）。
+    enum LLMPrompts {
+        public static let system = """
+        你是一名严谨的中文文档分析师。请完全基于用户提供的文档内容作答，不编造原文没有的信息。
+        输出使用 Markdown，语言与原文保持一致（中文文档用中文）。
+        """
+
+        public static func chunkSummaryPrompt(heading: String, text: String) -> String {
+            """
+            以下是文档《\(heading)》的一部分内容，请提炼其核心信息，保留关键数字、结论与事实（不要泛泛而谈）：
+            
+            \(text)
+            """
+        }
+
+        public static func finalSummaryPrompt(title: String, pageCount: Int, partialSummaries: [String], totalChars: Int) -> String {
+            let joined = partialSummaries.joined(separator: "\n\n")
+            return """
+            文档标题：\(title)（共 \(pageCount) 页，约 \(totalChars) 字）
+            
+            以下是按顺序整理的文档各部分摘要：
+            
+            \(joined)
+            
+            请据此生成一份完整的中文总结，严格按以下 Markdown 结构输出：
+            
+            ## 一句话总结
+            （一句话概括整份文档）
+            
+            ## 核心要点
+            - （3~6 条要点，每条一句话，保留关键数据）
+            
+            ## 分章概述
+            ### 章节标题
+            （该章节 1~2 句话概述；按文档原有逻辑分 3~6 个章节）
+            
+            ## 结论 / 建议
+            （若有明确的结论、风险或建议则列出；没有则写「文档未提供明确结论」）
+            """
+        }
+
+        public static func summaryPrompt(fullText: String, maxChars: Int = 4000) -> String {
+            """
+            以下是整份文档的文本内容，请生成完整总结，严格按以下 Markdown 结构输出：
+            
+            ## 一句话总结
+            （一句话概括整份文档）
+            
+            ## 核心要点
+            - （3~6 条要点，保留关键数据）
+            
+            ## 分章概述
+            ### 章节标题
+            （1~2 句话概述）
+            
+            ## 结论 / 建议
+            （没有则写「文档未提供明确结论」）
+            
+            文档内容：
+            \(fullText)
+            """
+        }
+
+        public static func qaSystemPrompt() -> String {
+            """
+            你是文档问答助手。请完全基于用户提供的文档内容回答，不要使用文档之外的知识。
+            回答要点：
+            1. 先直接给出结论，再给必要的依据；
+            2. 尽量标注依据所在的页码（格式如 [第2页]）；
+            3. 如果文档中没有答案，明确说明「文档中未找到相关内容」，不要猜测；
+            4. 使用与问题相同的语言，简洁清楚。
+            """
+        }
+
+        public static func qaPrompt(question: String, context: String) -> String {
+            """
+            文档内容（按页标注）：
+            \(context)
+            
+            用户问题：\(question)
+            """
         }
     }
 
-    /// 真正调用设备端 LanguageModelSession 生成文本（零上传、全程离线）。
-    /// - 每次调用新建 session，配置低温度以减少幻觉；失败（超上下文/速率限制等）抛出由上层降级。
-    static func generate(instructions: String, prompt: String, temperature: Double = 0.2) async throws -> String {
-        let session = LanguageModelSession(instructions: instructions)
-        var options = GenerationOptions(temperature: temperature)
-        options.maximumResponseTokens = 512
-        let response = try await session.respond(to: prompt, options: options)
-        let text = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { throw ExternalAIError.emptyResponse }
-        return text
+    /// 新的全文总结：优先把全文喂给真实大模型（本地 GGUF / 在线 API / Apple 设备端），
+    /// 超长文档先分块总结再汇总；全部失败才回退抽取式。
+    static func summarizeDocumentAsync(text: String, title: String, pageCount: Int,
+                                       preference: AIEnginePreference,
+                                       providerID: UUID? = nil,
+                                       onError: (@Sendable (String) -> Void)? = nil,
+                                       onProgress: (@Sendable (String) -> Void)? = nil) async -> AISummary {
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else {
+            onError?("文档没有可用的文字内容")
+            return AISummary(title: title, abstract: "", sections: [], engine: .extractive, keyPoints: [])
+        }
+        // 抽取式基线（只有大模型全部失败时使用）
+        let baselineChunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: pageCount))
+        let baseline = summarize(chunks: baselineChunks)
+
+        // 模型上下文预算：本地模型按设置上下文，在线 API 给较大的单次文本量
+        var singleShotBudget = 14000
+        var chunkBudget = 6000
+        if preference == .local {
+            let ctx = await MainActor.run { LocalLLMService.shared.contextLength }
+            // 留出输出 token 与提示词开销（中文约 1.5~2 字符/token，保守按 2 字节估计）
+            singleShotBudget = max(2000, min(12000, ctx * 2 - 3000))
+            chunkBudget = max(1500, min(4500, singleShotBudget / 3))
+        }
+
+        let chunks = splitIntoChunks(normalized, maxChars: preference == .local ? chunkBudget : singleShotBudget * 2)
+        var usedEngine: AIEngineKind?
+        do {
+            var partials: [String] = []
+            var lastError: Error?
+            if normalized.count <= singleShotBudget || chunks.count == 1 {
+                onProgress?("正在生成总结…")
+                let result = try await AIEngineRouter.generate(
+                    AIGenerateRequest(system: LLMPrompts.system,
+                                      user: LLMPrompts.summaryPrompt(fullText: normalized),
+                                      temperature: 0.2, maxTokens: 1800, providerID: providerID),
+                    preference: preference, providerID: providerID, onError: onError)
+                usedEngine = result.engine
+                return parseModelSummary(result.text, title: title, pageCount: pageCount, engine: result.engine, fallback: baseline)
+            }
+            // 长文档：先分块提炼，再汇总
+            for (i, chunk) in chunks.enumerated() {
+                try Task.checkCancellation()
+                onProgress?("正在分块总结 \(i + 1)/\(chunks.count)…")
+                do {
+                    let r = try await AIEngineRouter.generate(
+                        AIGenerateRequest(system: LLMPrompts.system,
+                                          user: LLMPrompts.chunkSummaryPrompt(heading: "\(title)（第 \(i + 1) 部分）", text: chunk),
+                                          temperature: 0.2, maxTokens: 900, providerID: providerID),
+                        preference: preference, providerID: providerID)
+                    partials.append("【第 \(i + 1) 部分】\n" + r.text)
+                    usedEngine = r.engine
+                } catch {
+                    lastError = error
+                    if error is CancellationError { throw error }
+                    onError?(error.localizedDescription)
+                    break
+                }
+            }
+            guard !partials.isEmpty else { throw lastError ?? AIEngineError.emptyResponse }
+            onProgress?("正在汇总全文…")
+            let final = try await AIEngineRouter.generate(
+                AIGenerateRequest(system: LLMPrompts.system,
+                                  user: LLMPrompts.finalSummaryPrompt(title: title, pageCount: pageCount,
+                                                                      partialSummaries: partials, totalChars: normalized.count),
+                                  temperature: 0.2, maxTokens: 2000, providerID: providerID),
+                preference: preference, providerID: providerID, onError: onError)
+            usedEngine = final.engine
+            return parseModelSummary(final.text, title: title, pageCount: pageCount, engine: final.engine, fallback: baseline)
+        } catch {
+            if error is CancellationError {
+                return AISummary(title: baseline.title, abstract: baseline.abstract, sections: baseline.sections,
+                                 engine: .extractive, keyPoints: baseline.keyPoints)
+            }
+            if usedEngine == nil { onError?(error.localizedDescription) }
+            return baseline
+        }
+    }
+
+    /// 把大模型输出的 Markdown 总结解析为 AISummary（一句话总结 / 核心要点 / 分章概述）。
+    static func parseModelSummary(_ raw: String, title: String, pageCount: Int,
+                                  engine: AIEngineKind, fallback: AISummary) -> AISummary {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return fallback }
+        var abstract = ""
+        var keyPoints: [String] = []
+        var sections: [AISummary.SectionSummary] = []
+        var mode = 0 // 0 前言 1 一句话总结 2 核心要点 3 分章概述 4 结论
+        var currentHeading = ""
+        var currentBody = ""
+        var conclusion = ""
+
+        func flushSection() {
+            let body = currentBody.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !currentHeading.isEmpty || !body.isEmpty {
+                sections.append(.init(heading: currentHeading.isEmpty ? "概述" : currentHeading,
+                                      pageIndex: 0, summary: body, keyPoints: []))
+            }
+            currentHeading = ""
+            currentBody = ""
+        }
+
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            let lower = line.lowercased()
+            if line.hasPrefix("## ") {
+                flushSection()
+                let h = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                if h.contains("一句话") || lower.contains("summary") { mode = 1 }
+                else if h.contains("要点") || h.contains("核心") || lower.contains("key point") || lower.contains("highlights") { mode = 2 }
+                else if h.contains("分章") || h.contains("章节") || h.contains("概述") || lower.contains("section") || lower.contains("outline") { mode = 3 }
+                else if h.contains("结论") || h.contains("建议") || lower.contains("conclusion") || lower.contains("recommend") {
+                    mode = 4; conclusion = ""
+                } else {
+                    mode = 3
+                    currentHeading = h
+                }
+                continue
+            }
+            if line.hasPrefix("### ") {
+                if mode == 3 { flushSection() }
+                currentHeading = String(line.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                currentBody = ""
+                mode = 3
+                continue
+            }
+            switch mode {
+            case 1:
+                abstract += (abstract.isEmpty ? "" : " ") + line
+            case 2:
+                let cleaned = line.hasPrefix("- ") ? String(line.dropFirst(2)) : (line.hasPrefix("* ") ? String(line.dropFirst(2)) : line)
+                if !cleaned.isEmpty { keyPoints.append(cleaned) }
+            case 3:
+                currentBody += (currentBody.isEmpty ? "" : "\n") + line
+            case 4:
+                conclusion += line + "\n"
+            default:
+                if abstract.isEmpty { abstract = line } else { keyPoints.append(line) }
+            }
+        }
+        flushSection()
+        if !conclusion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append(.init(heading: "结论 / 建议", pageIndex: 0,
+                                  summary: conclusion.trimmingCharacters(in: .whitespacesAndNewlines), keyPoints: []))
+        }
+        // 如果模型没有按结构输出：把全文作为 abstract，抽取式章节作为 sections 兜底
+        if abstract.isEmpty && keyPoints.isEmpty && sections.isEmpty {
+            return AISummary(title: title, abstract: text, sections: fallback.sections, engine: engine, keyPoints: [])
+        }
+        if abstract.isEmpty { abstract = text.replacingOccurrences(of: "\n", with: " ").prefix(240).description }
+        return AISummary(title: title, abstract: abstract, sections: sections, engine: engine, keyPoints: keyPoints)
+    }
+
+    /// 面向大模型的全文问答：把完整文档文本（超长时分块检索/截断）直接喂给真实大模型，不再只依赖抽取式检索。
+    static func answerDocumentAsync(question: String, text: String, title: String,
+                                    preference: AIEnginePreference,
+                                    providerID: UUID? = nil,
+                                    onError: (@Sendable (String) -> Void)? = nil) async -> AIAnswer {
+        let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            return AIAnswer(question: question, answer: "请输入问题。", citations: [], engine: .extractive, grounded: false)
+        }
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else {
+            return AIAnswer(question: question, answer: "文档中没有可用的文字内容。", citations: [], engine: .extractive, grounded: false)
+        }
+        // 构建上下文：本地模型按上下文长度截断；在线 API 给更大窗口
+        var budget = 12000
+        if preference == .local {
+            let ctx = await MainActor.run { LocalLLMService.shared.contextLength }
+            budget = max(2000, min(10000, ctx * 2 - 3500))
+        }
+        let context: String
+        if normalized.count <= budget {
+            context = normalized
+        } else {
+            // 超长文档：用本地检索挑出最相关的片段（按页），再截断到预算
+            let chunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: 1))
+            let hits = DocumentIndexer.semanticSearch(query: q, in: chunks, topK: 10)
+            let picked = hits.isEmpty ? Array(chunks.prefix(8)) : hits.map { $0.chunk }
+            var joined = ""
+            for c in picked {
+                let piece = "【第 \(c.pageIndex + 1) 页】\(c.text)\n"
+                if joined.count + piece.count > budget { break }
+                joined += piece
+            }
+            context = joined.isEmpty ? String(normalized.prefix(budget)) : joined
+        }
+        do {
+            let result = try await AIEngineRouter.generate(
+                AIGenerateRequest(system: LLMPrompts.qaSystemPrompt(),
+                                  user: LLMPrompts.qaPrompt(question: q, context: context),
+                                  temperature: 0.2, maxTokens: 1200, providerID: providerID),
+                preference: preference, providerID: providerID, onError: onError)
+            // 从回答里提取页码引用（[第N页] / [pN] / 第 N 页）
+            let citations = extractPageCitations(from: result.text, text: normalized)
+            return AIAnswer(question: q, answer: result.text, citations: citations,
+                            engine: result.engine, grounded: true)
+        } catch {
+            if error is CancellationError { return AIAnswer(question: q, answer: "已取消", citations: [], engine: .extractive, grounded: false) }
+            onError?(error.localizedDescription)
+            // 大模型不可用时，退回本地抽取式回答
+            let chunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: 1))
+            return answer(question: q, chunks: chunks)
+        }
+    }
+
+    /// 从大模型回答中提取页码引用：解析 [第N页]、[pN]、第 N 页 等格式并附上对应页的片段。
+    static func extractPageCitations(from answer: String, text: String) -> [AIAnswer.Citation] {
+        let pattern = try? NSRegularExpression(pattern: #"\[第\s*(\d+)\s*页\]|\[p(\d+)\]|第\s*(\d+)\s*页"#)
+        let ns = answer as NSString
+        var pageNumbers: [Int] = []
+        var seen = Set<Int>()
+        pattern?.enumerateMatches(in: answer, range: NSRange(location: 0, length: ns.length)) { match, _, _ in
+            guard let match else { return }
+            for g in 1...3 {
+                let r = match.range(at: g)
+                if r.location != NSNotFound, let n = Int(ns.substring(with: r)), n > 0, seen.insert(n).inserted {
+                    pageNumbers.append(n)
+                }
+            }
+        }
+        var citations: [AIAnswer.Citation] = []
+        let pageBlocks = parsePageBlocks(text)
+        for n in pageNumbers.prefix(5) {
+            let block = (n - 1 >= 0 && n - 1 < pageBlocks.count) ? pageBlocks[n - 1] : ""
+            let snippet = String(block.prefix(160))
+            citations.append(.init(pageIndex: n - 1, snippet: snippet.isEmpty ? "第 \(n) 页" : snippet))
+        }
+        return citations
+    }
+
+    /// 把「【第 N 页】\n...」格式的文本拆成按页数组。
+    static func parsePageBlocks(_ text: String) -> [String] {
+        guard text.contains("【第 ") else { return [text] }
+        let pattern = try? NSRegularExpression(pattern: #"【第\s*(\d+)\s*页】"#)
+        let ns = text as NSString
+        let matches = pattern?.matches(in: text, range: NSRange(location: 0, length: ns.length)) ?? []
+        guard !matches.isEmpty else { return [text] }
+        var result: [String] = Array(repeating: "", count: max(matches.compactMap { m -> Int? in
+            let r = m.range(at: 1)
+            return r.location != NSNotFound ? Int(ns.substring(with: r)) : nil
+        }.max() ?? 1, 1))
+        for (i, m) in matches.enumerated() {
+            guard let pageNum = Int(ns.substring(with: m.range(at: 1))), pageNum >= 1, pageNum <= result.count else { continue }
+            let start = m.range.location + m.range.length
+            let end = i + 1 < matches.count ? matches[i + 1].range.location : ns.length
+            let body = ns.substring(with: NSRange(location: start, length: max(0, end - start)))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            result[pageNum - 1] = body
+        }
+        return result
     }
 }
-#endif
 
-
+/// 把纯文本（按页标注）转成 LayoutDocument，以便复用 DocumentIndexer 的检索与抽取式兜底。
+enum AIDocumentTextToLayoutAdapter {
+    static func layout(text: String, title: String, pageCount: Int) -> LayoutDocument {
+        let blocks = AIAssistantService.parsePageBlocks(text)
+        var pages: [LayoutPage] = []
+        for (idx, body) in blocks.enumerated() where !body.isEmpty {
+            let cleaned = body.replacingOccurrences(of: "\n", with: " ")
+            let el = LayoutElement(kind: .paragraph, text: cleaned, pageIndex: idx,
+                                   bounds: .zero, fontSize: 12)
+            pages.append(LayoutPage(pageIndex: idx, width: 595, height: 842, elements: [el], tables: []))
+        }
+        if pages.isEmpty {
+            let el = LayoutElement(kind: .paragraph, text: text, pageIndex: 0, bounds: .zero, fontSize: 12)
+            pages.append(LayoutPage(pageIndex: 0, width: 595, height: 842, elements: [el], tables: []))
+        }
+        return LayoutDocument(pageCount: max(pageCount, pages.count), pages: pages, tables: [], usedOCR: false)
+    }
+}

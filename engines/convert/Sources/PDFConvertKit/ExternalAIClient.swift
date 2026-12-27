@@ -285,14 +285,61 @@ public enum ExternalAIClient {
     }
 
     /// 解析 OpenAI 兼容响应中的首条回复内容（纯函数，便于单元测试）。
+    /// 兼容 OpenAI choices[].message.content / choices[].text，以及 Ollama 风格 message.content / content。
     public static func parseContent(from data: Data) throws -> String {
-        guard let decoded = try? JSONDecoder().decode(ChatResponse.self, from: data) else {
-            throw ExternalAIError.emptyResponse
+        if let decoded = try? JSONDecoder().decode(ChatResponse.self, from: data) {
+            let text = decoded.choices?.first?.message?.content ?? decoded.choices?.first?.text ?? ""
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
         }
-        let text = decoded.choices?.first?.message?.content ?? decoded.choices?.first?.text ?? ""
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw ExternalAIError.emptyResponse }
-        return trimmed
+        // 兼容 Ollama 风格：{"message":{"role":"assistant","content":"..."}} 或 {"content":"..."}
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let msg = obj["message"] as? [String: Any], let c = msg["content"] as? String {
+                let trimmed = c.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+            if let c = obj["content"] as? String {
+                let trimmed = c.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+            if let choices = obj["choices"] as? [[String: Any]], let first = choices.first,
+               let msg = first["message"] as? [String: Any], let c = msg["content"] as? String {
+                let trimmed = c.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        throw ExternalAIError.emptyResponse
+    }
+
+    /// 获取 OpenAI 兼容服务端的模型列表（GET /models）。服务端不支持时返回空数组。
+    public static func listModels(config: ExternalAIConfig, apiKey: String) async -> [String] {
+        let base = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, let url = modelsURL(base: base) else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        if let arr = obj["data"] as? [[String: Any]] {
+            return arr.compactMap { $0["id"] as? String }.sorted()
+        }
+        if let arr = obj["models"] as? [[String: Any]] {
+            return arr.compactMap { $0["name"] as? String ?? $0["id"] as? String }.sorted()
+        }
+        return []
+    }
+
+    /// 由 Base URL 推导 /models 端点。
+    public static func modelsURL(base: String) -> URL? {
+        guard let comps = URLComponents(string: base) else { return nil }
+        var path = comps.path
+        while path.hasSuffix("/") { path.removeLast() }
+        if path.hasSuffix("/chat/completions") { path.removeLast("/chat/completions".count) }
+        var out = comps
+        out.path = path + "/models"
+        return out.url
     }
 
     /// 发起请求并返回模型文本。仅在调用方已确认上传且配置就绪时使用。

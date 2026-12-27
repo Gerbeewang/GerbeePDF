@@ -40,13 +40,60 @@ if [ ! -x "$BIN_DIR/GerbeePDFApp" ] || [ ! -x "$BIN_DIR/gerbeepdf" ] || [ ! -x "
 fi
 ls -la "$BIN_DIR"
 
+# ---- 1.5 本地大模型运行时（LLMHelper + llama.cpp 双架构库） ----
+echo "==> 构建本地大模型运行时（LLMHelper）"
+if [ ! -s "$ROOT/Vendor/llm-lib/include/llama.h" ] || [ ! -d "$ROOT/Vendor/llm-lib/lib-x64" ]; then
+    echo "==> 缺少 llama.cpp 依赖，自动执行 scripts/bootstrap-llm.sh"
+    bash "$ROOT/scripts/bootstrap-llm.sh"
+fi
+if [ ! -x "$ROOT/build/helpers/LLMHelper" ] || [ -n "$(find "$ROOT/Helpers/LLMHelper/main.cpp" -newer "$ROOT/build/helpers/LLMHelper" 2>/dev/null)" ]; then
+    bash "$ROOT/scripts/build-llm-helper.sh"
+fi
+LLM_HELPER="$ROOT/build/helpers/LLMHelper"
+LLM_VENDOR="$ROOT/Vendor/llm-lib"
+
 # ---- 2. 组装 .app ----
 echo "==> 组装 .app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" \
-         "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/MacOS"
+         "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/MacOS" \
+         "$APP/Contents/Helpers" "$APP/Contents/Frameworks"
 cp "$BIN_DIR/GerbeePDFApp" "$APP/Contents/MacOS/$APP_NAME"
 cp "$BIN_DIR/gerbeepdf" "$APP/Contents/MacOS/gerbeepdf-cli"
 cp "$BIN_DIR/GerbeePDFFinderSync" "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/MacOS/GerbeePDFFinderSync"
+cp "$LLM_HELPER" "$APP/Contents/Helpers/LLMHelper"
+chmod +x "$APP/Contents/Helpers/LLMHelper"
+# llama.cpp 双架构运行库（按架构分别 lipo 成 universal dylib）
+# 注意：llama.cpp 官方 b13068 的 x86_64 归档没有 libggml-metal（x86_64 走 CPU/BLAS），
+# 因此 Metal 后端仅 arm64 提供；其余库均为 Universal（arm64 + x86_64）。
+LLM_UNIVERSAL_LIBS=(libllama.1.1.1 libllama-common.1.1.1 libggml.1.2.0 libggml-base.1.2.0 \
+                    libggml-cpu.1.2.0 libggml-blas.1.2.0 libggml-rpc.1.2.0)
+LLM_ARM64_ONLY_LIBS=(libggml-metal.1.2.0)
+link_llm_lib() {
+    local lib="$1" base ver
+    base="${lib%%.*}"; ver="${lib#*.}"
+    ln -sf "$lib.dylib" "$APP/Contents/Frameworks/$base.1.dylib"
+    ln -sf "$base.1.dylib" "$APP/Contents/Frameworks/$base.dylib"
+}
+for lib in "${LLM_UNIVERSAL_LIBS[@]}"; do
+    arm64_lib="$LLM_VENDOR/lib-arm64/$lib.dylib"
+    x64_lib="$LLM_VENDOR/lib-x64/$lib.dylib"
+    if [ -f "$arm64_lib" ] && [ -f "$x64_lib" ]; then
+        lipo -create "$arm64_lib" "$x64_lib" -output "$APP/Contents/Frameworks/$lib.dylib"
+        link_llm_lib "$lib"
+    elif [ -f "$arm64_lib" ]; then
+        cp "$arm64_lib" "$APP/Contents/Frameworks/$lib.dylib"
+        link_llm_lib "$lib"
+    fi
+done
+for lib in "${LLM_ARM64_ONLY_LIBS[@]}"; do
+    arm64_lib="$LLM_VENDOR/lib-arm64/$lib.dylib"
+    if [ -f "$arm64_lib" ]; then
+        cp "$arm64_lib" "$APP/Contents/Frameworks/$lib.dylib"
+        link_llm_lib "$lib"
+    fi
+done
+mkdir -p "$APP/Contents/Resources/Licenses"
+cp "$LLM_VENDOR/LICENSE.llama.cpp" "$APP/Contents/Resources/Licenses/LICENSE.llama.cpp"
 cp "$ROOT/packaging/macos/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/packaging/macos/FinderSyncInfo.plist" "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/Info.plist"
 # 用 PlistBuddy 精确设置版本号（避免 sed 硬编码匹配旧版本号失效，也不误伤值为 1 的其它配置项）
@@ -78,12 +125,32 @@ printf 'XPC!????' > "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/PkgIn
 # ---- 3. 双架构校验 ----
 echo "==> 校验架构（必须同时包含 arm64 与 x86_64）"
 for bin in "$APP/Contents/MacOS/$APP_NAME" "$APP/Contents/MacOS/gerbeepdf-cli" \
-           "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/MacOS/GerbeePDFFinderSync"; do
+           "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/MacOS/GerbeePDFFinderSync" \
+           "$APP/Contents/Helpers/LLMHelper"; do
     archs="$(lipo -archs "$bin")"
     echo "    $(basename "$bin"): $archs"
     if ! echo "$archs" | grep -q "arm64"; then echo "ERROR: $bin 缺少 arm64" >&2; exit 1; fi
     if ! echo "$archs" | grep -q "x86_64"; then echo "ERROR: $bin 缺少 x86_64" >&2; exit 1; fi
 done
+for dylib in "$APP/Contents/Frameworks"/lib*.dylib; do
+    [ -L "$dylib" ] && continue
+    archs="$(lipo -archs "$dylib")"
+    case "$(basename "$dylib")" in
+        libggml-metal.*)
+            if ! echo "$archs" | grep -q "arm64"; then
+                echo "ERROR: 运行库 $dylib 缺少 arm64: $archs" >&2
+                exit 1
+            fi
+            ;;
+        *)
+            if ! echo "$archs" | grep -q "arm64" || ! echo "$archs" | grep -q "x86_64"; then
+                echo "ERROR: 运行库 $dylib 不是双架构: $archs" >&2
+                exit 1
+            fi
+            ;;
+    esac
+done
+echo "    LLMHelper + llama.cpp 运行库架构校验通过（Metal 为 arm64 专用，其余为 Universal）"
 
 # ---- 4. 签名（可选，环境变量驱动） ----
 # 开发默认 ad-hoc 签名；设置 SIGN_IDENTITY 后走 Developer ID 深度签名
@@ -92,6 +159,12 @@ ENT_APP="$ROOT/packaging/macos/entitlements/App.entitlements"
 ENT_EXT="$ROOT/packaging/macos/entitlements/FinderSync.entitlements"
 if [ -n "$SIGN_IDENTITY" ]; then
     echo "==> 使用 Developer ID 签名: $SIGN_IDENTITY"
+    for dylib in "$APP/Contents/Frameworks"/lib*.dylib; do
+        [ -L "$dylib" ] && continue
+        codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$dylib"
+    done
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" \
+        "$APP/Contents/Helpers/LLMHelper"
     codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" \
         "$APP/Contents/MacOS/gerbeepdf-cli"
     codesign --force --options runtime --timestamp \
@@ -101,7 +174,12 @@ if [ -n "$SIGN_IDENTITY" ]; then
         --entitlements "$ENT_APP" --sign "$SIGN_IDENTITY" "$APP"
 else
     echo "==> ad-hoc 签名（开发测试）"
-    # 内嵌 CLI 需单独签名（--deep 不适用于带 entitlements 的扩展）
+    # 内嵌 CLI、Helper 与 dylib 需单独签名（--deep 不适用于带 entitlements 的扩展）
+    for dylib in "$APP/Contents/Frameworks"/lib*.dylib; do
+        [ -L "$dylib" ] && continue
+        codesign --force --sign - --timestamp=none "$dylib" 2>&1 || true
+    done
+    codesign --force --sign - --timestamp=none "$APP/Contents/Helpers/LLMHelper" 2>&1 || true
     codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/gerbeepdf-cli" 2>&1 || true
     codesign --force --sign - --timestamp=none \
         --entitlements "$ENT_EXT" "$APP/Contents/PlugIns/$APP_NAME-finder.appex" 2>&1 || true
@@ -146,6 +224,8 @@ GerbeePDF v${VERSION} macOS Universal
 3. 启用访达右键菜单：系统设置 → 通用 → 登录项与扩展 → 文件扩展 → 勾选 GerbeePDF。
    若右键菜单未刷新，可在应用内“访达右键菜单”面板点击“重新注册扩展 / 重启访达”。
 4. 全部处理均在本地离线完成，无云端、无账号、无上传。
+5. AI 助手支持本地 GGUF 大模型（首次使用可在 AI 助手内一键下载，模型独立存放于
+   ~/Library/Application Support/GerbeePDF/LLMModels，也可切换在线 API）。
 TXT
 hdiutil create -volname "${APP_NAME} ${VERSION}" -srcfolder "$DMG_STAGE" \
     -ov -format UDZO -imagekey zlib-level=9 "$DMG" >/dev/null

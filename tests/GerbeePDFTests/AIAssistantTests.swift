@@ -116,13 +116,9 @@ final class AIAssistantTests: XCTestCase {
     }
 
     func testAvailabilityAndExternalDefaultOff() {
+        // 已移除 Apple 设备端模型：未安装本地模型/未配置在线 API 时 availability 报告抽取式兜底
         let av = AIAssistantService.availability()
-        if #available(macOS 26.0, *) {
-            // macOS 26+ 可能是本地模型可用，也可能因设备/设置不可用 → 降级抽取式
-            XCTAssertTrue(av.engine == .foundationModels || av.engine == .extractive)
-        } else {
-            XCTAssertEqual(av.engine, .extractive)
-        }
+        XCTAssertEqual(av.engine, .extractive)
         let cfg = ExternalAIConfigStore.load()
         XCTAssertFalse(cfg.enabled, "外部 API 默认必须关闭")
     }

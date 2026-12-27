@@ -1,52 +1,58 @@
-// SPDX-License-Identifier: MITNC-1.1
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 import SwiftUI
 import PDFCoreKit
 import PDFConvertKit
 import AppKit
-import NaturalLanguage
 
-/// #13 AI 助手面板：问答 / 长文档总结 / 智能目录生成，本地优先（FoundationModels 可用时用系统模型，否则抽取式兜底）。
+/// #13 AI 助手面板：
+/// - 首次使用引导安装本地模型（不强制，可切换在线 API 或先跳过）；
+/// - 自动提取 PDF 文本（文本层优先，扫描页自动 OCR）喂给大模型；
+/// - 本地 GGUF 模型与在线 API 一键切换；
+/// - 问答 / 长文档总结（真实大模型）/ 智能目录。
 struct AIAssistantSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
 
+    @ObservedObject private var registry = LLMModelRegistry.shared
+    @ObservedObject private var localService = LocalLLMService.shared
+    @ObservedObject private var downloads = LLMDownloadManager.shared
+    @ObservedObject private var providerStore = AIProviderStore.shared
+
     @State private var tab = 0 // 0 问答 1 总结 2 目录
-    @State private var availability: AIAvailability = AIAssistantService.availability()
-    @State private var chunks: [DocumentChunk] = []
-    @State private var loading = false
+    @State private var enginePreference: AIEnginePreference = AIEnginePreference.loadPreference()
+    @State private var providerID: UUID?
+    @State private var text: AIDocumentText?
+    @State private var textSourceURL: URL?
+    @State private var loadingText = false
+    @State private var loadingProgress: Double = 0
     @State private var question = ""
     @State private var history: [AIAnswer] = []
     @State private var summary: AISummary?
     @State private var toc: [TOCOutline] = []
     @State private var exportMessage = ""
-    @State private var useOCR = false
     @State private var generating = false
-    @State private var externalReady = false
+    @State private var progressNote = ""
     @State private var lastAIError = ""
+    @State private var showOnboardingSheet = false
+    @State private var showSettings = false
+
+    private let onboardingDoneKey = "GerbeePDF.ai.onboardingDone"
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("AI 助手（本地优先）").font(.title2.bold())
-                Spacer()
-                let eff = externalReady && availability.engine != .foundationModels ? AIEngineKind.externalAPI : availability.engine
-                Label(eff.displayName, systemImage: availability.available || externalReady ? "checkmark.seal.fill" : "cpu")
-                    .font(.caption).foregroundStyle(availability.available || externalReady ? .green : .secondary)
-            }
-            Text(engineReason).font(.caption).foregroundStyle(.secondary)
+            header
+            Divider()
+            engineBar
+            documentBar
             Picker("功能", selection: $tab) {
-                Text("AI 问答").tag(0); Text("长文档总结").tag(1); Text("智能目录").tag(2)
-            }.pickerStyle(.segmented).frame(width: 320)
-            HStack {
-                Toggle("扫描件 OCR 文本层", isOn: $useOCR)
-                Button("加载/索引文档内容") { loadChunks() }.controlSize(.small)
-                    .disabled(state.documentURL == nil || loading)
-                if loading { ProgressView().controlSize(.small) }
-                Text(chunks.isEmpty ? "尚未加载" : "已索引 \(chunks.count) 片段").font(.caption).foregroundStyle(.secondary)
-                Spacer()
-                Button("关闭") { dismiss() }
-            }.font(.callout)
+                Text("AI 问答").tag(0)
+                Text("长文档总结").tag(1)
+                Text("智能目录").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 340)
+            .labelsHidden()
             if !lastAIError.isEmpty {
                 Text(lastAIError).font(.caption2).foregroundStyle(.orange).lineLimit(2)
             }
@@ -56,59 +62,258 @@ struct AIAssistantSheet: View {
             case 1: summaryView
             default: tocView
             }
-        }.padding(22).frame(width: 760, height: 620)
-            .onAppear { refreshAvailability() }
+        }
+        .padding(22)
+        .frame(width: 860, height: 680)
+        .sheet(isPresented: $showSettings) {
+            AISettingsSheet()
+                .environmentObject(state)
+        }
+        .sheet(isPresented: $showOnboardingSheet) {
+            AIOnboardingSheet(
+                onDownloadLocal: { downloadRecommended() },
+                onConfigureAPI: { showSettings = true },
+                onQuickExtract: {
+                    UserDefaults.standard.set(true, forKey: onboardingDoneKey)
+                    showOnboardingSheet = false
+                            },
+                onClose: {
+                    UserDefaults.standard.set(true, forKey: onboardingDoneKey)
+                    showOnboardingSheet = false
+                            }
+            )
+        }
+        .onAppear { prepare() }
+        .onChange(of: state.documentURL) { _, _ in resetForNewDocument() }
     }
 
-    private var engineReason: String {
-        let cfg = ExternalAIConfigStore.load()
-        if availability.engine == .foundationModels { return availability.reason }
-        if ExternalAIUploadGate.isReady(config: cfg, hasAPIKey: ExternalAIConfigStore.hasAPIKey()) {
-            return "Apple 本地模型不可用（\(availability.reason)）；将使用已确认的外部 API"
+    // MARK: 顶部
+
+    private var header: some View {
+        HStack {
+            Text("AI 助手").font(.title2.bold())
+            Text(activeEngineLabel).font(.caption)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(Color.accentColor.opacity(0.12))
+                .clipShape(Capsule())
+            Spacer()
+            Button { showSettings = true } label: { Label("AI 设置", systemImage: "gearshape") }
+                .controlSize(.small)
+            Button("关闭") { dismiss() }
         }
-        if ExternalAIUploadGate.needsConfirmation(config: cfg) {
-            return availability.reason + "；外部 API 尚未确认上传，暂不使用"
-        }
-        return availability.reason
     }
 
-    private func refreshAvailability() {
-        availability = AIAssistantService.availability()
-        let cfg = ExternalAIConfigStore.load()
-        externalReady = availability.engine != .foundationModels
-            && ExternalAIUploadGate.isReady(config: cfg, hasAPIKey: ExternalAIConfigStore.hasAPIKey())
+    private var activeEngineLabel: String {
+        switch enginePreference {
+        case .local:
+            return registry.selectedModel.map { "本地模型：\($0.name)" } ?? "本地模型（未安装）"
+        case .api:
+            if let p = currentProvider {
+                return "在线 API：\(p.name) / \(p.modelID)"
+            }
+            return "在线 API（未配置）"
+        }
+    }
+
+    // MARK: 首次使用引导弹窗
+
+    // MARK: 引擎切换条
+
+    /// 文档标题：优先 PDF 元数据标题，其次提取文本首行（非页标记），最后文件名。
+    private var documentTitle: String {
+        if let t = state.summary?.title, !t.trimmingCharacters(in: .whitespaces).isEmpty { return t }
+        if let t = text, let first = t.fullText.split(separator: "\n")
+            .map({ String($0).trimmingCharacters(in: .whitespaces) })
+            .first(where: { !$0.isEmpty && !$0.hasPrefix("【第") }) {
+            return String(first.prefix(40))
+        }
+        return state.documentURL?.deletingPathExtension().lastPathComponent ?? "文档"
+    }
+
+    private var currentProvider: AIAPIProvider? {
+        providerID.flatMap { providerStore.config(id: $0) } ?? providerStore.defaultConfig
+    }
+
+    private var engineBar: some View {
+        HStack(spacing: 8) {
+            Picker("引擎", selection: Binding(
+                get: { enginePreference },
+                set: { switchEngine(to: $0) }
+            )) {
+                ForEach(AIEnginePreference.allCases, id: \.self) { p in
+                    Label(p.displayName, systemImage: p.iconName).tag(p)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 420)
+            .labelsHidden()
+
+            switch enginePreference {
+            case .local:
+                if registry.selectedModel != nil {
+                    Picker("模型", selection: Binding(
+                        get: { registry.selectedModelID },
+                        set: { registry.selectedModelID = $0; localService.restart() }
+                    )) {
+                        ForEach(registry.models.filter(\.exists)) { m in
+                            Text(m.pickerTitle).tag(m.id)
+                        }
+                    }
+                    .frame(width: 220)
+                } else {
+                    Button("下载本地模型…") {
+                        showOnboardingSheet = true
+                        UserDefaults.standard.set(false, forKey: onboardingDoneKey)
+                    }.controlSize(.small)
+                }
+            case .api:
+                if !providerStore.configs.isEmpty {
+                    Picker("API", selection: Binding(
+                        get: { providerID ?? providerStore.defaultConfig?.id ?? UUID() },
+                        set: { providerID = $0 }
+                    )) {
+                        ForEach(providerStore.configs) { p in
+                            Text("\(p.name) · \(p.modelID)").tag(p.id)
+                        }
+                    }
+                    .frame(width: 220)
+                } else {
+                    Button("配置在线 API…") { showSettings = true }.controlSize(.small)
+                }
+            }
+            Spacer()
+            if localService.isReady && enginePreference == .local {
+                HStack(spacing: 4) {
+                    Image(systemName: "bolt.fill").foregroundStyle(.green)
+                    Text(localService.stateDescription).font(.caption2)
+                }
+            }
+        }
+    }
+
+    private func switchEngine(to newValue: AIEnginePreference) {
+        if newValue == .api && !providerStore.uploadConfirmed {
+            if providerStore.configs.isEmpty {
+                lastAIError = "还没有 API 配置，请先在「AI 设置」中添加。"
+                return
+            }
+            providerStore.confirmUpload()
+        }
+        if newValue == .local && registry.selectedModel == nil {
+            // 允许先切过去，界面会显示下载引导
+            lastAIError = "尚未安装本地模型，可在上方点击「下载本地模型…」或到 AI 设置中安装。"
+        } else {
+            lastAIError = ""
+        }
+        enginePreference = newValue
+        enginePreference.savePreference()
+        if newValue == .local && registry.selectedModel != nil { localService.restart() }
+    }
+
+    // MARK: 文档内容条
+
+    private var documentBar: some View {
+        HStack(spacing: 8) {
+            Button("重新提取文档文字") {
+                extractText(force: true)
+            }
+            .controlSize(.small)
+            .disabled(state.documentURL == nil || loadingText)
+            if loadingText {
+                ProgressView(value: loadingProgress).frame(width: 120).controlSize(.small)
+                Text("正在读取并识别文档 \(Int(loadingProgress * 100))%…").font(.caption).foregroundStyle(.secondary)
+            } else if let t = text {
+                Text("已提取 \(t.characterCount) 字 · \(t.pageCount) 页" + (t.usedOCR ? " · 其中 \(t.ocrPages.count) 页自动 OCR" : ""))
+                    .font(.caption).foregroundStyle(.secondary)
+                if !t.emptyPages.isEmpty {
+                    Text("· \(t.emptyPages.count) 页无文字").font(.caption).foregroundStyle(.orange)
+                }
+            } else {
+                Text("打开 PDF 后会自动提取文字（文本层优先，扫描页自动 OCR）").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
     }
 
     // MARK: 问答
+
     private var qaView: some View {
         VStack(alignment: .leading, spacing: 8) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     if history.isEmpty {
-                        Text("输入问题（例如「合同的金额是多少？」），回答只依据文档片段并附页码出处；文档中找不到时会明确说明。")
+                        Text("输入问题（例如「这份文档的核心结论是什么？」）。回答由当前引擎基于全文内容生成，扫描件也会自动 OCR 后交给模型；标注的页码可点击跳转。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     ForEach(Array(history.enumerated()), id: \.offset) { _, a in
                         answerCard(a)
                     }
+                    if generating {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text(progressNote.isEmpty ? "正在生成回答…" : progressNote).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }.frame(maxHeight: .infinity)
             HStack {
-                TextField("针对当前文档提问…", text: $question).textFieldStyle(.roundedBorder)
+                TextField("针对当前文档提问…", text: $question)
+                    .textFieldStyle(.roundedBorder)
                     .onSubmit { ask() }
                 Button("发送") { ask() }.buttonStyle(.borderedProminent)
-                    .disabled(question.trimmingCharacters(in: .whitespaces).isEmpty || generating)
-                if generating { ProgressView().controlSize(.small) }
+                    .disabled(question.trimmingCharacters(in: .whitespaces).isEmpty || generating || loadingText)
+                if generating {
+                    Button("停止") { stopGenerating() }.controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private func answerCard(_ a: AIAnswer) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("问：" + a.question).font(.callout.bold())
+                Spacer()
+                Text(a.engine.displayName).font(.caption2).foregroundStyle(.secondary)
+            }
+            Text(a.answer).font(.callout).textSelection(.enabled)
+            if !a.citations.isEmpty {
+                citationList(a.citations)
+            }
+        }
+        .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor)).clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func citationList(_ citations: [AIAnswer.Citation]) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(citations.enumerated()), id: \.offset) { _, c in
+                Button {
+                    state.currentPageIndex = c.pageIndex
+                    NotificationCenter.default.post(name: .gerbeeJumpToPage, object: c.pageIndex)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.text.magnifyingglass").font(.caption2)
+                        Text("第 \(c.pageIndex + 1) 页：" + c.snippet).font(.caption2).lineLimit(1)
+                    }
+                }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
             }
         }
     }
 
     // MARK: 总结
+
     private var summaryView: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Button("生成摘要") { generateSummary() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil || loading || generating)
-                if generating { ProgressView().controlSize(.small) }
+                Button("生成总结") { generateSummary() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(state.documentURL == nil || loadingText || generating)
+                if generating {
+                    ProgressView().controlSize(.small)
+                    Text(progressNote.isEmpty ? "正在生成总结…" : progressNote).font(.caption).foregroundStyle(.secondary)
+                    Button("停止") { stopGenerating() }.controlSize(.small)
+                }
                 if let s = summary {
                     Button("导出 Markdown…") { exportSummary(s) }.controlSize(.small)
                     Text("引擎：\(s.engine.displayName)").font(.caption).foregroundStyle(.secondary)
@@ -117,30 +322,54 @@ struct AIAssistantSheet: View {
             }
             if let s = summary {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("全文摘要").font(.headline)
-                        Text(s.abstract).font(.callout).textSelection(.enabled)
-                        ForEach(Array(s.sections.enumerated()), id: \.offset) { _, sec in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(sec.heading)（第 \(sec.pageIndex + 1) 页）").font(.callout.bold())
-                                Text(sec.summary).font(.caption)
-                                ForEach(sec.keyPoints, id: \.self) { p in Text("• \(p)").font(.caption2).foregroundStyle(.secondary) }
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(s.title).font(.headline)
+                        if s.engine == .extractive {
+                            Text("当前为内部抽取式兜底（未成功调用本地模型或在线 API），请检查模型是否已安装、API 是否已配置并确认上传。")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                        if !s.abstract.isEmpty {
+                            Text("全文摘要").font(.callout.bold())
+                            Text(s.abstract).font(.callout).textSelection(.enabled)
+                        }
+                        if !s.keyPoints.isEmpty {
+                            Text("核心要点").font(.callout.bold())
+                            ForEach(Array(s.keyPoints.enumerated()), id: \.offset) { _, p in
+                                Text("• \(p)").font(.callout).textSelection(.enabled)
+                            }
+                        }
+                        if !s.sections.isEmpty {
+                            Text("分章概述").font(.callout.bold())
+                            ForEach(Array(s.sections.enumerated()), id: \.offset) { _, sec in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(sec.heading).font(.callout.bold())
+                                    Text(sec.summary).font(.callout).textSelection(.enabled)
+                                    ForEach(sec.keyPoints, id: \.self) { p in
+                                        Text("• \(p)").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
                             }
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }.frame(maxHeight: .infinity)
             } else {
-                Text("点击「生成摘要」对当前文档按章节生成抽取式摘要（长文档自动分块）。").font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("点击「生成总结」，把所有页面文字交给大模型生成：一句话总结、核心要点、分章概述与结论。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("已自动提取文本（含扫描件 OCR）；长文档先分块总结再汇总。").font(.caption2).foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
     }
 
     // MARK: 目录
+
     private var tocView: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Button("识别目录") { generateTOC() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil || loading)
+                Button("识别目录") { generateTOC() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil || loadingText)
                 Button("写入书签并另存为…") { writeBookmarks() }.disabled(toc.isEmpty)
                 if !exportMessage.isEmpty { Text(exportMessage).font(.caption).foregroundStyle(.secondary) }
                 Spacer()
@@ -158,7 +387,6 @@ struct AIAssistantSheet: View {
         }
     }
 
-    /// 可编辑目录行（递归用 AnyView 擦除类型）：标题与页码可直接修改，点击可跳转页面。
     private func tocEditableRows(_ item: TOCOutline, depth: Int) -> AnyView {
         AnyView(VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
@@ -211,80 +439,98 @@ struct AIAssistantSheet: View {
         if walk(&copy) { toc = copy }
     }
 
-    private func outlineRows(_ item: TOCOutline, depth: Int) -> AnyView {
-        var rows: [AnyView] = []
-        rows.append(AnyView(HStack {
-            Spacer().frame(width: CGFloat(depth) * 16)
-            Text(item.title).font(depth == 0 ? .callout.bold() : .caption)
-            Spacer()
-            Text("第 \(item.pageIndex + 1) 页").font(.caption2).foregroundStyle(.secondary)
-        }.contentShape(Rectangle()).onTapGesture {
-            state.currentPageIndex = item.pageIndex
-            NotificationCenter.default.post(name: .gerbeeJumpToPage, object: item.pageIndex)
-        }))
-        for child in item.children {
-            rows.append(outlineRows(child, depth: depth + 1))
-        }
-        return AnyView(VStack(alignment: .leading, spacing: 2) { ForEach(0..<rows.count, id: \.self) { rows[$0] } })
+    // MARK: 流程
+
+    private func stopGenerating() {
+        generating = false
+        progressNote = ""
+        localService.releaseMemory()
     }
 
-    private func answerCard(_ a: AIAnswer) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("问：" + a.question).font(.callout.bold())
-            Text(a.answer).font(.callout).textSelection(.enabled)
-            if !a.citations.isEmpty {
-                citationList(a.citations)
+    private func prepare() {
+        providerStore.migrateLegacyIfNeeded()
+        enginePreference = AIEnginePreference.loadPreference()
+        let done = UserDefaults.standard.bool(forKey: onboardingDoneKey)
+        let hasEngine = registry.selectedModel != nil || (providerStore.defaultConfig.map { providerStore.isReady($0) } ?? false)
+        if !done && !hasEngine {
+            showOnboardingSheet = true
+        } else if !done && hasEngine {
+            // 已有引擎（例如本地模型已安装或配置过 API）直接进入主界面并标记完成
+            UserDefaults.standard.set(true, forKey: onboardingDoneKey)
+        }
+        if enginePreference == .local && registry.selectedModel == nil {
+            if !hasEngine {
+                showOnboardingSheet = true
             }
         }
-        .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor)).clipShape(RoundedRectangle(cornerRadius: 6))
+        prepareDocumentIfNeeded()
     }
 
-    private func citationList(_ citations: [AIAnswer.Citation]) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(citations.enumerated()), id: \.offset) { _, c in
-                Button {
-                    state.currentPageIndex = c.pageIndex
-                    NotificationCenter.default.post(name: .gerbeeJumpToPage, object: c.pageIndex)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "doc.text.magnifyingglass").font(.caption2)
-                        Text("第 \(c.pageIndex + 1) 页：" + c.snippet).font(.caption2).lineLimit(1)
+    private func resetForNewDocument() {
+        text = nil
+        textSourceURL = nil
+        history = []
+        summary = nil
+        toc = []
+        lastAIError = ""
+        prepareDocumentIfNeeded()
+    }
+
+    private func prepareDocumentIfNeeded() {
+        guard state.documentURL != nil else { return }
+        extractText(force: false)
+    }
+
+    private func extractText(force: Bool) {
+        guard let url = state.documentURL else { return }
+        if !force, text != nil, textSourceURL == url { return }
+        loadingText = true
+        loadingProgress = 0
+        let password = state.currentPassword
+        Task.detached(priority: .userInitiated) {
+            do {
+                let result = try AIDocumentTextExtractor.extract(url: url, password: password,
+                                                                  progress: { p in
+                    Task { @MainActor in loadingProgress = p }
+                })
+                await MainActor.run {
+                    text = result
+                    textSourceURL = url
+                    loadingText = false
+                }
+            } catch {
+                await MainActor.run {
+                    loadingText = false
+                    lastAIError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private var recommendedModel: LLMCatalogModel? {
+        LLMCatalog.models.first(where: \.recommended) ?? LLMCatalog.models.first
+    }
+
+    private func downloadRecommended() {
+        guard let model = recommendedModel, !downloads.isDownloading(modelID: model.id) else { return }
+        Task {
+            let dir = GerbeeAIPaths.llmModels.appendingPathComponent(model.directoryName, isDirectory: true)
+            let ok = await downloads.download(model: model, to: dir)
+            await MainActor.run {
+                registry.scanDisk()
+                if ok {
+                    if let installed = registry.models.first(where: \.exists) {
+                        if registry.selectedModelID.isEmpty { registry.selectedModelID = installed.id }
                     }
-                }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
-            }
-        }
-    }
-
-    private func loadChunks() {
-        guard let url = state.documentURL else { return }
-        let opts = LayoutOptions(useOCR: useOCR)
-        let password = state.currentPassword
-        loading = true
-        Task.detached(priority: .userInitiated) {
-            do {
-                let doc = try LayoutAnalyzer.analyze(url: url, options: opts, password: password)
-                let c = DocumentIndexer.chunk(layout: doc)
-                await MainActor.run { loading = false; chunks = c }
-            } catch {
-                await MainActor.run { loading = false; state.errorMessage = error.localizedDescription }
-            }
-        }
-    }
-
-    private func ensureChunks(_ completion: @escaping () -> Void) {
-        if !chunks.isEmpty { completion(); return }
-        guard let url = state.documentURL else { return }
-        let opts = LayoutOptions(useOCR: useOCR)
-        let password = state.currentPassword
-        loading = true
-        Task.detached(priority: .userInitiated) {
-            do {
-                let doc = try LayoutAnalyzer.analyze(url: url, options: opts, password: password)
-                let c = DocumentIndexer.chunk(layout: doc)
-                await MainActor.run { loading = false; chunks = c; completion() }
-            } catch {
-                await MainActor.run { loading = false; state.errorMessage = error.localizedDescription }
+                    enginePreference = .local
+                    enginePreference.savePreference()
+                    UserDefaults.standard.set(true, forKey: onboardingDoneKey)
+                                showOnboardingSheet = false
+                    prepareDocumentIfNeeded()
+                    lastAIError = ""
+                } else if let task = downloads.task(for: model.id), case .failed(let msg) = task.state {
+                    lastAIError = "下载失败：\(msg)"
+                }
             }
         }
     }
@@ -292,64 +538,89 @@ struct AIAssistantSheet: View {
     private func ask() {
         let q = question
         guard !q.trimmingCharacters(in: .whitespaces).isEmpty, !generating else { return }
-        ensureChunks {
-            generating = true
-            let snapshot = chunks
-            Task {
-                let errorBox = AIErrorBox()
-                let a = await AIAssistantService.answerAsync(question: q, chunks: snapshot, onError: { msg in errorBox.append(msg) })
-                await MainActor.run {
-                    history.append(a)
-                    lastAIError = errorBox.text
-                    question = ""
-                    generating = false
-                    refreshAvailability()
-                }
+        generating = true
+        progressNote = enginePreference == .local ? "正在加载本地模型并生成回答…" : "正在生成回答…"
+        lastAIError = ""
+        let pref = enginePreference
+        let pid = providerID
+        let docText = text?.fullText ?? ""
+        let title = documentTitle
+        Task {
+            let errorBox = AIErrorBox()
+            let a = await AIAssistantService.answerDocumentAsync(
+                question: q, text: docText, title: title,
+                preference: pref, providerID: pid,
+                onError: { msg in errorBox.append(msg) })
+            await MainActor.run {
+                if a.answer != "已取消" { history.append(a) }
+                question = ""
+                generating = false
+                progressNote = ""
+                lastAIError = errorBox.text
             }
         }
     }
 
     private func generateSummary() {
         guard !generating else { return }
-        ensureChunks {
-            generating = true
-            let snapshot = chunks
-            Task {
-                let errorBox = AIErrorBox()
-                let s = await AIAssistantService.summarizeAsync(chunks: snapshot, onError: { msg in errorBox.append(msg) })
-                await MainActor.run {
-                    summary = s
-                    lastAIError = errorBox.text
-                    generating = false
-                    refreshAvailability()
-                }
+        let pref = enginePreference
+        let pid = providerID
+        let docText = text?.fullText ?? ""
+        let title = state.summary?.title ?? state.documentURL?.deletingPathExtension().lastPathComponent ?? "文档"
+        guard !docText.isEmpty else {
+            lastAIError = "文档文字尚未提取完成或没有可提取的文字。"
+            return
+        }
+        generating = true
+        lastAIError = ""
+        progressNote = ""
+        Task {
+            let errorBox = AIErrorBox()
+            let s = await AIAssistantService.summarizeDocumentAsync(
+                text: docText, title: title, pageCount: text?.pageCount ?? 1,
+                preference: pref, providerID: pid,
+                onError: { msg in errorBox.append(msg) },
+                onProgress: { msg in Task { @MainActor in progressNote = msg } })
+            await MainActor.run {
+                summary = s
+                generating = false
+                progressNote = ""
+                lastAIError = errorBox.text
             }
         }
     }
 
     private func generateTOC() {
         guard let url = state.documentURL else { return }
-        let opts = LayoutOptions(useOCR: useOCR)
-        let password = state.currentPassword
-        loading = true
+        let opts = LayoutOptions(useOCR: true)
+        loadingText = true
+        let pw = state.currentPassword
         Task.detached(priority: .userInitiated) {
             do {
-                let doc = try LayoutAnalyzer.analyze(url: url, options: opts, password: password)
+                let doc = try LayoutAnalyzer.analyze(url: url, options: opts, password: pw)
                 let t = AIAssistantService.buildTOC(layout: doc)
-                await MainActor.run { loading = false; toc = t }
+                await MainActor.run { loadingText = false; toc = t }
             } catch {
-                await MainActor.run { loading = false; state.errorMessage = error.localizedDescription }
+                await MainActor.run { loadingText = false; state.errorMessage = error.localizedDescription }
             }
         }
     }
 
     private func exportSummary(_ s: AISummary) {
         let panel = NSSavePanel()
-        panel.nameFieldStringValue = "summary.md"
+        panel.nameFieldStringValue = (state.documentURL?.deletingPathExtension().lastPathComponent ?? "summary") + "-总结.md"
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let out = panel.url else { return }
-        try? AIAssistantService.markdown(s).write(to: out, atomically: true, encoding: .utf8)
-        exportMessage = "摘要已导出：\(out.lastPathComponent)"
+        var md = AIAssistantService.markdown(s)
+        if !s.keyPoints.isEmpty {
+            md = "# \(s.title) 总结\n\n## 全文摘要\n\n\(s.abstract)\n\n## 核心要点\n\n" + s.keyPoints.map { "- \($0)" }.joined(separator: "\n") + "\n\n## 分章概述\n\n"
+            for sec in s.sections {
+                md += "### \(sec.heading)\n\n\(sec.summary)\n\n"
+            }
+            md += "\n<!-- 引擎：\(s.engine.displayName) -->\n"
+        }
+        try? md.write(to: out, atomically: true, encoding: .utf8)
+        exportMessage = "总结已导出：\(out.lastPathComponent)"
         state.showToast(exportMessage)
     }
 
@@ -366,7 +637,6 @@ struct AIAssistantSheet: View {
         }
         let pw = state.currentPassword
         do {
-            // 无损写入：保留批注/表单/元数据（替代会丢失批注的 DocumentEnhancement.writeBookmarks）
             let r = try BookmarkService.writeLossless(toItems(toc), to: url, outputURL: out, password: pw)
             exportMessage = "书签已写入：\(out.lastPathComponent)（\(r.bookmarkCount) 条，保留批注 \(r.preservedAnnotationCount)）"
             state.showToast(exportMessage)
@@ -374,11 +644,29 @@ struct AIAssistantSheet: View {
     }
 }
 
-
 /// 收集异步生成过程中的降级/失败提示（线程安全）。
 final class AIErrorBox: @unchecked Sendable {
     private let lock = NSLock()
     private var messages: [String] = []
     func append(_ msg: String) { lock.lock(); messages.append(msg); lock.unlock() }
     var text: String { lock.lock(); defer { lock.unlock() }; return Array(Set(messages)).sorted().joined(separator: "；") }
+}
+
+
+/// AI 设置独立弹窗（本地模型管理 + 在线 API 配置 + 预设服务商 + 推理参数）。
+struct AISettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Label("AI 设置", systemImage: "sparkles").font(.headline)
+                Spacer()
+                Button("关闭") { dismiss() }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 10)
+            Divider()
+            AIExternalSettingsView()
+        }
+        .frame(width: 760, height: 640)
+    }
 }

@@ -22,9 +22,9 @@ func printUsage() {
     只读:
       info <pdf>                         输出页数/尺寸/元数据
       text <pdf> [--pages 1-3]           提取文本
-      summary <pdf> --out summary.md [--pages 1-10] [--ocr]
+      summary <pdf> --out summary.md [--pages 1-10] [--ocr] [--engine local|api] [--model path.gguf]
       toc <pdf> --out toc.md [--write-bookmarks out.pdf] [--ocr]
-      ask <pdf> --question "问题" [--top 4] [--json]
+      ask <pdf> --question "问题" [--top 4] [--json] [--engine local|api] [--model path.gguf]
       md <pdf> --out out.md [--pages 1-3] [--ocr] [--table md|html|plain] [--images] [--no-page-comments]
       table <pdf> --out out.csv [--format csv|xls|json] [--pages 1-3] [--ocr] [--no-merge-pages] [--sheet-per-table]
       kv <pdf> --out out.json [--rule invoice|contract|waybill|title] [--format json|csv|xls] [--pages 1-3]
@@ -201,11 +201,36 @@ case "text":
 case "summary":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("用法: gerbeepdf summary <pdf> --out summary.md") }
     do {
-        let opts = LayoutOptions(useOCR: switches.contains("ocr"))
-        let doc = try LayoutAnalyzer.analyze(url: URL(fileURLWithPath: inPath), options: opts,
+        let url = URL(fileURLWithPath: inPath)
+        let opts = LayoutOptions(useOCR: switches.contains("ocr") || !switches.contains("no-ocr"))
+        let doc = try LayoutAnalyzer.analyze(url: url, options: opts,
                                              password: password, pageIndices: flags["pages"].map(parsePageList))
         let chunks = DocumentIndexer.chunk(layout: doc)
-        let summary = AIAssistantService.summarize(chunks: chunks)
+        let summary: AISummary
+        let engineOpt = flags["engine"]?.lowercased()
+        if let modelPath = flags["model"], let installed = LLMModelRegistry.inspect(gguf: URL(fileURLWithPath: modelPath)) {
+            await MainActor.run {
+                LLMModelRegistry.shared.register(installed)
+                LLMModelRegistry.shared.selectedModelID = installed.id
+            }
+        }
+        let hasLocalModel = await MainActor.run { LLMModelRegistry.shared.selectedModel != nil }
+        let pref: AIEnginePreference?
+        switch engineOpt {
+        case "local": pref = .local
+        case "api": pref = .api
+        case "none", "extractive": pref = nil
+        default: pref = (flags["model"] != nil || hasLocalModel) ? .local : nil
+        }
+        if let pref {
+            let extracted = try AIDocumentTextExtractor.extract(url: url, password: password)
+            summary = await AIAssistantService.summarizeDocumentAsync(
+                text: extracted.fullText, title: doc.titles.first?.text ?? url.deletingPathExtension().lastPathComponent,
+                pageCount: doc.pageCount, preference: pref,
+                onError: { msg in FileHandle.standardError.write(Data(("提示：" + msg + "\n").utf8)) })
+        } else {
+            summary = AIAssistantService.summarize(chunks: chunks)
+        }
         let md = AIAssistantService.markdown(summary)
         try md.write(toFile: outPath, atomically: true, encoding: .utf8)
         print("摘要完成：\(summary.sections.count) 个章节（引擎：\(summary.engine.displayName)）-> \(outPath)")
@@ -245,9 +270,35 @@ case "toc":
 case "ask":
     guard let inPath = pos.first, let question = flags["question"] else { fail("用法: gerbeepdf ask <pdf> --question \"问题\" [--top 4]") }
     do {
-        let doc = try LayoutAnalyzer.analyze(url: URL(fileURLWithPath: inPath), options: LayoutOptions(useOCR: true), password: password)
+        let url = URL(fileURLWithPath: inPath)
+        let doc = try LayoutAnalyzer.analyze(url: url, options: LayoutOptions(useOCR: true), password: password)
         let chunks = DocumentIndexer.chunk(layout: doc)
-        let answer = AIAssistantService.answer(question: question, chunks: chunks, topK: max(1, Int(flags["top"] ?? "4") ?? 4))
+        let engineOpt = flags["engine"]?.lowercased()
+        if let modelPath = flags["model"], let installed = LLMModelRegistry.inspect(gguf: URL(fileURLWithPath: modelPath)) {
+            await MainActor.run {
+                LLMModelRegistry.shared.register(installed)
+                LLMModelRegistry.shared.selectedModelID = installed.id
+            }
+        }
+        let hasLocalModel = await MainActor.run { LLMModelRegistry.shared.selectedModel != nil }
+        var answer: AIAnswer
+        let pref: AIEnginePreference?
+        switch engineOpt {
+        case "local": pref = .local
+        case "api": pref = .api
+        case "none", "extractive": pref = nil
+        default: pref = (flags["model"] != nil || hasLocalModel) ? .local : nil
+        }
+        if let pref {
+            let extracted = try AIDocumentTextExtractor.extract(url: url, password: password)
+            answer = await AIAssistantService.answerDocumentAsync(
+                question: question, text: extracted.fullText,
+                title: doc.titles.first?.text ?? url.deletingPathExtension().lastPathComponent,
+                preference: pref,
+                onError: { msg in FileHandle.standardError.write(Data(("提示：" + msg + "\n").utf8)) })
+        } else {
+            answer = AIAssistantService.answer(question: question, chunks: chunks, topK: max(1, Int(flags["top"] ?? "4") ?? 4))
+        }
         if switches.contains("json") {
             let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try enc.encode(answer)

@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+import Foundation
+
+// MARK: - AI 引擎选择（本地 GGUF / Apple 设备端模型 / 外部 API / 抽取式兜底）
+
+/// 用户在 AI 助手顶部切换的引擎模式。
+public enum AIEnginePreference: String, Codable, CaseIterable, Sendable {
+    case local
+    case api
+
+    public var displayName: String {
+        switch self {
+        case .local: return "本地模型"
+        case .api: return "在线 API"
+        }
+    }
+
+    public var iconName: String {
+        switch self {
+        case .local: return "cpu"
+        case .api: return "network"
+        }
+    }
+
+    public static let defaultsKey = "GerbeePDF.ai.enginePreference"
+
+    public static func loadPreference() -> AIEnginePreference {
+        if let raw = UserDefaults.standard.string(forKey: defaultsKey),
+           let p = AIEnginePreference(rawValue: raw) { return p }
+        return .local
+    }
+
+    public func savePreference() {
+        UserDefaults.standard.set(rawValue, forKey: Self.defaultsKey)
+    }
+}
+
+public enum AIEngineKind: String, Codable, Sendable {
+    case localLLM
+    case externalAPI
+    case extractive
+
+    public var displayName: String {
+        switch self {
+        case .localLLM: return "本地大模型（GGUF）"
+        case .externalAPI: return "在线 API"
+        case .extractive: return "本地抽取式兜底"
+        }
+    }
+}
+
+/// 引擎调用统一接口：每次 AI 请求由 Router 决定用哪个引擎、失败如何降级。
+public struct AIGenerateRequest: Sendable {
+    public var system: String
+    public var user: String
+    public var temperature: Double
+    public var maxTokens: Int
+    public var providerID: UUID?
+
+    public init(system: String, user: String, temperature: Double = 0.2, maxTokens: Int = 2048, providerID: UUID? = nil) {
+        self.system = system; self.user = user; self.temperature = temperature
+        self.maxTokens = maxTokens; self.providerID = providerID
+    }
+}
+
+public struct AIGenerateResult: Sendable {
+    public var text: String
+    public var engine: AIEngineKind
+    public init(text: String, engine: AIEngineKind) { self.text = text; self.engine = engine }
+}
+
+public struct AIEngineStatus: Sendable, Equatable {
+    public var preference: AIEnginePreference
+    public var localModelName: String?
+    public var localModelInstalled: Bool
+    public var apiProviderName: String?
+    public var apiReady: Bool
+    public var uploadConfirmed: Bool
+
+    public init(preference: AIEnginePreference, localModelName: String?, localModelInstalled: Bool,
+                apiProviderName: String?, apiReady: Bool, uploadConfirmed: Bool) {
+        self.preference = preference
+        self.localModelName = localModelName
+        self.localModelInstalled = localModelInstalled
+        self.apiProviderName = apiProviderName
+        self.apiReady = apiReady
+        self.uploadConfirmed = uploadConfirmed
+    }
+
+    /// 是否至少有一个可用的生成引擎（不含抽取式兜底）
+    public var hasAnyGenerationEngine: Bool {
+        localModelInstalled || apiReady
+    }
+}
+
+public enum AIEngineError: LocalizedError {
+    case localModelNotInstalled
+    case localModelFailed(String)
+    case apiNotConfigured
+    case apiNeedsUploadConfirmation
+    case apiFailed(String)
+    case emptyResponse
+
+    public var errorDescription: String? {
+        switch self {
+        case .localModelNotInstalled:
+            return "尚未安装本地模型。请在 AI 助手中点击「下载本地模型」安装（或导入 GGUF 文件），也可以切换到「在线 API」。"
+        case .localModelFailed(let m): return "本地模型调用失败：\(m)"
+        case .apiNotConfigured:
+            return "尚未配置在线 API。请在设置 → AI 助手中添加 API 配置（Base URL / 模型 / API Key）。"
+        case .apiNeedsUploadConfirmation:
+            return "首次使用在线 API 需要确认：文档文本会发送到外部服务。请在设置 → AI 助手中确认后再试。"
+        case .apiFailed(let m): return "在线 API 调用失败：\(m)"
+        case .emptyResponse: return "模型返回了空内容"
+        }
+    }
+}
+
+// MARK: - 引擎路由（非 MainActor 的静态入口，内部 hop 到 MainActor 读取 ObservableObject）
+
+public enum AIEngineRouter {
+
+    @MainActor
+    public static func status(preference: AIEnginePreference = AIEnginePreference.loadPreference(),
+                              providerID: UUID? = nil) -> AIEngineStatus {
+        let registry = LLMModelRegistry.shared
+        let store = AIProviderStore.shared
+        let provider = providerID.flatMap { store.config(id: $0) } ?? store.defaultConfig
+        return AIEngineStatus(
+            preference: preference,
+            localModelName: registry.selectedModel?.name,
+            localModelInstalled: registry.selectedModel != nil,
+            apiProviderName: provider?.name,
+            apiReady: provider.map { store.isReady($0) } ?? false,
+            uploadConfirmed: store.uploadConfirmed
+        )
+    }
+
+    /// 按用户偏好解析实际可尝试的引擎顺序（首选在前；未配置或未安装的会被跳过，不会静默联网）。
+    @MainActor
+    public static func resolutionOrder(preference: AIEnginePreference,
+                                       providerID: UUID? = nil) -> [AIEngineKind] {
+        let registry = LLMModelRegistry.shared
+        let store = AIProviderStore.shared
+        let provider = providerID.flatMap { store.config(id: $0) } ?? store.defaultConfig
+        let apiReady = store.uploadConfirmed && (provider.map { store.isReady($0) } ?? false)
+        let localReady = registry.selectedModel != nil
+
+        switch preference {
+        case .local:
+            return localReady ? [.localLLM] : []
+        case .api:
+            return apiReady ? [.externalAPI] : []
+        }
+    }
+
+    /// 统一生成入口：
+    /// - 按 `preference` 排序尝试引擎；
+    /// - 在线 API 必须通过「首次上传确认」与配置齐全才会被调用；
+    /// - 任何引擎失败都会通过 `onError` 上报并尝试下一个，最终抛出汇总错误（由上层决定是否降级抽取式）。
+    public static func generate(_ request: AIGenerateRequest,
+                                preference: AIEnginePreference,
+                                providerID: UUID? = nil,
+                                onError: (@Sendable (String) -> Void)? = nil) async throws -> AIGenerateResult {
+        let order = await MainActor.run { resolutionOrder(preference: preference, providerID: providerID) }
+        guard !order.isEmpty else {
+            // 给出最明确的错误提示
+            let status = await MainActor.run { self.status(preference: preference, providerID: providerID) }
+            switch preference {
+            case .local:
+                if !status.localModelInstalled { throw AIEngineError.localModelNotInstalled }
+            case .api:
+                if status.apiProviderName == nil { throw AIEngineError.apiNotConfigured }
+                if !status.uploadConfirmed { throw AIEngineError.apiNeedsUploadConfirmation }
+                if !status.apiReady { throw AIEngineError.apiNotConfigured }
+            }
+            throw AIEngineError.emptyResponse
+        }
+        var errors: [String] = []
+        for engine in order {
+            do {
+                switch engine {
+                case .localLLM:
+                    let text = try await generateWithLocal(request)
+                    return AIGenerateResult(text: text, engine: .localLLM)
+                case .externalAPI:
+                    let text = try await generateWithAPI(request, providerID: providerID)
+                    return AIGenerateResult(text: text, engine: .externalAPI)
+                case .extractive:
+                    break
+                }
+            } catch {
+                if error is CancellationError { throw error }
+                let msg = "\(engine.displayName)：\(error.localizedDescription)"
+                errors.append(msg)
+                onError?(msg)
+            }
+        }
+        if errors.count == order.count {
+            throw AIEngineError.localModelFailed(errors.joined(separator: "；"))
+        }
+        throw AIEngineError.emptyResponse
+    }
+
+    // MARK: 单引擎实现
+
+    static func generateWithLocal(_ request: AIGenerateRequest) async throws -> String {
+        let task: Task<String, Error> = await MainActor.run {
+            let service = LocalLLMService.shared
+            return Task {
+                try await service.generate(system: request.system,
+                                           user: request.user,
+                                           maxOutputTokens: request.maxTokens,
+                                           temperatureOverride: request.temperature)
+            }
+        }
+        return try await task.value
+    }
+
+    static func generateWithAPI(_ request: AIGenerateRequest, providerID: UUID?) async throws -> String {
+        let snapshot = await MainActor.run { () -> (provider: AIAPIProvider?, key: String?, confirmed: Bool, store: AIProviderStore) in
+            let store = AIProviderStore.shared
+            let provider = providerID.flatMap { store.config(id: $0) } ?? store.defaultConfig
+            let key = provider.flatMap { store.apiKey(for: $0) }
+            return (provider, key, store.uploadConfirmed, store)
+        }
+        guard let provider = snapshot.provider else { throw AIEngineError.apiNotConfigured }
+        guard snapshot.confirmed else { throw AIEngineError.apiNeedsUploadConfirmation }
+        let keyOptional = AIProviderStore.keyOptional(provider)
+        let key = snapshot.key ?? ""
+        guard keyOptional || !key.isEmpty else { throw AIEngineError.apiNotConfigured }
+        let config = ExternalAIConfig(enabled: true,
+                                      baseURL: provider.endpoint?.absoluteString ?? provider.baseURL,
+                                      model: provider.modelID,
+                                      hasAPIKey: true,
+                                      uploadConfirmed: true)
+        do {
+            return try await ExternalAIClient.chat(
+                config: config, apiKey: key,
+                system: request.system, user: request.user,
+                temperature: request.temperature, maxTokens: request.maxTokens)
+        } catch {
+            throw AIEngineError.apiFailed(error.localizedDescription)
+        }
+    }
+}
