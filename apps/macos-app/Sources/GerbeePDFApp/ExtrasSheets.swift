@@ -72,9 +72,17 @@ struct ExtractImagesSheet: View {
 struct CropSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
+    @State private var mode: PageLayoutService.CropMode = .hard
+    @State private var inputMode = 0   // 0 坐标 1 边距
+    @State private var unit: LengthUnit = .pt
     @State private var xText = "0"; @State private var yText = "0"
     @State private var wText = "200"; @State private var hText = "200"
+    @State private var topText = "5"; @State private var bottomText = "5"
+    @State private var leftText = "5"; @State private var rightText = "5"
     @State private var scope = 2   // 0 当前页 1 选中页 2 全部
+    @State private var batchFiles: [URL] = []
+    @State private var previewImage: NSImage?
+    @State private var dragStartRect: CGRect?
 
     private var pageSize: CGSize {
         guard let doc = state.document, let page = doc.page(at: state.currentPageIndex) else {
@@ -83,67 +91,238 @@ struct CropSheet: View {
         return PDFExtrasSupport.displaySize(of: page)
     }
 
+    /// 当前裁剪框（显示坐标系，pt）。
+    private var cropRect: CGRect {
+        if inputMode == 1 {
+            let insets = EdgeInsetsPt(top: (Double(topText) ?? 0) * unit.pointsPerUnit,
+                                     bottom: (Double(bottomText) ?? 0) * unit.pointsPerUnit,
+                                     left: (Double(leftText) ?? 0) * unit.pointsPerUnit,
+                                     right: (Double(rightText) ?? 0) * unit.pointsPerUnit)
+            return PageLayoutService.resolvedCropRect(forDisplaySize: pageSize,
+                                                      options: .init(rect: .zero, insets: insets))
+        }
+        return CGRect(x: (Double(xText) ?? 0) * unit.pointsPerUnit,
+                      y: (Double(yText) ?? 0) * unit.pointsPerUnit,
+                      width: (Double(wText) ?? 0) * unit.pointsPerUnit,
+                      height: (Double(hText) ?? 0) * unit.pointsPerUnit)
+    }
+
+    private func syncFields(from rect: CGRect) {
+        xText = fmt(unit.fromPoints(rect.minX)); yText = fmt(unit.fromPoints(rect.minY))
+        wText = fmt(unit.fromPoints(rect.width)); hText = fmt(unit.fromPoints(rect.height))
+    }
+
+    private func fmt(_ v: CGFloat) -> String { String(format: "%.1f", v) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("裁剪页面").font(.title2.bold())
-            Text("坐标以页面左下角为原点（pt，与 PDF 页面坐标一致）。当前页显示尺寸：\(Int(pageSize.width)) × \(Int(pageSize.height)) pt。").font(.callout).foregroundStyle(.secondary)
-            HStack {
-                Text("左边距"); TextField("0", text: $xText).frame(width: 70)
-                Text("下边距"); TextField("0", text: $yText).frame(width: 70)
+            Text("当前页显示尺寸：\(Int(pageSize.width)) × \(Int(pageSize.height)) pt（\(LengthUnit.mm.formatted(pageSize.width)) × \(LengthUnit.mm.formatted(pageSize.height))）。可在下方预览直接拖动裁剪框。")
+                .font(.callout).foregroundStyle(.secondary)
+            Picker("裁剪语义", selection: $mode) {
+                ForEach(PageLayoutService.CropMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }.pickerStyle(.radioGroup)
+            if mode == .box {
+                Text("提示：仅改页面框会同时写入 MediaBox 与 CropBox，内容仍保留在文件里、可恢复；不同阅读器对两个框的取舍可能不同。").font(.caption).foregroundStyle(.orange)
             }
             HStack {
-                Text("裁剪宽"); TextField("200", text: $wText).frame(width: 70)
-                Text("裁剪高"); TextField("200", text: $hText).frame(width: 70)
+                Text("单位")
+                Picker("", selection: $unit) {
+                    ForEach(LengthUnit.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                }.labelsHidden().frame(width: 130)
+                Text("输入方式")
+                Picker("", selection: $inputMode) {
+                    Text("坐标").tag(0)
+                    Text("四边边距").tag(1)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 150)
+            }
+            if inputMode == 0 {
+                HStack {
+                    Text("左边距"); TextField("0", text: $xText).frame(width: 64)
+                    Text("下边距"); TextField("0", text: $yText).frame(width: 64)
+                    Text("宽"); TextField("200", text: $wText).frame(width: 64)
+                    Text("高"); TextField("200", text: $hText).frame(width: 64)
+                }
+            } else {
+                HStack {
+                    Text("上"); TextField("5", text: $topText).frame(width: 54)
+                    Text("下"); TextField("5", text: $bottomText).frame(width: 54)
+                    Text("左"); TextField("5", text: $leftText).frame(width: 54)
+                    Text("右"); TextField("5", text: $rightText).frame(width: 54)
+                    Text(unit.rawValue)
+                }
             }
             Button("使用当前页整页尺寸") {
-                xText = "0"; yText = "0"
-                wText = String(Int(pageSize.width)); hText = String(Int(pageSize.height))
+                xText = fmt(unit.fromPoints(0)); yText = fmt(unit.fromPoints(0))
+                wText = fmt(unit.fromPoints(pageSize.width)); hText = fmt(unit.fromPoints(pageSize.height))
             }.controlSize(.small)
+
+            // 预览：页面缩略图 + 可拖拽裁剪框
+            if let img = previewImage {
+                CropPreviewView(image: img, pageSize: pageSize, cropRect: cropRect,
+                                onRectChanged: { newRect in
+                                    inputMode = 0
+                                    syncFields(from: newRect)
+                                })
+                .frame(height: 260)
+            }
+
             Picker("范围", selection: $scope) {
                 Text("当前页").tag(0); Text("选中页").tag(1); Text("全部页面").tag(2)
             }.pickerStyle(.segmented)
-            Text("提示：裁剪只改变可见区域，矢量文字仍可搜索；未选中的页面保持原样（按显示尺寸重建）。")
+            HStack(spacing: 8) {
+                Text("批量").font(.caption)
+                Button("添加多个文件…") {
+                    let panel = NSOpenPanel()
+                    panel.allowedContentTypes = [.pdf]
+                    panel.allowsMultipleSelection = true
+                    if panel.runModal() == .OK { batchFiles = panel.urls }
+                }.controlSize(.small)
+                if !batchFiles.isEmpty {
+                    Text("已选 \(batchFiles.count) 个文件").font(.caption).foregroundStyle(.secondary)
+                    Button("清空") { batchFiles = [] }.controlSize(.small)
+                }
+            }
+            Text("提示：真裁剪会重绘可见区域（矢量文字仍可搜索）；未选中的页面保持原样。原文件永远不会被修改。")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("执行裁剪") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+                Button(batchFiles.isEmpty ? "执行裁剪" : "批量裁剪 \(batchFiles.count) 个文件") { run() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(state.documentURL == nil && batchFiles.isEmpty)
             }
-        }.padding(22).frame(width: 520)
+        }.padding(22).frame(width: 600)
+            .onAppear { renderPreview() }
+            .onChange(of: state.currentPageIndex) { _, _ in renderPreview() }
+    }
+
+    private func renderPreview() {
+        guard let page = state.document?.page(at: state.currentPageIndex),
+              let cg = PDFExtrasSupport.renderRGB(page: page, dpi: 72, maxPixelDimension: 900) else { return }
+        previewImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
     private func run() {
-        guard let url = state.documentURL else { return }
-        let rect = CGRect(x: Double(xText) ?? 0, y: Double(yText) ?? 0,
-                          width: Double(wText) ?? 0, height: Double(hText) ?? 0)
-        guard rect.width > 1, rect.height > 1 else {
+        let insets: EdgeInsetsPt? = inputMode == 1
+            ? EdgeInsetsPt(top: (Double(topText) ?? 0) * unit.pointsPerUnit,
+                           bottom: (Double(bottomText) ?? 0) * unit.pointsPerUnit,
+                           left: (Double(leftText) ?? 0) * unit.pointsPerUnit,
+                           right: (Double(rightText) ?? 0) * unit.pointsPerUnit)
+            : nil
+        let rect = cropRect
+        if insets == nil, rect.width <= 1 || rect.height <= 1 {
             state.errorMessage = "裁剪宽高必须大于 1pt"; return
         }
-        let pages: [Int]?
-        switch scope {
+        let options = PageLayoutService.CropOptions(rect: rect, insets: insets, pageIndices: nil, mode: mode)
+        let files = batchFiles
+        let password = state.currentPassword
+        let page = state.currentPageIndex
+        let scopeValue = scope
+        if !files.isEmpty {
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+            panel.prompt = "裁剪结果输出到此目录"
+            guard panel.runModal() == .OK, let dir = panel.url else { return }
+            dismiss()
+            state.runTask("正在批量裁剪…") { progress in
+                let outs = try PageLayoutService.cropBatch(urls: files, options: options, outputDirectory: dir, password: password, progress: progress)
+                return "已批量裁剪 \(outs.count) 个文件到 \(dir.lastPathComponent)"
+            }
+            return
+        }
+        guard let url = state.documentURL else { return }
+        var pages: [Int]?
+        switch scopeValue {
         case 0: pages = [state.currentPageIndex]
         case 1: pages = state.selectedPages.sorted().isEmpty ? [state.currentPageIndex] : state.selectedPages.sorted()
         default: pages = nil
         }
+        let finalOptions = PageLayoutService.CropOptions(rect: rect, insets: insets, pageIndices: pages, mode: mode)
         let out = state.makeWorkingSnapshotURL(prefix: "crop")
-        let password = state.currentPassword
-        let page = state.currentPageIndex
         dismiss()
         state.runTask("正在裁剪…", onSuccess: { _ in
             Task { @MainActor in
-                state.openEditedResult(
-                    url: out,
-                    password: password,
-                    actionName: "裁剪页面",
-                    keepingPage: page,
-                    keepSaveTarget: true,
-                    markUnsaved: true
-                )
+                state.openEditedResult(url: out, password: password, actionName: "裁剪页面",
+                                       keepingPage: page, keepSaveTarget: true, markUnsaved: true)
             }
         }) { progress in
-            try PageLayoutService.crop(url: url, options: .init(rect: rect, pageIndices: pages), outputURL: out, password: password, progress: progress)
+            try PageLayoutService.crop(url: url, options: finalOptions, outputURL: out, password: password, progress: progress)
             return "裁剪完成（⌘Z 撤销，⌘S 保存）"
         }
+    }
+}
+
+/// 裁剪预览：显示页面缩略图与可拖动/缩放的裁剪框（显示坐标系左下原点，与引擎一致）。
+private struct CropPreviewView: View {
+    let image: NSImage
+    let pageSize: CGSize
+    let cropRect: CGRect
+    let onRectChanged: (CGRect) -> Void
+    @State private var dragMode: Int = 0   // 1 移动 2 右下角缩放
+    @State private var startRect: CGRect = .zero
+
+    var body: some View {
+        GeometryReader { geo in
+            let avail = CGSize(width: geo.size.width, height: geo.size.height)
+            let scale = min(avail.width / max(1, pageSize.width), avail.height / max(1, pageSize.height))
+            let pageW = pageSize.width * scale
+            let pageH = pageSize.height * scale
+            let pageOrigin = CGPoint(x: (avail.width - pageW) / 2, y: (avail.height - pageH) / 2)
+            ZStack(alignment: .topLeading) {
+                Image(nsImage: image)
+                    .resizable()
+                    .frame(width: pageW, height: pageH)
+                    .position(x: pageOrigin.x + pageW / 2, y: pageOrigin.y + pageH / 2)
+                let clamped = cropRect.intersection(CGRect(origin: .zero, size: pageSize))
+                let vr = CGRect(x: pageOrigin.x + clamped.minX * scale,
+                                y: pageOrigin.y + (pageSize.height - clamped.maxY) * scale,
+                                width: clamped.width * scale,
+                                height: clamped.height * scale)
+                Rectangle()
+                    .fill(Color.accentColor.opacity(0.18))
+                    .overlay(Rectangle().stroke(Color.accentColor, lineWidth: 2))
+                    .frame(width: max(1, vr.width), height: max(1, vr.height))
+                    .position(x: vr.midX, y: vr.midY)
+                    .gesture(
+                        DragGesture()
+                            .onChanged { value in
+                                if dragMode == 0 { dragMode = 1; startRect = cropRect }
+                                let dx = value.translation.width / scale
+                                let dy = -value.translation.height / scale
+                                var r = startRect.offsetBy(dx: dx, dy: dy)
+                                r.origin.x = min(max(0, r.origin.x), max(0, pageSize.width - r.width))
+                                r.origin.y = min(max(0, r.origin.y), max(0, pageSize.height - r.height))
+                                onRectChanged(r)
+                            }
+                            .onEnded { _ in dragMode = 0 }
+                    )
+                // 右下角缩放手柄
+                Circle().fill(Color.accentColor)
+                    .frame(width: 12, height: 12)
+                    .position(x: vr.maxX, y: vr.maxY)
+                    .gesture(
+                        DragGesture()
+                            .onChanged { value in
+                                if dragMode == 0 || dragMode == 1 { dragMode = 2; startRect = cropRect }
+                                let dx = value.translation.width / scale
+                                let dy = -value.translation.height / scale
+                                var r = startRect
+                                let maxW = pageSize.width - r.minX
+                                let maxH = pageSize.height - r.minY
+                                r.size.width = min(max(10, startRect.width + dx), max(10, maxW))
+                                r.size.height = min(max(10, startRect.height + dy), max(10, maxH))
+                                onRectChanged(r)
+                            }
+                            .onEnded { _ in dragMode = 0 }
+                    )
+            }
+            .clipped()
+            .contentShape(Rectangle())
+            .onTapGesture { }
+        }
+        .background(Color(nsColor: .underPageBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 }
 
@@ -153,63 +332,223 @@ struct PageSizeSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var preset: PageLayoutService.PageSizePreset = .a4
-    @State private var scaleContent = true
-    @State private var keepOrientation = true
+    @State private var customW = "210"
+    @State private var customH = "297"
+    @State private var unit: LengthUnit = .mm
+    @State private var contentMode: PageLayoutService.ContentMode = .contain
+    @State private var alignment: PageLayoutService.ContentAlignment = .center
+    @State private var orientationChoice = 0 // 0 keep 1 portrait 2 landscape
+    @State private var rotationChoice = 0    // 0 90 180 270
     @State private var margin: Double = 0
-    @State private var customW = "595"
-    @State private var customH = "842"
+    @State private var previewImage: NSImage?
+    @State private var batchFiles: [URL] = []
+
+    private var pageSize: CGSize {
+        guard let doc = state.document, let page = doc.page(at: state.currentPageIndex) else {
+            return CGSize(width: 595, height: 842)
+        }
+        return PDFExtrasSupport.displaySize(of: page)
+    }
+
+    private var targetSize: CGSize {
+        if preset == .custom {
+            let w = (Double(customW) ?? 210) * unit.pointsPerUnit
+            let h = (Double(customH) ?? 297) * unit.pointsPerUnit
+            return CGSize(width: max(1, w), height: max(1, h))
+        }
+        if let s = preset.portraitSize { return s }
+        return pageSize
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("修改页面尺寸").font(.title2.bold())
             Picker("目标纸张", selection: $preset) {
                 ForEach(PageLayoutService.PageSizePreset.allCases, id: \.self) { Text($0.displayName).tag($0) }
             }
             if preset == .custom {
                 HStack {
-                    Text("宽（pt）"); TextField("595", text: $customW).frame(width: 80)
-                    Text("高（pt）"); TextField("842", text: $customH).frame(width: 80)
+                    Text("宽"); TextField("210", text: $customW).frame(width: 64)
+                    Text("高"); TextField("297", text: $customH).frame(width: 64)
+                    Picker("", selection: $unit) {
+                        ForEach(LengthUnit.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.labelsHidden().frame(width: 80)
+                    Text("= \(Int(LengthUnit.mm.toPoints(Double(customW) ?? 0))) × \(Int(LengthUnit.mm.toPoints(Double(customH) ?? 0))) pt").font(.caption).foregroundStyle(.secondary)
                 }
-                Text("A4 ≈ 595 × 842，Letter ≈ 612 × 792，1 mm ≈ 2.835 pt").font(.caption).foregroundStyle(.secondary)
             }
-            Toggle("内容等比缩放并居中（不缩放则可能裁切内容）", isOn: $scaleContent)
-            Toggle("保持每页原本的横/竖方向", isOn: $keepOrientation)
-            if scaleContent {
-                HStack { Text("页边距"); TextField("0", value: $margin, format: .number).frame(width: 60); Text("pt") }
+            Picker("内容处理", selection: $contentMode) {
+                ForEach(PageLayoutService.ContentMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }.pickerStyle(.radioGroup)
+            if contentMode == .contain || contentMode == .none {
+                HStack {
+                    Text("对齐")
+                    Picker("", selection: $alignment) {
+                        ForEach(PageLayoutService.ContentAlignment.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                    }.labelsHidden().frame(width: 110)
+                }
+            }
+            HStack {
+                Text("方向")
+                Picker("", selection: $orientationChoice) {
+                    Text("保持每页方向").tag(0)
+                    Text("统一纵向").tag(1)
+                    Text("统一横向").tag(2)
+                }.labelsHidden().frame(width: 150)
+                Text("叠加旋转")
+                Picker("", selection: $rotationChoice) {
+                    Text("0°").tag(0); Text("90°").tag(90); Text("180°").tag(180); Text("270°").tag(270)
+                }.labelsHidden().frame(width: 90)
+            }
+            HStack {
+                Text("页边距")
+                TextField("0", value: $margin, format: .number).frame(width: 60)
+                Text("mm")
+                Spacer()
+            }
+            // 目标纸张与内容框预览
+            PageSizePreview(image: previewImage, sourceSize: pageSize, targetSize: targetSize,
+                            contentMode: contentMode, alignment: alignment, margin: CGFloat(margin) * LengthUnit.mm.pointsPerUnit)
+                .frame(height: 170)
+            HStack(spacing: 8) {
+                Text("批量").font(.caption)
+                Button("添加多个文件…") {
+                    let panel = NSOpenPanel()
+                    panel.allowedContentTypes = [.pdf]
+                    panel.allowsMultipleSelection = true
+                    if panel.runModal() == .OK { batchFiles = panel.urls }
+                }.controlSize(.small)
+                if !batchFiles.isEmpty {
+                    Text("已选 \(batchFiles.count) 个文件").font(.caption).foregroundStyle(.secondary)
+                    Button("清空") { batchFiles = [] }.controlSize(.small)
+                }
+            }
+            if contentMode == .cover {
+                Text("填充（cover）会裁掉超出纸张比例的部分，请确认成品内容。").font(.caption).foregroundStyle(.orange)
             }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("应用") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
+                Button(batchFiles.isEmpty ? "应用" : "批量应用 \(batchFiles.count) 个文件") { run() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(state.documentURL == nil && batchFiles.isEmpty)
             }
-        }.padding(22).frame(width: 540)
+        }.padding(22).frame(width: 600)
+            .onAppear { renderPreview() }
+            .onChange(of: state.currentPageIndex) { _, _ in renderPreview() }
+    }
+
+    private func renderPreview() {
+        guard let page = state.document?.page(at: state.currentPageIndex),
+              let cg = PDFExtrasSupport.renderRGB(page: page, dpi: 72, maxPixelDimension: 700) else { return }
+        previewImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
     }
 
     private func run() {
-        guard let url = state.documentURL else { return }
-        let custom = CGSize(width: Double(customW) ?? 595, height: Double(customH) ?? 842)
-        let options = PageLayoutService.ResizeOptions(targetPreset: preset, customSize: custom,
-                                                      scaleContent: scaleContent, margin: CGFloat(max(0, margin)),
-                                                      keepOrientation: keepOrientation)
-        let out = state.makeWorkingSnapshotURL(prefix: "pagesize")
+        let custom = preset == .custom
+            ? CGSize(width: (Double(customW) ?? 210) * unit.pointsPerUnit, height: (Double(customH) ?? 297) * unit.pointsPerUnit)
+            : nil
+        let ori: PageLayoutService.ResizeOptions.Orientation? = orientationChoice == 1 ? .portrait : (orientationChoice == 2 ? .landscape : nil)
+        let options = PageLayoutService.ResizeOptions(targetPreset: preset, customSize: custom, margin: CGFloat(margin) * LengthUnit.mm.pointsPerUnit,
+                                                      keepOrientation: true, orientation: ori,
+                                                      contentMode: contentMode, alignment: alignment,
+                                                      overlayRotation: rotationChoice)
         let password = state.currentPassword
+        let files = batchFiles
+        if !files.isEmpty {
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+            panel.prompt = "改尺寸结果输出到此目录"
+            guard panel.runModal() == .OK, let dir = panel.url else { return }
+            dismiss()
+            state.runTask("正在批量调整页面尺寸…") { progress in
+                let outs = try PageLayoutService.changePageSizeBatch(urls: files, options: options, outputDirectory: dir, password: password, progress: progress)
+                return "已批量调整 \(outs.count) 个文件到 \(dir.lastPathComponent)"
+            }
+            return
+        }
+        guard let url = state.documentURL else { return }
+        let out = state.makeWorkingSnapshotURL(prefix: "pagesize")
         let page = state.currentPageIndex
         dismiss()
         state.runTask("正在调整页面尺寸…", onSuccess: { _ in
             Task { @MainActor in
-                state.openEditedResult(
-                    url: out,
-                    password: password,
-                    actionName: "修改页面尺寸",
-                    keepingPage: page,
-                    keepSaveTarget: true,
-                    markUnsaved: true
-                )
+                state.openEditedResult(url: out, password: password, actionName: "修改页面尺寸",
+                                       keepingPage: page, keepSaveTarget: true, markUnsaved: true)
             }
         }) { progress in
             try PageLayoutService.changePageSize(url: url, options: options, outputURL: out, password: password, progress: progress)
             return "页面尺寸已调整（⌘Z 撤销，⌘S 保存）"
         }
+    }
+}
+
+private struct PageSizePreview: View {
+    let image: NSImage?
+    let sourceSize: CGSize
+    let targetSize: CGSize
+    let contentMode: PageLayoutService.ContentMode
+    let alignment: PageLayoutService.ContentAlignment
+    let margin: CGFloat
+
+    var body: some View {
+        GeometryReader { geo in
+            let avail = CGSize(width: geo.size.width, height: geo.size.height)
+            let scale = min(avail.width / max(1, targetSize.width), avail.height / max(1, targetSize.height))
+            let pageW = targetSize.width * scale
+            let pageH = targetSize.height * scale
+            let ox = (avail.width - pageW) / 2
+            let oy = (avail.height - pageH) / 2
+            let contentRect = CGRect(x: ox + margin * scale, y: oy + margin * scale,
+                                     width: max(1, pageW - margin * 2 * scale), height: max(1, pageH - margin * 2 * scale))
+            let src = sourceSize.width > 0 && sourceSize.height > 0 ? sourceSize : CGSize(width: 1, height: 1)
+            let fitScale: CGFloat = {
+                switch contentMode {
+                case .contain: return min(contentRect.width / src.width, contentRect.height / src.height)
+                case .cover: return max(contentRect.width / src.width, contentRect.height / src.height)
+                case .stretch, .none: return 1
+                }
+            }()
+            let drawnW: CGFloat = contentMode == .stretch ? contentRect.width : src.width * fitScale
+            let drawnH: CGFloat = contentMode == .stretch ? contentRect.height : src.height * fitScale
+            let cx: CGFloat = {
+                if contentMode == .cover { return contentRect.midX }
+                switch alignment.horizontal {
+                case -1: return contentRect.minX + drawnW / 2
+                case 1: return contentRect.maxX - drawnW / 2
+                default: return contentRect.midX
+                }
+            }()
+            let cy: CGFloat = {
+                if contentMode == .cover { return contentRect.midY }
+                switch alignment.vertical {
+                case 1: return contentRect.minY + drawnH / 2
+                case -1: return contentRect.maxY - drawnH / 2
+                default: return contentRect.midY
+                }
+            }()
+            ZStack(alignment: .topLeading) {
+                Rectangle().fill(Color.white)
+                    .frame(width: pageW, height: pageH)
+                    .position(x: ox + pageW / 2, y: oy + pageH / 2)
+                    .shadow(radius: 2)
+                if let image {
+                    Image(nsImage: image)
+                        .resizable()
+                        .frame(width: max(1, drawnW), height: max(1, drawnH))
+                        .position(x: cx, y: cy)
+                } else {
+                    Rectangle().fill(Color.gray.opacity(0.2))
+                        .frame(width: max(1, drawnW), height: max(1, drawnH))
+                        .position(x: cx, y: cy)
+                }
+                Rectangle().stroke(Color.secondary.opacity(0.6), lineWidth: 1)
+                    .frame(width: contentRect.width, height: contentRect.height)
+                    .position(x: contentRect.midX, y: contentRect.midY)
+            }
+            .clipped()
+        }
+        .background(Color(nsColor: .underPageBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 }
 

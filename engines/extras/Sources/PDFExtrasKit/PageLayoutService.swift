@@ -11,20 +11,115 @@ public enum PageLayoutService {
 
     // MARK: - 裁剪
 
-    public struct CropOptions: Sendable {
-        /// 裁剪矩形（页面显示坐标系，pt；原点在显示页左下角）。
-        /// nil 表示每页使用相同裁剪矩形；也可用 perPage 单独指定。
-        public var rect: CGRect
-        /// 仅裁剪指定页；nil 表示所有页。
-        public var pageIndices: [Int]?
+    /// 裁剪语义：`hard` 真裁剪（内容被裁掉，不可恢复、体积变小）；`box` 仅改页面框（内容仍在文件里，可恢复）。
+    public enum CropMode: String, CaseIterable, Sendable, Codable {
+        case hard
+        case box
 
-        public init(rect: CGRect, pageIndices: [Int]? = nil) {
-            self.rect = rect
-            self.pageIndices = pageIndices
+        public var displayName: String {
+            switch self {
+            case .hard: return "真裁剪（移除框外内容，不可恢复）"
+            case .box: return "仅改页面框（可恢复，内容仍在文件里）"
+            }
         }
     }
 
-    /// 按显示坐标裁剪页面，输出新 PDF（矢量保留，文字仍可搜索）。
+    public struct CropOptions: Sendable {
+        /// 裁剪矩形（页面显示坐标系，pt；原点在显示页左下角）。
+        public var rect: CGRect
+        /// 四边边距（pt）；非 nil 时优先于 rect，按每页显示尺寸内缩得到裁剪框。
+        public var insets: EdgeInsetsPt?
+        /// 仅裁剪指定页；nil 表示所有页。
+        public var pageIndices: [Int]?
+        /// 裁剪语义（默认 .hard 保持原有行为）。
+        public var mode: CropMode
+        /// 可选写入的 TrimBox / BleedBox / ArtBox（输出页面坐标系，pt）。
+        public var boxes: PageBoxes
+
+        public init(rect: CGRect, insets: EdgeInsetsPt? = nil, pageIndices: [Int]? = nil,
+                    mode: CropMode = .hard, boxes: PageBoxes = .none) {
+            self.rect = rect
+            self.insets = insets
+            self.pageIndices = pageIndices
+            self.mode = mode
+            self.boxes = boxes
+        }
+    }
+
+    /// 根据显示尺寸与选项计算实际裁剪矩形（显示坐标系）。
+    public static func resolvedCropRect(forDisplaySize size: CGSize, options: CropOptions) -> CGRect {
+        if let insets = options.insets {
+            let w = max(1, size.width - insets.left - insets.right)
+            let h = max(1, size.height - insets.top - insets.bottom)
+            return CGRect(x: insets.left, y: insets.bottom, width: w, height: h)
+        }
+        return options.rect
+    }
+
+    /// 把显示坐标系矩形转为页面 MediaBox 坐标系（考虑 /Rotate 旋转与 MediaBox 原点）。
+    static func displayRectToMediaRect(_ rect: CGRect, page: PDFPage) -> CGRect {
+        let media = page.bounds(for: .mediaBox)
+        let rot = ((page.rotation % 360) + 360) % 360
+        func invert(_ r: CGRect) -> CGRect {
+            switch rot {
+            case 90:
+                // 显示 (x, y) = (media.y - minY, maxX - media.x) → media.x = maxX - y, media.y = minY + x
+                return CGRect(x: media.maxX - r.maxY, y: media.minY + r.minX, width: r.height, height: r.width)
+            case 180:
+                return CGRect(x: media.maxX - r.maxX, y: media.maxY - r.maxY, width: r.width, height: r.height)
+            case 270:
+                // 显示 (x, y) = (maxY - media.y, media.x - minX) → media.x = minX + y, media.y = maxY - x
+                return CGRect(x: media.minX + r.minY, y: media.maxY - r.maxX, width: r.height, height: r.width)
+            default:
+                return CGRect(x: media.minX + r.minX, y: media.minY + r.minY, width: r.width, height: r.height)
+            }
+        }
+        return invert(rect).standardized
+    }
+
+    /// 把「显示坐标系」矩形转换为 PDF 页面用户坐标（给已旋转的 PDFPage 设置 setBounds 用）。
+    /// PDFKit 的 setBounds 使用页面 MediaBox 坐标，旋转角对显示方向的影响需要在这里逆变换；
+    /// 使用平移旋转矩阵显式映射，避免依赖 PDFKit transform(for:) 的约定差异。
+    static func userSpaceRect(fromDisplay rect: CGRect, displaySize: CGSize, rotation: Int) -> CGRect {
+        let rot = ((rotation % 360) + 360) % 360
+        // 未旋转 MediaBox 的宽高（旋转 90°/270° 时与显示尺寸互换）
+        let mediaW = (rot == 90 || rot == 270) ? displaySize.height : displaySize.width
+        let mediaH = (rot == 90 || rot == 270) ? displaySize.width : displaySize.height
+        // 显示坐标（左下原点）→ 原未旋转页面用户坐标：
+        // 90: (dx, dy) = (uy, mediaW - ux) → ux = mediaW - dy, uy = dx
+        // 270: (dx, dy) = (mediaH - uy, ux) → ux = dy, uy = mediaH - dx
+        switch rot {
+        case 90:
+            return CGRect(x: mediaW - rect.maxY, y: rect.minX, width: rect.height, height: rect.width)
+        case 180:
+            return CGRect(x: mediaW - rect.maxX, y: mediaH - rect.maxY, width: rect.width, height: rect.height)
+        case 270:
+            return CGRect(x: rect.minY, y: mediaH - rect.maxX, width: rect.height, height: rect.width)
+        default:
+            return rect
+        }
+    }
+
+    /// 把 MediaBox 坐标系矩形转为显示坐标系（裁剪预览用）。
+    static func mediaRectToDisplayRect(_ rect: CGRect, page: PDFPage) -> CGRect {
+        let media = page.bounds(for: .mediaBox)
+        let rot = ((page.rotation % 360) + 360) % 360
+        switch rot {
+        case 90:
+            return CGRect(x: rect.minY - media.minY, y: media.maxX - rect.maxX, width: rect.height, height: rect.width)
+        case 180:
+            return CGRect(x: media.maxX - rect.maxX, y: media.maxY - rect.maxY, width: rect.width, height: rect.height)
+        case 270:
+            return CGRect(x: media.maxY - rect.maxY, y: rect.minX - media.minX, width: rect.height, height: rect.width)
+        default:
+            return CGRect(x: rect.minX - media.minX, y: rect.minY - media.minY, width: rect.width, height: rect.height)
+        }
+    }
+
+    /// 按显示坐标裁剪页面，输出新 PDF。
+    /// - `.hard`（默认）：矢量保留，文字仍可搜索；被裁区域不可恢复。
+    /// - `.box`：通过 `PDFPage.setBounds` 同时写入 MediaBox 与 CropBox（内容未被移除，可恢复）；
+    ///   不同阅读器对 MediaBox/CropBox 的取舍不一，因此两个框都写入。
     public static func crop(url: URL, options: CropOptions, outputURL: URL,
                             password: String? = nil, progress: ProgressHandler? = nil) throws {
         let doc = try PDFDocumentService.open(url: url, password: password)
@@ -38,22 +133,41 @@ public enum PageLayoutService {
         } else {
             targetPages = Set(0..<total)
         }
-        guard options.rect.width > 1, options.rect.height > 1 else {
-            throw PDFEngineError.invalidSelection("裁剪区域宽高必须大于 1pt")
+        if options.insets == nil {
+            guard options.rect.width > 1, options.rect.height > 1 else {
+                throw PDFEngineError.invalidSelection("裁剪区域宽高必须大于 1pt")
+            }
         }
 
-        guard let ctx = PDFExtrasSupport.beginPDFContext(at: outputURL, pageSize: options.rect.size) else {
+        if options.mode == .box {
+            try cropBoxMode(doc: doc, total: total, targetPages: targetPages, options: options,
+                            outputURL: outputURL, progress: progress)
+            return
+        }
+
+        let firstCropSize: CGSize
+        if let firstIdx = (0..<total).first(where: { targetPages.contains($0) }), let firstPage = doc.page(at: firstIdx) {
+            firstCropSize = resolvedCropRect(forDisplaySize: PDFExtrasSupport.displaySize(of: firstPage), options: options).size
+        } else {
+            firstCropSize = options.rect.size
+        }
+        guard let ctx = PDFExtrasSupport.beginPDFContext(at: outputURL, pageSize: firstCropSize) else {
             throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
         }
         for i in 0..<total {
             guard let page = doc.page(at: i) else { continue }
             if targetPages.contains(i) {
-                let cropRect = options.rect
+                let cropRect = resolvedCropRect(forDisplaySize: PDFExtrasSupport.displaySize(of: page), options: options)
+                guard cropRect.width > 1, cropRect.height > 1 else {
+                    throw PDFEngineError.invalidSelection("裁剪区域宽高必须大于 1pt")
+                }
                 let dst = CGRect(origin: .zero, size: cropRect.size)
                 var box = dst
                 let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
-                ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
-                                  kCGPDFContextCropBox as String: boxData] as CFDictionary)
+                var attrs: [String: Any] = [kCGPDFContextMediaBox as String: boxData,
+                                            kCGPDFContextCropBox as String: boxData]
+                addBoxAttributes(options.boxes, to: &attrs, offset: CGPoint(x: -cropRect.minX, y: -cropRect.minY))
+                ctx.beginPDFPage(attrs as CFDictionary)
                 ctx.saveGState()
                 ctx.clip(to: dst)
                 ctx.translateBy(x: -cropRect.minX, y: -cropRect.minY)
@@ -72,6 +186,65 @@ public enum PageLayoutService {
             progress?(Double(i + 1) / Double(total))
         }
         ctx.closePDF()
+    }
+
+    /// 仅改页面框（可恢复）：内容与流都不变，只调整 MediaBox / CropBox 与可选 TrimBox / BleedBox / ArtBox。
+    private static func cropBoxMode(doc: PDFDocument, total: Int, targetPages: Set<Int>, options: CropOptions,
+                                    outputURL: URL, progress: ProgressHandler?) throws {
+        for i in 0..<total {
+            guard let page = doc.page(at: i) else { continue }
+            defer { progress?(Double(i + 1) / Double(total)) }
+            guard targetPages.contains(i) else { continue }
+            let disp = PDFExtrasSupport.displaySize(of: page)
+            let cropDisplay = resolvedCropRect(forDisplaySize: disp, options: options)
+            guard cropDisplay.width > 1, cropDisplay.height > 1 else {
+                throw PDFEngineError.invalidSelection("裁剪区域宽高必须大于 1pt")
+            }
+            let currentMedia = page.bounds(for: .mediaBox)
+            // PDFKit setBounds 需要使用未旋转的 MediaBox 坐标系
+            let rot = ((page.rotation % 360) + 360) % 360
+            let userRectFull = page.rotation == 0
+                ? displayRectToMediaRect(cropDisplay, page: page)
+                : userSpaceRect(fromDisplay: cropDisplay, displaySize: disp, rotation: rot).offsetBy(dx: currentMedia.minX, dy: currentMedia.minY)
+            var media = userRectFull.intersection(currentMedia)
+            guard !media.isNull, media.width > 1, media.height > 1 else {
+                throw PDFEngineError.invalidSelection("裁剪区域与页面区域无交集")
+            }
+            page.setBounds(media, for: .cropBox)
+            page.setBounds(media, for: .mediaBox)
+            // 写入可选 TrimBox / BleedBox / ArtBox（输入是输出页坐标系，需叠加新原点并夹到新页面框内）
+            let boxes = offsetBoxes(options.boxes, by: media.origin, clampTo: media)
+            if let t = boxes.trimBox { page.setBounds(t, for: .trimBox) }
+            if let b = boxes.bleedBox { page.setBounds(b, for: .bleedBox) }
+            if let a = boxes.artBox { page.setBounds(a, for: .artBox) }
+        }
+        try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard doc.write(to: outputURL) else {
+            throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+        }
+        progress?(1.0)
+    }
+
+    private static func offsetBoxes(_ boxes: PageBoxes, by origin: CGPoint, clampTo bounds: CGRect) -> PageBoxes {
+        func adjust(_ r: CGRect?) -> CGRect? {
+            guard let r else { return nil }
+            let moved = r.offsetBy(dx: origin.x, dy: origin.y).standardized
+            let clipped = moved.intersection(bounds)
+            guard !clipped.isNull, clipped.width > 0.5, clipped.height > 0.5 else { return nil }
+            return clipped
+        }
+        return PageBoxes(trimBox: adjust(boxes.trimBox), bleedBox: adjust(boxes.bleedBox), artBox: adjust(boxes.artBox))
+    }
+
+    private static func addBoxAttributes(_ boxes: PageBoxes, to attrs: inout [String: Any], offset: CGPoint) {
+        func add(_ rect: CGRect?, key: CFString) {
+            guard let rect else { return }
+            var r = rect.offsetBy(dx: offset.x, dy: offset.y)
+            attrs[key as String] = NSData(bytes: &r, length: MemoryLayout<CGRect>.size)
+        }
+        add(boxes.trimBox, key: kCGPDFContextTrimBox)
+        add(boxes.bleedBox, key: kCGPDFContextBleedBox)
+        add(boxes.artBox, key: kCGPDFContextArtBox)
     }
 
     // MARK: - 修改页面尺寸
@@ -110,18 +283,100 @@ public enum PageLayoutService {
         }
     }
 
+    /// 改页面尺寸时的内容处理方式。
+    public enum ContentMode: String, CaseIterable, Sendable, Codable {
+        case contain   // 等比缩放完整放入（可留白）
+        case cover     // 等比放大填满（裁掉超出部分）
+        case stretch   // 非等比拉伸填满
+        case none      // 1:1 不缩放（可能被裁切）
+
+        public var displayName: String {
+            switch self {
+            case .contain: return "适应（等比缩放，不裁切）"
+            case .cover: return "填充（等比放大，裁掉超出部分）"
+            case .stretch: return "拉伸（非等比填满）"
+            case .none: return "不缩放（原始大小，可能裁切）"
+            }
+        }
+    }
+
+    /// 内容对齐（九宫格）。
+    public enum ContentAlignment: String, CaseIterable, Sendable, Codable {
+        case topLeading, top, topTrailing
+        case leading, center, trailing
+        case bottomLeading, bottom, bottomTrailing
+
+        public var displayName: String {
+            switch self {
+            case .topLeading: return "左上"
+            case .top: return "上"
+            case .topTrailing: return "右上"
+            case .leading: return "左"
+            case .center: return "居中"
+            case .trailing: return "右"
+            case .bottomLeading: return "左下"
+            case .bottom: return "下"
+            case .bottomTrailing: return "右下"
+            }
+        }
+
+        /// 解析 CLI 文本（`center` / `top-left` / `bottom-right` 等）。
+        public static func parse(_ s: String) -> ContentAlignment? {
+            let k = s.lowercased().replacingOccurrences(of: "_", with: "-")
+            switch k {
+            case "top-leading", "top-left", "topleft": return .topLeading
+            case "top", "top-center": return .top
+            case "top-trailing", "top-right", "topright": return .topTrailing
+            case "leading", "left", "middle-left", "left-center": return .leading
+            case "center", "centre", "middle": return .center
+            case "trailing", "right", "middle-right", "right-center": return .trailing
+            case "bottom-leading", "bottom-left", "bottomleft": return .bottomLeading
+            case "bottom", "bottom-center": return .bottom
+            case "bottom-trailing", "bottom-right", "bottomright": return .bottomTrailing
+            default: return nil
+            }
+        }
+
+        public var horizontal: Int { // -1 left, 0 center, 1 right
+            switch self {
+            case .topLeading, .leading, .bottomLeading: return -1
+            case .topTrailing, .trailing, .bottomTrailing: return 1
+            default: return 0
+            }
+        }
+
+        public var vertical: Int { // 1 top, 0 center, -1 bottom
+            switch self {
+            case .topLeading, .top, .topTrailing: return 1
+            case .bottomLeading, .bottom, .bottomTrailing: return -1
+            default: return 0
+            }
+        }
+    }
+
     public struct ResizeOptions: Sendable {
         public var targetPreset: PageSizePreset
         /// 自定义尺寸（pt，纵向宽高）；preset 为 .custom 时使用。
         public var customSize: CGSize?
-        /// true：按目标尺寸等比缩放页面内容并居中（可加白边）；false：只把页面框改为目标尺寸，内容保持原始比例（可能被裁切）。
-        public var scaleContent: Bool
+        /// 是否缩放内容（向后兼容字段；设置时同步 contentMode）。
+        public var scaleContent: Bool {
+            get { contentMode != .none }
+            set { contentMode = newValue ? .contain : .none }
+        }
+        /// 内容处理方式：contain / cover / stretch / none。
+        public var contentMode: ContentMode
         /// 对齐方式（页面内容对齐）。
         public var margin: CGFloat
+        /// 内容对齐（.none / .contain 时生效；cover/stretch 填满内容区）。
+        public var alignment: ContentAlignment
         /// 是否把尺寸方向匹配每页原始方向（横向页继续横向）。
         public var keepOrientation: Bool
         /// 显式方向策略：nil 按 keepOrientation 逻辑；.landscape/.portrait 强制全部页面方向。
         public var orientation: Orientation?
+        /// 叠加旋转（0/90/180/270），叠加在页面原有旋转之上。
+        public var overlayRotation: Int
+        /// 可选写入的 TrimBox / BleedBox / ArtBox（输出页面坐标系，pt）。
+        public var boxes: PageBoxes
 
         public enum Orientation: String, CaseIterable, Sendable, Codable {
             case portrait
@@ -130,17 +385,23 @@ public enum PageLayoutService {
 
         public init(targetPreset: PageSizePreset = .a4, customSize: CGSize? = nil,
                     scaleContent: Bool = true, margin: CGFloat = 0, keepOrientation: Bool = true,
-                    orientation: Orientation? = nil) {
+                    orientation: Orientation? = nil, contentMode: ContentMode? = nil,
+                    alignment: ContentAlignment = .center, overlayRotation: Int = 0,
+                    boxes: PageBoxes = .none) {
             self.targetPreset = targetPreset
             self.customSize = customSize
-            self.scaleContent = scaleContent
+            self.contentMode = contentMode ?? (scaleContent ? .contain : .none)
             self.margin = margin
+            self.alignment = alignment
             self.keepOrientation = keepOrientation
             self.orientation = orientation
+            self.overlayRotation = ((overlayRotation % 360) + 360) % 360
+            self.boxes = boxes
         }
     }
 
-    /// 修改页面尺寸（改纸型）：可选等比缩放内容或只改页面框。
+    /// 修改页面尺寸（改纸型）：支持 contain / cover / stretch / none 四种内容处理、九宫格对齐、
+    /// 方向统一、叠加旋转；可选写入 TrimBox / BleedBox / ArtBox。
     public static func changePageSize(url: URL, options: ResizeOptions, outputURL: URL,
                                       password: String? = nil, progress: ProgressHandler? = nil) throws {
         let doc = try PDFDocumentService.open(url: url, password: password)
@@ -191,30 +452,119 @@ public enum PageLayoutService {
             }
             var box = CGRect(origin: .zero, size: target)
             let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
-            ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
-                              kCGPDFContextCropBox as String: boxData] as CFDictionary)
+            var attrs: [String: Any] = [kCGPDFContextMediaBox as String: boxData,
+                                        kCGPDFContextCropBox as String: boxData]
+            addBoxAttributes(options.boxes, to: &attrs, offset: .zero)
+            ctx.beginPDFPage(attrs as CFDictionary)
             ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
             ctx.fill(box)
-            if options.scaleContent {
-                let inset = max(0, options.margin)
-                let targetRect = CGRect(x: inset, y: inset,
-                                        width: max(1, target.width - inset * 2),
-                                        height: max(1, target.height - inset * 2))
-                PDFExtrasSupport.drawPage(page, in: targetRect, context: ctx)
-            } else {
-                // 不缩放：仅以 1:1 绘制，超出部分裁掉，居中偏移
-                let ox = (target.width - disp.width) / 2
-                let oy = (target.height - disp.height) / 2
-                ctx.saveGState()
-                ctx.clip(to: box)
-                ctx.translateBy(x: ox, y: oy)
-                page.draw(with: .mediaBox, to: ctx)
-                ctx.restoreGState()
-            }
+            let inset = max(0, options.margin)
+            let contentRect = CGRect(x: inset, y: inset,
+                                     width: max(1, target.width - inset * 2),
+                                     height: max(1, target.height - inset * 2))
+            drawPageTransformed(page, in: contentRect, context: ctx,
+                                contentMode: options.contentMode,
+                                alignment: options.alignment,
+                                overlayRotation: options.overlayRotation,
+                                clipToRect: true)
             ctx.endPDFPage()
             progress?(Double(i + 1) / Double(total))
         }
         ctx.closePDF()
+    }
+
+    /// 按内容处理方式 / 对齐 / 叠加旋转，把页面绘制到 rect 内。
+    /// - `page.draw(with:.mediaBox,to:)` 按页面显示方向（已含 /Rotate）绘制到 (0,0,disp.w,disp.h)。
+    static func drawPageTransformed(_ page: PDFPage, in rect: CGRect, context ctx: CGContext,
+                                    contentMode: ContentMode, alignment: ContentAlignment,
+                                    overlayRotation: Int, clipToRect: Bool) {
+        let disp = PDFExtrasSupport.displaySize(of: page)
+        guard disp.width > 0, disp.height > 0, rect.width > 0, rect.height > 0 else { return }
+        let rot = ((overlayRotation % 360) + 360) % 360
+        let isQuarter = (rot == 90 || rot == 270)
+        let effW = isQuarter ? disp.height : disp.width
+        let effH = isQuarter ? disp.width : disp.height
+
+        var sx: CGFloat = 1, sy: CGFloat = 1
+        switch contentMode {
+        case .contain:
+            let s = min(rect.width / effW, rect.height / effH)
+            sx = s; sy = s
+        case .cover:
+            let s = max(rect.width / effW, rect.height / effH)
+            sx = s; sy = s
+        case .stretch:
+            sx = rect.width / effW
+            sy = rect.height / effH
+        case .none:
+            sx = 1; sy = 1
+        }
+        let drawnW = effW * sx
+        let drawnH = effH * sy
+        // cover 居中；其余按对齐方式
+        let hAlign = contentMode == .cover ? ContentAlignment.center : alignment
+        let originX: CGFloat
+        switch hAlign.horizontal {
+        case -1: originX = rect.minX
+        case 1: originX = rect.maxX - drawnW
+        default: originX = rect.midX - drawnW / 2
+        }
+        let originY: CGFloat
+        switch hAlign.vertical {
+        case 1: originY = rect.maxY - drawnH
+        case -1: originY = rect.minY
+        default: originY = rect.midY - drawnH / 2
+        }
+        let centerX = originX + drawnW / 2
+        let centerY = originY + drawnH / 2
+
+        ctx.saveGState()
+        if clipToRect { ctx.clip(to: rect) }
+        // 与 PrintPreparation 相同的变换组合顺序：先目标变换、再绕页面中心旋转/缩放/平移
+        var t = CGAffineTransform.identity
+        t = t.translatedBy(x: centerX, y: centerY)
+        if rot != 0 { t = t.rotated(by: -CGFloat(rot) * .pi / 180) }
+        t = t.scaledBy(x: sx, y: sy)
+        t = t.translatedBy(x: -disp.width / 2, y: -disp.height / 2)
+        ctx.concatenate(t)
+        page.draw(with: .mediaBox, to: ctx)
+        ctx.restoreGState()
+    }
+
+    // MARK: - 批量（裁剪 / 改尺寸）
+
+    /// 批量裁剪多个文件：输出到 `outputDirectory`，文件名 `{原名}{suffix}.pdf`（自动防重名），绝不修改原文件。
+    @discardableResult
+    public static func cropBatch(urls: [URL], options: CropOptions, outputDirectory: URL,
+                                 suffix: String = "-裁剪", password: String? = nil,
+                                 progress: ProgressHandler? = nil) throws -> [URL] {
+        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        var outputs: [URL] = []
+        for (i, url) in urls.enumerated() {
+            let base = url.deletingPathExtension().lastPathComponent + suffix
+            let out = PDFDocumentService.uniqueFileURL(directory: outputDirectory, baseName: base, ext: "pdf")
+            try crop(url: url, options: options, outputURL: out, password: password)
+            outputs.append(out)
+            progress?(Double(i + 1) / Double(max(1, urls.count)))
+        }
+        return outputs
+    }
+
+    /// 批量改页面尺寸多个文件：输出到 `outputDirectory`，文件名 `{原名}{suffix}.pdf`（自动防重名），绝不修改原文件。
+    @discardableResult
+    public static func changePageSizeBatch(urls: [URL], options: ResizeOptions, outputDirectory: URL,
+                                           suffix: String = "-改尺寸", password: String? = nil,
+                                           progress: ProgressHandler? = nil) throws -> [URL] {
+        try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+        var outputs: [URL] = []
+        for (i, url) in urls.enumerated() {
+            let base = url.deletingPathExtension().lastPathComponent + suffix
+            let out = PDFDocumentService.uniqueFileURL(directory: outputDirectory, baseName: base, ext: "pdf")
+            try changePageSize(url: url, options: options, outputURL: out, password: password)
+            outputs.append(out)
+            progress?(Double(i + 1) / Double(max(1, urls.count)))
+        }
+        return outputs
     }
 
     // MARK: - N 合 1（每张纸多页）
@@ -559,4 +909,80 @@ public enum PageLayoutService {
         ctx.closePDF()
         _ = count
     }
+
+    // MARK: - CLI 参数解析辅助（无 UI / 无附加依赖，便于单元测试）
+
+    /// 解析裁剪参数：`--rect x,y,w,h` 或 `--insets 10,10,10,10mm`，以及 `--mode box|hard`。
+    public static func parseCropCLI(rect: String?, insets: String?, mode: String?,
+                                    pageIndices: [Int]?, password: String? = nil) throws -> CropOptions {
+        let m: CropMode
+        switch (mode ?? "hard").lowercased() {
+        case "box": m = .box
+        case "hard": m = .hard
+        default: throw PDFEngineError.unsupported("未知裁剪模式：\(mode ?? "")（可用：box | hard）")
+        }
+        if let insetsRaw = insets {
+            guard let e = EdgeInsetsPt.parse(insetsRaw) else {
+                throw PDFEngineError.invalidSelection("--insets 格式无效：\(insetsRaw)（示例：10mm 或 10,10,10,10mm）")
+            }
+            return CropOptions(rect: .zero, insets: e, pageIndices: pageIndices, mode: m)
+        }
+        guard let rectRaw = rect else {
+            throw PDFEngineError.invalidSelection("需要 --rect x,y,w,h 或 --insets 10mm")
+        }
+        let p = rectRaw.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard p.count == 4 else {
+            throw PDFEngineError.invalidSelection("--rect 格式无效：\(rectRaw)（示例：50,50,300,400）")
+        }
+        return CropOptions(rect: CGRect(x: p[0], y: p[1], width: p[2], height: p[3]),
+                           pageIndices: pageIndices, mode: m)
+    }
+
+    /// 解析改尺寸参数：`--fit contain|cover|stretch|none`、`--align center|top-left|...`、`--orientation keep|portrait|landscape`、`--rotate 0|90|180|270`、`--margin`（mm/pt）。
+    public static func parseResizeCLI(preset: PageSizePreset, customSize: CGSize?,
+                                      fit: String?, align: String?, orientation: String?,
+                                      margin: String?, rotate: String?, keepOrientation: Bool) throws -> ResizeOptions {
+        let cm: ContentMode
+        switch (fit ?? "contain").lowercased() {
+        case "contain", "fit": cm = .contain
+        case "cover", "fill": cm = .cover
+        case "stretch": cm = .stretch
+        case "none", "original": cm = .none
+        default: throw PDFEngineError.unsupported("未知内容处理方式：\(fit ?? "")（可用：contain | cover | stretch | none）")
+        }
+        let al: ContentAlignment
+        if let raw = align {
+            guard let a = ContentAlignment.parse(raw) else {
+                throw PDFEngineError.unsupported("未知对齐方式：\(raw)（示例：center | top-left | bottom-right）")
+            }
+            al = a
+        } else {
+            al = .center
+        }
+        let ori: ResizeOptions.Orientation?
+        switch (orientation ?? "keep").lowercased() {
+        case "keep", "auto": ori = nil
+        case "portrait": ori = .portrait
+        case "landscape": ori = .landscape
+        default: throw PDFEngineError.unsupported("未知方向：\(orientation ?? "")（可用：keep | portrait | landscape）")
+        }
+        var marginPt: CGFloat = 0
+        if let mRaw = margin {
+            guard let v = LengthUnit.parsePoints(mRaw, defaultUnit: .pt) else {
+                throw PDFEngineError.invalidSelection("--margin 格式无效：\(mRaw)")
+            }
+            marginPt = max(0, v)
+        }
+        var rotation = 0
+        if let rRaw = rotate, let r = Int(rRaw) {
+            rotation = (((r % 360) + 360) % 360)
+            if !(rotation == 0 || rotation == 90 || rotation == 180 || rotation == 270) {
+                throw PDFEngineError.invalidSelection("--rotate 仅支持 0 / 90 / 180 / 270")
+            }
+        }
+        return ResizeOptions(targetPreset: preset, customSize: customSize, margin: marginPt,
+                             keepOrientation: keepOrientation, orientation: ori,
+                             contentMode: cm, alignment: al, overlayRotation: rotation)
+    }
+
 }

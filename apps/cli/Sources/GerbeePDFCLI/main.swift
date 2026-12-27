@@ -52,8 +52,8 @@ func printUsage() {
 
     扩展工具:
       extract-images <pdf> --out <目录> [--format png|jpg] [--min 16] [--no-dedup]
-      crop <pdf> --rect x,y,w,h --out <pdf> [--pages 1-3]
-      pagesize <pdf> --size a4|a3|a5|letter|legal|WxH --out <pdf> [--landscape] [--portrait] [--no-scale] [--margin 0]
+      crop <pdf> --out <pdf> [--rect x,y,w,h | --insets 10mm] [--mode box|hard] [--pages 1-3] [--out-dir <目录>]
+      pagesize <pdf> --size a4|a3|a5|letter|legal|WxH --out <pdf> [--fit contain|cover|stretch|none] [--align center|top-left|...] [--orientation keep|portrait|landscape] [--rotate 0|90|180|270] [--margin 0mm] [--no-scale] [--out-dir <目录>]
       nup <pdf> --out <pdf> [--cols 2 --rows 2] [--landscape] [--gap 8] [--margin 24] [--no-border] [--page-numbers]
       booklet <pdf> --out <pdf> [--landscape] [--gap 0] [--margin 0] [--border]
       poster <pdf> --out <pdf> [--scale 2] [--cols N --rows N] [--overlap 0] [--pages 1-3]
@@ -73,7 +73,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print",
+    "no-rotate", "silent", "print", "no-keep-orientation",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -384,16 +384,27 @@ case "extract-images":
     } catch { fail(error.localizedDescription) }
 
 case "crop":
-    guard let inPath = pos.first, let outPath = flags["out"], let rectStr = flags["rect"] else { fail("需要 <pdf> --rect x,y,w,h --out <pdf>") }
-    let rect = parseRect(rectStr)
+    guard pos.count >= 1 else { fail("用法: gerbeepdf crop <pdf> --out <pdf> [--rect x,y,w,h | --insets 10mm] [--mode box|hard] [--pages 1-3]") }
+    let inputURL = URL(fileURLWithPath: pos[0])
     let pages = flags["pages"].map(parsePageList)
     do {
-        try PageLayoutService.crop(url: URL(fileURLWithPath: inPath), options: .init(rect: rect, pageIndices: pages), outputURL: URL(fileURLWithPath: outPath), password: password)
-        print("裁剪完成 -> \(outPath)")
+        let options = try PageLayoutService.parseCropCLI(rect: flags["rect"], insets: flags["insets"],
+                                                        mode: flags["mode"], pageIndices: pages)
+        if let outDir = flags["out-dir"] {
+            let inputs = pos.map { URL(fileURLWithPath: $0) }
+            let outs = try PageLayoutService.cropBatch(urls: inputs, options: options, outputDirectory: URL(fileURLWithPath: outDir), password: password)
+            for o in outs { print("-> \(o.path)") }
+            print("批量裁剪完成 \(outs.count) 个文件")
+        } else {
+            guard let outPath = flags["out"] else { fail("需要 --out <pdf> 或 --out-dir <目录>") }
+            let out = URL(fileURLWithPath: outPath)
+            try PageLayoutService.crop(url: inputURL, options: options, outputURL: out, password: password)
+            print("裁剪完成 -> \(outPath)")
+        }
     } catch { fail(error.localizedDescription) }
 
 case "pagesize":
-    guard let inPath = pos.first, let outPath = flags["out"], let sizeStr = flags["size"]?.lowercased() else { fail("需要 <pdf> --size a4|a3|a5|letter|legal|WxH --out <pdf>") }
+    guard pos.count >= 1, let sizeStr = flags["size"]?.lowercased() else { fail("需要 <pdf> --size a4|a3|a5|letter|legal|WxH --out <pdf>") }
     let preset: PageLayoutService.PageSizePreset
     var custom: CGSize?
     switch sizeStr {
@@ -402,22 +413,30 @@ case "pagesize":
     case "a5": preset = .a5
     case "letter": preset = .letter
     case "legal": preset = .legal
+    case "original": preset = .original
     default:
-        let p = sizeStr.split(whereSeparator: { $0 == "x" || $0 == "*" || $0 == "×" }).compactMap { Double($0) }
+        let p = sizeStr.replacingOccurrences(of: "mm", with: "").split(whereSeparator: { $0 == "x" || $0 == "*" || $0 == "×" }).compactMap { Double($0) }
         guard p.count == 2 else { fail("未知尺寸: \(sizeStr)（示例: a4 或 595x842）") }
         preset = .custom
         custom = CGSize(width: p[0], height: p[1])
     }
-    // --landscape 强制横向输出（此前传 keepOrientation 会让竖版原文档继续保持竖向，--landscape 失效）
-    let orientation: PageLayoutService.ResizeOptions.Orientation? = switches.contains("landscape") ? .landscape : (switches.contains("portrait") ? .portrait : nil)
-    let options = PageLayoutService.ResizeOptions(targetPreset: preset, customSize: custom,
-                                                  scaleContent: !switches.contains("no-scale"),
-                                                  margin: CGFloat(Double(flags["margin"] ?? "0") ?? 0),
-                                                  keepOrientation: true,
-                                                  orientation: orientation)
     do {
-        try PageLayoutService.changePageSize(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
-        print("页面尺寸已调整 -> \(outPath)")
+        let explicitOrientation: String? = switches.contains("landscape") ? "landscape" : (switches.contains("portrait") ? "portrait" : nil)
+        let options = try PageLayoutService.parseResizeCLI(preset: preset, customSize: custom,
+                                                           fit: flags["fit"], align: flags["align"],
+                                                           orientation: explicitOrientation,
+                                                           margin: flags["margin"], rotate: flags["rotate"],
+                                                           keepOrientation: !switches.contains("no-keep-orientation"))
+        if let outDir = flags["out-dir"] {
+            let inputs = pos.map { URL(fileURLWithPath: $0) }
+            let outs = try PageLayoutService.changePageSizeBatch(urls: inputs, options: options, outputDirectory: URL(fileURLWithPath: outDir), password: password)
+            for o in outs { print("-> \(o.path)") }
+            print("批量改尺寸完成 \(outs.count) 个文件")
+        } else {
+            guard let outPath = flags["out"] else { fail("需要 --out <pdf> 或 --out-dir <目录>") }
+            try PageLayoutService.changePageSize(url: URL(fileURLWithPath: pos[0]), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
+            print("页面尺寸已调整 -> \(outPath)")
+        }
     } catch { fail(error.localizedDescription) }
 
 case "nup":
