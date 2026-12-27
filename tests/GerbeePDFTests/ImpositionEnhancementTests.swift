@@ -57,15 +57,18 @@ final class ImpositionEnhancementTests: XCTestCase {
         let two = PageLayoutService.bookletSheetSlots(sourcePageCount: 8, pagesPerSheet: 2)
         XCTAssertEqual(two.count, 4)
         XCTAssertEqual(two.map { $0.compactMap { $0 } }, [[7, 0], [1, 6], [5, 2], [3, 4]])
-        // 4 页/张（8 页）：一张纸 8 页逻辑槽 [7,0,1,6,5,2,3,4]
+        // 4 页/张（8 页）：一张物理纸正反两面 → 2 条各 4 槽的纸面条目（正面/背面）
         let four = PageLayoutService.bookletSheetSlots(sourcePageCount: 8, pagesPerSheet: 4)
-        XCTAssertEqual(four.count, 1)
-        XCTAssertEqual(four[0].compactMap { $0 }, [7, 0, 1, 6, 5, 2, 3, 4])
-        // 页数补足：5 页 4 页/张 → 8 逻辑页
+        XCTAssertEqual(four.count, 2)
+        XCTAssertEqual(four[0].compactMap { $0 }, [7, 0, 1, 6])
+        XCTAssertEqual(four[1].compactMap { $0 }, [5, 2, 3, 4])
+        // 页数补足：5 页 4 页/张 → 8 逻辑页 → 2 条 4 槽条目，5 页全部出现
         let padded = PageLayoutService.bookletSheetSlots(sourcePageCount: 5, pagesPerSheet: 4)
-        XCTAssertEqual(padded[0].compactMap { $0 }.sorted(), [0, 1, 2, 3, 4])
-        XCTAssertEqual(padded[0].count, 8)
-        XCTAssertTrue(padded[0].contains(where: { $0 == nil }))
+        XCTAssertEqual(padded.count, 2)
+        XCTAssertEqual(padded[0].count, 4)
+        XCTAssertEqual(padded[1].count, 4)
+        XCTAssertEqual(padded.flatMap { $0 }.compactMap { $0 }.sorted(), [0, 1, 2, 3, 4])
+        XCTAssertTrue(padded.flatMap { $0 }.contains(where: { $0 == nil }))
     }
 
     func testBooklet4UpOutputAndPreviewMatch() throws {
@@ -203,5 +206,25 @@ extension ImpositionEnhancementTests {
         XCTAssertEqual(h.firstRect, CGRect(x: 0, y: 150, width: 400, height: 150))
         XCTAssertEqual(h.secondRect, CGRect(x: 0, y: 0, width: 400, height: 150))
         XCTAssertEqual(h.outputSize, CGSize(width: 400, height: 150))
+    }
+}
+
+
+extension ImpositionEnhancementTests {
+    func testBooklet4UpEightPagesOutputsTwoSheetsWithAllPages() throws {
+        let src8 = tmp.appendingPathComponent("src8.pdf")
+        try Self.makePDF(src8, pages: 8)
+        let out = tmp.appendingPathComponent("booklet4-8.pdf")
+        let opts = PageLayoutService.BookletOptions(landscape: true, pagesPerSheet: 4, drawFoldLine: true)
+        let padded = try PageLayoutService.makeBooklet(url: src8, options: opts, outputURL: out)
+        XCTAssertEqual(padded, 8)
+        let pv = ImpositionPreview.booklet(totalPages: 8, options: opts)
+        XCTAssertEqual(pv.sheets.count, 2, "8 页 4 页/张应输出正反 2 页")
+        let doc = try PDFDocumentService.open(url: out)
+        XCTAssertEqual(doc.pageCount, 2, "8 页 4 页/张应写入 2 张纸面")
+        let allText = (0..<doc.pageCount).compactMap { doc.page(at: $0)?.string }.joined(separator: "\n")
+        for i in 1...8 {
+            XCTAssertTrue(allText.contains("Imposition page \(i)"), "输出应包含第 \(i) 页，实际文本：\(allText)")
+        }
     }
 }

@@ -940,14 +940,13 @@ public enum PageLayoutService {
             }
             return slots
         }
-        // 4 页/张：每张纸使用 8 个逻辑页：[top-left, top-right, bottom-left, bottom-right]
-        // 顺序：外侧对 (n,1)、(2,n-1) 后为内侧对 (n-2,3)、(4,n-3) ... 每张纸 4 个槽位
-        // 参考：padded=8 → [7,0,1,6, 5,2,3,4]（0-based）
+        // 4 页/张（十字折 / 2×2）：每张物理纸正反两面共 8 个逻辑页，每面 2×2 四格：
+        // 正面 [a, b, c, d]、背面 [e, f, g, h]；每张物理纸拆成 2 条各 4 槽的纸面条目。
+        // 参考：padded=8 → 正面 [7,0,1,6]、背面 [5,2,3,4]（0-based），共 2 输出页。
         var sheetIndex = 0
         let sheetCount = padded / 8
         while sheetIndex < sheetCount {
             let base = sheetIndex * 4
-            // 第 k 张：正面/背面共 4 个槽位由算法生成
             let a = padded - 1 - base
             let b = base
             let c = base + 1
@@ -956,9 +955,9 @@ public enum PageLayoutService {
             let f = base + 2
             let g = base + 3
             let h = padded - 4 - base
-            let raw = [a, b, c, d, e, f, g, h]
-            // 每张纸 8 个逻辑页 → 4 个槽位（正面 2 槽 + 背面 2 槽合并为一张纸的 4 格）
-            slots.append(raw.map { ($0 >= 0 && $0 < sourcePageCount) ? $0 : nil })
+            let mapped = [a, b, c, d, e, f, g, h].map { ($0 >= 0 && $0 < sourcePageCount) ? $0 : nil }
+            slots.append(Array(mapped[0..<4]))
+            slots.append(Array(mapped[4..<8]))
             sheetIndex += 1
         }
         return slots
