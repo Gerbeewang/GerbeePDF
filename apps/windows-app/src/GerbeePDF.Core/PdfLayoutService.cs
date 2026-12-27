@@ -8,8 +8,8 @@ using PdfSharp.Pdf.IO;
 namespace GerbeePDF.Core;
 
 /// <summary>
-/// 页面版面变换服务：裁剪、修改页面尺寸、N 合 1、小册子（骑马钉）、海报分块、一页拆两半。
-/// 全部采用 PDFsharp XPdfForm 矢量 XObject 重排，文字与矢量图形 100% 保留可搜索。
+/// 页面版面变换服务：裁剪（真裁剪 / 仅改框保书签）、改页面尺寸（contain/cover/stretch/none + 九宫格对齐 + 旋转）、
+/// N 合 1、小册子（2页/张与4页/张不丢页）、海报分块、一页拆两半。
 /// </summary>
 public static class PdfLayoutService
 {
@@ -23,10 +23,7 @@ public static class PdfLayoutService
         _ => null
     };
 
-    /// <summary>
-    /// 为 XPdfForm 准备未加密的临时副本（若原文档加密，XPdfForm.FromFile 需要无密码文件）。
-    /// </summary>
-    private static (string SourcePath, string? TempToDelete) PrepareUnlockedSource(string inputPath, string? password)
+    internal static (string SourcePath, string? TempToDelete) PrepareUnlockedSourceInternal(string inputPath, string? password)
     {
         var (encrypted, needsPw) = PdfRenderService.CheckEncryptionStatus(inputPath);
         if (!encrypted && !needsPw)
@@ -39,16 +36,80 @@ public static class PdfLayoutService
         return (tmp, tmp);
     }
 
-    private static void DrawFormFitCentered(XGraphics gfx, XPdfForm form, XRect targetRect)
+    private static void DrawFormFit(
+        XGraphics gfx,
+        XPdfForm form,
+        XRect targetRect,
+        ContentFitMode fit = ContentFitMode.Contain,
+        ContentAlignment alignment = ContentAlignment.Center,
+        bool autoRotate = false,
+        int extraRotationDegrees = 0)
     {
         var srcW = Math.Max(1.0, form.PointWidth);
         var srcH = Math.Max(1.0, form.PointHeight);
-        var scale = Math.Min(targetRect.Width / srcW, targetRect.Height / srcH);
-        var drawW = srcW * scale;
-        var drawH = srcH * scale;
-        var dx = targetRect.X + (targetRect.Width - drawW) / 2.0;
-        var dy = targetRect.Y + (targetRect.Height - drawH) / 2.0;
-        gfx.DrawImage(form, new XRect(dx, dy, drawW, drawH));
+        var rot = ((extraRotationDegrees % 360) + 360) % 360;
+        if (autoRotate && ((srcW > srcH) != (targetRect.Width > targetRect.Height)))
+        {
+            rot = (rot + 90) % 360;
+        }
+        var swapped = rot is 90 or 270;
+        var effW = swapped ? srcH : srcW;
+        var effH = swapped ? srcW : srcH;
+
+        double drawEffW, drawEffH;
+        switch (fit)
+        {
+            case ContentFitMode.Cover:
+            {
+                var sc = Math.Max(targetRect.Width / effW, targetRect.Height / effH);
+                drawEffW = effW * sc; drawEffH = effH * sc;
+                break;
+            }
+            case ContentFitMode.Stretch:
+                drawEffW = targetRect.Width; drawEffH = targetRect.Height;
+                break;
+            case ContentFitMode.None:
+                drawEffW = effW; drawEffH = effH;
+                break;
+            default:
+            {
+                var sc = Math.Min(targetRect.Width / effW, targetRect.Height / effH);
+                drawEffW = effW * sc; drawEffH = effH * sc;
+                break;
+            }
+        }
+
+        var (ax, ay) = alignment switch
+        {
+            ContentAlignment.TopLeft => (0.0, 0.0),
+            ContentAlignment.TopCenter => (0.5, 0.0),
+            ContentAlignment.TopRight => (1.0, 0.0),
+            ContentAlignment.MiddleLeft => (0.0, 0.5),
+            ContentAlignment.MiddleRight => (1.0, 0.5),
+            ContentAlignment.BottomLeft => (0.0, 1.0),
+            ContentAlignment.BottomCenter => (0.5, 1.0),
+            ContentAlignment.BottomRight => (1.0, 1.0),
+            _ => (0.5, 0.5)
+        };
+
+        var dx = targetRect.X + (targetRect.Width - drawEffW) * ax;
+        var dy = targetRect.Y + (targetRect.Height - drawEffH) * ay;
+        var drawW = swapped ? drawEffH : drawEffW;
+        var drawH = swapped ? drawEffW : drawEffH;
+
+        var st = gfx.Save();
+        gfx.IntersectClip(targetRect);
+        if (rot == 0)
+        {
+            gfx.DrawImage(form, new XRect(dx, dy, drawW, drawH));
+        }
+        else
+        {
+            gfx.TranslateTransform(dx + drawEffW / 2.0, dy + drawEffH / 2.0);
+            gfx.RotateTransform(rot);
+            gfx.DrawImage(form, new XRect(-drawW / 2.0, -drawH / 2.0, drawW, drawH));
+        }
+        gfx.Restore(st);
     }
 
     // MARK: - 裁剪
@@ -60,7 +121,56 @@ public static class PdfLayoutService
             throw new PdfEngineException("裁剪区域宽高必须大于 1pt。");
         }
 
-        var (srcPath, temp) = PrepareUnlockedSource(inputPath, password);
+        // 软裁剪（仅修改 CropBox/MediaBox，可恢复且完整保留书签、批注与旋转角）
+        if (options.Mode == CropMode.Box)
+        {
+            using var doc = PdfDocumentOperations.OpenPdfSharp(inputPath, PdfDocumentOpenMode.Modify, password);
+            var total = doc.PageCount;
+            if (total <= 0) throw new PdfEngineException("文档没有任何页面。");
+
+            HashSet<int> targets = options.PageIndices is null
+                ? Enumerable.Range(0, total).ToHashSet()
+                : options.PageIndices.Where(i => i >= 0 && i < total).ToHashSet();
+            if (targets.Count == 0) throw new PdfEngineException("未选择有效页面。");
+
+            for (var i = 0; i < total; i++)
+            {
+                if (!targets.Contains(i)) continue;
+                var p = doc.Pages[i];
+                var mb = p.MediaBox;
+                var rot = ((p.Rotate % 360) + 360) % 360;
+                // 用户给定显示坐标系 (x, y, w, h) 映射回底层未旋转 PDF 页面坐标
+                PdfRectangle cropPdf;
+                var x = options.Rect.X;
+                var y = options.Rect.Y;
+                var w = options.Rect.Width;
+                var h = options.Rect.Height;
+                cropPdf = rot switch
+                {
+                    90 => new PdfRectangle(
+                        new XPoint(mb.X1 + (mb.Width - (y + h)), mb.Y1 + x),
+                        new XPoint(mb.X1 + (mb.Width - y), mb.Y1 + x + w)),
+                    180 => new PdfRectangle(
+                        new XPoint(mb.X1 + (mb.Width - (x + w)), mb.Y1 + (mb.Height - (y + h))),
+                        new XPoint(mb.X1 + (mb.Width - x), mb.Y1 + (mb.Height - y))),
+                    270 => new PdfRectangle(
+                        new XPoint(mb.X1 + y, mb.Y1 + (mb.Height - (x + w))),
+                        new XPoint(mb.X1 + y + h, mb.Y1 + (mb.Height - x))),
+                    _ => new PdfRectangle(
+                        new XPoint(mb.X1 + x, mb.Y1 + y),
+                        new XPoint(mb.X1 + x + w, mb.Y1 + y + h))
+                };
+                p.CropBox = cropPdf;
+                p.TrimBox = cropPdf;
+                progress?.Invoke((double)(i + 1) / total);
+            }
+
+            PdfDocumentOperations.SaveAtomically(doc, outputPath);
+            return;
+        }
+
+        // 硬裁剪：以 XPdfForm 裁切重建页面，文字仍保留矢量可搜索
+        var (srcPath, temp) = PrepareUnlockedSourceInternal(inputPath, password);
         try
         {
             using var form = XPdfForm.FromFile(srcPath);
@@ -85,7 +195,6 @@ public static class PdfLayoutService
                     page.Width = XUnit.FromPoint(options.Rect.Width);
                     page.Height = XUnit.FromPoint(options.Rect.Height);
                     using var gfx = XGraphics.FromPdfPage(page);
-                    // PDF 裁剪坐标以左下角为原点 -> XGraphics 以左上角为原点
                     var topOffsetY = srcH - (options.Rect.Y + options.Rect.Height);
                     gfx.IntersectClip(new XRect(0, 0, options.Rect.Width, options.Rect.Height));
                     gfx.DrawImage(form, new XRect(-options.Rect.X, -topOffsetY, srcW, srcH));
@@ -122,7 +231,7 @@ public static class PdfLayoutService
                 ?? throw new PdfEngineException("请选择有效的目标页面尺寸。")
         };
 
-        var (srcPath, temp) = PrepareUnlockedSource(inputPath, password);
+        var (srcPath, temp) = PrepareUnlockedSourceInternal(inputPath, password);
         try
         {
             using var form = XPdfForm.FromFile(srcPath);
@@ -173,19 +282,10 @@ public static class PdfLayoutService
                 using var gfx = XGraphics.FromPdfPage(page);
                 gfx.DrawRectangle(XBrushes.White, 0, 0, targetW, targetH);
 
-                if (options.ScaleContent)
-                {
-                    var inset = Math.Max(0, options.Margin);
-                    var targetRect = new XRect(inset, inset, Math.Max(1, targetW - inset * 2), Math.Max(1, targetH - inset * 2));
-                    DrawFormFitCentered(gfx, form, targetRect);
-                }
-                else
-                {
-                    var ox = (targetW - srcW) / 2.0;
-                    var oy = (targetH - srcH) / 2.0;
-                    gfx.IntersectClip(new XRect(0, 0, targetW, targetH));
-                    gfx.DrawImage(form, new XRect(ox, oy, srcW, srcH));
-                }
+                var inset = Math.Max(0, options.Margin);
+                var targetRect = new XRect(inset, inset, Math.Max(1, targetW - inset * 2), Math.Max(1, targetH - inset * 2));
+                var fit = options.ScaleContent ? options.Fit : ContentFitMode.None;
+                DrawFormFit(gfx, form, targetRect, fit, options.Alignment, false, options.ExtraRotationDegrees);
 
                 progress?.Invoke((double)(i + 1) / total);
             }
@@ -217,19 +317,24 @@ public static class PdfLayoutService
             throw new PdfEngineException("纸张过小或页边距/间距过大。");
         }
 
-        var (srcPath, temp) = PrepareUnlockedSource(inputPath, password);
+        var (srcPath, temp) = PrepareUnlockedSourceInternal(inputPath, password);
         try
         {
             using var form = XPdfForm.FromFile(srcPath);
             var total = form.PageCount;
             if (total <= 0) throw new PdfEngineException("文档没有任何页面。");
 
+            var targets = (options.PageIndices is { Count: > 0 }
+                ? options.PageIndices.Where(i => i >= 0 && i < total).ToList()
+                : Enumerable.Range(0, total).ToList());
+            if (targets.Count == 0) throw new PdfEngineException("未选择有效页面。");
+
             var fontOpt = new XPdfFontOptions(PdfFontEncoding.Unicode);
             var numFont = new XFont(WindowsCjkFontResolver.SansFamily, 8, XFontStyleEx.Regular, fontOpt);
             var borderPen = new XPen(XColor.FromGrayScale(0.75), 0.5);
 
             using var outDoc = new PdfDocument();
-            for (var start = 0; start < total; start += perSheet)
+            for (var start = 0; start < targets.Count; start += perSheet)
             {
                 var sheet = outDoc.AddPage();
                 sheet.Width = XUnit.FromPoint(sheetW);
@@ -239,8 +344,9 @@ public static class PdfLayoutService
 
                 for (var slot = 0; slot < perSheet; slot++)
                 {
-                    var idx = start + slot;
-                    if (idx >= total) break;
+                    var posIdx = start + slot;
+                    if (posIdx >= targets.Count) break;
+                    var idx = targets[posIdx];
                     form.PageNumber = idx + 1;
                     var col = slot % cols;
                     var row = slot / cols;
@@ -248,7 +354,7 @@ public static class PdfLayoutService
                     var cellY = margin + row * (cellH + gap);
                     var rect = new XRect(cellX, cellY, cellW, cellH);
 
-                    DrawFormFitCentered(gfx, form, rect);
+                    DrawFormFit(gfx, form, rect, ContentFitMode.Contain, ContentAlignment.Center, options.AutoRotate);
                     if (options.DrawBorder)
                     {
                         gfx.DrawRectangle(borderPen, rect);
@@ -261,7 +367,13 @@ public static class PdfLayoutService
                     }
                 }
 
-                progress?.Invoke((double)Math.Min(start + perSheet, total) / total);
+                var trimBox = new XRect(margin, margin, sheetW - margin * 2, sheetH - margin * 2);
+                if (options.DrawCropMarks)
+                    PdfMarkDrawer.DrawCropMarks(gfx, trimBox, offsetPt: 3, lengthPt: Math.Min(10, Math.Max(4, margin - 4)));
+                if (options.DrawRegistration)
+                    PdfMarkDrawer.DrawRegistrationMarks(gfx, trimBox, offsetPt: Math.Max(6, margin * 0.5));
+
+                progress?.Invoke((double)Math.Min(start + perSheet, targets.Count) / targets.Count);
             }
 
             PdfDocumentOperations.SaveAtomically(outDoc, outputPath);
@@ -272,67 +384,120 @@ public static class PdfLayoutService
         }
     }
 
-    // MARK: - 小册子（骑马钉对折装订）
+    // MARK: - 小册子（骑马钉：支持 2 页/张 与 4 页/张，每 8 页拆为正反 2 张不丢页）
+
+    public static List<int?[]> BookletSheetSlots(int sourcePageCount, int pagesPerSheet = 2)
+    {
+        var per = pagesPerSheet == 4 ? 4 : 2;
+        var sheets = new List<int?[]>();
+        if (sourcePageCount <= 0) return sheets;
+
+        if (per == 2)
+        {
+            var padded = ((sourcePageCount + 3) / 4) * 4;
+            int low = 0, high = padded - 1;
+            while (low < high)
+            {
+                sheets.Add([high < sourcePageCount ? high : null, low < sourcePageCount ? low : null]);
+                low++; high--;
+                sheets.Add([low < sourcePageCount ? low : null, high < sourcePageCount ? high : null]);
+                low++; high--;
+            }
+        }
+        else
+        {
+            var padded = ((sourcePageCount + 7) / 8) * 8;
+            int lo = 0, hi = padded - 1;
+            while (lo < hi)
+            {
+                // 每组 8 逻辑页拆分为正面 4 格 + 背面 4 格（绝不丢掉后 4 页）
+                var front = new int?[4]
+                {
+                    hi < sourcePageCount ? hi : null,
+                    lo < sourcePageCount ? lo : null,
+                    (lo + 1) < sourcePageCount ? lo + 1 : null,
+                    (hi - 1) < sourcePageCount ? hi - 1 : null
+                };
+                var back = new int?[4]
+                {
+                    (hi - 2) < sourcePageCount ? hi - 2 : null,
+                    (lo + 2) < sourcePageCount ? lo + 2 : null,
+                    (lo + 3) < sourcePageCount ? lo + 3 : null,
+                    (hi - 3) < sourcePageCount ? hi - 3 : null
+                };
+                sheets.Add(front);
+                sheets.Add(back);
+                lo += 4;
+                hi -= 4;
+            }
+        }
+
+        return sheets;
+    }
 
     public static int MakeBooklet(string inputPath, BookletOptions options, string outputPath, string? password = null, Action<double>? progress = null)
     {
+        var per = options.PerSheet == 4 ? 4 : 2;
+        var cols = 2;
+        var rows = per == 4 ? 2 : 1;
         var sheetW = options.Landscape ? options.PaperHeightPt : options.PaperWidthPt;
         var sheetH = options.Landscape ? options.PaperWidthPt : options.PaperHeightPt;
         var margin = Math.Max(0, options.Margin);
         var gap = Math.Max(0, options.Gap);
-        var halfW = (sheetW - margin * 2 - gap) / 2.0;
-        var fullH = sheetH - margin * 2;
-        if (halfW <= 10 || fullH <= 10)
+        var cellW = (sheetW - margin * 2 - gap * (cols - 1)) / cols;
+        var cellH = (sheetH - margin * 2 - gap * (rows - 1)) / rows;
+        if (cellW <= 10 || cellH <= 10)
         {
             throw new PdfEngineException("纸张过小或页边距/间距过大。");
         }
 
-        var (srcPath, temp) = PrepareUnlockedSource(inputPath, password);
+        var (srcPath, temp) = PrepareUnlockedSourceInternal(inputPath, password);
         try
         {
             using var form = XPdfForm.FromFile(srcPath);
             var total = form.PageCount;
             if (total <= 0) throw new PdfEngineException("文档没有任何页面。");
 
-            var padded = ((total + 3) / 4) * 4;
-            var sheets = new List<(int? Left, int? Right)>();
-            int low = 0, high = padded - 1;
-            while (low < high)
-            {
-                sheets.Add((high < total ? high : null, low < total ? low : null));
-                low++; high--;
-                sheets.Add((low < total ? low : null, high < total ? high : null));
-                low++; high--;
-            }
+            var targets = (options.PageIndices is { Count: > 0 }
+                ? options.PageIndices.Where(i => i >= 0 && i < total).ToList()
+                : Enumerable.Range(0, total).ToList());
+            if (targets.Count == 0) throw new PdfEngineException("未选择有效页面。");
 
+            var padded = per == 4 ? ((targets.Count + 7) / 8) * 8 : ((targets.Count + 3) / 4) * 4;
+            var slotsList = BookletSheetSlots(targets.Count, per);
             var borderPen = new XPen(XColor.FromGrayScale(0.75), 0.5);
+
             using var outDoc = new PdfDocument();
-            for (var si = 0; si < sheets.Count; si++)
+            for (var si = 0; si < slotsList.Count; si++)
             {
-                var (left, right) = sheets[si];
+                var slots = slotsList[si];
                 var page = outDoc.AddPage();
                 page.Width = XUnit.FromPoint(sheetW);
                 page.Height = XUnit.FromPoint(sheetH);
                 using var gfx = XGraphics.FromPdfPage(page);
                 gfx.DrawRectangle(XBrushes.White, 0, 0, sheetW, sheetH);
 
-                var leftRect = new XRect(margin, margin, halfW, fullH);
-                var rightRect = new XRect(margin + halfW + gap, margin, halfW, fullH);
-
-                if (left.HasValue)
+                for (var s = 0; s < Math.Min(per, slots.Length); s++)
                 {
-                    form.PageNumber = left.Value + 1;
-                    DrawFormFitCentered(gfx, form, leftRect);
-                    if (options.DrawBorder) gfx.DrawRectangle(borderPen, leftRect);
-                }
-                if (right.HasValue)
-                {
-                    form.PageNumber = right.Value + 1;
-                    DrawFormFitCentered(gfx, form, rightRect);
-                    if (options.DrawBorder) gfx.DrawRectangle(borderPen, rightRect);
+                    var localIdx = slots[s];
+                    if (!localIdx.HasValue) continue;
+                    var col = s % cols;
+                    var row = s / cols;
+                    var rect = new XRect(margin + col * (cellW + gap), margin + row * (cellH + gap), cellW, cellH);
+                    form.PageNumber = targets[localIdx.Value] + 1;
+                    DrawFormFit(gfx, form, rect, ContentFitMode.Contain, ContentAlignment.Center, options.AutoRotate);
+                    if (options.DrawBorder) gfx.DrawRectangle(borderPen, rect);
                 }
 
-                progress?.Invoke((double)(si + 1) / sheets.Count);
+                var trimBox = new XRect(margin, margin, sheetW - margin * 2, sheetH - margin * 2);
+                if (options.DrawFoldLine)
+                    PdfMarkDrawer.DrawFoldLine(gfx, trimBox, trimBox.Width / 2.0);
+                if (options.DrawCropMarks)
+                    PdfMarkDrawer.DrawCropMarks(gfx, trimBox, offsetPt: 3, lengthPt: Math.Min(10, Math.Max(4, margin - 4)));
+                if (options.DrawRegistration)
+                    PdfMarkDrawer.DrawRegistrationMarks(gfx, trimBox, offsetPt: Math.Max(6, margin * 0.5));
+
+                progress?.Invoke((double)(si + 1) / slotsList.Count);
             }
 
             PdfDocumentOperations.SaveAtomically(outDoc, outputPath);
@@ -357,7 +522,7 @@ public static class PdfLayoutService
         var scale = Math.Max(0.1, options.Scale);
         var overlap = Math.Max(0, options.Overlap);
 
-        var (srcPath, temp) = PrepareUnlockedSource(inputPath, password);
+        var (srcPath, temp) = PrepareUnlockedSourceInternal(inputPath, password);
         try
         {
             using var form = XPdfForm.FromFile(srcPath);
@@ -426,7 +591,7 @@ public static class PdfLayoutService
 
     public static void HalvePages(string inputPath, bool vertical, string outputPath, string? password = null, Action<double>? progress = null)
     {
-        var (srcPath, temp) = PrepareUnlockedSource(inputPath, password);
+        var (srcPath, temp) = PrepareUnlockedSourceInternal(inputPath, password);
         try
         {
             using var form = XPdfForm.FromFile(srcPath);

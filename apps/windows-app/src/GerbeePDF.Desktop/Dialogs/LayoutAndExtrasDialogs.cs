@@ -303,40 +303,60 @@ internal static class LayoutAndExtrasDialogs
         return vertical;
     }
 
-    public sealed record ExtractEmbeddedChoice(ExtractEmbeddedImagesOptions Options, string OutputDirectory);
+    public sealed record ExtractEmbeddedChoice(EmbeddedImageExtractOptions Options, string OutputDirectory);
 
     public static ExtractEmbeddedChoice? ShowExtractEmbeddedImagesDialog(Window owner, string anchorPath)
     {
         ExtractEmbeddedChoice? result = null;
-        var win = DialogHelpers.CreateDialog(owner, "提取内嵌图片", 480, 350);
+        var win = DialogHelpers.CreateDialog(owner, "提取内嵌图片", 500, 410);
 
         var fmtCombo = new ComboBox { Padding = new Thickness(8, 5, 8, 5) };
+        fmtCombo.Items.Add("原样导出（保留 JPEG 等原始流）");
         fmtCombo.Items.Add("PNG（无损）");
         fmtCombo.Items.Add("JPG（体积更小）");
+        fmtCombo.Items.Add("TIFF（印刷无损）");
         fmtCombo.SelectedIndex = 0;
         var minBox = DialogHelpers.MakeTextBox("16", 80);
-        var dedupCheck = new CheckBox { Content = "自动去除重复图片（按内容哈希）", IsChecked = true, Margin = new Thickness(0, 8, 0, 4) };
+        var dedupCheck = new CheckBox { Content = "自动去除重复图片（按内容哈希，记录全部页码）", IsChecked = true, Margin = new Thickness(0, 8, 0, 4) };
+        var alphaCheck = new CheckBox { Content = "保留透明通道（PNG / TIFF）", IsChecked = true, Margin = new Thickness(0, 2, 0, 4) };
+        var skipUnusedCheck = new CheckBox { Content = "跳过未被页面 /Do 引用的冗余图片对象", IsChecked = false, Margin = new Thickness(0, 2, 0, 4) };
 
         var body = new StackPanel();
         body.Children.Add(DialogHelpers.MakeLabeledRow("输出格式", fmtCombo));
         body.Children.Add(DialogHelpers.MakeLabeledRow("最小像素边长", minBox));
         body.Children.Add(dedupCheck);
+        body.Children.Add(alphaCheck);
+        body.Children.Add(skipUnusedCheck);
 
         var cancel = DialogHelpers.MakeSecondaryButton("取消", (_, _) => win.Close());
         var go = DialogHelpers.MakePrimaryButton("选择输出目录并提取…", (_, _) =>
         {
             var folder = DialogHelpers.PickFolder(win, "选择提取图片保存目录", Path.GetDirectoryName(anchorPath));
             if (folder is null) return;
-            var fmt = fmtCombo.SelectedIndex == 1 ? ExportImageFormat.Jpeg : ExportImageFormat.Png;
+            var fmt = fmtCombo.SelectedIndex switch
+            {
+                1 => EmbeddedImageOutputFormat.Png,
+                2 => EmbeddedImageOutputFormat.Jpeg,
+                3 => EmbeddedImageOutputFormat.Tiff,
+                _ => EmbeddedImageOutputFormat.Original
+            };
             var minPx = int.TryParse(minBox.Text, out var m) ? Math.Max(1, m) : 16;
-            result = new ExtractEmbeddedChoice(new ExtractEmbeddedImagesOptions(fmt, 0.9, minPx, dedupCheck.IsChecked == true), folder);
+            result = new ExtractEmbeddedChoice(
+                new EmbeddedImageExtractOptions(
+                    Format: fmt,
+                    JpegQuality: 0.9,
+                    MinPixelSize: minPx,
+                    Deduplicate: dedupCheck.IsChecked == true,
+                    SkipUnreferenced: skipUnusedCheck.IsChecked == true,
+                    PreserveAlpha: alphaCheck.IsChecked == true),
+                folder);
             win.DialogResult = true;
             win.Close();
         });
 
         win.Content = DialogHelpers.CreatePinnedDialogLayout(
             "提取内嵌图片",
-            "解码并重新编码 PDF 内嵌插图（PNG 无损 / JPG 可调质量）。",
+            "支持原样导出 JPEG、PNG/JPG/TIFF 重编码、透明通道保留、去重并跳过未引用对象。",
             body, [cancel, go]);
         win.ShowDialog();
         return result;

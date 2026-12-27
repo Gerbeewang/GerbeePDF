@@ -2,6 +2,60 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.0.0 — 2026-12-27
+
+### 中文（`[双端正式大版本]` · macOS Universal + Windows x64 全面齐平发布）
+- **GerbeePDF 首个双端全功能 `v1.0.0` 正式版**：一次性完整交付路线图全部 23 项核心需求（macOS Universal 与 Windows x64 桌面端 + 命令行 `gerbeepdf-cli` / `gerbeepdf-cli.exe` 全面对齐），全部能力本地离线运行，不上传文档。
+- **打印与版面印前（#1 / #4 / #5 / #6 / #7）**：
+  - 完整打印面板与另存排版 PDF（页范围、缩放三档/自定义%、纸张、方向、四边距、份数、自动旋转）。
+  - 奇偶页交错合并（双文件与单文件 `--split`、背面翻转 180°、补白/截断/报错策略）。
+  - 文字转曲（Create Outlines）：转为矢量轮廓防止印刷缺字，保留图片与矢量线条，支持缺失字体策略（`abort`/`approx`/`box`/`rasterize`）、像素差校验与可选隐藏文本层。
+  - 裁剪/尺寸/N 合 1/小册子全面增强：新增软裁剪（`CropBox`，保留书签）、缩放对齐/旋转、N 合 1 印前标记与 `4-up` 小册子（8 页生成 2 面 / 1 张双面纸）。
+  - 出血位与裁切线（扩出血、TrimBox/BleedBox、裁切/折线/套准/色标/信息标记与标记区留白）。
+- **压缩、提取与转换（#3 / #9 / #11 / #12 / #20）**：
+  - 精确目标体积求解器（连续二分调节 DPI 与 JPEG 质量，±2% 或严格 ≤ 目标，支持保留文本层与取消）。
+  - 增强型内嵌图片提取（原样导出 JPEG、PNG/JPG/TIFF 重编码、保留透明通道、去重并记录全部页码、`/Do` 引用检测与跳过未引用对象）。
+  - 结构化导出 Markdown（标题/段落/列表/代码/表格、MD/HTML/纯文本表格、页码注释）。
+  - 表格与键值结构化导出（跨页合并、CSV UTF-8 BOM、Excel XML `.xls`、JSON，支持发票/合同/运单键值规则）。
+  - PDF 深度诊断与修复（仅诊断模式、xref 流/对象流/增量更新/对象计数与 JSON 报告）。
+- **签章、发票、书签与自动化（#2 / #8 / #10 / #15 / #16 / #17 / #18 / #19 / #21）**：
+  - 骑缝章（跨页切分透明章图盖装订边）与批量盖章（多文件九宫格/绝对坐标/关键词定位，单文件失败不影响其余）。
+  - 发票识别与拼版（识别号码/日期/金额，裁白边、排序、合计页脚与 2/4/6/8 张拼版）。
+  - 书签无损写入、目录页自动解析与导入导出（TXT/CSV）。
+  - 按内文规则批量重命名与按外部 CSV/TSV 清单批量改名（UTF-8/GBK 自动识别、预览与撤销）。
+  - 批量工作流（高级）：内置模板、JSON 流水线、多文件并发、失败重试、试运行预览、22 种步骤与临时文件原子替换保护源文件；修复 Windows CLI `workflow --out` 与源文件同目录时误移动源文件的问题。
+  - 增强对比 PDF、导入转 PDF、拍平批注表单、颜色与色域（保持矢量灰度/二值化/仅背景反色）、印前处理链与元数据编辑。
+- **AI 助手与外观体验（#13 / #14）**：
+  - 本地优先 AI 助手（文档内问答附页码引用与拒答、摘要、智能目录写入书签；macOS 26+ 可用设备端 FoundationModels，Windows 与其他环境使用本地抽取式引擎，外部 API 默认关闭且需显式授权）。
+  - 暗黑模式与非破坏性 PDF 页面显示滤镜（原样/反色/灰度/纸张灰，启动时自动恢复已保存主题，缩略图/导出/打印保持原色）。
+- 统一双端版本号 `v1.0.0`（macOS Build 12），同步发布 `GerbeePDF-macOS-Universal.dmg`、`GerbeePDF-Windows-x64-Setup.exe`、`GerbeePDF-Windows-x64-Portable.zip` 与统一 `SHA256SUMS.txt`。
+
+### English (`[Major Dual-Platform Release]` · macOS Universal + Windows x64)
+- **First full-parity dual-platform `v1.0.0` release**: ships all 23 roadmap features across macOS Universal and Windows x64 desktop apps plus `gerbeepdf-cli` / `gerbeepdf-cli.exe`, running offline and locally without uploading user files.
+- **Printing & Prepress (#1 / #4 / #5 / #6 / #7)**:
+  - Print preparation & Save-as-PDF (page ranges, fit/width/actual/custom scale, paper sizes, orientation, margins, copies, auto-rotate).
+  - Odd/even interleave merge (dual-file and single-file `--split`, 180° flip-back, pad/truncate/error handling).
+  - Text to vector outlines (Create Outlines) with missing-font policies (`abort`/`approx`/`box`/`rasterize`), pixel-diff verification, and optional invisible text layer.
+  - Upgraded crop (soft `CropBox` preserving bookmarks), resize (fit/align/rotate), N-up marks, and `4-up` booklet imposition (8 pages → 2 faces / 1 duplex sheet).
+  - Bleed & prepress marks (extend/marks modes, TrimBox/BleedBox, crop/fold/register/colorbar/info marks with mark-area padding).
+- **Compression, Extraction & Conversion (#3 / #9 / #11 / #12 / #20)**:
+  - Exact target file-size solver (binary search over DPI & JPEG quality, ±2% tolerance or strict-below, optional text layer).
+  - Enhanced embedded image extractor (original JPEG passthrough, PNG/JPG/TIFF, alpha preservation, dedup tracking all pages, `/Do` reachability & skip-unused).
+  - Structured Markdown export (headings/paragraphs/lists/code/tables, MD/HTML/plain tables, page comments).
+  - Table & key-value export (cross-page merge, UTF-8 BOM CSV, SpreadsheetML `.xls`, JSON for invoice/contract/waybill).
+  - PDF diagnostics & repair (`--diagnose-only`, xref/ObjStm/incremental checks, JSON report).
+- **Stamping, Invoices, Bookmarks & Automation (#2 / #8 / #10 / #15 / #16 / #17 / #18 / #19 / #21)**:
+  - Straddle seal (cross-page edge splitting) & batch stamping (9-grid/rect/keyword positioning with continue-on-error).
+  - Invoice recognition & packing (number/date/amount parsing, whitespace trimming, sorting, summary totals, 2/4/6/8-up).
+  - Lossless bookmark writing, TOC parsing, and TXT/CSV import/export.
+  - Content-based & CSV/TSV list-based batch renaming (UTF-8/GBK auto-detect, preview, undo log).
+  - Advanced batch workflows (templates, JSON pipelines, concurrency, retry, dry-run, 22 step types, atomic temp-file replacement protecting sources); fixed Windows CLI `workflow --out` moving the source file when placed in the same directory.
+  - Upgraded PDF compare, import-to-PDF, flatten, color conversion (vector grayscale/binarize/background-only invert), prepress chain, and metadata editing.
+- **AI Assistant & Appearance (#13 / #14)**:
+  - Local-first AI assistant (grounded Q&A with page citations & refusal, summary, smart TOC to bookmarks; optional external OpenAI-compatible API disabled by default).
+  - Dark mode & non-destructive PDF display filters (original/inverted/grayscale/paper gray), restoring saved theme at startup while keeping thumbnails/export/print untouched.
+- Unified version `v1.0.0` (macOS Build 12) publishing `GerbeePDF-macOS-Universal.dmg`, `GerbeePDF-Windows-x64-Setup.exe`, `GerbeePDF-Windows-x64-Portable.zip`, and combined `SHA256SUMS.txt`.
+
 ## v0.4.0 — 2026-12-26
 
 ### 中文（`[双端功能齐平]` · macOS Universal + Windows x64 同步发布）
