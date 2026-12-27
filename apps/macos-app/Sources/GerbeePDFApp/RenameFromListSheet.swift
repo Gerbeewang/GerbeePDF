@@ -22,6 +22,8 @@ struct RenameFromListSheet: View {
     @State private var template = "{序号:3}_{客户}"
     @State private var conflictPolicy: RenameConflictPolicy = .appendSuffix
     @State private var allowOCR = true
+    @State private var sortColumn = ""
+    @State private var groupColumn = ""
     @State private var items: [RenamePlanItem] = []
     @State private var message = ""
     @State private var working = false
@@ -36,6 +38,7 @@ struct RenameFromListSheet: View {
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
                 Button("选择清单 CSV/TSV…") { pickList() }
+                Button("粘贴 Excel 表格") { pasteFromClipboard() }.controlSize(.small)
                 Text(listURL?.lastPathComponent ?? "未选择清单").font(.caption).foregroundStyle(.secondary)
                 if let t = table {
                     Text("（\(t.headers.count) 列 / \(t.rows.count) 行）").font(.caption2).foregroundStyle(.secondary)
@@ -75,6 +78,19 @@ struct RenameFromListSheet: View {
                     ForEach(RenameConflictPolicy.allCases, id: \.self) { Text($0.displayName).tag($0) }
                 }.labelsHidden().frame(width: 160)
             }.font(.callout)
+            HStack {
+                Text("排序")
+                Picker("", selection: $sortColumn) {
+                    Text("不排序").tag("")
+                    ForEach(table?.headers ?? [], id: \.self) { Text($0).tag($0) }
+                }.labelsHidden().frame(width: 120)
+                Text("分组编号")
+                Picker("", selection: $groupColumn) {
+                    Text("不分组").tag("")
+                    ForEach(table?.headers ?? [], id: \.self) { Text($0).tag($0) }
+                }.labelsHidden().frame(width: 120)
+                Text("（分组时可用 {分组序号} / {组内序号}）").font(.caption2).foregroundStyle(.secondary)
+            }.font(.caption)
             if let t = table, !t.headers.isEmpty {
                 ScrollView(.horizontal, showsIndicators: true) {
                     HStack(spacing: 6) {
@@ -132,12 +148,34 @@ struct RenameFromListSheet: View {
             table = t
             keyColumn = t.headers.first ?? ""
             fieldColumn = t.headers.first ?? ""
+            sortColumn = ""
+            groupColumn = ""
             message = "已读取清单：\(t.headers.count) 列 / \(t.rows.count) 行"
         } catch {
             table = nil
             message = error.localizedDescription
             state.errorMessage = error.localizedDescription
         }
+    }
+
+    private func pasteFromClipboard() {
+        let pb = NSPasteboard.general
+        guard let text = pb.string(forType: .string), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            state.errorMessage = "剪贴板中没有表格文本（请先在 Excel/WPS 中复制单元格区域）"
+            return
+        }
+        let t = RenameFromListService.parseDelimited(text, delimiter: "\t")
+        guard !t.headers.isEmpty else {
+            state.errorMessage = "剪贴板文本无法解析为表格"
+            return
+        }
+        table = t
+        listURL = nil
+        keyColumn = t.headers.first ?? ""
+        fieldColumn = t.headers.first ?? ""
+        sortColumn = ""
+        groupColumn = ""
+        message = "已从剪贴板粘贴：\(t.headers.count) 列 / \(t.rows.count) 行"
     }
 
     private func pickFiles() {
@@ -156,7 +194,9 @@ struct RenameFromListSheet: View {
                                                  fieldColumn: fieldColumn.isEmpty ? nil : fieldColumn,
                                                  fieldName: fieldName,
                                                  template: template, conflictPolicy: conflictPolicy,
-                                                 allowOCR: allowOCR)
+                                                 allowOCR: allowOCR,
+                                                 sortByColumn: sortColumn.isEmpty ? nil : sortColumn,
+                                                 groupByColumn: groupColumn.isEmpty ? nil : groupColumn)
         let inputs = files
         let pw = state.currentPassword
         working = true

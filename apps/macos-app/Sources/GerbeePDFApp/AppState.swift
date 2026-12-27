@@ -144,6 +144,8 @@ final class AppState: ObservableObject {
     @Published var showPrintSheet = false
     @Published var showPrepressChainSheet = false
     @Published var showRenameSheet = false
+    /// Finder / 外部入口传入的待重命名文件列表
+    @Published var pendingRenameURLs: [URL] = []
     @Published var showInterleaveSheet = false
     @Published var showMarkdownExportSheet = false
     @Published var showBleedSheet = false

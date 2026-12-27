@@ -1912,6 +1912,7 @@ enum FinderRequestBridge {
             }
         case .renameBatch:
             // 打开批量重命名面板并预填所选 PDF（Finder 右键「按内容批量重命名…」）
+            state.pendingRenameURLs = urls.filter { $0.pathExtension.lowercased() == "pdf" }
             state.showRenameSheet = true
 
         case .exportImages:

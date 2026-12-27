@@ -104,7 +104,7 @@ struct RenameSheet: View {
                             get: { included[item.id] ?? item.isReady },
                             set: { included[item.id] = $0 }))
                             .labelsHidden()
-                            .disabled(!item.missingFields.isEmpty || item.conflict)
+                            .disabled(item.conflict)
                     }.width(28)
                     TableColumn("原名") { item in
                         Text(item.originalName).font(.caption).lineLimit(1)
@@ -130,6 +130,12 @@ struct RenameSheet: View {
                 }.frame(minHeight: 220)
             }
         }.padding(22).frame(width: 820, height: 620)
+        .onAppear {
+            if files.isEmpty, !state.pendingRenameURLs.isEmpty {
+                files = state.pendingRenameURLs
+                state.pendingRenameURLs = []
+            }
+        }
     }
 
     private func isIncluded(_ item: RenamePlanItem) -> Bool { included[item.id] ?? item.isReady }
@@ -191,8 +197,14 @@ struct RenameSheet: View {
         // 应用用户手改的新名与勾选
         var finalItems: [RenamePlanItem] = []
         for var it in items {
-            let newName = (editableNames[it.id] ?? it.newName).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !newName.isEmpty { it.newName = newName; it.newURL = it.originalURL.deletingLastPathComponent().appendingPathComponent(newName) }
+            var newName = (editableNames[it.id] ?? it.newName).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !newName.isEmpty {
+                if !newName.lowercased().hasSuffix(".pdf") { newName += ".pdf" }
+                newName = FileNameTemplate.sanitizeFileName((newName as NSString).deletingPathExtension) + ".pdf"
+                it.newName = newName
+                it.newURL = it.originalURL.deletingLastPathComponent().appendingPathComponent(newName)
+                it.missingFields = []
+            }
             let on = included[it.id] ?? it.isReady
             if !on { it.skipped = true; if it.reason.isEmpty { it.reason = "用户取消勾选" } }
             finalItems.append(it)

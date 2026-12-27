@@ -303,7 +303,16 @@ public enum ContentFieldExtractor {
                 missing.append(name)
             }
         }
-        // 自然语言兜底（日期/金额/组织名）：只在规则未命中时补充（放在提取后）
+        // 自然语言兜底（日期/金额/机构名）：规则未命中时补充已有字段名的值，并补上 日期/金额/机构
+        let nl = naturalLanguageFallback(text: fullText)
+        for (name, value) in nl where fields[name] == nil {
+            let isKnownRule = grouped[name] != nil
+            if isKnownRule || name == "机构" {
+                fields[name] = ExtractedField(name: name, value: value, pageIndex: 0, confidence: 0.55,
+                                              snippet: value, source: .naturalLanguage, ruleName: name)
+                missing.removeAll { $0 == name }
+            }
+        }
         return DocumentFieldExtraction(filePath: url.path, fields: fields, missingFields: missing.sorted(),
                                        usedOCR: usedOCR, pageCount: pageCount)
     }
@@ -324,6 +333,14 @@ public enum ContentFieldExtractor {
             }
             if let b = best { fields[name] = b }
             else if sorted.contains(where: { $0.required }) { missing.append(name) }
+        }
+        let nl = naturalLanguageFallback(text: text)
+        for (name, value) in nl where fields[name] == nil {
+            if grouped[name] != nil || name == "机构" {
+                fields[name] = ExtractedField(name: name, value: value, pageIndex: 0, confidence: 0.55,
+                                              snippet: value, source: .naturalLanguage, ruleName: name)
+                missing.removeAll { $0 == name }
+            }
         }
         return DocumentFieldExtraction(filePath: "", fields: fields, missingFields: missing.sorted(),
                                        usedOCR: usedOCR, pageCount: 1)

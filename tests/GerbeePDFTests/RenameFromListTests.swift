@@ -128,3 +128,41 @@ final class RenameFromListTests: XCTestCase {
         XCTAssertEqual(table.rows[0][2], "he said \"hi\"")
     }
 }
+
+extension RenameFromListTests {
+    func testSortByColumnAndGroupNumbering() throws {
+        let dir = tmp.appendingPathComponent("group")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let files = ["A.pdf", "B.pdf", "C.pdf", "D.pdf"].map { dir.appendingPathComponent($0) }
+        for f in files { try Data("%PDF-1.4".utf8).write(to: f) }
+        // 清单乱序：按日期排序，再按客户分组编号
+        let table = RenameFromListService.ListTable(headers: ["名称", "日期", "客户", "客户"], rows: [
+            ["A", "2026-01-03", "乙", "乙"],
+            ["B", "2026-01-01", "甲", "甲"],
+            ["C", "2026-01-04", "甲", "甲"],
+            ["D", "2026-01-02", "乙", "乙"],
+        ])
+        let opts = RenameFromListService.Options(matchMode: .order, keyColumn: "名称",
+                                                 fieldColumn: "名称", fieldName: "客户",
+                                                 template: "{客户}-{分组序号}-{组内序号}",
+                                                 sortByColumn: "日期", groupByColumn: "客户")
+        let items = try RenameFromListService.plan(files: files, table: table, options: opts)
+        // 按日期排序后行顺序：B(0101 甲), D(0102 乙), A(0103 乙), C(0104 甲)
+        // 文件自然排序 A,B,C,D 与排序后的行一一对应
+        let names = items.map { $0.newName }
+        XCTAssertEqual(names.count, 4)
+        // 甲组第 1 个（第 1 行）→ 甲-1-1；乙组第 1 个（第 2 行）→ 乙-2-1；乙组第 2 个 → 乙-2-2；甲组第 2 个 → 甲-1-2
+        XCTAssertEqual(names[0], "甲-1-1.pdf", "排序后第 1 行（甲）应编号 1-1，实际：\(names)")
+        XCTAssertEqual(names[1], "乙-2-1.pdf", "排序后第 2 行（乙）组号 2 组内 1，实际：\(names)")
+        XCTAssertEqual(names[2], "乙-2-2.pdf", "排序后第 3 行（乙）组内 2，实际：\(names)")
+        XCTAssertEqual(names[3], "甲-1-2.pdf", "排序后第 4 行（甲）组内 2，实际：\(names)")
+    }
+
+    func testClipboardTSVParsing() {
+        let tsv = "名称\t日期\t金额\n甲\t2026-01-01\t100.00\n乙\t2026-01-02\t200.00"
+        let t = RenameFromListService.parseDelimited(tsv, delimiter: "\t")
+        XCTAssertEqual(t.headers, ["名称", "日期", "金额"])
+        XCTAssertEqual(t.rows.count, 2)
+        XCTAssertEqual(t.rows[1][0], "乙")
+    }
+}

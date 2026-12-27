@@ -44,11 +44,16 @@ public enum RenameFromListService {
         public var conflictPolicy: RenameConflictPolicy
         public var allowOCR: Bool
         public var maxNameBytes: Int
+        /// 按清单某列排序（如日期列）；nil = 保持清单/文件顺序。
+        public var sortByColumn: String?
+        /// 按某列分组编号（`{分组序号}` / 组内 `{组内序号}`）；nil = 不分组。
+        public var groupByColumn: String?
 
         public init(matchMode: MatchMode = .order, keyColumn: String? = nil, ruleSet: FieldRuleSet = .invoice,
                     fieldColumn: String? = nil, fieldName: String = "发票号码",
                     template: String = "{序号:3}_{客户}", conflictPolicy: RenameConflictPolicy = .appendSuffix,
-                    allowOCR: Bool = true, maxNameBytes: Int = 200) {
+                    allowOCR: Bool = true, maxNameBytes: Int = 200,
+                    sortByColumn: String? = nil, groupByColumn: String? = nil) {
             self.matchMode = matchMode
             self.keyColumn = keyColumn
             self.ruleSet = ruleSet
@@ -58,6 +63,8 @@ public enum RenameFromListService {
             self.conflictPolicy = conflictPolicy
             self.allowOCR = allowOCR
             self.maxNameBytes = maxNameBytes
+            self.sortByColumn = sortByColumn
+            self.groupByColumn = groupByColumn
         }
     }
 
@@ -142,18 +149,45 @@ public enum RenameFromListService {
     /// 生成改名计划。
     public static func plan(files: [URL], table: ListTable, options: Options,
                             password: String? = nil, progress: ProgressHandler? = nil) throws -> [RenamePlanItem] {
-        let rows = records(table)
+        var rows = records(table)
+        // 按指定列排序（如日期/编号列）
+        if let sortCol = options.sortByColumn, !sortCol.isEmpty {
+            let colIdx = normalized(sortCol, in: table.headers)
+            let header = colIdx >= 0 && colIdx < table.headers.count ? table.headers[colIdx] : sortCol
+            rows.sort { a, b in
+                let av = a[header] ?? a.first { $0.key == sortCol }?.value ?? ""
+                let bv = b[header] ?? b.first { $0.key == sortCol }?.value ?? ""
+                return av.localizedStandardCompare(bv) == .orderedAscending
+            }
+        }
         // 文件名自然排序
         let sortedFiles = files.sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         var items: [RenamePlanItem] = []
         var seenTargets = Set<String>()
         // 预先加载文件扩展名等
+        // 分组编号：按分组列在每个分组内维护独立计数，并写入 {分组序号} / {组内序号}
+        var groupCounters: [String: Int] = [:]
+        var groupOrder: [String] = []
         func makeItem(file: URL, matchedRow: [String: String]?, index: Int, reasonExtra: String = "") -> RenamePlanItem {
             let base = file.deletingPathExtension().lastPathComponent
             let ext = file.pathExtension
-            let fields = matchedRow ?? [:]
+            var fields = matchedRow ?? [:]
+            var effectiveIndex = index
+            if let groupCol = options.groupByColumn, !groupCol.isEmpty {
+                let g = fields[groupCol] ?? ""
+                if let existing = groupCounters[g] {
+                    groupCounters[g] = existing + 1
+                    effectiveIndex = existing + 1
+                } else {
+                    groupCounters[g] = 1
+                    groupOrder.append(g)
+                    effectiveIndex = 1
+                }
+                fields["分组序号"] = String(groupOrder.firstIndex(of: g).map { $0 + 1 } ?? 1)
+                fields["组内序号"] = String(effectiveIndex)
+            }
             let newBase = FileNameTemplate.makeBaseName(template: options.template, fields: fields,
-                                                        originalBaseName: base, index: index,
+                                                        originalBaseName: base, index: effectiveIndex,
                                                         maxBytes: options.maxNameBytes)
             let newName = ext.isEmpty ? newBase : "\(newBase).\(ext)"
             let dir = file.deletingLastPathComponent()
