@@ -89,6 +89,7 @@
 | 颜色与色域 | 点「更多」→「颜色与色域」→ 选模式（转为灰度 / 反色 / 调整色彩 / 转换为 CMYK）→ 灰度可勾「**保持矢量**（文字仍可选中/搜索）」与「**二值化**阈值」；反色可勾「**仅背景反色**（文字保持黑色）」→ 可点「预览对比」看前后缩略图 → 调到需要的亮度 / 对比度 / 饱和度与输出 DPI → 点「开始转换」。 |
 | 印前处理链（拍平 + 转色 + 改属性） | 点「更多」→「印前处理链」→ 勾选要组合的步骤（拍平含保留文本层/固化表单/书签/元数据；颜色转换含矢量灰度/二值化/仅背景反色；文档属性）→ 点「执行印前处理链」，一次输出单个新文件。 |
 | 元素体积分析 | 点「更多」→「元素体积分析」，列出文档中体积最大的对象（图片、字体、内容流等），可帮你判断该怎么压缩。 |
+| 表格与键值结构化导出 | 点「更多」→「表格/键值导出」→ 选「表格导出」或「键值对导出」→ 选格式（CSV / Excel 2003 XML(.xls) / JSON）、范围、是否 OCR 与跨页合并（键值可选发票/合同/运单规则）→ 点「识别表格 / 提取键值」→ 表格可逐格修改列名/删行 → 点「导出…」。CSV 带 UTF-8 BOM 兼容 Excel 中文；JSON 保留合并单元格 rowspan/colspan 与来源页码。 |
 
 ## 八、批量工作流
 
@@ -163,6 +164,8 @@
 | 印前处理链 | `gerbeepdf prepress file.pdf --out out.pdf --flatten --keep-text --bake-forms --keep-bookmarks --grayscale --keep-vector --title "标题"` |
 | 对比 PDF | `gerbeepdf compare a.pdf b.pdf --mode both --threshold 0.01 --out report.md --json report.json --pdf-highlight report.pdf`（支持 `--pair smart|index`、`--dpi 150`、`--no-denoise`、`--shift 1`、`--ocr`、`--pages`） |
 | 导出 Markdown | `gerbeepdf md file.pdf --out out.md [--pages 1-3] [--ocr] [--table md|html|plain] [--images] [--no-page-comments]` |
+| 表格导出 | `gerbeepdf table file.pdf --out out.csv [--format csv|xls|json] [--pages 1-3] [--ocr] [--no-merge-pages] [--sheet-per-table]` |
+| 键值导出 | `gerbeepdf kv file.pdf --out out.json [--rule invoice|contract|waybill|title] [--format json|csv|xls] [--pages 1-3]` |
 | 导入转 PDF | `gerbeepdf import page.html --out page.pdf [--html-engine webkit|text] [--paper a4] [--margin 10mm] [--scale 1.0] [--libreoffice] [--fit contain|original|cover]`（批量：`gerbeepdf import --out-dir ./out --retry a.html b.docx c.png`） |
 | 批量工作流 | `gerbeepdf workflow file.pdf --out out.pdf --steps "compress:balanced;watermark:机密;flatten"` |
 | 批量重命名（按内文） | `gerbeepdf rename ./dir --rule invoice --template "{发票号码}_{开票日期:yyyyMMdd}" --dry-run`（`--apply` 执行；`--regex "字段=正则"` 自定义；`--conflict suffix|skip`；`--csv map.csv` 导出对照表；`rename --undo` 撤销上次） |

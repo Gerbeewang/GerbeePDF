@@ -55,15 +55,26 @@ public struct LayoutElement: Codable, Sendable, Equatable, Identifiable {
 
 /// 版面行（带矩形与字号）。
 public struct LayoutLine: Codable, Sendable, Equatable {
+    public struct Token: Codable, Sendable, Equatable {
+        public var text: String
+        public var bounds: CGRect
+        public init(text: String, bounds: CGRect) {
+            self.text = text
+            self.bounds = bounds
+        }
+    }
     public var text: String
     public var bounds: CGRect
     public var fontSize: CGFloat
     public var bold: Bool
-    public init(text: String, bounds: CGRect, fontSize: CGFloat = 12, bold: Bool = false) {
+    /// 词元及其几何位置（表格列聚类用）
+    public var tokens: [Token]
+    public init(text: String, bounds: CGRect, fontSize: CGFloat = 12, bold: Bool = false, tokens: [Token] = []) {
         self.text = text
         self.bounds = bounds
         self.fontSize = fontSize
         self.bold = bold
+        self.tokens = tokens
     }
 }
 
@@ -226,15 +237,61 @@ public enum LayoutAnalyzer {
 
     // MARK: - 行提取
 
+    /// 提取一行内每个空白分词及其几何 bounds（表格列聚类用），并把同一单元格内紧邻的 token 合并
+    /// （如「用户」+「1」→「用户1」）：以字高 0.35 为间距阈值，远小于列间距。
+    static func extractTokens(page: PDFPage, lineText: String, lineOffset: Int) -> [LayoutLine.Token] {
+        let ns = lineText as NSString
+        guard ns.length > 0, let pageText = page.string as NSString? else { return [] }
+        let tokenRegex = try? NSRegularExpression(pattern: #"\S+"#)
+        let matches = tokenRegex?.matches(in: lineText, range: NSRange(location: 0, length: ns.length)) ?? []
+        var raw: [LayoutLine.Token] = []
+        for m in matches {
+            let globalRange = NSRange(location: lineOffset + m.range.location, length: m.range.length)
+            guard globalRange.location >= 0, globalRange.location + globalRange.length <= pageText.length else { continue }
+            guard let sel = page.selection(for: globalRange) else { continue }
+            let b = sel.bounds(for: page)
+            guard b.width > 0.2, b.height > 0.2 else { continue }
+            raw.append(LayoutLine.Token(text: ns.substring(with: m.range), bounds: b.standardized))
+        }
+        guard raw.count > 1 else { return raw }
+        let avgHeight = raw.map { $0.bounds.height }.reduce(0, +) / CGFloat(raw.count)
+        let mergeGap = max(3.5, avgHeight * 0.35)
+        var merged: [LayoutLine.Token] = []
+        for tok in raw {
+            if let last = merged.last, tok.bounds.minX - last.bounds.maxX <= mergeGap {
+                let lastCJK = last.text.unicodeScalars.last.map { $0.value > 0x2E80 } ?? false
+                let tokAlnum = tok.text.unicodeScalars.allSatisfy { $0.value < 0x2E80 }
+                let joined = last.text + ((lastCJK && tokAlnum) ? tok.text : " " + tok.text)
+                let union = last.bounds.union(tok.bounds)
+                merged[merged.count - 1] = LayoutLine.Token(text: joined, bounds: union)
+            } else {
+                merged.append(tok)
+            }
+        }
+        return merged
+    }
+
     static func extractLines(page: PDFPage, options: LayoutOptions) -> [LayoutLine] {
         var out: [LayoutLine] = []
         let media = page.bounds(for: .mediaBox)
         if let whole = page.selection(for: media) {
+            let pageNS = (page.string ?? "") as NSString
+            var searchCursor = 0
             for line in whole.selectionsByLine() {
-                let text = (line.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawLineText = line.string ?? ""
+                let text = rawLineText.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
                 let b = line.bounds(for: page)
                 guard b.width > 0.5, b.height > 0.5 else { continue }
+                // 在页面全文定位该行起始位置（顺序搜索，处理重复行）
+                var lineOffset = 0
+                if searchCursor < pageNS.length {
+                    let found = pageNS.range(of: text, options: [], range: NSRange(location: searchCursor, length: pageNS.length - searchCursor))
+                    if found.location != NSNotFound {
+                        lineOffset = found.location
+                        searchCursor = found.location + found.length
+                    }
+                }
                 let attr = line.attributedString
                 var fontSize: CGFloat = b.height * 0.75
                 var bold = false
@@ -249,7 +306,8 @@ public enum LayoutAnalyzer {
                     }
                     if count > 0 { fontSize = sizeSum / count }
                 }
-                out.append(LayoutLine(text: text, bounds: b.standardized, fontSize: max(4, fontSize), bold: bold))
+                let tokens = extractTokens(page: page, lineText: text, lineOffset: lineOffset)
+                out.append(LayoutLine(text: text, bounds: b.standardized, fontSize: max(4, fontSize), bold: bold, tokens: tokens))
             }
         }
         return out
@@ -369,92 +427,119 @@ public enum LayoutAnalyzer {
     // MARK: - 表格识别（行列几何聚类）
 
     static func detectTables(lines: [LayoutLine], pageIndex: Int, pageWidth: CGFloat) -> (tables: [LayoutTable], consumed: Int) {
-        guard lines.count >= 4 else { return ([], 0) }
-        // 将行按 y 聚类（列表项不参与表格识别）
-        let sorted = lines.filter { line in
+        guard lines.count >= 3 else { return ([], 0) }
+        let candidateLines = lines.filter { line in
             let t = line.text.trimmingCharacters(in: .whitespaces)
             return !(t.hasPrefix("• ") || t.hasPrefix("· ") || t.hasPrefix("- ") || t.hasPrefix("* ")
                      || t.matches(pattern: #"^\d+[.)、]\s"#))
-        }.sorted { $0.bounds.midY > $1.bounds.midY }
+        }
+        // 1) 行聚类
+        let sorted = candidateLines.sorted { $0.bounds.midY > $1.bounds.midY }
         var rowGroups: [[LayoutLine]] = []
         for l in sorted {
             if let last = rowGroups.last, let ref = last.first,
-               abs(l.bounds.midY - ref.bounds.midY) <= max(l.bounds.height, ref.bounds.height) * 0.5 {
+               abs(l.bounds.midY - ref.bounds.midY) <= max(l.bounds.height, ref.bounds.height) * 0.6 {
                 rowGroups[rowGroups.count - 1].append(l)
             } else {
                 rowGroups.append([l])
             }
         }
-        // 表特征：连续 ≥3 行，每行有 ≥2 个按 x 分离的文字块（由空格分隔或 PDFKit 行被拆成多段——这里用行内用多个空格/大间隔切分）
-        // 由于 PDFKit 可能把整行文字作为一整行返回，另做：将每行按「2+ 连续空格或制表符」切分为单元格；并统计列数
-        func splitCells(_ line: LayoutLine) -> [String] {
-            // 1) 两个及以上空格 / 制表符视为列分隔
-            let multi = line.text.components(separatedBy: "  ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            if multi.count > 1 { return multi }
-            // 2) PDFKit 把多列合并为单空格文本：按单个空白切词，若连续多行词数一致且 ≥2 则视为表格列
-            let tokens = line.text.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
-            if tokens.count >= 2 { return tokens }
-            return [line.text]
+        // 2) 每行 tokens（按 x 排序）
+        var rowTokens: [[LayoutLine.Token]] = rowGroups.map { group in
+            group.flatMap { $0.tokens }.sorted { $0.bounds.minX < $1.bounds.minX }
         }
-        // 排除列表项 / 标题样式行（避免把「• 列表项」误判为表格行）
-        func isListLike(_ line: LayoutLine) -> Bool {
-            let t = line.text.trimmingCharacters(in: .whitespaces)
-            return t.hasPrefix("• ") || t.hasPrefix("· ") || t.hasPrefix("- ") || t.hasPrefix("* ")
-                || t.matches(pattern: #"^\d+[.)、]\s"#)
+        for i in 0..<rowTokens.count where rowTokens[i].isEmpty {
+            let text = rowGroups[i].map { $0.text }.joined(separator: " ")
+            let parts = text.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            if parts.count >= 2 {
+                let bounds = rowGroups[i].map { $0.bounds }.reduce(CGRect.null) { $0.union($1) }
+                let step = bounds.width / CGFloat(parts.count)
+                rowTokens[i] = parts.enumerated().map { idx, t in
+                    LayoutLine.Token(text: t, bounds: CGRect(x: bounds.minX + CGFloat(idx) * step, y: bounds.minY, width: step, height: bounds.height))
+                }
+            }
         }
-        // 识别候选连续行块（≥3 行、列数一致且 ≥2）
+        func isTableLikeRow(_ tokens: [LayoutLine.Token], group: [LayoutLine]) -> Bool {
+            guard tokens.count >= 2 else { return false }
+            let avgLen = Double(tokens.map { $0.text.count }.reduce(0, +)) / Double(tokens.count)
+            if avgLen > 12 { return false }
+            for l in group {
+                let t = l.text.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("• ") || t.hasPrefix("· ") || t.hasPrefix("- ") || t.hasPrefix("* ") { return false }
+            }
+            return true
+        }
+        // 3) 寻找连续表格行块（≥3 行、每行 token 数稳定在 2...8 且相同/相近）
         var tables: [LayoutTable] = []
         var idx = 0
         while idx < rowGroups.count {
-            let start = idx
-            // 尝试从当前行开始找连续相同列数的块
-            var rowsText: [[String]] = []
-            var blockLines: [LayoutLine] = []
-            while idx < rowGroups.count {
-                let rl = rowGroups[idx]
-                // 一个视觉行可能由多个 line 组成；逐 line 切 cells 并合并
-                var cells: [String] = []
-                for l in rl { cells.append(contentsOf: splitCells(l)) }
-                if cells.count >= 2 {
-                    rowsText.append(cells)
-                    blockLines.append(contentsOf: rl)
-                    idx += 1
-                } else {
-                    break
-                }
+            guard isTableLikeRow(rowTokens[idx], group: rowGroups[idx]) else { idx += 1; continue }
+            let startCount = rowTokens[idx].count
+            var blockEnd = idx
+            var counts: [Int] = []
+            while blockEnd < rowGroups.count,
+                  isTableLikeRow(rowTokens[blockEnd], group: rowGroups[blockEnd]),
+                  abs(rowTokens[blockEnd].count - startCount) <= 1 {
+                counts.append(rowTokens[blockEnd].count)
+                blockEnd += 1
             }
-            if rowsText.count >= 3 {
-                let colCounts = rowsText.map { $0.count }
-                let maxCols = colCounts.max() ?? 0
-                // 列数稳定性：多数行等于 maxCols
-                let stable = colCounts.filter { $0 == maxCols }.count >= max(2, rowsText.count / 2)
-                // 单元格简短性：表格行通常每格文字较短（避免把正文段落误判为表格）
-                let avgTokenLen = Double(rowsText.flatMap { $0 }.map { $0.count }.reduce(0, +)) / Double(max(1, rowsText.flatMap { $0 }.count))
-                let shortCells = maxCols >= 2 && avgTokenLen <= 14
-                // 位置密度：这些行应在垂直方向连续（行间距正常）
-                if maxCols >= 2 && stable && shortCells {
-                    // 补齐短行到 maxCols
-                    let padded = rowsText.map { $0 + Array(repeating: "", count: max(0, maxCols - $0.count)) }
-                    let bounds = blockLines.map { $0.bounds }.reduce(CGRect.null) { $0.union($1) }
-                    // 合并单元格启发式：空单元格若左右/上下有相同内容 → 标记（保守：仅空单元格跨列合并）
-                    var merged: [LayoutTable.MergedCell] = []
-                    for (ri, row) in padded.enumerated() {
-                        var ci = 0
-                        while ci < row.count {
-                            if row[ci].isEmpty {
-                                var span = 1
-                                while ci + span < row.count && row[ci + span].isEmpty { span += 1 }
-                                if span > 1 { merged.append(.init(row: ri, col: ci, colspan: span)) }
-                                ci += span
-                            } else { ci += 1 }
+            let blockRows = Array(idx..<blockEnd)
+            if blockRows.count >= 3 && (counts.max() ?? 0) >= 2 {
+                // 4) 用该块内所有 token 聚类列中心（容差 18pt，基于簇均值更新）
+                var centers: [CGFloat] = []
+                for r in blockRows {
+                    for tok in rowTokens[r] {
+                        let cx = tok.bounds.midX
+                        if let ci = centers.enumerated().min(by: { abs($0.element - cx) < abs($1.element - cx) })?.offset,
+                           abs(centers[ci] - cx) <= 22 {
+                            centers[ci] = (centers[ci] * 0.7) + cx * 0.3
+                        } else {
+                            centers.append(cx)
                         }
                     }
-                    tables.append(LayoutTable(rows: padded, headerRowCount: 1, pageIndex: pageIndex,
-                                              mergedCells: merged, confidence: 0.8, bounds: bounds))
+                }
+                centers.sort()
+                if centers.count >= 2 {
+                    // 5) 按列中心分配 token
+                    func cells(for tokens: [LayoutLine.Token]) -> [String] {
+                        var buckets = [[String]](repeating: [], count: centers.count)
+                        for tok in tokens {
+                            let cx = tok.bounds.midX
+                            let ci = centers.enumerated().min(by: { abs($0.element - cx) < abs($1.element - cx) })?.offset ?? 0
+                            buckets[ci].append(tok.text)
+                        }
+                        return buckets.map { parts in
+                            var out = ""
+                            for part in parts {
+                                if out.isEmpty { out = part; continue }
+                                let lastCJK = out.unicodeScalars.last.map { $0.value > 0x2E80 } ?? false
+                                let partAlnum = part.unicodeScalars.allSatisfy { $0.value < 0x2E80 }
+                                out += (lastCJK && partAlnum) ? part : " " + part
+                            }
+                            return out
+                        }
+                    }
+                    let rows = blockRows.map { cells(for: rowTokens[$0]) }
+                    // 丢弃整列为空（若存在）
+                    let nonEmptyColumns = (0..<centers.count).filter { ci in rows.contains { ci < $0.count && !$0[ci].isEmpty } }
+                    let trimmedRows: [[String]] = rows.map { row in nonEmptyColumns.map { ci in ci < row.count ? row[ci] : "" } }
+                    // 合并单元格：空单元格视为跨列（保守）
+                    var merged: [LayoutTable.MergedCell] = []
+                    if !nonEmptyColumns.isEmpty && trimmedRows.allSatisfy({ $0.count == nonEmptyColumns.count }) {
+                        for (ri, row) in trimmedRows.enumerated() {
+                            for ci in 0..<row.count where row[ci].isEmpty && ci > 0 {
+                                merged.append(.init(row: ri, col: ci - 1, colspan: 2))
+                            }
+                        }
+                    }
+                    let bounds = blockRows.flatMap { rowGroups[$0] }.map { $0.bounds }.reduce(CGRect.null) { $0.union($1) }
+                    tables.append(LayoutTable(rows: trimmedRows, headerRowCount: 1, pageIndex: pageIndex,
+                                              mergedCells: merged, confidence: 0.82, bounds: bounds))
+                    idx = blockEnd
                     continue
                 }
             }
-            if idx == start { idx += 1 }
+            idx += 1
         }
         let consumed = tables.reduce(0) { $0 + $1.rows.count }
         return (tables, consumed)

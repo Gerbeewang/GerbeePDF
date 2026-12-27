@@ -345,6 +345,7 @@ struct ContentView: View {
         .sheet(isPresented: $state.showBleedSheet) { BleedSheet() }
         .sheet(isPresented: $state.showStraddleSealSheet) { StraddleSealSheet() }
         .sheet(isPresented: $state.showBatchStampSheet) { BatchStampSheet() }
+        .sheet(isPresented: $state.showStructuredDataSheet) { StructuredDataSheet() }
         .alert("提示", isPresented: Binding(get: { state.errorMessage != nil }, set: { if !$0 { state.errorMessage = nil } })) {
             Button("好") { state.errorMessage = nil }
         } message: { Text(state.errorMessage ?? "") }

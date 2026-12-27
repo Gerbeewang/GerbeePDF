@@ -776,6 +776,7 @@ struct MetadataSheet: View {
                         toolButton("出血与裁切线", "square.dashed", .orange) { st in st.showBleedSheet = true }
                         toolButton("骑缝章", "seal", .red) { st in st.showStraddleSealSheet = true }
                         toolButton("批量盖章", "seal.fill", .pink) { st in st.showBatchStampSheet = true }
+                        toolButton("表格/键值导出", "tablecells", .teal) { st in st.showStructuredDataSheet = true }
                     }
                 }
                 .padding(.trailing, 8)
