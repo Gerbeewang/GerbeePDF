@@ -6,7 +6,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 /// 设置 → AI 助手（参考 GerbeeTranslate 的「本地 LLM 设置 + API 配置」合一）：
-/// - 默认引擎选择（本地模型 / 在线 API / Apple 设备端 / 快速抽取）；
+/// - 默认引擎选择（本地模型 / 在线 API）；
 /// - 本地 GGUF 模型：下载目录（内置 4 个开源模型，含推荐）、已安装列表、导入 GGUF、选择、删除；
 /// - 在线 API：多配置增删改、默认配置、测试连接、获取模型列表、首次上传确认、Key 存系统钥匙串；
 /// - 推理参数与内存管理（空闲自动释放 / 立即释放）。
