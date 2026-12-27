@@ -48,3 +48,34 @@ final class AppearanceTests: XCTestCase {
         XCTAssertNotNil(CIFilter(name: "CIColorControls", parameters: [kCIInputSaturationKey: 0]))
     }
 }
+
+extension AppearanceTests {
+    func testCLIParseAliasesForAppearanceAndDisplayMode() {
+        XCTAssertEqual(AppAppearance.parse("system"), .system)
+        XCTAssertEqual(AppAppearance.parse("AUTO"), .system)
+        XCTAssertEqual(AppAppearance.parse(" light "), .light)
+        XCTAssertEqual(AppAppearance.parse("dark"), .dark)
+        XCTAssertNil(AppAppearance.parse("sepia"))
+
+        XCTAssertEqual(GerbeePDFDisplayMode.parse("original"), .original)
+        XCTAssertEqual(GerbeePDFDisplayMode.parse("invert"), .inverted)
+        XCTAssertEqual(GerbeePDFDisplayMode.parse("night"), .inverted)
+        XCTAssertEqual(GerbeePDFDisplayMode.parse("gray"), .grayscale)
+        XCTAssertEqual(GerbeePDFDisplayMode.parse("greyscale"), .grayscale)
+        XCTAssertEqual(GerbeePDFDisplayMode.parse("paper-gray"), .paperGray)
+        XCTAssertNil(GerbeePDFDisplayMode.parse("bogus"))
+
+        // 持久化往返（使用自定义 defaults 键避免影响其他测试）
+        let key = AppAppearance.defaultsKey
+        let old = UserDefaults.standard.string(forKey: key)
+        defer {
+            if let old { UserDefaults.standard.set(old, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        AppAppearance.dark.save()
+        XCTAssertEqual(AppAppearance.load(), .dark)
+        AppAppearance.light.save()
+        XCTAssertEqual(AppAppearance.load(), .light)
+        AppAppearance.system.save()
+        XCTAssertEqual(AppAppearance.load(), .system)
+    }
+}

@@ -61,6 +61,7 @@ func printUsage() {
       word <pdf> --out <rtf> [--strategy editable|layout]
 
     扩展工具:
+      appearance [show | set system|light|dark | mode original|inverted|grayscale|papergray | reset]
       extract-images <pdf> --out <目录> [--format png|jpg|tiff|original] [--min 16] [--no-dedup] [--pages 1-3] [--skip-unused] [--no-alpha] [--list]
       crop <pdf> --out <pdf> [--rect x,y,w,h | --insets 10mm] [--mode box|hard] [--pages 1-3] [--out-dir <目录>]
       pagesize <pdf> --size a4|a3|a5|letter|legal|WxH --out <pdf> [--fit contain|cover|stretch|none] [--align center|top-left|...] [--orientation keep|portrait|landscape] [--rotate 0|90|180|270] [--margin 0mm] [--no-scale] [--out-dir <目录>]
@@ -181,6 +182,33 @@ let (pos, flags, switches) = parseArgs(rest)
 let password = flags["password"]
 
 switch cmd {
+case "appearance":
+    // 查看 / 设置应用外观（跟随系统/浅色/深色）与 PDF 页面显示模式（仅显示层，不改文档）
+    let sub = pos.first?.lowercased()
+    switch sub {
+    case nil, "show":
+        print("appearance: \(AppAppearance.load().rawValue)（\(AppAppearance.load().displayName)）")
+        print("display-mode: \(GerbeePDFDisplayMode.load().rawValue)（\(GerbeePDFDisplayMode.load().displayName)）")
+    case "set":
+        guard let value = pos.dropFirst().first, let a = AppAppearance.parse(value) else {
+            fail("用法: gerbeepdf appearance set system|light|dark")
+        }
+        a.save()
+        print("appearance 已设为 \(a.rawValue)（\(a.displayName)）→ 下次启动 GerbeePDF 生效")
+    case "mode":
+        guard let value = pos.dropFirst().first, let m = GerbeePDFDisplayMode.parse(value) else {
+            fail("用法: gerbeepdf appearance mode original|inverted|grayscale|papergray")
+        }
+        m.save()
+        print("display-mode 已设为 \(m.rawValue)（\(m.displayName)）→ 下次启动 GerbeePDF 生效")
+    case "reset":
+        UserDefaults.standard.removeObject(forKey: AppAppearance.defaultsKey)
+        UserDefaults.standard.removeObject(forKey: GerbeePDFDisplayMode.defaultsKey)
+        print("外观与页面显示模式已重置为默认（跟随系统 / 原样）")
+    default:
+        fail("未知子命令 \(sub ?? "")；用法: gerbeepdf appearance [show | set system|light|dark | mode original|inverted|grayscale|papergray | reset]")
+    }
+
 case "info":
     guard let path = pos.first else { fail("需要 PDF 路径") }
     let url = URL(fileURLWithPath: path)

@@ -36,6 +36,16 @@ public enum AppAppearance: String, CaseIterable {
 
     public static let defaultsKey = "GerbeePDFAppearance"
 
+    /// CLI 解析：system|light|dark（大小写不敏感，支持 auto=system）。
+    public static func parse(_ text: String) -> AppAppearance? {
+        switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "system", "auto", "follow": return .system
+        case "light", "aqua", "浅色": return .light
+        case "dark", "暗色", "深色": return .dark
+        default: return nil
+        }
+    }
+
     public static func load() -> AppAppearance {
         if let raw = UserDefaults.standard.string(forKey: defaultsKey), let a = AppAppearance(rawValue: raw) { return a }
         return .system
@@ -64,6 +74,17 @@ public enum GerbeePDFDisplayMode: String, CaseIterable, Codable {
     }
 
     public static let defaultsKey = "GerbeePDFDisplayMode"
+
+    /// CLI 解析：original|inverted|grayscale|papergray（支持别名 invert/gray/grey/paper）。
+    public static func parse(_ text: String) -> GerbeePDFDisplayMode? {
+        switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "original", "none", "normal", "原样": return .original
+        case "inverted", "invert", "dark", "night", "反色": return .inverted
+        case "grayscale", "greyscale", "gray", "grey", "灰度": return .grayscale
+        case "papergray", "paper-grey", "paper-gray", "paper", "纸张灰": return .paperGray
+        default: return nil
+        }
+    }
 
     public static func load() -> GerbeePDFDisplayMode {
         if let raw = UserDefaults.standard.string(forKey: defaultsKey), let m = GerbeePDFDisplayMode(rawValue: raw) { return m }
