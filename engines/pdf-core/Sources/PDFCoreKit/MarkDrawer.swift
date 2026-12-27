@@ -79,6 +79,11 @@ public enum BleedService {
             self.marks = marks
             self.markArea = max(0, markArea)
         }
+
+        /// 是否需要绘制任何印前标记。
+        public var hasAnyMark: Bool {
+            marks.cropMarks || marks.foldLines || marks.registration || marks.colorBar || marks.infoText
+        }
     }
 
     public struct Result: Sendable {
@@ -89,25 +94,42 @@ public enum BleedService {
         public var mediaBox: CGRect
     }
 
+    /// 标记区下限：裁切线的起始偏移（1.5mm）加上标记长度（至少 3mm），再留 0.5mm 安全边。
+    public static let minimumMarkArea: CGFloat = LengthUnit.mm.toPoints(5)
+
+    /// 裁切线参数：起始偏移 1.5mm、长度尽量 4mm，并保证完全落在标记区（MediaBox）之内。
+    public static func cropMarkMetrics(markArea: CGFloat) -> (offset: CGFloat, length: CGFloat) {
+        let offset = min(LengthUnit.mm.toPoints(1.5), max(0, markArea * 0.3))
+        let length = max(0, min(LengthUnit.mm.toPoints(4), markArea - offset - LengthUnit.mm.toPoints(0.5)))
+        return (offset, length)
+    }
+
     /// 计算页面几何：输出 MediaBox、TrimBox、BleedBox（pt，相对页面左下原点）。
+    /// - extend：页面 = 成品 + 2×出血；若需要绘制裁切线等标记，则再在出血外增加标记区（至少 5mm），
+    ///   保证标记落在 MediaBox 内且不进入成品区/出血区。
+    /// - marksOnly：页面 = 成品 + 2×标记区，成品区内容不动。
     public static func layout(trimSize: CGSize, options: Options) -> (media: CGRect, bleedBox: CGRect, trimBox: CGRect) {
         switch options.mode {
         case .extend:
             let b = options.bleed
-            let mediaSize = CGSize(width: trimSize.width + b * 2, height: trimSize.height + b * 2)
+            let markMargin = options.hasAnyMark ? max(options.markArea, minimumMarkArea) : 0
+            let margin = b + markMargin
+            let mediaSize = CGSize(width: trimSize.width + margin * 2, height: trimSize.height + margin * 2)
             let media = CGRect(origin: .zero, size: mediaSize)
-            let bleedBox = CGRect(x: 0, y: 0, width: mediaSize.width, height: mediaSize.height)
-            let trimBox = CGRect(x: b, y: b, width: trimSize.width, height: trimSize.height)
+            let bleedBox = CGRect(x: markMargin, y: markMargin,
+                                  width: trimSize.width + b * 2, height: trimSize.height + b * 2)
+            let trimBox = CGRect(x: margin, y: margin, width: trimSize.width, height: trimSize.height)
             return (media, bleedBox, trimBox)
         case .marksOnly:
-            let area = options.markArea
-            let mediaSize = CGSize(width: trimSize.width + area * 2, height: trimSize.height + area * 2)
-            let media = CGRect(origin: .zero, size: mediaSize)
-            let trimBox = CGRect(x: area, y: area, width: trimSize.width, height: trimSize.height)
-            // 出血框 = 成品区（仅加标记时无额外出血）；若指定了 bleed，则出血框取成品外扩 bleed
             let b = options.bleed
+            // 需要画标记时，标记区（出血框之外）至少留 5mm，保证裁切线完整落在 MediaBox 内且不进入出血区
+            let areaFinal = options.hasAnyMark ? max(options.markArea, b + minimumMarkArea) : max(options.markArea, b)
+            let mediaSize = CGSize(width: trimSize.width + areaFinal * 2, height: trimSize.height + areaFinal * 2)
+            let media = CGRect(origin: .zero, size: mediaSize)
+            let trimBox = CGRect(x: areaFinal, y: areaFinal, width: trimSize.width, height: trimSize.height)
+            // 出血框 = 成品区（仅加标记时无额外出血）；若指定了 bleed，则出血框取成品外扩 bleed
             let bleedBox = b > 0
-                ? CGRect(x: area - b, y: area - b, width: trimSize.width + b * 2, height: trimSize.height + b * 2)
+                ? CGRect(x: areaFinal - b, y: areaFinal - b, width: trimSize.width + b * 2, height: trimSize.height + b * 2)
                 : trimBox
             return (media, bleedBox, trimBox)
         }
@@ -165,11 +187,15 @@ public enum BleedService {
 
                 // 2) 绘制标记（位于成品区外）
                 let trimBoxForMarks = trimBox
-                let markOffset = options.mode == .extend ? options.bleed + LengthUnit.mm.toPoints(1.5) : LengthUnit.mm.toPoints(1.5)
+                // 标记区：extend 模式位于出血区之外；marksOnly 模式为成品区外的标记区
+                // 标记区宽度：extend 模式为出血区外侧的留白；marksOnly 模式为出血框外侧的留白
+                let markArea = max(0, trimBox.minX - options.bleed)
+                let metrics = cropMarkMetrics(markArea: markArea)
+                let markOffset = options.bleed + metrics.offset
                 if options.marks.cropMarks {
                     // 复用公共 MarkDrawer 逻辑（裁切线不进入成品区）
                     drawCropMarks(trimRect: trimBoxForMarks, pageRect: media, context: ctx,
-                                  length: LengthUnit.mm.toPoints(4), offset: markOffset, lineWidth: 0.25)
+                                  length: metrics.length, offset: markOffset, lineWidth: 0.25)
                 }
                 if options.marks.foldLines {
                     let vx = options.marks.foldAtMM.map { trimBox.minX + LengthUnit.mm.toPoints($0) }

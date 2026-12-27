@@ -55,7 +55,10 @@ struct BleedSheet: View {
                     Text("出血填充")
                     Picker("", selection: $fill) {
                         ForEach(BleedService.FillMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
-                    }.labelsHidden().frame(width: 300)
+                    }.labelsHidden().frame(width: 240)
+                    Text("标记区留白")
+                    TextField("5", value: $markAreaMM, format: .number).frame(width: 56)
+                    Text("mm")
                 }.font(.callout)
             } else {
                 HStack {
@@ -86,10 +89,13 @@ struct BleedSheet: View {
             // 几何预览：成品框 / 出血框 / 裁切线示意
             BleedPreview(trimSize: trimSize, options: options)
                 .frame(height: 170)
-            Text(String(format: "输出尺寸：%.1f × %.1f mm（成品 %.1f × %.1f mm）",
-                        LengthUnit.mm.fromPoints(BleedService.layout(trimSize: trimSize, options: options).media.width),
-                        LengthUnit.mm.fromPoints(BleedService.layout(trimSize: trimSize, options: options).media.height),
-                        LengthUnit.mm.fromPoints(trimSize.width), LengthUnit.mm.fromPoints(trimSize.height)))
+            let geo = BleedService.layout(trimSize: trimSize, options: options)
+            Text(String(format: "输出尺寸：%.1f × %.1f mm（成品 %.1f × %.1f mm，出血 %.1f mm，标记区 %.1f mm）",
+                        LengthUnit.mm.fromPoints(geo.media.width),
+                        LengthUnit.mm.fromPoints(geo.media.height),
+                        LengthUnit.mm.fromPoints(trimSize.width), LengthUnit.mm.fromPoints(trimSize.height),
+                        LengthUnit.mm.fromPoints(options.bleed),
+                        LengthUnit.mm.fromPoints(max(0, geo.trimBox.minX - options.bleed))))
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Spacer()
@@ -143,23 +149,28 @@ struct BleedPreview: View {
             context.stroke(Path(mediaRect), with: .color(.gray), lineWidth: 1)
             context.stroke(Path(trimRect), with: .color(.blue), lineWidth: 1)
             _ = mediaRect
-            // 裁切线示意
+            // 裁切线示意：按实际几何绘制（位于出血区外侧、成品区外，朝 MediaBox 外角延伸）
             if options.marks.cropMarks {
-                let len: CGFloat = 6
-                let o: CGFloat = 3
-                let corners: [(CGPoint, CGPoint, CGPoint)] = [
-                    (CGPoint(x: trimRect.minX - o, y: trimRect.minY), CGPoint(x: trimRect.minX - o - len, y: trimRect.minY), CGPoint(x: trimRect.minX, y: trimRect.minY - o - len)),
-                ]
-                _ = corners
-                for (pt, _, _) in [(CGPoint(x: trimRect.minX, y: trimRect.minY), CGPoint.zero, CGPoint.zero),
-                                   (CGPoint(x: trimRect.maxX, y: trimRect.minY), .zero, .zero),
-                                   (CGPoint(x: trimRect.minX, y: trimRect.maxY), .zero, .zero),
-                                   (CGPoint(x: trimRect.maxX, y: trimRect.maxY), .zero, .zero)] {
-                    var p = Path()
-                    p.move(to: CGPoint(x: pt.x - 4, y: pt.y)); p.addLine(to: CGPoint(x: pt.x + 4, y: pt.y))
-                    p.move(to: CGPoint(x: pt.x, y: pt.y - 4)); p.addLine(to: CGPoint(x: pt.x, y: pt.y + 4))
-                    context.stroke(p, with: .color(.black), lineWidth: 0.8)
+                let markArea = max(0, geo.trimBox.minX - options.bleed)
+                let metrics = BleedService.cropMarkMetrics(markArea: markArea)
+                let start = (options.bleed + metrics.offset) * scale
+                let end = (options.bleed + metrics.offset + metrics.length) * scale
+                let t = trimRect
+                var p = Path()
+                // 四个角：水平裁切线（向左/右延伸）与垂直裁切线（向下/上延伸）
+                for left in [true, false] {
+                    for bottom in [true, false] {
+                        let x = left ? t.minX : t.maxX
+                        let y = bottom ? t.minY : t.maxY
+                        let dirX: CGFloat = left ? -1 : 1
+                        let dirY: CGFloat = bottom ? -1 : 1
+                        p.move(to: CGPoint(x: x + dirX * start, y: y))
+                        p.addLine(to: CGPoint(x: x + dirX * end, y: y))
+                        p.move(to: CGPoint(x: x, y: y + dirY * start))
+                        p.addLine(to: CGPoint(x: x, y: y + dirY * end))
+                    }
                 }
+                context.stroke(p, with: .color(.black), lineWidth: 0.8)
             }
         }
         .background(Color(nsColor: .underPageBackgroundColor))

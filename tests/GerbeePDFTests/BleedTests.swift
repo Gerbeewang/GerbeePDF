@@ -41,19 +41,37 @@ final class BleedTests: XCTestCase {
 
     func testLayoutGeometry() {
         let trim = CGSize(width: 400, height: 300)
-        let opts = BleedService.Options(bleed: LengthUnit.mm.toPoints(3), mode: .extend)
-        let g = BleedService.layout(trimSize: trim, options: opts)
+        // 不画任何标记时，扩出血尺寸严格 = 成品 + 2×出血
+        let noMarks = BleedService.Options(bleed: LengthUnit.mm.toPoints(3), mode: .extend,
+                                           marks: .init(cropMarks: false))
+        let g0 = BleedService.layout(trimSize: trim, options: noMarks)
         let b = LengthUnit.mm.toPoints(3)
-        XCTAssertEqual(g.media.width, 400 + b * 2, accuracy: 0.001)
-        XCTAssertEqual(g.media.height, 300 + b * 2, accuracy: 0.001)
-        XCTAssertEqual(g.trimBox, CGRect(x: b, y: b, width: 400, height: 300))
-        XCTAssertEqual(g.bleedBox, g.media)
+        XCTAssertEqual(g0.media.width, 400 + b * 2, accuracy: 0.001)
+        XCTAssertEqual(g0.media.height, 300 + b * 2, accuracy: 0.001)
+        XCTAssertEqual(g0.trimBox, CGRect(x: b, y: b, width: 400, height: 300))
+        XCTAssertEqual(g0.bleedBox, g0.media)
+
+        // 默认带裁切线：出血外再留标记区，标记完整落在 MediaBox 内且不进入出血区
+        let opts = BleedService.Options(bleed: b, mode: .extend)
+        let g = BleedService.layout(trimSize: trim, options: opts)
+        let mark = LengthUnit.mm.toPoints(5)
+        XCTAssertEqual(g.trimBox, CGRect(x: b + mark, y: b + mark, width: 400, height: 300))
+        XCTAssertEqual(g.bleedBox, CGRect(x: mark, y: mark, width: 400 + b * 2, height: 300 + b * 2))
+        XCTAssertEqual(g.media.width, 400 + (b + mark) * 2, accuracy: 0.001)
+        let metrics = BleedService.cropMarkMetrics(markArea: mark)
+        XCTAssertGreaterThanOrEqual(metrics.length, LengthUnit.mm.toPoints(3) - 0.001)
+        XCTAssertLessThanOrEqual(metrics.length, LengthUnit.mm.toPoints(4) + 0.001)
+        XCTAssertGreaterThanOrEqual(mark - metrics.offset - metrics.length, 0, "裁切线末端不得超出 MediaBox")
+        XCTAssertLessThanOrEqual(g.trimBox.minX - (b + metrics.offset), g.bleedBox.minX + 0.001,
+                                 "裁切线起点位于出血区外（即出血框之外）")
+        XCTAssertGreaterThanOrEqual(mark - metrics.offset - metrics.length, 0)
 
         let marks = BleedService.Options(bleed: LengthUnit.mm.toPoints(3), mode: .marksOnly, markArea: LengthUnit.mm.toPoints(5))
         let gm = BleedService.layout(trimSize: trim, options: marks)
-        let a = LengthUnit.mm.toPoints(5)
+        let a = b + mark
         XCTAssertEqual(gm.trimBox, CGRect(x: a, y: a, width: 400, height: 300))
         XCTAssertEqual(gm.media.width, 400 + a * 2, accuracy: 0.001)
+        XCTAssertEqual(gm.bleedBox.minX, mark, accuracy: 0.001)
     }
 
     func testExtendWritesBoxesAndTrimContentMatches() throws {
@@ -62,16 +80,19 @@ final class BleedTests: XCTestCase {
                                         marks: .init(cropMarks: true, foldLines: true, registration: true, colorBar: true, infoText: true, foldAtMM: [50]))
         let r = try BleedService.apply(url: src, outputURL: out, options: opts)
         let b = LengthUnit.mm.toPoints(3)
+        let mark = LengthUnit.mm.toPoints(5)
+        let m = b + mark
         XCTAssertEqual(r.pageCount, 2)
-        XCTAssertEqual(r.trimBox, CGRect(x: b, y: b, width: 400, height: 300))
-        XCTAssertEqual(r.mediaBox.width, 400 + b * 2, accuracy: 0.001)
+        XCTAssertEqual(r.trimBox, CGRect(x: m, y: m, width: 400, height: 300))
+        XCTAssertEqual(r.mediaBox.width, 400 + m * 2, accuracy: 0.001)
         let doc = try PDFDocumentService.open(url: out)
         let page = doc.page(at: 0)!
-        XCTAssertEqual(page.bounds(for: .mediaBox).width, 400 + b * 2, accuracy: 0.5)
+        XCTAssertEqual(page.bounds(for: .mediaBox).width, 400 + m * 2, accuracy: 0.5)
         let tb = page.bounds(for: .trimBox)
-        XCTAssertEqual(tb.minX, b, accuracy: 0.001); XCTAssertEqual(tb.minY, b, accuracy: 0.001)
+        XCTAssertEqual(tb.minX, m, accuracy: 0.001); XCTAssertEqual(tb.minY, m, accuracy: 0.001)
         XCTAssertEqual(tb.width, 400, accuracy: 0.001); XCTAssertEqual(tb.height, 300, accuracy: 0.001)
         XCTAssertEqual(page.bounds(for: .bleedBox).width, 400 + b * 2, accuracy: 0.5)
+        XCTAssertEqual(page.bounds(for: .bleedBox).minX, mark, accuracy: 0.001)
         // 成品区文字保留
         XCTAssertTrue((page.string ?? "").contains("Bleed test page 1"))
 
@@ -93,29 +114,65 @@ final class BleedTests: XCTestCase {
 
     func testCropMarksStayOutsideTrim() throws {
         let out = tmp.appendingPathComponent("marks.pdf")
-        let opts = BleedService.Options(bleed: LengthUnit.mm.toPoints(3), mode: .extend, fillMode: .white,
-                                        marks: .init(cropMarks: true, registration: false))
+        let b = LengthUnit.mm.toPoints(3)
+        let mark = LengthUnit.mm.toPoints(5)
+        let opts = BleedService.Options(bleed: b, mode: .extend, fillMode: .white,
+                                        marks: .init(cropMarks: true, registration: false), markArea: mark)
         _ = try BleedService.apply(url: src, outputURL: out, options: opts)
         let doc = try PDFDocumentService.open(url: out)
         let page = doc.page(at: 0)!
         let trim = page.bounds(for: .trimBox)
-        // 渲染为位图，检查成品区内部没有黑色裁切线（原页只有红块与黑字；检查右上角空白区应为白色）
+        let bleed = page.bounds(for: .bleedBox)
         let img = PDFExtrasSupport.renderRGB(page: page, dpi: 144)!
         let rep = NSBitmapImageRep(cgImage: img)
         let scale: CGFloat = 2.0
-        // 检查成品区内四角 5pt 区域（避开内容）无裁切线；裁切线画在 offset=bleed+1.5mm 外，必然在 trim 外
-        let media = page.bounds(for: .mediaBox)
-        // 取媒体左上角外侧区域（裁切线位置）应有黑色像素
-        let markX = Int((trim.minX - (LengthUnit.mm.toPoints(3) + LengthUnit.mm.toPoints(1.5)) - LengthUnit.mm.toPoints(2)) * scale)
+        let metrics = BleedService.cropMarkMetrics(markArea: mark)
+        // 裁切线真实位置：成品区外侧 bleed + offset 起始，长度 metrics.length，方向朝 MediaBox 外侧
+        // 1) 在裁切线范围内（水平裁切线沿 trim.minY，x 位于 [trim.minX-bleed-offset-length, trim.minX-bleed-offset]）必有黑色像素
+        let startX = trim.minX - b - metrics.offset
+        let endX = startX - metrics.length
+        let lineY = Int((page.bounds(for: .mediaBox).height - trim.minY) * scale)
         var foundMark = false
-        if markX >= 0 {
-            for y in 0..<rep.pixelsHigh {
-                if let c = rep.colorAt(x: max(0, markX), y: y), c.brightnessComponent < 0.3 { foundMark = true; break }
+        let x0 = Int((endX + 1) * scale), x1 = Int((startX - 1) * scale)
+        if x0 >= 0, x1 < rep.pixelsWide, lineY >= 0, lineY < rep.pixelsHigh {
+            for x in x0...x1 where (rep.colorAt(x: x, y: lineY)?.brightnessComponent ?? 1) < 0.4 {
+                foundMark = true; break
             }
         }
-        // 至少确认 page 含 trimBox 几何且渲染成功（裁切线细节在 MarkDrawer 测试覆盖）
-        XCTAssertNotNil(rep.colorAt(x: 2, y: 2))
-        _ = foundMark; _ = media
+        XCTAssertTrue(foundMark, "裁切线应在 MediaBox 内、出血区外侧，且实际可见")
+        // 2) 裁切线所有像素坐标都在 MediaBox 内
+        XCTAssertGreaterThanOrEqual(endX, 0)
+        XCTAssertLessThanOrEqual(startX, page.bounds(for: .mediaBox).width)
+        // 3) 裁切线位于出血框之外（不进入出血区，更不进入成品区）
+        XCTAssertLessThanOrEqual(startX, bleed.minX + 0.01)
+        // 4) 成品区内部（四角内缩 1pt 区域）不得有裁切线黑像素
+        let trimTop = Int((page.bounds(for: .mediaBox).height - trim.maxY) * scale)
+        let trimBottom = Int((page.bounds(for: .mediaBox).height - trim.minY) * scale)
+        let trimLeft = Int(trim.minX * scale)
+        let trimRight = Int(trim.maxX * scale)
+        for x in stride(from: trimLeft + 2, to: min(trimLeft + 20, trimRight), by: 1) {
+            for y in [trimTop + 2, trimTop + 3, trimBottom - 3, trimBottom - 2] {
+                if y >= 0, y < rep.pixelsHigh, x >= 0, x < rep.pixelsWide,
+                   let c = rep.colorAt(x: x, y: y) {
+                    XCTAssertGreaterThan(c.brightnessComponent, 0.4, "成品区内不应出现裁切线")
+                }
+            }
+        }
+    }
+
+    func testCropMarkLengthAndWidthGeometry() {
+        // 默认 5mm 标记区：offset 1.5mm，长度 3mm（上限 4mm），线宽 0.25pt
+        let m = LengthUnit.mm.toPoints(5)
+        let metrics = BleedService.cropMarkMetrics(markArea: m)
+        XCTAssertEqual(metrics.offset, LengthUnit.mm.toPoints(1.5), accuracy: 0.001)
+        XCTAssertEqual(metrics.length, LengthUnit.mm.toPoints(3), accuracy: 0.001)
+        // 8mm 标记区：长度达到上限 4mm
+        let big = BleedService.cropMarkMetrics(markArea: LengthUnit.mm.toPoints(8))
+        XCTAssertEqual(big.length, LengthUnit.mm.toPoints(4), accuracy: 0.001)
+        // 极小标记区：长度不小于 0 且不越界
+        let tiny = BleedService.cropMarkMetrics(markArea: LengthUnit.mm.toPoints(2))
+        XCTAssertGreaterThanOrEqual(tiny.length, 0)
+        XCTAssertLessThanOrEqual(tiny.offset + tiny.length, LengthUnit.mm.toPoints(2))
     }
 
     func testFillModesEdgeScaleWhite() throws {
@@ -140,6 +197,8 @@ final class BleedTests: XCTestCase {
         let a = LengthUnit.mm.toPoints(8)
         XCTAssertEqual(r.trimBox, CGRect(x: a, y: a, width: 400, height: 300))
         XCTAssertEqual(r.mediaBox.width, 400 + a * 2, accuracy: 0.001)
+        // 只加标记模式：出血框位于成品区外扩 bleed，裁切线在出血框外仍完整可见
+        XCTAssertEqual(r.bleedBox.minX, a - LengthUnit.mm.toPoints(3), accuracy: 0.001)
         let doc = try PDFDocumentService.open(url: out)
         XCTAssertEqual(doc.pageCount, 2)
         XCTAssertTrue((doc.page(at: 0)?.string ?? "").contains("Bleed test page 1"))
