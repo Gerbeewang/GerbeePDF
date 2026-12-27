@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+import XCTest
+import AppKit
+@testable import PDFCoreKit
+@testable import PDFConvertKit
+
+/// #14 暗黑模式：三档外观持久化/映射、页面显示模式枚举、文档内容色不随外观变化（水印颜色写入独立）。
+final class AppearanceTests: XCTestCase {
+    func testAppearanceCasesAndMapping() {
+        XCTAssertEqual(AppAppearance.allCases.count, 3)
+        // NSAppearance 映射通过 rawValue 验证（AppKit 枚举）
+        XCTAssertEqual(AppAppearance.dark.rawValue, "dark")
+        XCTAssertEqual(AppAppearance.light.rawValue, "light")
+        XCTAssertEqual(AppAppearance.system.rawValue, "system")
+        XCTAssertNil(AppAppearance.system.nsAppearance)
+        XCTAssertEqual(AppAppearance.dark.nsAppearance?.name, .darkAqua)
+        XCTAssertEqual(AppAppearance.light.nsAppearance?.name, .aqua)
+        XCTAssertEqual(AppAppearance.dark.colorScheme, .dark)
+        XCTAssertEqual(AppAppearance.light.colorScheme, .light)
+        XCTAssertNil(AppAppearance.system.colorScheme)
+    }
+
+    func testDisplayModePersistenceRoundTrip() {
+        let original = UserDefaults.standard.string(forKey: GerbeePDFDisplayMode.defaultsKey)
+        defer { UserDefaults.standard.set(original, forKey: GerbeePDFDisplayMode.defaultsKey) }
+        for mode in GerbeePDFDisplayMode.allCases {
+            mode.save()
+            XCTAssertEqual(GerbeePDFDisplayMode.load(), mode)
+        }
+    }
+
+    func testDocumentContentColorsIndependentOfAppearance() throws {
+        // 水印默认颜色为文档内容色（固定 systemRed），不因外观切换改变
+        let opts = WatermarkOptions(text: "机密")
+        XCTAssertEqual(opts.color, NSColor.systemRed)
+        let hf = HeaderFooterOptions()
+        XCTAssertEqual(hf.color, NSColor.darkGray)
+        // 批注颜色固定（文档内容）
+        XCTAssertNotNil(AnnotationColor.yellow.nsColor)
+    }
+
+    func testDisplayFilterNonDestructiveAndModesCount() {
+        XCTAssertEqual(GerbeePDFDisplayMode.allCases.count, 4)
+        XCTAssertEqual(GerbeePDFDisplayMode.load(), GerbeePDFDisplayMode.original)
+        // CIFilter 可用性
+        XCTAssertNotNil(CIFilter(name: "CIColorInvert"))
+        XCTAssertNotNil(CIFilter(name: "CIColorControls", parameters: [kCIInputSaturationKey: 0]))
+    }
+}

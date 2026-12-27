@@ -353,6 +353,7 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             generalTab.tabItem { Label("通用", systemImage: "gearshape") }
+            appearanceTab.tabItem { Label("外观", systemImage: "circle.lefthalf.filled") }
             finderTab.tabItem { Label("访达扩展", systemImage: "contextualmenu.and.cursorarrow") }
             updateTab.tabItem { Label("更新", systemImage: "arrow.triangle.2.circlepath") }
         }
@@ -371,6 +372,25 @@ struct SettingsView: View {
             Text("LibreOffice 路径可在命令行通过 defaults write 配置（非主仓库分发组件）。").font(.caption2).foregroundStyle(.tertiary)
             Spacer()
         }.padding(8)
+    }
+
+    private var appearanceTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("外观模式").font(.headline)
+            Picker("", selection: Binding(get: { state.appearance }, set: { state.appearance = $0 })) {
+                ForEach(AppAppearance.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden().frame(width: 300)
+            Text("界面控件/侧边栏/工具栏使用系统语义色，随外观自动适配；文档内容色（水印、页眉页脚、签章等）不随外观变化。")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider()
+            Text("PDF 页面显示").font(.headline)
+            Picker("", selection: Binding(get: { state.pdfDisplayMode }, set: { state.pdfDisplayMode = $0 })) {
+                ForEach(GerbeePDFDisplayMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }.pickerStyle(.menu).labelsHidden().frame(width: 220)
+            Text("页面滤镜仅作用于显示层（非破坏性），缩略图、导出图片、打印始终按原文档颜色输出。")
+                .font(.caption).foregroundStyle(.secondary)
+            Spacer()
+        }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var finderTab: some View {

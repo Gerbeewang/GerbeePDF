@@ -104,12 +104,16 @@ struct GerbeePDFApp: App {
             ContentView()
                 .environmentObject(state)
                 .environmentObject(updater)
+                .preferredColorScheme(state.appearance.colorScheme)
                 .frame(minWidth: 900, minHeight: 620)
                 .modifier(EnableFullScreenModifier())
                 .background(WindowAccessor { window in
                     window.configureForGerbeeMainWindow()
                 })
-                .onAppear { FinderRequestBridge.start() }
+                .onAppear {
+                    FinderRequestBridge.start()
+                    state.appearance.apply()
+                }
         }
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -659,6 +663,23 @@ struct DocumentHeaderBar: View {
                     }
                     .menuStyle(.borderlessButton)
                     .help("选择缩放比例（最高支持 6400%）")
+
+                    Menu {
+                        ForEach(GerbeePDFDisplayMode.allCases, id: \.self) { mode in
+                            Button {
+                                state.pdfDisplayMode = mode
+                            } label: {
+                                HStack {
+                                    Text(mode.displayName)
+                                    if state.pdfDisplayMode == mode { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: state.pdfDisplayMode == .original ? "eye" : "eye.trianglebadge.exclamationmark")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .help("页面显示模式（仅显示层，不影响文档颜色/打印/导出）")
 
                     Button { state.zoomIn() } label: {
                         Image(systemName: "plus.magnifyingglass")
@@ -1389,7 +1410,7 @@ struct PDFViewWrapper: NSViewRepresentable {
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         view.displaysPageBreaks = true
-        view.backgroundColor = NSColor.windowBackgroundColor
+        view.backgroundColor = NSColor.underPageBackgroundColor
         view.document = doc
         view.configureDropHandling()
         view.isHandToolEnabled = state.isHandPanTool
@@ -1428,6 +1449,7 @@ struct PDFViewWrapper: NSViewRepresentable {
         PrintService.Console.shared.currentPDFView = nsView
         PrintService.Console.shared.currentDocumentURL = state.documentURL
         nsView.isHandToolEnabled = state.isHandPanTool
+        nsView.applyDisplayMode(state.pdfDisplayMode)
         if nsView.document !== doc {
             nsView.document = doc
             nsView.configureDropHandling()
@@ -1782,6 +1804,7 @@ extension Notification.Name {
     static let gerbeeJumpToPage = Notification.Name("com.gerbee.GerbeePDF.jumpToPage")
     static let gerbeeOpenImportSheet = Notification.Name("com.gerbee.GerbeePDF.openImportSheet")
     static let gerbeeBookmarksChanged = Notification.Name("com.gerbee.GerbeePDF.bookmarksChanged")
+    static let gerbeeDisplayModeChanged = Notification.Name("com.gerbee.GerbeePDF.displayModeChanged")
     static let gerbeeZoomCommand = Notification.Name("com.gerbee.GerbeePDF.zoomCommand")
 }
 

@@ -81,6 +81,17 @@ final class AppState: ObservableObject {
     @Published var pendingMergeFiles: [URL] = []
     @Published var pendingMergeSourceURL: URL?
 
+    // 外观与页面显示模式（#14）
+    @Published var appearance: AppAppearance = AppAppearance.load() {
+        didSet { appearance.save(); appearance.apply() }
+    }
+    @Published var pdfDisplayMode: GerbeePDFDisplayMode = GerbeePDFDisplayMode.load() {
+        didSet {
+            pdfDisplayMode.save()
+            NotificationCenter.default.post(name: .gerbeeDisplayModeChanged, object: pdfDisplayMode)
+        }
+    }
+
     // 搜索
     @Published var searchQuery = ""
     @Published var searchHits: [SearchHit] = []
