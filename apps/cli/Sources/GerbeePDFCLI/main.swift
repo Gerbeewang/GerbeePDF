@@ -22,6 +22,9 @@ func printUsage() {
     只读:
       info <pdf>                         输出页数/尺寸/元数据
       text <pdf> [--pages 1-3]           提取文本
+      summary <pdf> --out summary.md [--pages 1-10] [--ocr]
+      toc <pdf> --out toc.md [--write-bookmarks out.pdf] [--ocr]
+      ask <pdf> --question "问题" [--top 4] [--json]
       md <pdf> --out out.md [--pages 1-3] [--ocr] [--table md|html|plain] [--images] [--no-page-comments]
       table <pdf> --out out.csv [--format csv|xls|json] [--pages 1-3] [--ocr] [--no-merge-pages] [--sheet-per-table]
       kv <pdf> --out out.json [--rule invoice|contract|waybill|title] [--format json|csv|xls] [--pages 1-3]
@@ -197,6 +200,71 @@ case "text":
         for t in try PDFDocumentService.extractText(url: url, pages: pages, password: password) {
             print("--- 第 \(t.pageIndex + 1) 页 ---")
             print(t.text)
+        }
+    } catch { fail(error.localizedDescription) }
+
+case "summary":
+    guard let inPath = pos.first, let outPath = flags["out"] else { fail("用法: gerbeepdf summary <pdf> --out summary.md") }
+    do {
+        let opts = LayoutOptions(useOCR: switches.contains("ocr"))
+        let doc = try LayoutAnalyzer.analyze(url: URL(fileURLWithPath: inPath), options: opts,
+                                             password: password, pageIndices: flags["pages"].map(parsePageList))
+        let chunks = DocumentIndexer.chunk(layout: doc)
+        let summary = AIAssistantService.summarize(chunks: chunks)
+        let md = AIAssistantService.markdown(summary)
+        try md.write(toFile: outPath, atomically: true, encoding: .utf8)
+        print("摘要完成：\(summary.sections.count) 个章节（引擎：\(summary.engine.displayName)）-> \(outPath)")
+    } catch { fail(error.localizedDescription) }
+
+case "toc":
+    guard let inPath = pos.first else { fail("用法: gerbeepdf toc <pdf> [--out toc.md] [--write-bookmarks out.pdf]") }
+    do {
+        let opts = LayoutOptions(useOCR: switches.contains("ocr"))
+        let doc = try LayoutAnalyzer.analyze(url: URL(fileURLWithPath: inPath), options: opts, password: password)
+        let toc = AIAssistantService.buildTOC(layout: doc)
+        func render(_ items: [TOCOutline], depth: Int) -> String {
+            var out = ""
+            for it in items {
+                out += String(repeating: "  ", count: depth) + "- \(it.title)（第 \(it.pageIndex + 1) 页）\n"
+                out += render(it.children, depth: depth + 1)
+            }
+            return out
+        }
+        let md = "# 目录\n\n" + render(toc, depth: 0)
+        if let outPath = flags["out"] {
+            try md.write(toFile: outPath, atomically: true, encoding: .utf8)
+            print("目录已导出 -> \(outPath)")
+        } else {
+            print(md)
+        }
+        if let bmPath = flags["write-bookmarks"] {
+            func toItems(_ items: [TOCOutline]) -> [BookmarkItem] {
+                items.map { BookmarkItem(title: $0.title, pageIndex: $0.pageIndex, children: toItems($0.children)) }
+            }
+            try DocumentEnhancement.writeBookmarks(toItems(toc), to: URL(fileURLWithPath: inPath),
+                                                   outputURL: URL(fileURLWithPath: bmPath), password: password)
+            print("书签已写入 -> \(bmPath)")
+        }
+    } catch { fail(error.localizedDescription) }
+
+case "ask":
+    guard let inPath = pos.first, let question = flags["question"] else { fail("用法: gerbeepdf ask <pdf> --question \"问题\" [--top 4]") }
+    do {
+        let doc = try LayoutAnalyzer.analyze(url: URL(fileURLWithPath: inPath), options: LayoutOptions(useOCR: true), password: password)
+        let chunks = DocumentIndexer.chunk(layout: doc)
+        let answer = AIAssistantService.answer(question: question, chunks: chunks, topK: max(1, Int(flags["top"] ?? "4") ?? 4))
+        if switches.contains("json") {
+            let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try enc.encode(answer)
+            print(String(data: data, encoding: .utf8) ?? "{}")
+        } else {
+            print("问题：\(answer.question)")
+            print("回答：\(answer.answer)")
+            if !answer.citations.isEmpty {
+                print("出处：")
+                for c in answer.citations { print("  第 \(c.pageIndex + 1) 页：\(c.snippet)") }
+            }
+            print("（引擎：\(answer.engine.displayName)）")
         }
     } catch { fail(error.localizedDescription) }
 

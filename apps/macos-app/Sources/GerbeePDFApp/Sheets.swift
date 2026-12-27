@@ -777,6 +777,7 @@ struct MetadataSheet: View {
                         toolButton("骑缝章", "seal", .red) { st in st.showStraddleSealSheet = true }
                         toolButton("批量盖章", "seal.fill", .pink) { st in st.showBatchStampSheet = true }
                         toolButton("表格/键值导出", "tablecells", .teal) { st in st.showStructuredDataSheet = true }
+                        toolButton("AI 助手", "sparkles", .purple) { st in st.showAIAssistantSheet = true }
                     }
                 }
                 .padding(.trailing, 8)

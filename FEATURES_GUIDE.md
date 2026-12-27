@@ -89,6 +89,7 @@
 | 颜色与色域 | 点「更多」→「颜色与色域」→ 选模式（转为灰度 / 反色 / 调整色彩 / 转换为 CMYK）→ 灰度可勾「**保持矢量**（文字仍可选中/搜索）」与「**二值化**阈值」；反色可勾「**仅背景反色**（文字保持黑色）」→ 可点「预览对比」看前后缩略图 → 调到需要的亮度 / 对比度 / 饱和度与输出 DPI → 点「开始转换」。 |
 | 印前处理链（拍平 + 转色 + 改属性） | 点「更多」→「印前处理链」→ 勾选要组合的步骤（拍平含保留文本层/固化表单/书签/元数据；颜色转换含矢量灰度/二值化/仅背景反色；文档属性）→ 点「执行印前处理链」，一次输出单个新文件。 |
 | 元素体积分析 | 点「更多」→「元素体积分析」，列出文档中体积最大的对象（图片、字体、内容流等），可帮你判断该怎么压缩。 |
+| AI 助手（问答 / 总结 / 智能目录） | 点「更多」→「AI 助手」：**本地优先**（macOS 26+ 且系统模型可用时用 Apple 本地模型，否则自动降级为本地抽取式兜底，不联网；外部 API 默认关闭）。可「加载/索引文档内容」（扫描件可勾 OCR）→ ① **AI 问答**：输入问题，回答只依据文档片段并附页码出处（点击引用跳转），文档外问题明确拒答；② **长文档总结**：按章节生成摘要与要点，可导出 Markdown；③ **智能目录**：从标题层级生成目录树，点击跳转，可「写入书签并另存为…」。 |
 | 表格与键值结构化导出 | 点「更多」→「表格/键值导出」→ 选「表格导出」或「键值对导出」→ 选格式（CSV / Excel 2003 XML(.xls) / JSON）、范围、是否 OCR 与跨页合并（键值可选发票/合同/运单规则）→ 点「识别表格 / 提取键值」→ 表格可逐格修改列名/删行 → 点「导出…」。CSV 带 UTF-8 BOM 兼容 Excel 中文；JSON 保留合并单元格 rowspan/colspan 与来源页码。 |
 
 ## 八、批量工作流
@@ -156,6 +157,7 @@
 | 小册子 | `gerbeepdf booklet file.pdf --out booklet.pdf [--per-sheet 2|4] [--paper a4] [--landscape] [--marks] [--fold] [--pages 1-8]` |
 | 海报分块 | `gerbeepdf poster file.pdf --out poster.pdf --scale 2` |
 | 一页拆两半 | `gerbeepdf halve file.pdf --out half.pdf --vertical` |
+| AI 摘要 / 目录 / 问答 | `gerbeepdf summary file.pdf --out summary.md`；`gerbeepdf toc file.pdf --out toc.md [--write-bookmarks out.pdf]`；`gerbeepdf ask file.pdf --question "营收多少"` |
 | 出血位与裁切线 | `gerbeepdf bleed file.pdf --out out.pdf [--bleed 3mm] [--mode extend|marks] [--fill edge|scale|white] [--marks crop,fold,register,colorbar,info] [--fold-at 105mm] [--mark-area 5mm]` |
 | 修复 PDF | `gerbeepdf repair broken.pdf --out fixed.pdf [--diagnose-only] [--strength light|standard|salvage] [--report report.json] [--deskew] [--allow-permission-bypass]` |
 | 拍平批注表单 | `gerbeepdf flatten file.pdf --out flat.pdf [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--keep-metadata]` |
