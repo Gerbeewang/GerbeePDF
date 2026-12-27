@@ -50,8 +50,15 @@ struct BookmarkTreeView: View {
     private func reload() {
         guard let doc = state.document else { tree = []; return }
         tree = DocumentEnhancement.readBookmarks(from: doc)
-        // 默认展开第一层
-        for b in tree where expanded.isEmpty { expanded.insert(b.id) }
+        // 默认全部展开首层根书签（循环外判断 cleared）
+        var firstLoad = true
+        for b in tree {
+            if expanded.isEmpty && firstLoad { expanded.insert(b.id) }
+            firstLoad = false
+            if expanded.isEmpty { expanded.insert(b.id) }
+        }
+        // 修正：清除折叠残留后，展开所有根节点
+        for b in tree { expanded.insert(b.id) }
     }
 
     private func row(_ item: BookmarkItem, depth: Int) -> AnyView {
@@ -105,7 +112,7 @@ struct BookmarkTreeView: View {
             .padding(.horizontal, 6).padding(.vertical, 3)
             .background(Color.accentColor.opacity(state.currentPageIndex == item.pageIndex ? 0.10 : 0))))
         }
-        if searchText.isEmpty || expanded.contains(item.id) || !searchText.isEmpty {
+        if !searchText.isEmpty || expanded.contains(item.id) {
             for child in item.children {
                 content.append(row(child, depth: depth + 1))
             }
@@ -135,7 +142,21 @@ struct BookmarkTreeView: View {
         editingID = nil
     }
 
-    private func move(_ id: UUID, up: Bool) { _ = id; _ = up }
+    /// 同级上移/下移书签（递归查找所在层级并交换相邻位置）。
+    private func move(_ id: UUID, up: Bool) {
+        func walk(_ list: inout [BookmarkItem]) -> Bool {
+            if let idx = list.firstIndex(where: { $0.id == id }) {
+                let target = up ? idx - 1 : idx + 1
+                guard target >= 0, target < list.count else { return true }
+                list.swapAt(idx, target)
+                return true
+            }
+            for i in list.indices { if walk(&list[i].children) { return true } }
+            return false
+        }
+        var updated = tree
+        if walk(&updated) { tree = updated }
+    }
 
     private func deleteItem(_ id: UUID) {
         func remove(_ list: inout [BookmarkItem]) -> Bool {
@@ -175,24 +196,59 @@ struct BookmarkDropDelegate: DropDelegate {
         provider.loadObject(ofClass: NSString.self) { obj, _ in
             guard let str = obj as? String, let srcID = UUID(uuidString: str), srcID != targetID else { return }
             DispatchQueue.main.async {
-                var source: BookmarkItem?
-                func extract(_ list: inout [BookmarkItem]) {
-                    if let idx = list.firstIndex(where: { $0.id == srcID }) { source = list.remove(at: idx); return }
-                    for i in list.indices { extract(&list[i].children); if source != nil { return } }
-                }
-                var updated = tree
-                extract(&updated)
-                guard let src = source else { return }
-                func insertAfter(_ list: inout [BookmarkItem]) -> Bool {
-                    if let idx = list.firstIndex(where: { $0.id == targetID }) {
-                        list.insert(src, at: min(list.count, idx + 1)); return true
-                    }
-                    for i in list.indices { if insertAfter(&list[i].children) { return true } }
-                    return false
-                }
-                if insertAfter(&updated) { tree = updated }
+                // 书签树纯逻辑：拖拽到自身/子孙节点时拒绝，避免先摘除父节点导致整棵子树丢失
+                guard let moved = BookmarkTreeOps.moveNode(in: tree, sourceID: srcID, targetID: targetID) else { return }
+                tree = moved
             }
         }
         return true
+    }
+}
+
+/// 书签树纯逻辑操作（便于单元测试）：拖拽移动、同级调序、安全校验。
+public enum BookmarkTreeOps {
+    /// 判断 nodeID 是否位于 root 的子树内（含自身）。
+    public static func contains(_ root: BookmarkItem, id nodeID: UUID) -> Bool {
+        if root.id == nodeID { return true }
+        return root.children.contains { contains($0, id: nodeID) }
+    }
+
+    private static func find(_ list: [BookmarkItem], id: UUID) -> BookmarkItem? {
+        for item in list {
+            if item.id == id { return item }
+            if let f = find(item.children, id: id) { return f }
+        }
+        return nil
+    }
+
+    private static func remove(_ list: inout [BookmarkItem], id: UUID) -> BookmarkItem? {
+        if let idx = list.firstIndex(where: { $0.id == id }) {
+            return list.remove(at: idx)
+        }
+        for i in list.indices {
+            if let removed = remove(&list[i].children, id: id) { return removed }
+        }
+        return nil
+    }
+
+    private static func insertAfter(_ list: inout [BookmarkItem], targetID: UUID, node: BookmarkItem) -> Bool {
+        if let idx = list.firstIndex(where: { $0.id == targetID }) {
+            list.insert(node, at: min(list.count, idx + 1)); return true
+        }
+        for i in list.indices {
+            if insertAfter(&list[i].children, targetID: targetID, node: node) { return true }
+        }
+        return false
+    }
+
+    /// 把 sourceID 节点移动到 targetID 之后（目标在同一层级或其它分支）。
+    /// 若 targetID 位于 source 子树内（含自身），返回 nil 拒绝操作，保证树不丢失。
+    public static func moveNode(in tree: [BookmarkItem], sourceID: UUID, targetID: UUID) -> [BookmarkItem]? {
+        guard sourceID != targetID, let source = find(tree, id: sourceID) else { return nil }
+        if contains(source, id: targetID) { return nil }
+        var updated = tree
+        guard let removed = remove(&updated, id: sourceID) else { return nil }
+        guard insertAfter(&updated, targetID: targetID, node: removed) else { return tree }
+        return updated
     }
 }

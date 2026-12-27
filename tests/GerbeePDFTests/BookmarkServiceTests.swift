@@ -153,3 +153,25 @@ final class BookmarkServiceTests: XCTestCase {
         XCTAssertTrue(all.contains("第一章 背景"))
     }
 }
+
+extension BookmarkServiceTests {
+    func testBookmarkTreeMoveAndDescendantGuard() {
+        let c1 = BookmarkItem(title: "C1", pageIndex: 2)
+        let b = BookmarkItem(title: "B", pageIndex: 1, children: [c1])
+        let a = BookmarkItem(title: "A", pageIndex: 0)
+        let tree = [a, b]
+        // 拖 A 到 B 子树内的 C1 → 必须拒绝且树结构不变（不会丢失子树）
+        XCTAssertNil(BookmarkTreeOps.moveNode(in: tree, sourceID: a.id, targetID: c1.id))
+        XCTAssertNil(BookmarkTreeOps.moveNode(in: tree, sourceID: b.id, targetID: c1.id), "拖到自身子孙应被拒绝")
+        // 正常拖 A 到 B 之后
+        let moved = BookmarkTreeOps.moveNode(in: tree, sourceID: a.id, targetID: b.id)
+        XCTAssertNotNil(moved)
+        XCTAssertEqual(moved?.count, 2)
+        XCTAssertEqual(moved?.first?.id, b.id)
+        XCTAssertEqual(moved?.last?.id, a.id)
+        // 拖 C1 到根 A 之后 → 脱离 B 变成根节点
+        let detached = BookmarkTreeOps.moveNode(in: tree, sourceID: c1.id, targetID: a.id)
+        XCTAssertEqual(detached?.count, 3)
+        XCTAssertTrue(detached?.contains { $0.id == c1.id } == true)
+    }
+}
