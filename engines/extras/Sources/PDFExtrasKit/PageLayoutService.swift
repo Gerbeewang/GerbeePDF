@@ -3,6 +3,7 @@
 import Foundation
 import PDFCoreKit
 import PDFKit
+import PDFConvertKit
 import CoreGraphics
 import AppKit
 
@@ -389,10 +390,86 @@ public enum PageLayoutService {
             if let a = boxes.artBox { page.setBounds(a, for: .artBox) }
         }
         try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard doc.write(to: outputURL) else {
-            throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+        // PDFKit 的 doc.write 会丢失原书签/大纲：先写出页面框，再把书签与元数据用 CGPDFContext 写回（保留 CropBox/MediaBox）
+        let bookmarks = PDFDocumentReadBookmarks.read(from: doc)
+        if !bookmarks.isEmpty {
+            let tmp = outputURL.deletingLastPathComponent()
+                .appendingPathComponent(".gerbee-cropbox-\(UUID().uuidString).pdf")
+            guard doc.write(to: tmp) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            try rewritePreservingBoxesAndOutline(source: tmp, output: outputURL, bookmarks: bookmarks)
+        } else {
+            guard doc.write(to: outputURL) else {
+                throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+            }
         }
         progress?(1.0)
+    }
+
+    /// 读取 PDFOutline 树为 BookmarkItem（独立实现，避免给 PDFExtrasKit 增加额外依赖）。
+    private enum PDFDocumentReadBookmarks {
+        static func read(from doc: PDFDocument) -> [BookmarkItem] {
+            guard let root = doc.outlineRoot else { return [] }
+            func walk(_ node: PDFOutline) -> [BookmarkItem] {
+                var items: [BookmarkItem] = []
+                for i in 0..<node.numberOfChildren {
+                    guard let child = node.child(at: i) else { continue }
+                    let pageIndex = child.destination?.page.map { doc.index(for: $0) } ?? 0
+                    items.append(BookmarkItem(title: child.label ?? "", pageIndex: max(0, pageIndex),
+                                                                  children: walk(child)))
+                }
+                return items
+            }
+            return walk(root)
+        }
+    }
+
+    /// 用 CGPDFContext 重写 PDF 并写入原书签（不丢页面框属性：保留每页 MediaBox/CropBox/TrimBox/BleedBox/ArtBox + 页面旋转）。
+    private static func rewritePreservingBoxesAndOutline(source: URL, output: URL,
+                                                         bookmarks: [BookmarkItem]) throws {
+        guard let srcDoc = try? PDFDocumentService.open(url: source) else {
+            throw PDFEngineError.cannotOpen(source.lastPathComponent)
+        }
+        let total = srcDoc.pageCount
+        guard total > 0, let first = srcDoc.page(at: 0) else { throw PDFEngineError.emptyDocument }
+        var defaultBox = first.bounds(for: .mediaBox)
+        guard let ctx = CGContext(output as CFURL, mediaBox: &defaultBox, nil) else {
+            throw PDFEngineError.writeFailed(output.lastPathComponent)
+        }
+        func outlineDict(_ item: BookmarkItem) -> [CFString: Any] {
+            let pageNum = max(1, min(total, item.pageIndex + 1))
+            var d: [CFString: Any] = [kCGPDFOutlineTitle: item.title, kCGPDFOutlineDestination: pageNum]
+            if !item.children.isEmpty { d[kCGPDFOutlineChildren] = item.children.map { outlineDict($0) } }
+            return d
+        }
+        if !bookmarks.isEmpty {
+            CGPDFContextSetOutline(ctx, [kCGPDFOutlineChildren: bookmarks.map { outlineDict($0) }] as CFDictionary)
+        }
+        for i in 0..<total {
+            guard let page = srcDoc.page(at: i) else { continue }
+            let media = page.bounds(for: .mediaBox)
+            let crop = page.bounds(for: .cropBox)
+            let trim = page.bounds(for: .trimBox)
+            let bleed = page.bounds(for: .bleedBox)
+            let art = page.bounds(for: .artBox)
+            var attrs: [String: Any] = [:]
+            func put(_ r: CGRect, _ key: CFString) {
+                var rr = r
+                attrs[key as String] = NSData(bytes: &rr, length: MemoryLayout<CGRect>.size)
+            }
+            put(media, kCGPDFContextMediaBox)
+            put(crop, kCGPDFContextCropBox)
+            put(trim, kCGPDFContextTrimBox)
+            put(bleed, kCGPDFContextBleedBox)
+            put(art, kCGPDFContextArtBox)
+            ctx.beginPDFPage(attrs as CFDictionary)
+            ctx.saveGState()
+            ctx.concatenate(page.transform(for: .mediaBox))
+            page.draw(with: .mediaBox, to: ctx)
+            ctx.restoreGState()
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
     }
 
     private static func offsetBoxes(_ boxes: PageBoxes, by origin: CGPoint, clampTo bounds: CGRect) -> PageBoxes {

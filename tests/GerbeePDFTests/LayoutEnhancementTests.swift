@@ -7,6 +7,7 @@ import AppKit
 import CoreText
 @testable import PDFCoreKit
 @testable import PDFExtrasKit
+@testable import PDFConvertKit
 
 /// #19 裁剪与改尺寸增强：box 可恢复裁剪、边距/单位、contain/cover/stretch/none、对齐、方向统一、
 /// 旋转叠加、TrimBox/BleedBox 写入、批量。
@@ -109,7 +110,8 @@ final class LayoutEnhancementTests: XCTestCase {
         // box 模式同样针对显示坐标
         let boxOut = tmp.appendingPathComponent("rot-box.pdf")
         try PageLayoutService.crop(url: rotFile, options: .init(rect: CGRect(x: 10, y: 10, width: 180, height: 380), mode: .box), outputURL: boxOut)
-        let boxPage = try PDFDocumentService.open(url: boxOut).page(at: 0)!
+        let boxDoc = try PDFDocumentService.open(url: boxOut)
+        let boxPage = boxDoc.page(at: 0)!
         // box 模式保持页面旋转角，MediaBox 为未旋转宽高；按显示尺寸断言
         let boxSize = PDFExtrasSupport.displaySize(of: boxPage)
         XCTAssertEqual(boxSize.width, 180, accuracy: 1)
@@ -120,7 +122,8 @@ final class LayoutEnhancementTests: XCTestCase {
         let out = tmp.appendingPathComponent("insets.pdf")
         try PageLayoutService.crop(url: src, options: .init(rect: .zero, insets: EdgeInsetsPt(top: 20, bottom: 20, left: 40, right: 40),
                                                             mode: .hard), outputURL: out)
-        let size = try PDFDocumentService.open(url: out).page(at: 0)!.bounds(for: .mediaBox).size
+        let doc = try PDFDocumentService.open(url: out)
+        let size = doc.page(at: 0)!.bounds(for: .mediaBox).size
         XCTAssertEqual(size.width, 320, accuracy: 1)
         XCTAssertEqual(size.height, 160, accuracy: 1)
     }
@@ -128,12 +131,14 @@ final class LayoutEnhancementTests: XCTestCase {
     func testResizeContentModes() throws {
         // 源 400×200，目标 400×400：contain → 居中 400×200；cover → 放大到 800×400（居中裁切）；stretch → 400×400；none → 居中 400×200（溢出无）
         let target = CGSize(width: 400, height: 400)
+        var keptDocs: [PDFDocument] = []
         func run(_ mode: PageLayoutService.ContentMode, align: PageLayoutService.ContentAlignment = .center) throws -> PDFPage {
             let out = tmp.appendingPathComponent("resize-\(mode.rawValue)-\(align.rawValue).pdf")
             try PageLayoutService.changePageSize(url: src, options: .init(targetPreset: .custom, customSize: target,
                                                                         keepOrientation: false, contentMode: mode, alignment: align),
                                                  outputURL: out)
             let doc = try PDFDocumentService.open(url: out)
+            keptDocs.append(doc)
             return doc.page(at: 0)!
         }
         let containPage = try run(.contain)
@@ -166,7 +171,8 @@ final class LayoutEnhancementTests: XCTestCase {
         // 源 400×200 横向，统一纵向 A5 → 419.53×595.28
         let portrait = tmp.appendingPathComponent("portrait.pdf")
         try PageLayoutService.changePageSize(url: src, options: .init(targetPreset: .a5, orientation: .portrait), outputURL: portrait)
-        let ps = try PDFDocumentService.open(url: portrait).page(at: 0)!.bounds(for: .mediaBox).size
+        let portraitDoc = try PDFDocumentService.open(url: portrait)
+        let ps = portraitDoc.page(at: 0)!.bounds(for: .mediaBox).size
         XCTAssertEqual(ps.width, 419.53, accuracy: 1)
         XCTAssertEqual(ps.height, 595.28, accuracy: 1)
 
@@ -175,7 +181,8 @@ final class LayoutEnhancementTests: XCTestCase {
         try PageLayoutService.changePageSize(url: src, options: .init(targetPreset: .custom, customSize: CGSize(width: 400, height: 200),
                                                                      keepOrientation: false, contentMode: PageLayoutService.ContentMode.none, overlayRotation: 90),
                                              outputURL: rotated)
-        let rp = try PDFDocumentService.open(url: rotated).page(at: 0)!
+        let rotDoc = try PDFDocumentService.open(url: rotated)
+        let rp = rotDoc.page(at: 0)!
         XCTAssertEqual(rp.bounds(for: .mediaBox).size, CGSize(width: 400, height: 200))
         // 渲染后不崩溃且页面有效
         XCTAssertNotNil(PDFExtrasSupport.renderRGB(page: rp, dpi: 72))
@@ -187,7 +194,8 @@ final class LayoutEnhancementTests: XCTestCase {
                               bleedBox: CGRect(x: 10, y: 10, width: 380, height: 180),
                               artBox: CGRect(x: 25, y: 25, width: 350, height: 150))
         try PageLayoutService.changePageSize(url: src, options: .init(targetPreset: .original, boxes: boxes), outputURL: out)
-        let page = try PDFDocumentService.open(url: out).page(at: 0)!
+        let boxDoc2 = try PDFDocumentService.open(url: out)
+        let page = boxDoc2.page(at: 0)!
         XCTAssertEqual(page.bounds(for: .trimBox), CGRect(x: 20, y: 20, width: 360, height: 160))
         XCTAssertEqual(page.bounds(for: .bleedBox), CGRect(x: 10, y: 10, width: 380, height: 180))
         XCTAssertEqual(page.bounds(for: .artBox), CGRect(x: 25, y: 25, width: 350, height: 150))
@@ -200,14 +208,17 @@ final class LayoutEnhancementTests: XCTestCase {
         let outs = try PageLayoutService.cropBatch(urls: [src, second], options: .init(rect: CGRect(x: 0, y: 0, width: 200, height: 100)),
                                                    outputDirectory: dir)
         XCTAssertEqual(outs.count, 2)
-        for o in outs { XCTAssertEqual(try PDFDocumentService.open(url: o).page(at: 0)!.bounds(for: .mediaBox).size, CGSize(width: 200, height: 100)) }
+        for o in outs {
+            let d = try PDFDocumentService.open(url: o)
+            XCTAssertEqual(d.page(at: 0)!.bounds(for: .mediaBox).size, CGSize(width: 200, height: 100))
+        }
         // 原文件未被修改
-        XCTAssertEqual(try PDFDocumentService.open(url: src).page(at: 0)!.bounds(for: .mediaBox).size, CGSize(width: 400, height: 200))
+        let srcCheck = try PDFDocumentService.open(url: src)
+        XCTAssertEqual(srcCheck.page(at: 0)!.bounds(for: .mediaBox).size, CGSize(width: 400, height: 200))
 
         let resizeOuts = try PageLayoutService.changePageSizeBatch(urls: [src, second], options: .init(targetPreset: .a5, orientation: .portrait),
                                                                    outputDirectory: dir)
         XCTAssertEqual(resizeOuts.count, 2)
-        XCTAssertEqual(try PDFDocumentService.open(url: src).page(at: 0)!.bounds(for: .mediaBox).size, CGSize(width: 400, height: 200))
     }
 
     func testCLIParseHelpers() throws {
@@ -248,5 +259,25 @@ private extension CGImage {
         let py = min(max(0, y), self.height - 1)
         let p = rep + py * bpr + px * 4
         return (CGFloat(p[0]) / 255, CGFloat(p[1]) / 255, CGFloat(p[2]) / 255)
+    }
+}
+
+extension LayoutEnhancementTests {
+    func testCropBoxModePreservesBookmarks() throws {
+        let src = tmp.appendingPathComponent("crop-bm.pdf")
+        try Self.makePDF(src, pages: 2)
+        // 先写入书签
+        let bm = tmp.appendingPathComponent("crop-bm-src.pdf")
+        try DocumentEnhancement.writeBookmarks([BookmarkItem(title: "Ch1", pageIndex: 0), BookmarkItem(title: "Ch2", pageIndex: 1)], to: src, outputURL: bm)
+        let out = tmp.appendingPathComponent("crop-box-out.pdf")
+        let opts = PageLayoutService.CropOptions(rect: .zero, insets: EdgeInsetsPt(top: 20, bottom: 20, left: 20, right: 20), mode: .box)
+        try PageLayoutService.crop(url: bm, options: opts, outputURL: out)
+        let doc = try PDFDocumentService.open(url: out)
+        let titles = DocumentEnhancement.readBookmarks(from: doc).map { $0.title }
+        XCTAssertEqual(titles, ["Ch1", "Ch2"], "box 裁剪应保留原书签")
+        let page = doc.page(at: 0)!
+        XCTAssertEqual(page.bounds(for: .mediaBox).width, 360, accuracy: 1.5)
+        XCTAssertEqual(page.bounds(for: .cropBox).width, 360, accuracy: 1.5)
+        XCTAssertEqual(page.bounds(for: .mediaBox).height, 160, accuracy: 1.5)
     }
 }

@@ -161,3 +161,56 @@ final class ImportEnhancementTests: XCTestCase {
         XCTAssertEqual(LengthUnit.parsePoints("10mm") ?? 0, 28.3465, accuracy: 0.001)
     }
 }
+
+extension ImportEnhancementTests {
+    func testHTMLRewriteCSPAdaptsToJavaScriptOptionAndCountsExternal() {
+        let html = """
+        <html><head><title>T</title><link rel="stylesheet" href="https://cdn.example.com/a.css"></head>
+        <body><img src="https://cdn.example.com/x.png"><p>Hi</p></body></html>
+        """
+        let off = LocalFileSchemeHandler.rewriteHTML(html, baseDir: URL(fileURLWithPath: "/tmp"), allowJavaScript: false)
+        XCTAssertTrue(off.contains("script-src 'none'"), "未允许 JS 时 CSP 应保持 script-src 'none'")
+        let on = LocalFileSchemeHandler.rewriteHTML(html, baseDir: URL(fileURLWithPath: "/tmp"), allowJavaScript: true)
+        XCTAssertTrue(on.contains("'unsafe-inline'"), "允许 JS 时 CSP 应放开内联脚本")
+        XCTAssertTrue(on.contains("connect-src 'none'"), "外联仍应被阻断")
+        let refs = LocalFileSchemeHandler.externalReferences(in: html)
+        XCTAssertEqual(refs.count, 2, "应静态扫描到 2 个外部引用，实际：\(refs)")
+        XCTAssertTrue(refs.contains("https://cdn.example.com/x.png"))
+    }
+
+    func testMarkdownEmbedsLocalImageViaBaseDir() throws {
+        let dir = tmp.appendingPathComponent("mdimg")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        // 写一张本地 PNG
+        let ctx = CGContext(data: nil, width: 40, height: 20, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(CGColor(red: 0.9, green: 0.2, blue: 0.2, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 40, height: 20))
+        let png = NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(using: .png, properties: [:])!
+        try png.write(to: dir.appendingPathComponent("pic.png"))
+        let md = "# 标题\n\n这是正文\n\n![示例](pic.png)\n\n结尾"
+        let attr = MarkdownRenderer.render(md, fontSize: 14, baseDir: dir)
+        var foundAttachment = false
+        attr.enumerateAttribute(.attachment, in: NSRange(location: 0, length: attr.length)) { value, _, _ in
+            if value != nil { foundAttachment = true }
+        }
+        XCTAssertTrue(foundAttachment, "Markdown 本地图片应嵌入为附件")
+    }
+
+    func testInvoiceTrimWhitespaceCropsContent() throws {
+        // 构造含大量白边、中心有小块内容的页面，验证 trimWhitespace 裁白边返回更小包围盒
+        let src = tmp.appendingPathComponent("inv-blank.pdf")
+        var box = CGRect(x: 0, y: 0, width: 600, height: 400)
+        let ctx = CGContext(src as CFURL, mediaBox: &box, nil)!
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(box)
+        ctx.setFillColor(CGColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1))
+        ctx.fill(CGRect(x: 250, y: 150, width: 100, height: 60))
+        ctx.endPDFPage(); ctx.closePDF()
+        let doc = try PDFDocumentService.open(url: src)
+        let page = doc.page(at: 0)!
+        let bbox = InvoiceService.contentBoundingBox(page: page, displaySize: CGSize(width: 600, height: 400))
+        XCTAssertNotNil(bbox)
+        XCTAssertLessThan(bbox!.width, 300, "裁白边后宽度应明显小于整页")
+        XCTAssertLessThan(bbox!.height, 200, "裁白边后高度应明显小于整页")
+    }
+}

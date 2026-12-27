@@ -285,16 +285,18 @@ public enum InvoiceService {
                     }
                 }
                 let contentRect = CGRect(x: cell.minX, y: cell.minY + labelH, width: cell.width, height: cell.height - labelH)
-                // 计算裁白边后内容区域：原页显示尺寸
+                // 计算裁白边后内容区域：原页显示尺寸；trimWhitespace 开启时按像素内容包围盒裁去四周白边
                 let disp = page.gerbeeDisplaySize
+                let trimRect = options.trimWhitespace ? (Self.contentBoundingBox(page: page, displaySize: disp) ?? CGRect(origin: .zero, size: disp))
+                                                      : CGRect(origin: .zero, size: disp)
+                let trimW = max(1, trimRect.width), trimH = max(1, trimRect.height)
                 // 自动旋转：纵向单元格放横向发票（或相反）时旋转 90°
-                let pageLandscape = disp.width > disp.height
+                let pageLandscape = trimW > trimH
                 let cellLandscape = contentRect.width > contentRect.height
                 let rotation = pageLandscape != cellLandscape ? 90 : 0
-                let effW = rotation == 0 ? disp.width : disp.height
-                let effH = rotation == 0 ? disp.height : disp.width
+                let effW = rotation == 0 ? trimW : trimH
+                let effH = rotation == 0 ? trimH : trimW
                 let scale = min(contentRect.width / effW, contentRect.height / effH)
-                let drawnW = effW * scale, drawnH = effH * scale
                 let cx = contentRect.midX, cy = contentRect.midY
                 ctx.saveGState()
                 ctx.clip(to: contentRect)
@@ -302,7 +304,7 @@ public enum InvoiceService {
                 t = t.translatedBy(x: cx, y: cy)
                 if rotation != 0 { t = t.rotated(by: -CGFloat(rotation) * .pi / 180) }
                 t = t.scaledBy(x: scale, y: scale)
-                t = t.translatedBy(x: -disp.width / 2, y: -disp.height / 2)
+                t = t.translatedBy(x: -trimRect.midX, y: -trimRect.midY)
                 ctx.concatenate(t)
                 page.draw(with: .mediaBox, to: ctx)
                 ctx.restoreGState()
@@ -312,7 +314,6 @@ public enum InvoiceService {
                     ctx.stroke(cell.insetBy(dx: 0.25, dy: 0.25))
                 }
                 sheetAmount += info.amount ?? 0
-                _ = drawnW; _ = drawnH
             }
             // 页脚汇总（总计 / 本页合计）
             if options.showSummary {
@@ -334,6 +335,38 @@ public enum InvoiceService {
         return PackResult(outputURL: outputURL, sheetCount: sheetCount, invoiceCount: ordered.count,
                           totalAmount: totalAmount, invoices: ordered)
     }
+
+    /// 基于页面渲染像素估算非白内容包围盒（PDF 显示坐标，原点左下）；全白页返回 nil。
+    static func contentBoundingBox(page: PDFPage, displaySize: CGSize) -> CGRect? {
+        let maxDim: CGFloat = 240
+        guard let cg = PDFExtrasSupport.renderRGB(page: page, dpi: 72, maxPixelDimension: maxDim) else { return nil }
+        let w = cg.width, h = cg.height
+        guard w > 0, h > 0, let provider = cg.dataProvider, let data = provider.data,
+              let ptr = CFDataGetBytePtr(data) else { return nil }
+        let bpr = cg.bytesPerRow
+        var minX = w, minY = h, maxX = -1, maxY = -1
+        for y in 0..<h {
+            for x in 0..<w {
+                let off = y * bpr + x * 4
+                let r = Int(ptr[off]), g = Int(ptr[off + 1]), b = Int(ptr[off + 2])
+                if r < 245 || g < 245 || b < 245 {
+                    if x < minX { minX = x }; if x > maxX { maxX = x }
+                    if y < minY { minY = y }; if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return nil }
+        let sx = displaySize.width / CGFloat(w), sy = displaySize.height / CGFloat(h)
+        let x0 = max(0, CGFloat(minX) * sx - displaySize.width * 0.01)
+        let y0 = max(0, displaySize.height - CGFloat(maxY + 1) * sy - displaySize.height * 0.01)
+        let x1 = min(displaySize.width, CGFloat(maxX + 1) * sx + displaySize.width * 0.01)
+        let y1 = min(displaySize.height, displaySize.height - CGFloat(minY) * sy + displaySize.height * 0.01)
+        let rect = CGRect(x: x0, y: y0, width: max(1, x1 - x0), height: max(1, y1 - y0))
+        if rect.width > displaySize.width * 0.97 && rect.height > displaySize.height * 0.97 {
+            return CGRect(origin: .zero, size: displaySize)
+        }
+        return rect
+    }
 }
 
 /// 发票 OCR 行提取（PDFKit 文本为空时）。
@@ -347,4 +380,6 @@ private enum PageTextLinesForInvoice {
         guard (try? h.perform([req])) != nil else { return [] }
         return (req.results ?? []).compactMap { $0.topCandidates(1).first?.string }
     }
+
+
 }

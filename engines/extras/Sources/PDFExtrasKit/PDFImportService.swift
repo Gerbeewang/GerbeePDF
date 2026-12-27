@@ -188,48 +188,23 @@ public enum PDFImportService {
             ctx.closePDF()
         case .contain, .cover:
             let margin = options.margin * options.scale
-            var box = CGRect(x: 0, y: 0, width: pageW, height: pageH)
-            guard let consumer = CGDataConsumer(data: NSMutableData()),
-                  let ctx = CGContext(consumer: consumer, mediaBox: &box, nil) else {
-                throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
-            }
-            ctx.beginPDFPage(nil)
-            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(box)
-            let content = CGRect(x: margin, y: margin, width: max(1, pageW - margin * 2), height: max(1, pageH - margin * 2))
-            if options.imageFit == .contain {
-                let s = min(content.width / imgW, content.height / imgH)
-                let w = imgW * s, h = imgH * s
-                let dst = CGRect(x: content.midX - w / 2, y: content.midY - h / 2, width: w, height: h)
-                ctx.draw(image, in: dst)
-            } else {
-                let s = max(content.width / imgW, content.height / imgH)
-                let w = imgW * s, h = imgH * s
-                let dst = CGRect(x: content.midX - w / 2, y: content.midY - h / 2, width: w, height: h)
-                ctx.saveGState()
-                ctx.clip(to: content)
-                ctx.draw(image, in: dst)
-                ctx.restoreGState()
-            }
-            ctx.endPDFPage()
-            ctx.closePDF()
-            // 重新输出到真实文件路径（CGDataConsumer(data:) 在内存上无法直接写文件，重写为文件上下文）
             var box2 = CGRect(x: 0, y: 0, width: pageW, height: pageH)
             guard let fileCtx = CGContext(outputURL as CFURL, mediaBox: &box2, nil) else {
                 throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
             }
             fileCtx.beginPDFPage(nil)
             fileCtx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); fileCtx.fill(box2)
-            let content2 = CGRect(x: margin, y: margin, width: max(1, pageW - margin * 2), height: max(1, pageH - margin * 2))
+            let content = CGRect(x: margin, y: margin, width: max(1, pageW - margin * 2), height: max(1, pageH - margin * 2))
             if options.imageFit == .contain {
-                let s = min(content2.width / imgW, content2.height / imgH)
-                let w = imgW * s, h = imgH * s
-                fileCtx.draw(image, in: CGRect(x: content2.midX - w / 2, y: content2.midY - h / 2, width: w, height: h))
+                let sc = min(content.width / imgW, content.height / imgH)
+                let w = imgW * sc, h = imgH * sc
+                fileCtx.draw(image, in: CGRect(x: content.midX - w / 2, y: content.midY - h / 2, width: w, height: h))
             } else {
-                let s = max(content2.width / imgW, content2.height / imgH)
-                let w = imgW * s, h = imgH * s
+                let sc = max(content.width / imgW, content.height / imgH)
+                let w = imgW * sc, h = imgH * sc
                 fileCtx.saveGState()
-                fileCtx.clip(to: content2)
-                fileCtx.draw(image, in: CGRect(x: content2.midX - w / 2, y: content2.midY - h / 2, width: w, height: h))
+                fileCtx.clip(to: content)
+                fileCtx.draw(image, in: CGRect(x: content.midX - w / 2, y: content.midY - h / 2, width: w, height: h))
                 fileCtx.restoreGState()
             }
             fileCtx.endPDFPage()
@@ -298,7 +273,7 @@ public enum PDFImportService {
             guard let raw = try? String(contentsOf: url, encoding: encoding) else {
                 throw PDFEngineError.cannotOpen(url.lastPathComponent)
             }
-            return MarkdownRenderer.render(raw, fontSize: options.fontSize)
+            return MarkdownRenderer.render(raw, fontSize: options.fontSize, baseDir: url.deletingLastPathComponent())
 
         case "htm", "html", "xhtml":
             let data = (try? Data(contentsOf: url)) ?? Data()
@@ -593,12 +568,12 @@ public enum MarkdownRenderer {
                 i += 1
                 continue
             }
-            // 图片语法 ![alt](path)
+            // 图片语法 ![alt](path)：本地图片按 baseDir 解析并嵌入 NSTextAttachment，远程/缺失时退化为占位文本
             if let range = trimmed.range(of: "^!\\[[^\\]]*\\]\\(([^)]+)\\)$", options: .regularExpression) {
                 let match = String(trimmed[range])
                 if let open = match.firstIndex(of: "("), let close = match.lastIndex(of: ")") {
                     let path = String(match[match.index(after: open)..<close])
-                    appendParagraph("🖼 图片：\(path)", attributes: [.font: NSFont.systemFont(ofSize: fontSize - 1), .foregroundColor: NSColor.gray])
+                    appendMarkdownImage(path, baseDir: baseDir, fontSize: fontSize, to: output, attributes: [.font: NSFont.systemFont(ofSize: fontSize)])
                 }
                 i += 1
                 continue
@@ -608,6 +583,44 @@ public enum MarkdownRenderer {
         }
         _ = listDepth
         return output
+    }
+
+    private static func appendMarkdownImage(_ path: String, baseDir: URL?, fontSize: CGFloat,
+                                            to output: NSMutableAttributedString,
+                                            attributes: [NSAttributedString.Key: Any]) {
+        let decoded = path.removingPercentEncoding ?? path
+        let candidate: URL?
+        if decoded.hasPrefix("http://") || decoded.hasPrefix("https://") || decoded.hasPrefix("data:") {
+            candidate = nil
+        } else if decoded.hasPrefix("/") {
+            candidate = URL(fileURLWithPath: decoded)
+        } else if let base = baseDir {
+            candidate = base.appendingPathComponent(decoded)
+        } else {
+            candidate = nil
+        }
+        if let url = candidate, FileManager.default.fileExists(atPath: url.path),
+           let image = NSImage(contentsOf: url), image.size.width > 0 {
+            let maxW: CGFloat = 460
+            let scale = min(1, maxW / max(1, image.size.width))
+            let w = image.size.width * scale, h = image.size.height * scale
+            let attachment = NSTextAttachment()
+            attachment.image = image
+            attachment.bounds = CGRect(x: 0, y: -fontSize * 0.25, width: w, height: h)
+            let para = NSMutableParagraphStyle()
+            para.paragraphSpacing = fontSize * 0.4
+            let block = NSMutableAttributedString(attachment: attachment)
+            block.addAttributes(attributes, range: NSRange(location: 0, length: block.length))
+            block.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: block.length))
+            output.append(block)
+            output.append(NSAttributedString(string: "\n", attributes: attributes))
+        } else {
+            let para = NSMutableParagraphStyle()
+            para.paragraphSpacing = fontSize * 0.4
+            let placeholder = NSMutableAttributedString(string: "🖼 图片：\(decoded)\n", attributes: [
+                .font: NSFont.systemFont(ofSize: fontSize - 1), .foregroundColor: NSColor.gray, .paragraphStyle: para])
+            output.append(placeholder)
+        }
     }
 
     private static func isTableSeparator(_ line: String) -> Bool {

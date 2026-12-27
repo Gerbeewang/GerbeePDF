@@ -401,7 +401,8 @@ public enum PDFDiagnostics {
     private static func diagnoseStructure(data: Data, bytesCount: Int, issues: inout [DiagnosticIssue]) {
         // 统计对象数与 /Type /Page 数，粗略判断孤立对象
         let text = String(decoding: data, as: UTF8.self)
-        let objCount = countOccurrences(of: Data(" endobj".utf8), in: data)
+        // PDF 规范中 endobj 前多为换行而非空格：同时统计 "endobj" 并排除关键字误计
+        let objCount = countOccurrences(of: Data("endobj".utf8), in: data)
         let pageObjs = countOccurrences(of: Data("/Type /Page".utf8), in: data) + countOccurrences(of: Data("/Type/Page".utf8), in: data)
         if objCount > 0 && pageObjs == 0 {
             issues.append(DiagnosticIssue(kind: .orphanObjects, severity: .warning,

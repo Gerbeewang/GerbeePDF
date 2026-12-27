@@ -464,7 +464,7 @@ struct PageSizeSheet: View {
                     Picker("", selection: $unit) {
                         ForEach(LengthUnit.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }.labelsHidden().frame(width: 80)
-                    Text("= \(Int(LengthUnit.mm.toPoints(Double(customW) ?? 0))) × \(Int(LengthUnit.mm.toPoints(Double(customH) ?? 0))) pt").font(.caption).foregroundStyle(.secondary)
+                    Text("= \(Int(unit.toPoints(Double(customW) ?? 0))) × \(Int(unit.toPoints(Double(customH) ?? 0))) pt").font(.caption).foregroundStyle(.secondary)
                 }
             }
             Picker("内容处理", selection: $contentMode) {
@@ -596,7 +596,8 @@ private struct PageSizePreview: View {
                 switch contentMode {
                 case .contain: return min(contentRect.width / src.width, contentRect.height / src.height)
                 case .cover: return max(contentRect.width / src.width, contentRect.height / src.height)
-                case .stretch, .none: return 1
+                case .none: return scale
+                case .stretch: return 1
                 }
             }()
             let drawnW: CGFloat = contentMode == .stretch ? contentRect.width : src.width * fitScale
@@ -1252,7 +1253,7 @@ struct RepairSheet: View {
         guard let url else { return }
         let isCurrentDoc = (url == state.documentURL)
         let password: String? = !repairPassword.isEmpty ? repairPassword : (isCurrentDoc ? state.currentPassword : nil)
-        let options = RepairOptions(strength: strength, diagnoseOnly: false,
+        let options = RepairOptions(strength: strength, diagnoseOnly: diagnoseOnly,
                                     allowPermissionBypass: allowPermissionBypass,
                                     deskewScans: deskew, password: password)
         let page = state.currentPageIndex
@@ -1270,7 +1271,7 @@ struct RepairSheet: View {
             }
         } else {
             let panel = NSSavePanel()
-            panel.allowedContentTypes = [.pdf]
+            panel.allowedContentTypes = diagnoseOnly ? [.json] : [.pdf]
             panel.canCreateDirectories = true
             panel.directoryURL = url.deletingLastPathComponent()
             panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + (diagnoseOnly ? "-诊断报告.json" : "-修复.pdf")
@@ -1881,6 +1882,14 @@ struct CompareSheet: View {
                     }
                 }
             }
+            if isComparing {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("正在对比…").font(.caption).foregroundStyle(.secondary)
+                    Button("取消对比") { cancelFlag.cancel() }.controlSize(.small)
+                    Spacer()
+                }
+            }
             HStack {
                 Spacer()
                 Button("关闭") { dismiss() }
@@ -2172,10 +2181,12 @@ struct ImportSheet: View {
             return
         }
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-import-preview-\(UUID().uuidString).pdf")
-        defer { try? FileManager.default.removeItem(at: tmp) }
         running = true
         DispatchQueue.global(qos: .userInitiated).async {
-            defer { DispatchQueue.main.async { running = false } }
+            defer {
+                try? FileManager.default.removeItem(at: tmp)
+                DispatchQueue.main.async { running = false }
+            }
             do {
                 _ = try PDFImportService.importToPDF(inputURL: input, outputURL: tmp, options: opts)
                 guard let doc = try? PDFDocumentService.open(url: tmp), let p = doc.page(at: 0),

@@ -70,6 +70,8 @@ public final class HTMLToPDFService: NSObject, WKNavigationDelegate {
 
     public private(set) var blockedRequestCount = 0
     public private(set) var blockedURLs: [String] = []
+    /// HTML 源码中静态扫描到的外链资源（CSP/decidePolicyFor 双保险拦截后仍应计入报告）
+    private var staticBlockedURLs: [String] = []
     private var continuation: CheckedContinuation<Swift.Void, Error>?
     private var didResolve = false
 
@@ -95,7 +97,11 @@ public final class HTMLToPDFService: NSObject, WKNavigationDelegate {
         config.websiteDataStore = WKWebsiteDataStore.nonPersistent()
         // 内容规则列表自动拦截 http/https（WKContentRuleListStore 需要在已编译/可编译后才能用；
         // 这里用 navigationDelegate decidePolicyFor 做最终拦截，双保险）
-        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 1000), configuration: config)
+        // 统一排版宽度：纸张内容区 pt → CSS px（96/72），与 configPDF.rect.width 完全一致，避免固定 800 导致裁宽
+        let pageW0 = options.landscape ? options.pageSize.height : options.pageSize.width
+        let contentWidthPt = max(72, pageW0 - options.margin * 2)
+        let contentWidthCSS = contentWidthPt * 96.0 / 72.0 * options.scale
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: contentWidthCSS, height: 1000), configuration: config)
         view.navigationDelegate = self
         view.allowsBackForwardNavigationGestures = false
         view.isHidden = true
@@ -105,7 +111,11 @@ public final class HTMLToPDFService: NSObject, WKNavigationDelegate {
 
         // 读取本地 HTML 文本并改写相对资源为受限 scheme（避免 WKWebView 默认加载本地任意文件）
         let rawHTML = try String(contentsOf: htmlURL, encoding: .utf8)
-        let localized = LocalFileSchemeHandler.rewriteHTML(rawHTML, baseDir: baseDir)
+        let localized = LocalFileSchemeHandler.rewriteHTML(rawHTML, baseDir: baseDir, allowJavaScript: options.allowJavaScript)
+        // 静态扫描 http(s) 外链资源（img/src、link/href、@import、url(...)），CSP 会拦截并计入统计
+        staticBlockedURLs = LocalFileSchemeHandler.externalReferences(in: rawHTML)
+        blockedURLs = staticBlockedURLs
+        blockedRequestCount = max(blockedRequestCount, staticBlockedURLs.count)
         let baseURL = URL(string: "gerbeefile://local/\(htmlURL.lastPathComponent)")!
         // 写到同目录临时文件由受限 scheme 提供？直接 loadHTMLString 并重写资源路径到 gerbeefile scheme
         view.loadHTMLString(localized, baseURL: baseURL)
@@ -170,7 +180,11 @@ public final class HTMLToPDFService: NSObject, WKNavigationDelegate {
                               config: WKPDFConfiguration, pageH: CGFloat) async throws -> Data {
         let rectW = config.rect!.width
         let rectH = config.rect!.height
-        let total = max(1, Int(ceil(contentHeight / rectH)))
+        // 分页：先等待 WebKit 按 print CSS（page-break-inside: avoid）完成排版；仍超出时按页高切片，
+        // 每片之间保留上下边距带，避免把文字行从中间硬切。
+        let marginPx = options.margin * 96.0 / 72.0
+        let usableH = max(32, rectH - marginPx * 2)
+        let total = max(1, Int(ceil(contentHeight / usableH)))
         guard total > 1 else { return data }
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-html-pages-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -178,7 +192,7 @@ public final class HTMLToPDFService: NSObject, WKNavigationDelegate {
         var urls: [URL] = []
         for i in 0..<min(total, 200) {
             let cfg = WKPDFConfiguration()
-            cfg.rect = CGRect(x: 0, y: CGFloat(i) * rectH, width: rectW, height: rectH)
+            cfg.rect = CGRect(x: 0, y: CGFloat(i) * usableH, width: rectW, height: rectH)
             do {
                 let part = try await view.pdf(configuration: cfg)
                 let u = tmpDir.appendingPathComponent("p\(i).pdf")
@@ -277,6 +291,20 @@ final class LocalFileSchemeHandler: NSObject, WKURLSchemeHandler {
 
     func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
 
+    /// 提取 HTML 中的 http(s) 外部引用（用于离线拦截统计）。
+    static func externalReferences(in html: String) -> [String] {
+        let pattern = #"(?:src|href|url)\s*[=(]\s*[\"']?(https?://[^\"'>)\s]+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return [] }
+        let ns = html as NSString
+        var out: [String] = []
+        var seen = Set<String>()
+        for m in regex.matches(in: html, range: NSRange(location: 0, length: ns.length)) {
+            let u = ns.substring(with: m.range(at: 1))
+            if seen.insert(u).inserted { out.append(u) }
+        }
+        return out
+    }
+
     static func mimeType(for ext: String) -> String {
         switch ext {
         case "html", "htm": return "text/html"
@@ -296,9 +324,11 @@ final class LocalFileSchemeHandler: NSObject, WKURLSchemeHandler {
     }
 
     /// 改写 HTML 里的相对资源路径为受限 gerbeefile:// 协议；外链 http(s) 保留但会被导航委托/资源加载拦截。
-    static func rewriteHTML(_ html: String, baseDir: URL) -> String {
-        // 注入 <base> 与 CSP 阻断外链（双保险：CSP 让 WebKit 直接不发起 http(s) 请求）
-        let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' gerbeefile: data: blob:; img-src 'self' gerbeefile: data: blob:; style-src 'self' gerbeefile: 'unsafe-inline'; font-src 'self' gerbeefile: data:; script-src 'none'; connect-src 'none'; frame-src 'none'\">"
+    static func rewriteHTML(_ html: String, baseDir: URL, allowJavaScript: Bool = false) -> String {
+        // 注入 <base> 与 CSP 阻断外链（双保险：CSP 让 WebKit 直接不发起 http(s) 请求）；
+        // 允许 JS 时放开内联脚本，但 connect-src/http 仍保持阻断。
+        let scriptPolicy = allowJavaScript ? "script-src 'self' gerbeefile: 'unsafe-inline'" : "script-src 'none'"
+        let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' gerbeefile: data: blob:; img-src 'self' gerbeefile: data: blob:; style-src 'self' gerbeefile: 'unsafe-inline'; font-src 'self' gerbeefile: data:; \(scriptPolicy); connect-src 'none'; frame-src 'none'\">"
         // 把 src="xxx.png" / href="style.css" 等相对路径改写为 gerbeefile://local/xxx.png
         var out = html
         out = out.replacingOccurrences(of: "src=\"", with: "src=\"gerbeefile://local/")
@@ -312,11 +342,12 @@ final class LocalFileSchemeHandler: NSObject, WKURLSchemeHandler {
         out = out.replacingOccurrences(of: "gerbeefile://local/file://", with: "file://")
         out = out.replacingOccurrences(of: "gerbeefile://local/gerbeefile://", with: "gerbeefile://")
         out = out.replacingOccurrences(of: "gerbeefile://local/#", with: "#")
-        // 注入 CSP 到 head 开头
+        // 注入排版样式：统一内容宽度、自动换行、打印分页不腰斩文本行
+        let printStyle = "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>html,body{width:100%;margin:0;padding:0;overflow-wrap:break-word;word-break:break-word}img,table,pre,blockquote{max-width:100%;page-break-inside:avoid;break-inside:avoid}p,li,h1,h2,h3,h4,h5,h6{orphans:2;widows:2}</style>"
         if let range = out.range(of: "<head", options: .caseInsensitive) {
             if let close = out[range.lowerBound...].firstIndex(of: ">") {
                 let insertAt = out.index(after: close)
-                out.insert(contentsOf: csp, at: insertAt)
+                out.insert(contentsOf: csp + printStyle, at: insertAt)
             }
         } else {
             out = csp + out
