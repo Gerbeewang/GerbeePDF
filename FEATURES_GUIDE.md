@@ -79,6 +79,7 @@
 | 功能 | 怎么使用（使用教程） |
 |---|---|
 | 导出 Word | 点「更多」→「导出 Word」→ 选策略（可编辑 RTF / 保版面需可选 LibreOffice 扩展）→「选择输出并导出」。 |
+| 导出为 Markdown（结构化提取） | 点「更多」→「导出 Markdown」→ 选页范围、表格格式（Markdown / HTML / 纯文本）、是否扫描件 OCR、是否加页码注释 → 点「生成预览」查看左原文 / 右 Markdown 对照（标题层级、段落、列表、表格、代码块与页码注释）→ 点「导出 .md…」。 |
 | 导入并转为 PDF | 文件菜单 →「导入文档并转为 PDF…」→ 可多选文件或选文件夹（批量按扩展名分派）→ 选纸张（A4/A3/A5/Letter/自定义 mm）、方向、页边距（mm/cm/pt/in）、字号、缩放、页码 → HTML 默认用 **WebKit 高保真**（离线：拦截全部 http(s) 外链、限制只读 HTML 目录，默认禁用 JS）/ 可切「快速文本排版」回退；Word 可勾「LibreOffice 高保真」（需已安装）；图片可选适配（contain/原始尺寸/cover）；Markdown 支持表格、围栏代码块、嵌套列表、引用块 → 可点「生成首页预览」→ 点「转换并打开」或「批量转换」，失败项显示原因并可重试。 |
 | 对比两个 PDF | 点「更多」→「对比 PDF」（或文件菜单 →「对比两个 PDF…」）→ 选对比文件 → 选模式（文字 / 视觉 / 两者）、智能配对（按内容相似度自动对齐错位页）、抗噪去锯齿、容忍位移 px、扫描件 OCR 对比、阈值/DPI → 点「开始对比」。结果左侧列出每页状态与差异；右侧可切换**并排 / 叠加 / 差异掩码**预览（红=旧有、绿=新增、黄=变化），下方列出**行级差异**（`+` 新增 / `-` 删除 / `~` 修改及字符级标记），可导出 Markdown / JSON / 高亮批注 PDF 报告。 |
 | 修复 PDF | 点「更多」→「修复 PDF」（或文件菜单 →「修复 PDF…」）→ 先点「诊断当前文档」查看**问题清单**（xref 损坏 / 增量更新残留 / xref 流与对象流 / 未嵌入字体 / 加密 / 空白页 / 无法渲染页 / 扫描件歪斜 / 尺寸异常，含严重度与涉及页）→ 选**修复强度**（轻度 / 标准 / 尽力抢救）、可选「扫描件纠偏」「仅诊断」「允许绕过仅权限限制（仅限自有文档）」→ 点「修复当前文档」或「选择文件诊断/修复…」。修复后显示结构化报告（页数前后、跳过页、栅格化页、警告），**绝不静默丢页**，原文件只读。 |
@@ -155,6 +156,7 @@
 | 编辑文档属性 | `gerbeepdf metadata file.pdf --out meta.pdf --title "标题" --author "作者" --keywords "k1,k2" --created 2026-01-01 --modified 2026-02-01`（批量：`gerbeepdf metadata --out-dir ./out --title "标题" a.pdf b.pdf`） |
 | 印前处理链 | `gerbeepdf prepress file.pdf --out out.pdf --flatten --keep-text --bake-forms --keep-bookmarks --grayscale --keep-vector --title "标题"` |
 | 对比 PDF | `gerbeepdf compare a.pdf b.pdf --mode both --threshold 0.01 --out report.md --json report.json --pdf-highlight report.pdf`（支持 `--pair smart|index`、`--dpi 150`、`--no-denoise`、`--shift 1`、`--ocr`、`--pages`） |
+| 导出 Markdown | `gerbeepdf md file.pdf --out out.md [--pages 1-3] [--ocr] [--table md|html|plain] [--images] [--no-page-comments]` |
 | 导入转 PDF | `gerbeepdf import page.html --out page.pdf [--html-engine webkit|text] [--paper a4] [--margin 10mm] [--scale 1.0] [--libreoffice] [--fit contain|original|cover]`（批量：`gerbeepdf import --out-dir ./out --retry a.html b.docx c.png`） |
 | 批量工作流 | `gerbeepdf workflow file.pdf --out out.pdf --steps "compress:balanced;watermark:机密;flatten"` |
 | 批量重命名（按内文） | `gerbeepdf rename ./dir --rule invoice --template "{发票号码}_{开票日期:yyyyMMdd}" --dry-run`（`--apply` 执行；`--regex "字段=正则"` 自定义；`--conflict suffix|skip`；`--csv map.csv` 导出对照表；`rename --undo` 撤销上次） |

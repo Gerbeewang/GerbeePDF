@@ -22,6 +22,7 @@ func printUsage() {
     只读:
       info <pdf>                         输出页数/尺寸/元数据
       text <pdf> [--pages 1-3]           提取文本
+      md <pdf> --out out.md [--pages 1-3] [--ocr] [--table md|html|plain] [--images] [--no-page-comments]
       search <pdf> <关键词>              全文搜索
 
     页面组织:
@@ -78,7 +79,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "exact", "strict-below", "keep-text", "priority", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "exact", "strict-below", "keep-text", "priority", "images", "no-page-comments", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -192,6 +193,30 @@ case "text":
             print("--- 第 \(t.pageIndex + 1) 页 ---")
             print(t.text)
         }
+    } catch { fail(error.localizedDescription) }
+
+case "md":
+    guard let inPath = pos.first, let outPath = flags["out"] else { fail("用法: gerbeepdf md <pdf> --out out.md [--pages 1-3] [--ocr] [--table md|html|plain]") }
+    do {
+        let tableMode: LayoutOptions.TableExportMode
+        switch (flags["table"] ?? "md").lowercased() {
+        case "html": tableMode = .html
+        case "plain", "text": tableMode = .plain
+        default: tableMode = .markdown
+        }
+        let layoutOpts = LayoutOptions(useOCR: switches.contains("ocr"), tableMode: tableMode)
+        let mdOpts = MarkdownWriter.Options(tableMode: tableMode,
+                                            includePageComments: !switches.contains("no-page-comments"),
+                                            exportImagePlaceholders: switches.contains("images"))
+        let pages = flags["pages"].map(parsePageList)
+        let doc = try LayoutAnalyzer.analyze(url: URL(fileURLWithPath: inPath), options: layoutOpts,
+                                             password: password, pageIndices: pages)
+        let md = MarkdownWriter.render(doc, options: mdOpts)
+        try md.write(toFile: outPath, atomically: true, encoding: .utf8)
+        let titleCount = doc.allElements.filter { $0.kind == .title }.count
+        let paraCount = doc.allElements.filter { $0.kind == .paragraph }.count
+        let listCount = doc.allElements.filter { $0.kind == .listItem }.count
+        print("Markdown 已导出：标题 \(titleCount) / 段落 \(paraCount) / 列表 \(listCount) / 表格 \(doc.tables.count)\(doc.usedOCR ? "（含 OCR）" : "") -> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
 case "search":
