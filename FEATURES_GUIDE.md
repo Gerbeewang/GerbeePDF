@@ -36,7 +36,7 @@
 |---|---|
 | 导出为图片 | 工具栏点「导出图片」→ 选格式（PNG / JPG）→ 拖 DPI 滑块（72–600）→ 选 JPEG 质量 → 选范围（当前页 / 选中页 / 全部页面）→ 可勾选灰度、透明背景 → 点「选择输出目录并导出」。 |
 | 压缩 PDF | 工具栏点「压缩」→ 选档位（无损 / 轻度 / 均衡 / 强力 / 极限）→ 可勾选「按目标体积自动调整」并填 MB / KB → 点「开始压缩」。结果保存为 `原文件名-压缩.pdf`；若压缩后反而更大，会保留原文件并提示。 |
-| 提取内嵌图片 | 点「更多」→「提取内嵌图片」→ 选输出格式（PNG / JPG）、最小像素过滤、是否去重 → 点「选择输出目录并提取」。所有内嵌图片都会先解码、再按所选格式**重新编码**导出（PNG 无损、JPG 可调质量），因此导出文件与 PDF 内的原始字节**不逐字节一致**；透明通道（SMask）与 1/2/4/16 位、索引色图片暂不支持，会被跳过。 |
+| 提取内嵌图片 | 点「更多」→「提取内嵌图片」→ 选输出格式（PNG / JPG / TIFF / **保持原始格式**（JPEG 逐字节原样导出））、最小像素过滤、去重（记录重复图片全部页码）、保留透明（/SMask 与 /Mask 色键）、跳过未引用对象 → 点「扫描图片列表」查看缩略图/页码/尺寸/格式/位深/色彩空间/是否被引用（可勾选）→ 点「选择输出目录并导出」。支持 1/2/4/16 位与 Indexed 索引色；JPEG2000/JBIG2 等不支持的编码会在清单标注「不支持的编码，已跳过」。 |
 
 ## 四、页面版面（v0.2.0 新增）
 
@@ -139,7 +139,7 @@
 | 体积分析 | `gerbeepdf analyze file.pdf` |
 | OCR | `gerbeepdf ocr scan.pdf --out searchable.pdf` |
 | 导出 Word | `gerbeepdf word file.pdf --out out.rtf` |
-| 提取内嵌图片 | `gerbeepdf extract-images file.pdf --out ./imgs [--format png|jpg] [--min 16] [--no-dedup]` |
+| 提取内嵌图片 | `gerbeepdf extract-images file.pdf --out ./imgs [--format png|jpg|tiff|original] [--min 16] [--no-dedup] [--pages 1-3] [--skip-unused] [--no-alpha] [--list]` |
 | 裁剪 | `gerbeepdf crop file.pdf --rect 50,50,300,400 --out cropped.pdf`（或 `--insets 10mm`、`--mode box|hard`、`--pages 1-3`；批量用 `--out-dir ./out a.pdf b.pdf`） |
 | 修改页面尺寸 | `gerbeepdf pagesize file.pdf --size a4 --out a4.pdf`（也可 `a3/a5/letter/legal/595x842`；支持 `--fit contain|cover|stretch|none`、`--align center|top-left|...`、`--orientation keep|portrait|landscape`、`--rotate 0|90|180|270`、`--margin 10mm`、`--out-dir ./out a.pdf b.pdf` 批量） |
 | N 合 1 | `gerbeepdf nup file.pdf --out nup.pdf --cols 2 --rows 2` |

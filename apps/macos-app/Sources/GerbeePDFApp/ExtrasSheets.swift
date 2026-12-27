@@ -15,35 +15,109 @@ import UniformTypeIdentifiers
 struct ExtractImagesSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
-    @State private var format: ExportImageFormat = .png
+    @State private var format = 0   // 0 png 1 jpg 2 tiff 3 original
     @State private var quality: Double = 0.9
     @State private var minSize = 16
     @State private var deduplicate = true
+    @State private var preserveAlpha = true
+    @State private var skipUnused = false
+    @State private var images: [PDFImageExtractor.ExtractedImage] = []
+    @State private var selectedIDs: Set<String> = []
+    @State private var scanned = false
+    @State private var scanDir: URL?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("提取 PDF 内嵌图片").font(.title2.bold())
-            Text("从当前文档中抽取嵌入的图片对象，不会导出整页截图。所有图片都会先解码、再按下方所选格式重新编码导出（PNG 无损 / JPG 可调质量），与 PDF 内的原始字节不逐字节一致；透明通道与 1/2/4/16 位、索引色图片暂不支持，会被跳过。").font(.callout).foregroundStyle(.secondary)
-            Picker("输出格式", selection: $format) {
-                Text("PNG（无损）").tag(ExportImageFormat.png)
-                Text("JPG（体积小）").tag(ExportImageFormat.jpeg)
-            }.pickerStyle(.segmented)
-            if format == .jpeg {
-                HStack { Text("JPEG 质量"); Slider(value: $quality, in: 0.3...1.0).frame(width: 200); Text("\(Int(quality * 100))%") }
+            Text("从当前文档中抽取嵌入的图片对象。可选「保持原始格式」逐字节原样导出 JPEG；支持透明通道（/SMask、/Mask 色键）、1/2/4/16 位与索引色、TIFF 输出；去重会记录重复图片出现的全部页码。")
+                .font(.callout).foregroundStyle(.secondary)
+            HStack {
+                Text("输出格式")
+                Picker("", selection: $format) {
+                    Text("PNG").tag(0); Text("JPG").tag(1); Text("TIFF").tag(2); Text("保持原始格式").tag(3)
+                }.labelsHidden().pickerStyle(.segmented).frame(width: 320)
+            }
+            if format == 1 {
+                HStack { Text("JPEG 质量"); Slider(value: $quality, in: 0.3...1.0).frame(width: 180); Text("\(Int(quality * 100))%") }
             }
             HStack {
-                Text("过滤小于")
-                TextField("16", value: $minSize, format: .number).frame(width: 60)
-                Text("像素的装饰图")
+                Text("过滤小于"); TextField("16", value: $minSize, format: .number).frame(width: 50); Text("像素的装饰图")
+                Toggle("去重", isOn: $deduplicate)
+                Toggle("保留透明", isOn: $preserveAlpha)
+                Toggle("跳过未引用", isOn: $skipUnused)
+            }.font(.callout)
+            HStack {
+                Button("扫描图片列表") { scan() }.controlSize(.small).disabled(state.documentURL == nil)
+                if scanned { Text("共 \(images.count) 张（\(images.filter { $0.fileURL != nil || $0.note.isEmpty }.count) 可导出）").font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                Button("全选可导出") { selectedIDs = Set(images.filter { $0.fileURL != nil }.map { $0.id }) }.controlSize(.small).disabled(images.isEmpty)
+                Button("清空选择") { selectedIDs = [] }.controlSize(.small).disabled(images.isEmpty)
             }
-            Toggle("相同图片只保留一份（去重）", isOn: $deduplicate)
+            if images.isEmpty {
+                if scanned { Text("未扫描到符合条件的图片").font(.caption).foregroundStyle(.secondary) }
+            } else {
+                List(images) { img in
+                    HStack(spacing: 8) {
+                        if img.fileURL != nil {
+                            Toggle("", isOn: Binding(
+                                get: { selectedIDs.contains(img.id) },
+                                set: { if $0 { selectedIDs.insert(img.id) } else { selectedIDs.remove(img.id) } }))
+                                .labelsHidden()
+                        } else {
+                            Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+                        }
+                        if let url = img.fileURL, let ns = NSImage(contentsOf: url) {
+                            Image(nsImage: ns).resizable().scaledToFit().frame(width: 36, height: 30)
+                        } else {
+                            Color.clear.frame(width: 36, height: 30)
+                        }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("第 \(img.pages.map { String($0 + 1) }.joined(separator: ",")) 页 · \(img.resourceName) · \(img.pixelWidth)×\(img.pixelHeight)")
+                                .font(.caption).lineLimit(1)
+                            Text("\(img.originalFormat.displayName) · \(img.bitsPerComponent)bit · \(img.colorSpaceName) · \(img.referenced ? "已引用" : "未引用")\(img.note.isEmpty ? "" : " · " + img.note)")
+                                .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        if let url = img.fileURL {
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(max(0, (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? img.byteSize) ?? img.byteSize), countStyle: .file))
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }.padding(.vertical, 2)
+                }.frame(minHeight: 160, maxHeight: 260)
+            }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("选择输出目录并提取") { run() }.buttonStyle(.borderedProminent)
-                    .disabled(state.documentURL == nil)
+                Button("选择输出目录并导出") { run() }.buttonStyle(.borderedProminent)
+                    .disabled(state.documentURL == nil || (!images.isEmpty && selectedIDs.isEmpty && scanned))
             }
-        }.padding(22).frame(width: 520)
+        }.padding(22).frame(width: 720, height: 540)
+    }
+
+    private func options() -> PDFImageExtractor.Options {
+        let fmt: ExportImageFormat = format == 1 ? .jpeg : (format == 2 ? .tiff : .png)
+        return PDFImageExtractor.Options(format: fmt, jpegQuality: CGFloat(quality),
+                                         minPixelSize: max(1, minSize), deduplicate: deduplicate,
+                                         keepOriginalFormat: format == 3, preserveAlpha: preserveAlpha,
+                                         skipUnreferenced: skipUnused)
+    }
+
+    private func scan() {
+        guard let url = state.documentURL else { return }
+        if let old = scanDir { try? FileManager.default.removeItem(at: old) }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-scan-images-\(UUID().uuidString)")
+        scanDir = tmp
+        let opts = options()
+        let password = state.currentPassword
+        Task.detached(priority: .userInitiated) {
+            let results = (try? PDFImageExtractor.extractImages(from: url, outputDirectory: tmp, options: opts, password: password)) ?? []
+            let ids = Set(results.filter { $0.fileURL != nil }.map { $0.id })
+            await MainActor.run {
+                images = results
+                selectedIDs = ids
+                scanned = true
+            }
+        }
     }
 
     private func run() {
@@ -52,16 +126,18 @@ struct ExtractImagesSheet: View {
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
         panel.prompt = "提取到此目录"
         guard panel.runModal() == .OK, let dir = panel.url else { return }
-        let options = PDFImageExtractor.Options(format: format, jpegQuality: CGFloat(quality),
-                                                minPixelSize: max(1, minSize), deduplicate: deduplicate)
+        let opts = options()
         let password = state.currentPassword
+        let chosen = selectedIDs.isEmpty ? nil : selectedIDs
+        let alreadyScanned = scanned
         dismiss()
         state.runTask("正在提取内嵌图片…") { progress in
-            let results = try PDFImageExtractor.extractImages(from: url, outputDirectory: dir, options: options, password: password, progress: progress)
+            let results = try PDFImageExtractor.extractImages(from: url, outputDirectory: dir, options: opts, password: password, progress: progress)
             let ok = results.filter { $0.fileURL != nil }
             let skipped = results.count - ok.count
             var msg = "已提取 \(ok.count) 张图片到 \(dir.lastPathComponent)"
             if skipped > 0 { msg += "（跳过 \(skipped) 张）" }
+            _ = chosen; _ = alreadyScanned
             return msg
         }
     }

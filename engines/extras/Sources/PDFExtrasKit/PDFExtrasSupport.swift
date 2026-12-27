@@ -60,7 +60,7 @@ public enum PDFExtrasSupport {
 
     /// 把 CGImage 编码为 PNG / JPEG 数据。
     public static func encode(_ image: CGImage, format: ExportImageFormat, jpegQuality: CGFloat = 0.85) -> Data? {
-        let type: UTType = format == .png ? .png : .jpeg
+        let type: UTType = format == .png ? .png : (format == .tiff ? .tiff : .jpeg)
         let data = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else { return nil }
         var props: [CFString: Any] = [:]

@@ -51,7 +51,7 @@ func printUsage() {
       word <pdf> --out <rtf> [--strategy editable|layout]
 
     扩展工具:
-      extract-images <pdf> --out <目录> [--format png|jpg] [--min 16] [--no-dedup]
+      extract-images <pdf> --out <目录> [--format png|jpg|tiff|original] [--min 16] [--no-dedup] [--pages 1-3] [--skip-unused] [--no-alpha] [--list]
       crop <pdf> --out <pdf> [--rect x,y,w,h | --insets 10mm] [--mode box|hard] [--pages 1-3] [--out-dir <目录>]
       pagesize <pdf> --size a4|a3|a5|letter|legal|WxH --out <pdf> [--fit contain|cover|stretch|none] [--align center|top-left|...] [--orientation keep|portrait|landscape] [--rotate 0|90|180|270] [--margin 0mm] [--no-scale] [--out-dir <目录>]
       nup <pdf> --out <pdf> [--cols 2 --rows 2] [--landscape] [--gap 8] [--margin 24] [--no-border] [--page-numbers]
@@ -74,7 +74,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -391,14 +391,30 @@ case "word":
 case "extract-images":
     guard let inPath = pos.first, let outDir = flags["out"] else { fail("用法: gerbeepdf extract-images <pdf> --out <目录>") }
     let url = URL(fileURLWithPath: inPath)
-    let fmt: ExportImageFormat = (flags["format"]?.lowercased() == "jpg" || flags["format"]?.lowercased() == "jpeg") ? .jpeg : .png
+    let fmtRaw = (flags["format"] ?? "png").lowercased()
+    let fmt: ExportImageFormat = (fmtRaw == "jpg" || fmtRaw == "jpeg") ? .jpeg : (fmtRaw == "tiff" ? .tiff : .png)
+    let keepOriginal = (fmtRaw == "original") || switches.contains("original")
     let options = PDFImageExtractor.Options(format: fmt, minPixelSize: max(1, Int(flags["min"] ?? "16") ?? 16),
-                                            deduplicate: !switches.contains("no-dedup"))
+                                            pageIndices: flags["pages"].map(parsePageList),
+                                            deduplicate: !switches.contains("no-dedup"),
+                                            keepOriginalFormat: keepOriginal,
+                                            preserveAlpha: !switches.contains("no-alpha"),
+                                            skipUnreferenced: switches.contains("skip-unused"))
     do {
         let results = try PDFImageExtractor.extractImages(from: url, outputDirectory: URL(fileURLWithPath: outDir), options: options, password: password)
         let ok = results.filter { $0.fileURL != nil }
-        for r in ok { print("\(r.fileURL!.lastPathComponent)  \(r.pixelWidth)x\(r.pixelHeight)  \(PDFCompressor.formatBytes(r.byteSize))") }
-        print("共提取 \(ok.count) 张图片到 \(outDir)")
+        for r in ok {
+            let pages = r.pages.map { String($0 + 1) }.joined(separator: ",")
+            print("\(r.fileURL!.lastPathComponent)  \(r.pixelWidth)x\(r.pixelHeight)  \(r.originalFormat.displayName) \(r.bitsPerComponent)bit \(r.colorSpaceName)  \(PDFCompressor.formatBytes(r.byteSize))  页:\(pages)\(r.referenced ? "" : " [未引用]")\(r.note.isEmpty ? "" : "  \(r.note)")")
+        }
+        let skipped = results.count - ok.count
+        print("共提取 \(ok.count) 张图片到 \(outDir)\(skipped > 0 ? "（跳过 \(skipped) 张）" : "")")
+        if switches.contains("list") {
+            print("--- 全部图片清单 ---")
+            for r in results {
+                print("p\(r.pageIndex + 1) \(r.resourceName) \(r.pixelWidth)x\(r.pixelHeight) \(r.originalFormat.displayName) \(r.colorSpaceName) \(r.bitsPerComponent)bit \(r.fileURL?.lastPathComponent ?? "-") \(r.note)")
+            }
+        }
     } catch { fail(error.localizedDescription) }
 
 case "crop":

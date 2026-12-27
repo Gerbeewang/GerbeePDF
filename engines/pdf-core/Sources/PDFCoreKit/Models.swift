@@ -55,11 +55,13 @@ public struct DocumentSummary: Equatable, Sendable {
 public enum ExportImageFormat: String, CaseIterable, Sendable, Codable {
     case png
     case jpeg
+    case tiff
 
     public var displayName: String {
         switch self {
         case .png: return "PNG（无损）"
         case .jpeg: return "JPG（有损，体积更小）"
+        case .tiff: return "TIFF（无损，印刷常用）"
         }
     }
 
@@ -67,6 +69,7 @@ public enum ExportImageFormat: String, CaseIterable, Sendable, Codable {
         switch self {
         case .png: return "png"
         case .jpeg: return "jpg"
+        case .tiff: return "tiff"
         }
     }
 }
