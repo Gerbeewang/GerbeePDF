@@ -93,7 +93,13 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "no-trim", "no-summary", "no-label", "from-toc", "from-headings", "lossless", "exact", "strict-below", "keep-text", "images", "no-page-comments", "overwrite", "no-merge-pages", "sheet-per-table", "no-verify", "dry-run", "continue-on-error", "retry", "recursive", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused",
+    "no-alpha", "list", "original", "fold", "diagnose-only", "allow-permission-bypass", "deskew",
+    "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split",
+    "no-trim", "no-summary", "no-label", "from-toc", "from-headings", "lossless", "strict-below",
+    "keep-text", "images", "no-page-comments", "overwrite", "no-merge-pages", "sheet-per-table",
+    "no-verify", "continue-on-error", "recursive", "bake-forms", "keep-links", "keep-bookmarks",
+    "keep-metadata", "keep-vector", "background-only", "flatten", "invert", "json", "stop-on-error",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -1137,7 +1143,20 @@ case "workflow":
         case "watermark":
             steps.append(.watermark(text: arg.isEmpty ? "机密" : arg, opacity: 0.25, layout: .tiled))
         case "headerfooter":
-            steps.append(.headerFooter(header: "|{title}|", footer: "|{page}/{pages}|"))
+            // headerfooter:<header>|<footer>，缺省 "|{title}|" 与 "|{page}/{pages}|"
+            if arg.isEmpty {
+                steps.append(.headerFooter(header: "|{title}|", footer: "|{page}/{pages}|"))
+            } else {
+                let segs = arg.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                // 若只提供一个字段：前 3 段为 header，剩余为 footer
+                if segs.count >= 4 {
+                    steps.append(.headerFooter(header: segs[0...2].joined(separator: "|"), footer: segs[3...].joined(separator: "|")))
+                } else if segs.count == 2 {
+                    steps.append(.headerFooter(header: segs[0], footer: segs[1]))
+                } else {
+                    steps.append(.headerFooter(header: arg, footer: ""))
+                }
+            }
         case "metadata":
             steps.append(.setMetadata(title: arg, author: "", subject: "", keywords: ""))
         case "grayscale": steps.append(.grayscale)
@@ -1189,6 +1208,18 @@ case "workflow":
             let page = segs.first.flatMap { Int($0) } ?? 1
             let rect = segs.count > 1 && !segs[1].isEmpty ? segs[1] : "40,700,200,40"
             steps.append(.redact(page: page, rect: rect))
+        case "merge":
+            let inputs = arg.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            steps.append(.merge(inputs: inputs))
+        case "split":
+            let segs = arg.split(separator: ":", maxSplits: 1).map(String.init)
+            let mode = segs.first?.isEmpty == false ? segs[0] : "each"
+            let n = segs.count > 1 ? (Int(segs[1]) ?? 1) : 1
+            steps.append(.split(mode: mode, n: n))
+        case "move":
+            steps.append(.move(destination: arg))
+        case "copy":
+            steps.append(.copy(destination: arg))
         default: fail("未知工作流步骤: \(t)")
         }
     }
