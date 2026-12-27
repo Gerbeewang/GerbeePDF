@@ -26,6 +26,7 @@
 | 旋转页面 | 左侧缩略图右键 →「旋转 90°」，或在「组织」网格视图多选后点「旋转 90°」。支持 `⌘Z` 撤销，最终按 `⌘S` 保存。 |
 | 选中页面 | 切到「组织」视图，点击页面卡片多选或点「全选 / 清空」，双击任意卡片可返回阅读该页；很多面板的「范围」可直接选「选中页」。 |
 | 跳转到指定页 | 缩略图上右键 →「跳转到此页」；或在侧栏直接点对应缩略图。 |
+| 奇偶页交错合并（单面打印） | 点「更多」→「奇偶交错合并」→ 分别选择「奇数页（正面）」「偶数页（背面）」两份 PDF → 可选「背面翻转 180°」、页数不等策略（补空白页 / 截断 / 报错）→ 查看**页序预览**（奇1→偶1→奇2→偶2…）→ 点「开始交错合并」，生成同目录 `-交错合并.pdf`。也支持单文件先拆奇偶再交错（CLI `interleave --split`）。 |
 | 重排 / 提取页面 | **直接拖拽调序**：在左侧缩略图栏或「组织」多列网格视图中，按住任意页面（或已多选的页面）拖动到页间横线或目标位置松手即可实时调整页序（右键菜单亦提供「上移一页 / 下移一页」），支持 `⌘Z` 撤销、`⌘S` 保存。<br>**拖出任意位置快捷提取**：在左侧缩略图栏或「组织」网格中选中单页或多页后，直接拖到桌面、访达文件夹或任意其它应用松手，即可自动提取生成独立的 `.pdf` 文件（不改动原文档）；也可通过「提取选中」/右键「提取此页」弹出保存框自选输出位置。命令行亦支持 `gerbeepdf extract` / `gerbeepdf reorder`。 |
 | 拖入外部 PDF / 图片插入页面 | 左侧缩略图栏相邻页之间（如第 1 页与第 2 页之间）常驻横线分隔。把访达 / 资源管理器里的 PDF 或图片（JPG / PNG / BMP / TIFF / GIF / WebP 等）直接拖到左侧缩略图栏或「组织」网格的对应位置：拖到第 1 页下半区、第 1/2 页间横线或第 2 页上半区都会亮起蓝色插入线并插到第 1 页下方，拖到列表底部空白处则追加到末尾；多页 PDF 按页展开、图片自动转为一页。插入后按 `⌘S`/`Ctrl+S` 保存，`⌘Z`/`Ctrl+Z` 可撤销。 |
 | 多选页面（⌘ / ⇧ · Ctrl / Shift） | 在左侧缩略图栏或「组织」网格中：macOS 按住 `⌘`（Windows 按住 `Ctrl`）点击页面可逐个加选 / 减选；按住 `⇧` / `Shift` 点击页面会从上一次点击的页面连续选中到当前页（例如先点第 1 页，再按住 `Shift` 点第 5 页，即同时选中 1–5 页）；侧栏多选时仍保留当前阅读视图，可直接拖出提取或右键批量旋转 / 提取 / 删除。 |
@@ -129,6 +130,7 @@
 | 全文搜索 | `gerbeepdf search file.pdf 关键词` |
 | 合并 | `gerbeepdf merge out.pdf a.pdf b.png` |
 | 拆分 | `gerbeepdf split file.pdf --mode each --out ./out` |
+| 奇偶页交错合并 | `gerbeepdf interleave odd.pdf even.pdf --out out.pdf [--flip-back] [--uneven pad|truncate|error]`；单文件：`gerbeepdf interleave one.pdf --split --out out.pdf [--odd-pages 1,3] [--even-pages 2,4]` |
 | 删页 / 旋转 / 提取 / 重排 | `gerbeepdf delete file.pdf --pages 2,4 --out out.pdf`；`gerbeepdf rotate file.pdf --pages 1 --degrees 90 --out out.pdf`；`gerbeepdf extract file.pdf --pages 1,3 --out out.pdf`；`gerbeepdf reorder file.pdf --order 3,1,2 --out out.pdf` |
 | 导出图片 | `gerbeepdf images file.pdf --out ./imgs --format jpg --dpi 150` |
 | 压缩 | `gerbeepdf compress file.pdf --out small.pdf --preset balanced --target 2MB` |

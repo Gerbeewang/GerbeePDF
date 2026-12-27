@@ -31,6 +31,8 @@ func printUsage() {
       rotate <pdf> --pages 1,3 --degrees 90 --out <pdf>
       extract <pdf> --pages 1,3 --out <pdf>
       reorder <pdf> --order 3,1,2 --out <pdf>
+      interleave <odd.pdf> <even.pdf> --out <pdf> [--flip-back] [--uneven pad|truncate|error]
+      interleave <one.pdf> --split --out <pdf> [--odd-pages 1,3] [--even-pages 2,4] [--flip-back] [--uneven pad|truncate|error]
 
     导出/压缩:
       images <pdf> --out <目录> [--format png|jpg] [--dpi 150] [--pages 1-3] [--transparent] [--grayscale]
@@ -75,7 +77,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -251,6 +253,37 @@ case "delete", "rotate", "extract", "reorder":
             try PDFDocumentService.reorder(url: url, newOrder: order, outputURL: out, password: password)
         }
         print("完成 -> \(out.path)")
+    } catch { fail(error.localizedDescription) }
+
+case "interleave":
+    do {
+        let policy: InterleaveService.UnevenPolicy
+        switch (flags["uneven"] ?? "pad").lowercased() {
+        case "truncate", "trim": policy = .truncate
+        case "error", "fail": policy = .error
+        default: policy = .pad
+        }
+        let options = InterleaveService.Options(flipBack: switches.contains("flip-back"), uneven: policy)
+        if switches.contains("split") {
+            guard let inPath = pos.first, let outPath = flags["out"] else { fail("用法: gerbeepdf interleave <one.pdf> --split --out <pdf>") }
+            let odds = flags["odd-pages"].map(parsePageList)
+            let evens = flags["even-pages"].map(parsePageList)
+            let r = try InterleaveService.interleaveSingle(source: URL(fileURLWithPath: inPath),
+                                                           outputURL: URL(fileURLWithPath: outPath),
+                                                           oddPages: odds, evenPages: evens,
+                                                           options: options, password: password)
+            print("单文件奇偶交错完成：\(r.pageCount) 页（奇 \(r.oddCount) / 偶 \(r.evenCount)，补白 \(r.paddedBlankCount)）-> \(outPath)")
+            for w in r.sizeWarnings { print("警告：\(w)") }
+        } else {
+            guard pos.count >= 2, let outPath = flags["out"] else { fail("用法: gerbeepdf interleave <odd.pdf> <even.pdf> --out <pdf> [--flip-back] [--uneven pad|truncate|error]") }
+            let r = try InterleaveService.interleave(odd: URL(fileURLWithPath: pos[0]),
+                                                     even: URL(fileURLWithPath: pos[1]),
+                                                     outputURL: URL(fileURLWithPath: outPath),
+                                                     options: options, password: password,
+                                                     evenPassword: flags["even-password"])
+            print("奇偶交错合并完成：\(r.pageCount) 页（奇 \(r.oddCount) / 偶 \(r.evenCount)，补白 \(r.paddedBlankCount)）-> \(outPath)")
+            for w in r.sizeWarnings { print("警告：\(w)") }
+        }
     } catch { fail(error.localizedDescription) }
 
 case "images":

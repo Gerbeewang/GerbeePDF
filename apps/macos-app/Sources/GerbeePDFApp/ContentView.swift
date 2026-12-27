@@ -340,6 +340,7 @@ struct ContentView: View {
         .sheet(isPresented: $state.showPrintSheet) { PrintSheet() }
         .sheet(isPresented: $state.showPrepressChainSheet) { PrepressChainSheet() }
         .sheet(isPresented: $state.showRenameSheet) { RenameSheet() }
+        .sheet(isPresented: $state.showInterleaveSheet) { InterleaveSheet() }
         .alert("提示", isPresented: Binding(get: { state.errorMessage != nil }, set: { if !$0 { state.errorMessage = nil } })) {
             Button("好") { state.errorMessage = nil }
         } message: { Text(state.errorMessage ?? "") }

@@ -728,6 +728,7 @@ struct MetadataSheet: View {
                         toolButton("元素体积分析", "chart.pie", .pink) { st in st.showVolumeSheet = true }
                         toolButton("批量工作流", "gearshape.2", .indigo) { st in st.showWorkflowSheet = true }
                         toolButton("批量重命名", "pencil.and.outline", .mint) { st in st.showRenameSheet = true }
+                        toolButton("奇偶交错合并", "arrow.left.arrow.right.square", .indigo) { st in st.showInterleaveSheet = true }
                     }
                 }
                 .padding(.trailing, 8)
