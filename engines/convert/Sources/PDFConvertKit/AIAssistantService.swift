@@ -264,17 +264,6 @@ public struct TOCOutline: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// 外部 API 配置（默认关闭；Key 只从 Keychain 读取，不在代码/仓库出现）。
-public struct ExternalAIConfig: Codable, Sendable, Equatable {
-    public var enabled: Bool
-    public var baseURL: String
-    public var model: String
-    public var hasAPIKey: Bool
-    public init(enabled: Bool = false, baseURL: String = "", model: String = "", hasAPIKey: Bool = false) {
-        self.enabled = enabled; self.baseURL = baseURL; self.model = model; self.hasAPIKey = hasAPIKey
-    }
-}
-
 /// 本地优先 AI 助手服务：
 /// - macOS 26+ 且系统模型可用时使用 FoundationModels（用 `#if canImport(FoundationModels)` + `@available(macOS 26.0, *)` 隔离）；
 /// - 否则自动降级为纯本地抽取式（NLTagger + 词频句子打分）；
@@ -432,56 +421,7 @@ public enum AIAssistantService {
     }
 
     static func buildTree(_ flat: [TOCOutline]) -> [TOCOutline] {
-        var roots: [TOCOutline] = []
-        var stack: [TOCOutline] = []
-        for item in flat {
-            var node = item
-            node.children = []
-            while let top = stack.last, top.level >= node.level { stack.removeLast() }
-            if let parent = stack.last {
-                // 把节点加入 parent.children（需要修改栈中副本）
-                var parentCopy = parent
-                parentCopy.children.append(node)
-                stack[stack.count - 1] = parentCopy
-                // 为了保证父节点的修改最终反映到 roots：使用递归闭包更新
-            } else {
-                roots.append(node)
-            }
-            stack.append(node)
-            // 重新构建 roots（从 stack 第一个元素展开）—改为下面统一重建
-            _ = roots
-        }
-        // 上面 stack 修改仅更新了栈内节点，但未回写父级引用，改为递归式构建：
-        return buildTreeRecursive(flat)
-    }
-
-    private static func buildTreeRecursive(_ flat: [TOCOutline]) -> [TOCOutline] {
-        var roots: [TOCOutline] = []
-        var stack: [TOCOutline] = [] // 当前祖先链（会通过索引回写 roots）
-        func appendToChain() -> [TOCOutline]? {
-            return nil
-        }
-        var currentPath: [Int] = [] // 在 roots 中的路径
-        for var node in flat {
-            node.children = []
-            while let last = stack.last, last.level >= node.level { stack.removeLast(); currentPath.removeLast() }
-            if stack.isEmpty {
-                roots.append(node)
-                currentPath = [roots.count - 1]
-            } else {
-                // 递归插入到 roots 的父节点下
-                insert(node: node, into: &roots, path: currentPath)
-                currentPath.append(roots.count) // 占位（不会再用作父路径，因为栈已更新）
-                // 为保证后续子节点能追加到刚插入的 node 下，这里改用下面更稳健的递归算法
-            }
-            stack.append(node)
-            _ = appendToChain
-        }
-        return buildTreeStack(flat)
-    }
-
-    private static func insert(node: TOCOutline, into roots: inout [TOCOutline], path: [Int]) {
-        // not used
+        buildTreeStack(flat)
     }
 
     private static func buildTreeStack(_ flat: [TOCOutline]) -> [TOCOutline] {
@@ -553,6 +493,164 @@ public enum AIAssistantService {
     }
 }
 
+// MARK: - 异步生成（FoundationModels → 外部 API → 抽取式兜底）
+
+public extension AIAssistantService {
+
+    /// 生成引擎选择与状态描述。
+    static func resolvedEngine(config: ExternalAIConfig = ExternalAIConfigStore.load()) -> (engine: AIEngineKind, reason: String) {
+        let av = availability()
+        if av.engine == .foundationModels { return (.foundationModels, av.reason) }
+        if ExternalAIUploadGate.isReady(config: config, hasAPIKey: ExternalAIConfigStore.hasAPIKey()) {
+            return (.externalAPI, "Apple 本地模型不可用（\(av.reason)）；使用已确认的外部 API")
+        }
+        return (.extractive, av.reason)
+    }
+
+    /// 异步回答：优先 FoundationModels，其次已确认的外部 API，最后抽取式兜底；
+    /// 任何生成失败都自动降级到抽取式（不崩溃、不静默联网）。
+    static func answerAsync(question: String, chunks: [DocumentChunk], topK: Int = 4,
+                            config: ExternalAIConfig = ExternalAIConfigStore.load(),
+                            externalAPIKey: String? = nil,
+                            allowExternal: Bool = true) async -> AIAnswer {
+        let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else {
+            return AIAnswer(question: question, answer: "请输入问题。", citations: [], engine: .extractive, grounded: false)
+        }
+        let hits = DocumentIndexer.semanticSearch(query: q, in: chunks, topK: topK)
+        guard !hits.isEmpty else {
+            return AIAnswer(question: question,
+                            answer: "文档中未找到与「\(q)」相关的内容，无法回答该问题。",
+                            citations: [], engine: .extractive, grounded: false)
+        }
+        let fallback = extractedAnswer(question: q, hits: hits)
+        let prompt = AIAssistantPrompts.qaPrompt(question: q, hits: hits)
+
+        // 1) FoundationModels 本地模型
+        if availability().engine == .foundationModels {
+            #if canImport(FoundationModels)
+            if #available(macOS 26.0, *) {
+                if let text = try? await FoundationModelsBridge.generate(instructions: AIAssistantPrompts.qaInstructions,
+                                                                         prompt: prompt) {
+                    return AIAnswer(question: q, answer: text, citations: fallback.citations,
+                                    engine: .foundationModels, grounded: true)
+                }
+            }
+            #endif
+        }
+        // 2) 外部 API（必须开启 + 已确认上传 + Key 就绪）
+        if allowExternal && ExternalAIUploadGate.isReady(config: config, hasAPIKey: externalAPIKey != nil || ExternalAIConfigStore.hasAPIKey()),
+           let key = externalAPIKey ?? ExternalAIConfigStore.apiKey() {
+            if let text = try? await ExternalAIClient.chat(config: config, apiKey: key,
+                                                           system: AIAssistantPrompts.qaInstructions,
+                                                           user: prompt, temperature: 0.2) {
+                return AIAnswer(question: q, answer: text, citations: fallback.citations,
+                                engine: .externalAPI, grounded: true)
+            }
+        }
+        // 3) 抽取式兜底
+        return fallback
+    }
+
+    /// 将回答中引用的页码片段抽取为 citation（抽取式兜底共用）。
+    private static func extractedAnswer(question q: String, hits: [RetrievalHit]) -> AIAnswer {
+        let terms = Set(DocumentIndexer.tokenize(q))
+        var bestSentences: [(sentence: String, score: Double, chunk: DocumentChunk)] = []
+        for h in hits {
+            let sentences = h.chunk.text.split(whereSeparator: { ".。!！?？\n".contains($0) }).map { String($0).trimmingCharacters(in: .whitespaces) }
+            for s in sentences where s.count >= 4 {
+                let sTokens = Set(DocumentIndexer.tokenize(s))
+                let overlap = Double(terms.intersection(sTokens).count)
+                let norm = overlap / Double(max(1, terms.count))
+                if norm > 0 { bestSentences.append((s, norm + h.score * 0.02, h.chunk)) }
+            }
+        }
+        if bestSentences.isEmpty {
+            if let h = hits.first {
+                let cite = AIAnswer.Citation(pageIndex: h.chunk.pageIndex, snippet: h.snippet)
+                return AIAnswer(question: q,
+                                answer: "文档中未找到能够直接回答该问题的句子；最相关内容（第 \(h.chunk.pageIndex + 1) 页）：\(h.snippet)",
+                                citations: [cite], engine: .extractive, grounded: false)
+            }
+            return AIAnswer(question: q, answer: "文档中未找到相关内容，无法回答。", citations: [], engine: .extractive, grounded: false)
+        }
+        bestSentences.sort { $0.score > $1.score }
+        let picked = Array(bestSentences.prefix(3))
+        let answerText = picked.map { $0.sentence }.joined(separator: " ")
+        var seenPages = Set<Int>()
+        var citations: [AIAnswer.Citation] = []
+        for p in picked where !seenPages.contains(p.chunk.pageIndex) {
+            seenPages.insert(p.chunk.pageIndex)
+            citations.append(.init(pageIndex: p.chunk.pageIndex, snippet: String(p.chunk.text.prefix(160))))
+        }
+        return AIAnswer(question: q, answer: answerText, citations: citations, engine: .extractive, grounded: true)
+    }
+
+    /// 异步长文档总结：章节摘要 + 全文摘要，优先本地模型 / 已确认外部 API，失败自动降级抽取式。
+    static func summarizeAsync(chunks: [DocumentChunk], maxSections: Int = 12,
+                               config: ExternalAIConfig = ExternalAIConfigStore.load(),
+                               externalAPIKey: String? = nil,
+                               allowExternal: Bool = true) async -> AISummary {
+        let baseline = summarize(chunks: chunks, maxSections: maxSections)
+        let useFM = availability().engine == .foundationModels
+        let key = externalAPIKey ?? ExternalAIConfigStore.apiKey()
+        let useExternal = allowExternal && ExternalAIUploadGate.isReady(config: config, hasAPIKey: key != nil)
+        guard useFM || useExternal else { return baseline }
+
+        var sections: [AISummary.SectionSummary] = []
+        for sec in baseline.sections {
+            // 找到对应章节文本（按 heading 匹配 chunk）
+            let text = chunks.filter { $0.heading == sec.heading && $0.text != $0.heading }
+                .map { $0.text }.joined(separator: "\n")
+            let promptText = AIAssistantPrompts.truncate(text.isEmpty ? sec.summary : text, maxChars: 2400)
+            var summaryText: String?
+            if useFM {
+                #if canImport(FoundationModels)
+                if #available(macOS 26.0, *) {
+                    summaryText = try? await FoundationModelsBridge.generate(
+                        instructions: AIAssistantPrompts.summaryInstructions,
+                        prompt: AIAssistantPrompts.sectionPrompt(heading: sec.heading, text: promptText))
+                }
+                #endif
+            }
+            if summaryText == nil, useExternal, let key {
+                summaryText = try? await ExternalAIClient.chat(
+                    config: config, apiKey: key, system: AIAssistantPrompts.summaryInstructions,
+                    user: AIAssistantPrompts.sectionPrompt(heading: sec.heading, text: promptText),
+                    temperature: 0.2, maxTokens: 256)
+            }
+            var updated = sec
+            if let s = summaryText, !s.isEmpty { updated.summary = s }
+            sections.append(updated)
+        }
+        var abstract = baseline.abstract
+        let joined = sections.map { "\($0.heading)：\($0.summary)" }.joined(separator: "\n")
+        let promptText = AIAssistantPrompts.truncate(joined.isEmpty ? chunks.map { $0.text }.joined(separator: " ") : joined, maxChars: 2400)
+        var abstractText: String?
+        if useFM {
+            #if canImport(FoundationModels)
+            if #available(macOS 26.0, *) {
+                abstractText = try? await FoundationModelsBridge.generate(
+                    instructions: AIAssistantPrompts.summaryInstructions,
+                    prompt: AIAssistantPrompts.summaryPrompt(text: promptText, maxChars: 240))
+            }
+            #endif
+        }
+        if abstractText == nil, useExternal, let key {
+            abstractText = try? await ExternalAIClient.chat(
+                config: config, apiKey: key, system: AIAssistantPrompts.summaryInstructions,
+                user: AIAssistantPrompts.summaryPrompt(text: promptText, maxChars: 240),
+                temperature: 0.2, maxTokens: 256)
+        }
+        if let a = abstractText, !a.isEmpty { abstract = a }
+        let usedEngine: AIEngineKind = useFM ? .foundationModels : .externalAPI
+        // 若所有生成都失败（引擎结果与原抽取式完全一致），保持引擎标注为 extractive
+        let changed = abstract != baseline.abstract || zip(sections, baseline.sections).contains { $0.summary != $1.summary }
+        return AISummary(title: baseline.title, abstract: abstract, sections: sections,
+                         engine: changed ? usedEngine : .extractive)
+    }
+}
+
 // MARK: - FoundationModels 可选隔离桥接
 
 #if canImport(FoundationModels)
@@ -571,22 +669,19 @@ enum FoundationModelsBridge {
             }
         }
     }
+
+    /// 真正调用设备端 LanguageModelSession 生成文本（零上传、全程离线）。
+    /// - 每次调用新建 session，配置低温度以减少幻觉；失败（超上下文/速率限制等）抛出由上层降级。
+    static func generate(instructions: String, prompt: String, temperature: Double = 0.2) async throws -> String {
+        let session = LanguageModelSession(instructions: instructions)
+        var options = GenerationOptions(temperature: temperature)
+        options.maximumResponseTokens = 512
+        let response = try await session.respond(to: prompt, options: options)
+        let text = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw ExternalAIError.emptyResponse }
+        return text
+    }
 }
 #endif
 
-/// 外部 API 配置存取（Key 只存 Keychain；这里只提供配置读写与默认关闭状态）。
-public enum ExternalAIConfigStore {
-    private static let defaultsKey = "GerbeePDF.externalAI.config"
-    public static func load() -> ExternalAIConfig {
-        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
-              let cfg = try? JSONDecoder().decode(ExternalAIConfig.self, from: data) else {
-            return ExternalAIConfig()
-        }
-        return cfg
-    }
-    public static func save(_ config: ExternalAIConfig) {
-        if let data = try? JSONEncoder().encode(config) {
-            UserDefaults.standard.set(data, forKey: defaultsKey)
-        }
-    }
-}
+

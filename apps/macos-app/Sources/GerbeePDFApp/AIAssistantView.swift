@@ -21,16 +21,19 @@ struct AIAssistantSheet: View {
     @State private var toc: [TOCOutline] = []
     @State private var exportMessage = ""
     @State private var useOCR = false
+    @State private var generating = false
+    @State private var externalReady = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("AI 助手（本地优先）").font(.title2.bold())
                 Spacer()
-                Label(availability.engine.displayName, systemImage: availability.available ? "checkmark.seal.fill" : "cpu")
-                    .font(.caption).foregroundStyle(availability.available ? .green : .secondary)
+                let eff = externalReady && availability.engine != .foundationModels ? AIEngineKind.externalAPI : availability.engine
+                Label(eff.displayName, systemImage: availability.available || externalReady ? "checkmark.seal.fill" : "cpu")
+                    .font(.caption).foregroundStyle(availability.available || externalReady ? .green : .secondary)
             }
-            Text(availability.reason).font(.caption).foregroundStyle(.secondary)
+            Text(engineReason).font(.caption).foregroundStyle(.secondary)
             Picker("功能", selection: $tab) {
                 Text("AI 问答").tag(0); Text("长文档总结").tag(1); Text("智能目录").tag(2)
             }.pickerStyle(.segmented).frame(width: 320)
@@ -50,7 +53,26 @@ struct AIAssistantSheet: View {
             default: tocView
             }
         }.padding(22).frame(width: 760, height: 620)
-            .onAppear { availability = AIAssistantService.availability() }
+            .onAppear { refreshAvailability() }
+    }
+
+    private var engineReason: String {
+        let cfg = ExternalAIConfigStore.load()
+        if availability.engine == .foundationModels { return availability.reason }
+        if ExternalAIUploadGate.isReady(config: cfg, hasAPIKey: ExternalAIConfigStore.hasAPIKey()) {
+            return "Apple 本地模型不可用（\(availability.reason)）；将使用已确认的外部 API"
+        }
+        if ExternalAIUploadGate.needsConfirmation(config: cfg) {
+            return availability.reason + "；外部 API 尚未确认上传，暂不使用"
+        }
+        return availability.reason
+    }
+
+    private func refreshAvailability() {
+        availability = AIAssistantService.availability()
+        let cfg = ExternalAIConfigStore.load()
+        externalReady = availability.engine != .foundationModels
+            && ExternalAIUploadGate.isReady(config: cfg, hasAPIKey: ExternalAIConfigStore.hasAPIKey())
     }
 
     // MARK: 问答
@@ -70,7 +92,9 @@ struct AIAssistantSheet: View {
             HStack {
                 TextField("针对当前文档提问…", text: $question).textFieldStyle(.roundedBorder)
                     .onSubmit { ask() }
-                Button("发送") { ask() }.buttonStyle(.borderedProminent).disabled(question.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button("发送") { ask() }.buttonStyle(.borderedProminent)
+                    .disabled(question.trimmingCharacters(in: .whitespaces).isEmpty || generating)
+                if generating { ProgressView().controlSize(.small) }
             }
         }
     }
@@ -79,7 +103,8 @@ struct AIAssistantSheet: View {
     private var summaryView: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Button("生成摘要") { generateSummary() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil || loading)
+                Button("生成摘要") { generateSummary() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil || loading || generating)
+                if generating { ProgressView().controlSize(.small) }
                 if let s = summary {
                     Button("导出 Markdown…") { exportSummary(s) }.controlSize(.small)
                     Text("引擎：\(s.engine.displayName)").font(.caption).foregroundStyle(.secondary)
@@ -207,18 +232,35 @@ struct AIAssistantSheet: View {
 
     private func ask() {
         let q = question
-        guard !q.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        guard !q.trimmingCharacters(in: .whitespaces).isEmpty, !generating else { return }
         ensureChunks {
-            let a = AIAssistantService.answer(question: q, chunks: chunks)
-            history.append(a)
-            question = ""
+            generating = true
+            let snapshot = chunks
+            Task {
+                let a = await AIAssistantService.answerAsync(question: q, chunks: snapshot)
+                await MainActor.run {
+                    history.append(a)
+                    question = ""
+                    generating = false
+                    refreshAvailability()
+                }
+            }
         }
     }
 
     private func generateSummary() {
+        guard !generating else { return }
         ensureChunks {
-            let s = AIAssistantService.summarize(chunks: chunks)
-            summary = s
+            generating = true
+            let snapshot = chunks
+            Task {
+                let s = await AIAssistantService.summarizeAsync(chunks: snapshot)
+                await MainActor.run {
+                    summary = s
+                    generating = false
+                    refreshAvailability()
+                }
+            }
         }
     }
 

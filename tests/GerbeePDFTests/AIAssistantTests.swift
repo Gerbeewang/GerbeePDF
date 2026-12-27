@@ -144,3 +144,131 @@ final class AIAssistantTests: XCTestCase {
         XCTAssertLessThanOrEqual(s.sections.count, 12, "长文档章节数应受限")
     }
 }
+
+extension AIAssistantTests {
+    func testKeychainRoundtripIsolated() {
+        let store = KeychainStore(service: "com.gerbeepdf.tests.\(UUID().uuidString)", account: "api-key")
+        XCTAssertFalse(store.exists())
+        XCTAssertNil(store.string())
+        XCTAssertTrue(store.setString("sk-test-123"))
+        XCTAssertTrue(store.exists())
+        XCTAssertEqual(store.string(), "sk-test-123")
+        XCTAssertTrue(store.setString("sk-test-456"), "覆盖已有 Key 应更新成功")
+        XCTAssertEqual(store.string(), "sk-test-456")
+        XCTAssertTrue(store.delete())
+        XCTAssertFalse(store.exists())
+        XCTAssertTrue(store.delete(), "重复删除应幂等成功")
+    }
+
+    func testExternalConfigDoesNotPersistKeyAndConfirmationGate() {
+        let suite = "GerbeePDF.tests.externalAI.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // 1) 默认关闭
+        let initial = ExternalAIConfigStore.load(defaults: defaults)
+        XCTAssertFalse(initial.enabled)
+        XCTAssertFalse(initial.uploadConfirmed)
+
+        // 2) 开启但未确认：上传门禁要求确认；带 Key 也不能直接 ready
+        let unconfirmed = ExternalAIConfig(enabled: true, baseURL: "https://api.example.com/v1", model: "m", uploadConfirmed: false)
+        XCTAssertTrue(ExternalAIUploadGate.needsConfirmation(config: unconfirmed))
+        XCTAssertFalse(ExternalAIUploadGate.isReady(config: unconfirmed, hasAPIKey: true))
+
+        // 3) 确认后 ready
+        var confirmed = unconfirmed
+        confirmed.uploadConfirmed = true
+        XCTAssertFalse(ExternalAIUploadGate.needsConfirmation(config: confirmed))
+        XCTAssertTrue(ExternalAIUploadGate.isReady(config: confirmed, hasAPIKey: true))
+        XCTAssertFalse(ExternalAIUploadGate.isReady(config: confirmed, hasAPIKey: false), "无 Key 不可用")
+        var noURL = confirmed; noURL.baseURL = " "
+        XCTAssertFalse(ExternalAIUploadGate.isReady(config: noURL, hasAPIKey: true))
+
+        // 4) 持久化到 UserDefaults 的 JSON 绝不能包含 API Key / 不持久化 hasAPIKey
+        let cfgWithFlag = ExternalAIConfig(enabled: true, baseURL: "https://api.example.com/v1", model: "m", hasAPIKey: true, uploadConfirmed: true)
+        ExternalAIConfigStore.save(cfgWithFlag, defaults: defaults)
+        let raw = defaults.data(forKey: "GerbeePDF.externalAI.config")!
+        let json = String(data: raw, encoding: .utf8) ?? ""
+        XCTAssertFalse(json.contains("hasAPIKey"), "hasAPIKey 仅展示用，不应写入配置")
+        XCTAssertFalse(json.contains("sk-"))
+        let loaded = ExternalAIConfigStore.load(defaults: defaults)
+        XCTAssertTrue(loaded.enabled)
+        XCTAssertTrue(loaded.uploadConfirmed)
+        XCTAssertEqual(loaded.baseURL, "https://api.example.com/v1")
+
+        // 5) 关闭重置确认状态
+        ExternalAIConfigStore.disableAndResetConfirmation(defaults: defaults)
+        let reset = ExternalAIConfigStore.load(defaults: defaults)
+        XCTAssertFalse(reset.enabled)
+        XCTAssertFalse(reset.uploadConfirmed)
+    }
+
+    func testExternalClientRequestAndResponseParsing() throws {
+        let cfg = ExternalAIConfig(enabled: true, baseURL: "https://api.example.com/v1/", model: "gpt-test", uploadConfirmed: true)
+        let req = try ExternalAIClient.makeRequest(config: cfg, apiKey: "sk-secret", system: "sys", user: "usr")
+        XCTAssertEqual(req.httpMethod, "POST")
+        XCTAssertEqual(req.url?.absoluteString, "https://api.example.com/v1/chat/completions")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer sk-secret")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        let body = try JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as! [String: Any]
+        XCTAssertEqual(body["model"] as? String, "gpt-test")
+        XCTAssertEqual(body["stream"] as? Bool, false)
+        XCTAssertEqual((body["temperature"] as? Double) ?? -1, 0.2, accuracy: 0.001)
+        let msgs = body["messages"] as? [[String: String]]
+        XCTAssertEqual(msgs?.map { $0["role"] }, ["system", "user"])
+
+        // 已含 /chat/completions 不重复拼接；非法 scheme 抛错；空配置抛 notConfigured
+        var full = cfg; full.baseURL = "http://localhost:8080/chat/completions"
+        XCTAssertEqual(try ExternalAIClient.makeRequest(config: full, apiKey: "k", system: "s", user: "u").url?.absoluteString,
+                       "http://localhost:8080/chat/completions")
+        var bad = cfg; bad.baseURL = "ftp://example.com"
+        XCTAssertThrowsError(try ExternalAIClient.makeRequest(config: bad, apiKey: "k", system: "s", user: "u"))
+        var empty = cfg; empty.model = ""
+        XCTAssertThrowsError(try ExternalAIClient.makeRequest(config: empty, apiKey: "k", system: "s", user: "u"))
+
+        // 解析 OpenAI 兼容响应
+        let ok = #"{"choices":[{"message":{"role":"assistant","content":" 答案 [p2] "}}]}"#
+        XCTAssertEqual(try ExternalAIClient.parseContent(from: Data(ok.utf8)), "答案 [p2]")
+        XCTAssertThrowsError(try ExternalAIClient.parseContent(from: Data(#"{"choices":[]}"#.utf8)))
+        XCTAssertThrowsError(try ExternalAIClient.parseContent(from: Data("not json".utf8)))
+    }
+
+    func testAsyncAnswerFallsBackWithoutExternalConsent() async throws {
+        let pdf = tmp.appendingPathComponent("report.pdf")
+        try Self.makeDocPDF(pdf)
+        let layout = try LayoutAnalyzer.analyze(url: pdf)
+        let chunks = DocumentIndexer.chunk(layout: layout)
+        // 外部配置开启但未确认 → 不允许联网，异步回答仍走抽取式且带引用
+        let unconfirmed = ExternalAIConfig(enabled: true, baseURL: "http://127.0.0.1:1", model: "m", uploadConfirmed: false)
+        let a = await AIAssistantService.answerAsync(question: "2026年营收是多少？", chunks: chunks,
+                                                     config: unconfirmed, externalAPIKey: "sk-x")
+        XCTAssertTrue(a.grounded)
+        XCTAssertEqual(a.engine, .extractive, "未确认上传时不得调用外部 API，应降级抽取式")
+        XCTAssertTrue(a.answer.contains("1234") || a.answer.contains("营收"))
+        XCTAssertTrue(a.citations.contains { $0.pageIndex == 1 })
+
+        // 已确认 + 但端点不可达 → 仍降级抽取式，不崩溃
+        let confirmed = ExternalAIConfig(enabled: true, baseURL: "http://127.0.0.1:1/v1", model: "m", uploadConfirmed: true)
+        let b = await AIAssistantService.answerAsync(question: "2026年营收是多少？", chunks: chunks,
+                                                     config: confirmed, externalAPIKey: "sk-x", allowExternal: true)
+        XCTAssertEqual(b.engine, .extractive)
+        XCTAssertTrue(b.grounded)
+
+        // 摘要异步兜底
+        let s = await AIAssistantService.summarizeAsync(chunks: chunks, config: unconfirmed, externalAPIKey: "sk-x")
+        XCTAssertFalse(s.abstract.isEmpty)
+        XCTAssertGreaterThanOrEqual(s.sections.count, 2)
+    }
+
+    func testPromptsTruncateAndQAPromptFormat() {
+        let hit = RetrievalHit(chunk: DocumentChunk(pageIndex: 1, text: "营收 1234 万元", heading: "财务", order: 0), score: 1, snippet: "营收 1234 万元")
+        let p = AIAssistantPrompts.qaPrompt(question: "营收？", hits: [hit])
+        XCTAssertTrue(p.contains("[p2]"))
+        XCTAssertTrue(p.contains("营收 1234 万元"))
+        XCTAssertTrue(p.contains("营收？"))
+        XCTAssertTrue(AIAssistantPrompts.qaInstructions.contains("[p"))
+        let t = AIAssistantPrompts.truncate(String(repeating: "字", count: 20), maxChars: 5)
+        XCTAssertEqual(t.count, 6)
+        XCTAssertTrue(t.hasSuffix("…"))
+    }
+}
