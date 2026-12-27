@@ -65,6 +65,7 @@ func printUsage() {
       repair <pdf> --out <pdf> [--diagnose-only] [--report report.json] [--strength light|standard|salvage] [--allow-permission-bypass] [--deskew] [--password pw]
       flatten <pdf> --out <pdf> [--pages 1-3] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--keep-metadata]
       color <pdf> --mode grayscale|invert|adjust|cmyk --out <pdf> [--keep-vector] [--binarize 180] [--background-only] [--brightness 0] [--contrast 1] [--saturation 1] [--dpi 150]
+      bleed <pdf> --out <pdf> [--bleed 3mm] [--mode extend|marks] [--fill edge|scale|white] [--marks crop,fold,register,colorbar,info] [--fold-at 105mm] [--mark-area 5mm]
       metadata <pdf> --out <pdf> [--title T] [--author A] [--subject S] [--keywords "k1,k2"] [--created YYYY-MM-DD] [--modified YYYY-MM-DD] [--out-dir <目录>]
       prepress <pdf> --out <pdf> [--flatten] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--grayscale|--invert] [--keep-vector] [--binarize 180] [--background-only] [--title T]
       compare <left.pdf> <right.pdf> [--mode both|text|visual] [--threshold 0.01] [--pages 1-10] [--dpi 150] [--pair index|smart] [--no-denoise] [--shift 1] [--ocr] [--out report.md] [--json report.json] [--pdf-highlight report.pdf]
@@ -681,6 +682,18 @@ case "color":
     do {
         try ColorService.convert(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
         print("\(mode.displayName)完成 -> \(outPath)")
+    } catch { fail(error.localizedDescription) }
+
+case "bleed":
+    guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf> [--bleed 3mm]") }
+    do {
+        let opts = try BleedService.parseCLI(bleed: flags["bleed"], mode: flags["mode"], fill: flags["fill"],
+                                             marks: flags["marks"], foldAt: flags["fold-at"])
+        let r = try BleedService.apply(url: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath),
+                                       options: opts, password: password)
+        print(String(format: "出血完成：%d 页，成品框 %.1f×%.1f pt，出血框 %.1f×%.1f pt，MediaBox %.1f×%.1f pt -> %@",
+                     r.pageCount, r.trimBox.width, r.trimBox.height, r.bleedBox.width, r.bleedBox.height,
+                     r.mediaBox.width, r.mediaBox.height, outPath))
     } catch { fail(error.localizedDescription) }
 
 case "metadata":

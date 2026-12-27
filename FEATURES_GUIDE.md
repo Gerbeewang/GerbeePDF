@@ -49,6 +49,7 @@
 | 小册子（对折装订） | 点「更多」→「小册子」→ 选 **2 页/张（对折）或 4 页/张（2×2，页序 8,1,2,7 / 6,3,4,5）**、纸张方向、页间距/外边距 mm、页范围 → 勾选折线 / 裁切线 / 自动旋转 → 查看**页序预览** → 点「生成小册子」。页数自动补足；原文件不修改。 |
 | 海报分块 | 点「更多」→「海报分块」→ 拖动「放大倍数」（如 2× 得 2×2 = 4 块）→ 可关闭自动行列改填列 / 行、设分块重叠 → 点「生成海报分块」，得到可拼接打印的 PDF。 |
 | 一页拆两半 | 点「更多」→「一页拆两半」→ 选「左右对半（竖切）」或「上下对半（横切）」→ 点「拆分为两页/原页」。 |
+| 出血位与裁切线 | 点「更多」→「出血与裁切线」→ 设出血宽度（mm，默认 3）、模式（扩出血 / 只加标记）、出血填充（边缘延展 / 放大裁切 / 留白）→ 勾选裁切线 / 折线（可设位置 mm）/ 套准十字 / 色标条 / 页面信息 → 查看几何预览 → 点「生成出血/裁切线 PDF」。输出会写入 TrimBox / BleedBox，成品区内容保持矢量不变。 |
 
 ## 五、批注、表单与签章
 
@@ -150,6 +151,7 @@
 | 小册子 | `gerbeepdf booklet file.pdf --out booklet.pdf [--per-sheet 2|4] [--paper a4] [--landscape] [--marks] [--fold] [--pages 1-8]` |
 | 海报分块 | `gerbeepdf poster file.pdf --out poster.pdf --scale 2` |
 | 一页拆两半 | `gerbeepdf halve file.pdf --out half.pdf --vertical` |
+| 出血位与裁切线 | `gerbeepdf bleed file.pdf --out out.pdf [--bleed 3mm] [--mode extend|marks] [--fill edge|scale|white] [--marks crop,fold,register,colorbar,info] [--fold-at 105mm] [--mark-area 5mm]` |
 | 修复 PDF | `gerbeepdf repair broken.pdf --out fixed.pdf [--diagnose-only] [--strength light|standard|salvage] [--report report.json] [--deskew] [--allow-permission-bypass]` |
 | 拍平批注表单 | `gerbeepdf flatten file.pdf --out flat.pdf [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--keep-metadata]` |
 | 颜色与色域 | `gerbeepdf color file.pdf --mode grayscale --out gray.pdf [--keep-vector] [--binarize 180] [--background-only]`（`invert/adjust/cmyk`） |

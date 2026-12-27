@@ -135,6 +135,7 @@ final class AppState: ObservableObject {
     @Published var showRenameSheet = false
     @Published var showInterleaveSheet = false
     @Published var showMarkdownExportSheet = false
+    @Published var showBleedSheet = false
 
     // 任务队列（并发请求排队执行，不丢弃）
     private struct QueuedTask {
