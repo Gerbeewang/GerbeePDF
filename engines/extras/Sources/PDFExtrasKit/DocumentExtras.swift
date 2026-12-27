@@ -155,11 +155,11 @@ public enum PDFRepairService {
                 }
             }
             let rewritten = rewritePagesViaPDFKit(doc: doc, to: outputURL, deskew: options.deskewScans, progress: progress)
-            if rewritten.wrote > 0 {
+            if rewritten.wrote > 0 && rewritten.written {
                 var pagesAfter = rewritten.wrote
                 var rasterized = rewritten.rasterizedPages
                 var skipped = rewritten.skippedPages
-                // 标准/尽力抢救：对重写失败的页继续尝试栅格化兜底
+                // 标准/尽力抢救：对重写失败的页继续尝试栅格化兜底，并真正写回输出 PDF
                 if options.strength != .light && !skipped.isEmpty {
                     let salvage = salvagePages(doc: doc, failedPages: skipped, outputURL: outputURL)
                     rasterized.append(contentsOf: salvage.rasterized)
@@ -254,6 +254,7 @@ public enum PDFRepairService {
         var skippedPages: [Int] = []
         var rasterizedPages: [Int] = []
         var deskewedPages: [String] = []
+        var written = false
     }
 
     private static func rewritePagesViaPDFKit(doc: PDFDocument, to url: URL, deskew: Bool,
@@ -284,7 +285,7 @@ public enum PDFRepairService {
             progress?(Double(i + 1) / Double(max(1, total)))
         }
         guard fresh.pageCount > 0 else { return outcome }
-        if fresh.write(to: url) { return outcome }
+        outcome.written = fresh.write(to: url)
         return outcome
     }
 
@@ -328,14 +329,23 @@ public enum PDFRepairService {
     }
 
     private static func salvagePages(doc: PDFDocument, failedPages: [Int], outputURL: URL) -> (rasterized: [Int], skipped: [Int]) {
-        // 当前输出已经写入了成功页；这里将失败页栅格化追加？重写阶段已对失败页栅格化，此函数仅用于兜底再尝试
+        // 将失败页栅格化为位图页并真正追加写回输出 PDF（不再假修复）
         var rasterized: [Int] = []
         var skipped: [Int] = []
+        guard let existing = PDFDocument(url: outputURL) else {
+            return ([], failedPages)
+        }
         for i in failedPages {
-            if let page = doc.page(at: i), let _ = rasterizedPDFPage(from: page, pageIndex: i) {
-                rasterized.append(i)
-            } else {
-                skipped.append(i)
+            guard let page = doc.page(at: i), let flat = rasterizedPDFPage(from: page, pageIndex: i) else {
+                skipped.append(i); continue
+            }
+            existing.insert(flat, at: existing.pageCount)
+            rasterized.append(i)
+        }
+        if !rasterized.isEmpty {
+            if !existing.write(to: outputURL) {
+                // 写失败则撤销该次抢救记录，避免虚报页数
+                return ([], failedPages)
             }
         }
         return (rasterized, skipped)
@@ -646,16 +656,20 @@ public enum PDFRepairService {
     /// 解压 FlateDecode 流：先按 PDF 标准的 zlib 容器（2 字节头 + adler32）解压；
     /// 失败时退回裸 deflate（COMPRESSION_ZLIB 在苹果平台上期望无 zlib 头）与去掉尾部的尝试。
     public static func inflateFlate(_ data: Data) -> Data? {
-        guard data.count >= 2 else { return nil }
         let bytes = [UInt8](data)
+        guard bytes.count >= 2 else { return nil }
         let isZlib = (bytes[0] & 0x0F) == 8 && ((Int(bytes[0]) << 8 | Int(bytes[1])) % 31 == 0)
         if isZlib {
-            // 剥离 2 字节 zlib 头与 4 字节 adler32 尾，喂给苹果的 raw deflate 解压器
-            let body = Array(bytes[2..<(bytes.count - 4)])
-            if let decoded = rawInflate(body) { return decoded }
-            // 某些生成器尾部不完整：尝试不带 adler 尾剥离
-            let bodyNoTail = Array(bytes[2...])
-            if let decoded = rawInflate(bodyNoTail) { return decoded }
+            if bytes.count > 6 {
+                // 剥离 2 字节 zlib 头与 4 字节 adler32 尾，喂给苹果的 raw deflate 解压器
+                let body = Array(bytes[2..<(bytes.count - 4)])
+                if let decoded = rawInflate(body) { return decoded }
+            }
+            // 尾部不完整/截断：尝试不剥离 adler 尾
+            if bytes.count > 2 {
+                let bodyNoTail = Array(bytes[2...])
+                if let decoded = rawInflate(bodyNoTail) { return decoded }
+            }
         }
         if let decoded = rawInflate(bytes) { return decoded }
         return nil
