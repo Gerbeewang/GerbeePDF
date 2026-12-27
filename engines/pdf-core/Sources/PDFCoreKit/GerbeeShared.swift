@@ -19,6 +19,7 @@ public enum GerbeeShared {
             case quickMerge    // 快速合并为 PDF
             case compress      // 压缩 PDF
             case exportImages  // 导出为图片
+            case renameBatch   // 按内容批量重命名
         }
         public var id: String
         public var action: Action

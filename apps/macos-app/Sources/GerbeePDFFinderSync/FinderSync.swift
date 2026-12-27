@@ -81,6 +81,11 @@ final class GerbeePDFFinderSync: FIFinderSync {
         if !pdfs.isEmpty {
             specs.append(MenuItemSpec(title: "导出为图片", action: .exportImages, image: NSImage(systemSymbolName: "photo.on.rectangle", accessibilityDescription: nil)))
         }
+
+        // 按内容批量重命名（PDF ≥ 1）
+        if !pdfs.isEmpty {
+            specs.append(MenuItemSpec(title: "按内容批量重命名…", action: .renameBatch, image: NSImage(systemSymbolName: "pencil.and.outline", accessibilityDescription: nil)))
+        }
         return specs
     }
 
@@ -119,6 +124,7 @@ final class GerbeePDFFinderSync: FIFinderSync {
         case .quickMerge: return "正在合并 \(count) 个文件为 PDF…"
         case .compress: return "正在压缩 PDF…"
         case .exportImages: return "正在导出图片…"
+        case .renameBatch: return "正在按内容批量重命名…"
         }
     }
 

@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+import XCTest
+import PDFKit
+import CoreGraphics
+import AppKit
+@testable import PDFCoreKit
+@testable import PDFCompressKit
+
+/// #3 精确体积控制：连续参数二分求解落在目标 ±2%，严格 ≤、达不到时报告最小可达、保留文本层、保留原文件兜底。
+final class SizeTargetTests: XCTestCase {
+    private var tmp: URL!
+
+    override func setUpWithError() throws {
+        tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-size-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: tmp)
+    }
+
+    /// 生成带噪声大图的多页 PDF（可压缩空间大）。
+    static func makeNoisyPDF(_ url: URL, pages: Int = 3, side: Int = 900) throws {
+        let w = side, h = side
+        var px = [UInt8](repeating: 0, count: w * h * 3)
+        var state: UInt32 = 0x12345678
+        for i in 0..<px.count {
+            state = state &* 1664525 &+ 1013904223
+            px[i] = UInt8((state >> 16) & 0xFF)
+        }
+        // 降低一点随机度使 JPEG 可压缩（保留渐变纹理）
+        for y in 0..<h { for x in 0..<w {
+            let o = (y * w + x) * 3
+            px[o] = UInt8((x + y) % 256)
+            px[o + 1] = UInt8((x * 2) % 256)
+            px[o + 2] = px[o] ^ 120
+        }}
+        let provider = CGDataProvider(data: Data(px) as CFData)!
+        let cg = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: w * 3,
+                         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: 0),
+                         provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+        // 先写 JPEG 再嵌入，保证原文件大
+        let jdata = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(jdata, "public.jpeg" as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+        CGImageDestinationFinalize(dest)
+        let jcg = CGImageSourceCreateImageAtIndex(CGImageSourceCreateWithData(jdata, nil)!, 0, nil)!
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let ctx = CGContext(url as CFURL, mediaBox: &box, nil)!
+        for _ in 0..<pages {
+            ctx.beginPDFPage(nil)
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(box)
+            ctx.draw(jcg, in: box)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+    }
+
+    func testExactTargetWithinTolerance() throws {
+        let src = tmp.appendingPathComponent("noisy.pdf")
+        try Self.makeNoisyPDF(src)
+        let orig = (try FileManager.default.attributesOfItem(atPath: src.path)[.size] as? NSNumber)?.int64Value ?? 0
+        XCTAssertGreaterThan(orig, 50_000)
+        let out = tmp.appendingPathComponent("out.pdf")
+        let target = orig / 2
+        let r = try SizeTargetSolver.solve(inputURL: src, outputURL: out,
+                                           options: .init(targetBytes: target, tolerancePercent: 2.0, strictBelow: false, preferQuality: true))
+        XCTAssertTrue(r.reached, "应达成 ±2% 目标，误差 \(r.errorPercent)%，note=\(r.note)")
+        XCTAssertLessThanOrEqual(r.finalBytes, Int64(Double(target) * 1.02) + 1)
+        XCTAssertGreaterThanOrEqual(r.finalBytes, Int64(Double(target) * 0.98) - 1)
+        XCTAssertLessThanOrEqual(abs(r.errorPercent), 2.2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: out.path))
+        let doc = try PDFDocumentService.open(url: out)
+        XCTAssertEqual(doc.pageCount, 3)
+    }
+
+    func testStrictBelowTarget() throws {
+        let src = tmp.appendingPathComponent("noisy.pdf")
+        try Self.makeNoisyPDF(src, pages: 2, side: 700)
+        let orig = (try FileManager.default.attributesOfItem(atPath: src.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let target = orig / 3
+        let out = tmp.appendingPathComponent("strict.pdf")
+        let r = try SizeTargetSolver.solve(inputURL: src, outputURL: out,
+                                           options: .init(targetBytes: target, tolerancePercent: 2.0, strictBelow: true))
+        XCTAssertTrue(r.reached, "严格 ≤ 目标应达成：\(r.finalBytes) <= \(target)")
+        XCTAssertLessThanOrEqual(r.finalBytes, target)
+        // 不应过度压缩（远小于目标）
+        XCTAssertGreaterThan(r.finalBytes, Int64(Double(target) * 0.5), "strict 模式也不应过度压缩到远小于目标")
+    }
+
+    func testUnreachableTargetReportsMinimum() throws {
+        let src = tmp.appendingPathComponent("small.pdf")
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let ctx = CGContext(src as CFURL, mediaBox: &box, nil)!
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(box)
+        let attr = NSAttributedString(string: "Tiny vector", attributes: [.font: NSFont.systemFont(ofSize: 20)])
+        ctx.textPosition = CGPoint(x: 40, y: 400)
+        CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+        ctx.endPDFPage(); ctx.closePDF()
+        let out = tmp.appendingPathComponent("tiny-out.pdf")
+        // 目标 1KB 不可达
+        let r = try SizeTargetSolver.solve(inputURL: src, outputURL: out,
+                                           options: .init(targetBytes: 1024, tolerancePercent: 2.0))
+        XCTAssertFalse(r.reached)
+        XCTAssertTrue(r.keptOriginal, "栅格化无法更小时应保留原文件")
+        XCTAssertTrue(r.note.contains("保留原文件") || r.note.contains("最小可达"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: out.path))
+    }
+
+    func testKeepTextLayerPreserved() throws {
+        let src = tmp.appendingPathComponent("text.pdf")
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let ctx = CGContext(src as CFURL, mediaBox: &box, nil)!
+        for i in 0..<2 {
+            ctx.beginPDFPage(nil)
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(box)
+            let attr = NSAttributedString(string: "Exact solver text page \(i + 1)", attributes: [.font: NSFont.systemFont(ofSize: 22)])
+            ctx.textPosition = CGPoint(x: 40, y: 500)
+            CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+        let out = tmp.appendingPathComponent("text-out.pdf")
+        let r = try SizeTargetSolver.solve(inputURL: src, outputURL: out,
+                                           options: .init(targetBytes: 20_000, tolerancePercent: 5.0, keepTextLayer: true))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: out.path))
+        let doc = try PDFDocumentService.open(url: out)
+        let text = doc.page(at: 0)?.string ?? ""
+        if !r.keptOriginal {
+            XCTAssertTrue(text.contains("Exact solver text page 1"), "保留文本层后文字应仍可搜索，实际：\(text)")
+        }
+    }
+}
+
+extension SizeTargetTests {
+    func testCancellationThrows() throws {
+        let src = tmp.appendingPathComponent("noisy.pdf")
+        try Self.makeNoisyPDF(src, pages: 1, side: 300)
+        let opts = SizeTargetSolver.Options(targetBytes: 100_000, isCancelled: { true })
+        XCTAssertThrowsError(try SizeTargetSolver.solve(inputURL: src, outputURL: tmp.appendingPathComponent("cancel.pdf"), options: opts)) { err in
+            guard case PDFEngineError.cancelled = err else { return XCTFail("应抛出 cancelled，实际：\(err)") }
+        }
+    }
+}

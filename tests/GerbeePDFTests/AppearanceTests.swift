@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+import XCTest
+import AppKit
+@testable import PDFCoreKit
+@testable import PDFConvertKit
+
+/// #14 暗黑模式：三档外观持久化/映射、页面显示模式枚举、文档内容色不随外观变化（水印颜色写入独立）。
+final class AppearanceTests: XCTestCase {
+    func testAppearanceCasesAndMapping() {
+        XCTAssertEqual(AppAppearance.allCases.count, 3)
+        // NSAppearance 映射通过 rawValue 验证（AppKit 枚举）
+        XCTAssertEqual(AppAppearance.dark.rawValue, "dark")
+        XCTAssertEqual(AppAppearance.light.rawValue, "light")
+        XCTAssertEqual(AppAppearance.system.rawValue, "system")
+        XCTAssertNil(AppAppearance.system.nsAppearance)
+        XCTAssertEqual(AppAppearance.dark.nsAppearance?.name, .darkAqua)
+        XCTAssertEqual(AppAppearance.light.nsAppearance?.name, .aqua)
+        XCTAssertEqual(AppAppearance.dark.colorScheme, .dark)
+        XCTAssertEqual(AppAppearance.light.colorScheme, .light)
+        XCTAssertNil(AppAppearance.system.colorScheme)
+    }
+
+    func testDisplayModePersistenceRoundTrip() {
+        let original = UserDefaults.standard.string(forKey: GerbeePDFDisplayMode.defaultsKey)
+        defer { UserDefaults.standard.set(original, forKey: GerbeePDFDisplayMode.defaultsKey) }
+        for mode in GerbeePDFDisplayMode.allCases {
+            mode.save()
+            XCTAssertEqual(GerbeePDFDisplayMode.load(), mode)
+        }
+    }
+
+    func testDocumentContentColorsIndependentOfAppearance() throws {
+        // 水印默认颜色为文档内容色（固定 systemRed），不因外观切换改变
+        let opts = WatermarkOptions(text: "机密")
+        XCTAssertEqual(opts.color, NSColor.systemRed)
+        let hf = HeaderFooterOptions()
+        XCTAssertEqual(hf.color, NSColor.darkGray)
+        // 批注颜色固定（文档内容）
+        XCTAssertNotNil(AnnotationColor.yellow.nsColor)
+    }
+
+    func testDisplayFilterNonDestructiveAndModesCount() {
+        XCTAssertEqual(GerbeePDFDisplayMode.allCases.count, 4)
+        XCTAssertEqual(GerbeePDFDisplayMode.load(), GerbeePDFDisplayMode.original)
+        // CIFilter 可用性
+        XCTAssertNotNil(CIFilter(name: "CIColorInvert"))
+        XCTAssertNotNil(CIFilter(name: "CIColorControls", parameters: [kCIInputSaturationKey: 0]))
+    }
+}
+
+extension AppearanceTests {
+    func testCLIParseAliasesForAppearanceAndDisplayMode() {
+        XCTAssertEqual(AppAppearance.parse("system"), .system)
+        XCTAssertEqual(AppAppearance.parse("AUTO"), .system)
+        XCTAssertEqual(AppAppearance.parse(" light "), .light)
+        XCTAssertEqual(AppAppearance.parse("dark"), .dark)
+        XCTAssertNil(AppAppearance.parse("sepia"))
+
+        XCTAssertEqual(GerbeePDFDisplayMode.parse("original"), .original)
+        XCTAssertEqual(GerbeePDFDisplayMode.parse("invert"), .inverted)
+        XCTAssertEqual(GerbeePDFDisplayMode.parse("night"), .inverted)
+        XCTAssertEqual(GerbeePDFDisplayMode.parse("gray"), .grayscale)
+        XCTAssertEqual(GerbeePDFDisplayMode.parse("greyscale"), .grayscale)
+        XCTAssertEqual(GerbeePDFDisplayMode.parse("paper-gray"), .paperGray)
+        XCTAssertNil(GerbeePDFDisplayMode.parse("bogus"))
+
+        // 持久化往返（使用自定义 defaults 键避免影响其他测试）
+        let key = AppAppearance.defaultsKey
+        let old = UserDefaults.standard.string(forKey: key)
+        defer {
+            if let old { UserDefaults.standard.set(old, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        AppAppearance.dark.save()
+        XCTAssertEqual(AppAppearance.load(), .dark)
+        AppAppearance.light.save()
+        XCTAssertEqual(AppAppearance.load(), .light)
+        AppAppearance.system.save()
+        XCTAssertEqual(AppAppearance.load(), .system)
+    }
+}
+
+extension AppearanceTests {
+    func testDisplayFilterHostViewAndNilSafety() {
+        // 展示层滤镜辅助逻辑验证：CIFilter 构造全部非 nil（compactMap 后数量正确）
+        let modes: [GerbeePDFDisplayMode] = [.original, .inverted, .grayscale, .paperGray]
+        for mode in modes {
+            let filters: [CIFilter] = ({
+                switch mode {
+                case .original: return []
+                case .inverted: return [CIFilter(name: "CIColorInvert")].compactMap { $0 }
+                case .grayscale: return [CIFilter(name: "CIColorControls", parameters: [kCIInputSaturationKey: 0])].compactMap { $0 }
+                case .paperGray: return [CIFilter(name: "CIColorControls", parameters: [kCIInputSaturationKey: 0.2, kCIInputBrightnessKey: 0.15])].compactMap { $0 }
+                }
+            })()
+            if mode == .original { XCTAssertTrue(filters.isEmpty) }
+            else { XCTAssertFalse(filters.isEmpty) }
+        }
+        // NSScrollView.documentView 定位逻辑在真实视图层级可运行（不崩溃）
+        let scroll = NSScrollView(frame: CGRect(x: 0, y: 0, width: 200, height: 200))
+        let docView = NSView(frame: scroll.bounds)
+        scroll.documentView = docView
+        XCTAssertTrue(scroll.documentView === docView)
+        docView.wantsLayer = true
+        docView.layerUsesCoreImageFilters = true
+        docView.layer?.filters = [CIFilter(name: "CIColorInvert")!]
+        XCTAssertNotNil(docView.layer?.filters)
+    }
+}

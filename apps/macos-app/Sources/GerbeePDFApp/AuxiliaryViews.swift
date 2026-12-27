@@ -353,6 +353,8 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             generalTab.tabItem { Label("通用", systemImage: "gearshape") }
+            appearanceTab.tabItem { Label("外观", systemImage: "circle.lefthalf.filled") }
+            aiTab.tabItem { Label("AI 助手", systemImage: "sparkles") }
             finderTab.tabItem { Label("访达扩展", systemImage: "contextualmenu.and.cursorarrow") }
             updateTab.tabItem { Label("更新", systemImage: "arrow.triangle.2.circlepath") }
         }
@@ -371,6 +373,29 @@ struct SettingsView: View {
             Text("LibreOffice 路径可在命令行通过 defaults write 配置（非主仓库分发组件）。").font(.caption2).foregroundStyle(.tertiary)
             Spacer()
         }.padding(8)
+    }
+
+    private var appearanceTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("外观模式").font(.headline)
+            Picker("", selection: Binding(get: { state.appearance }, set: { state.appearance = $0 })) {
+                ForEach(AppAppearance.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden().frame(width: 300)
+            Text("界面控件/侧边栏/工具栏使用系统语义色，随外观自动适配；文档内容色（水印、页眉页脚、签章等）不随外观变化。")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider()
+            Text("PDF 页面显示").font(.headline)
+            Picker("", selection: Binding(get: { state.pdfDisplayMode }, set: { state.pdfDisplayMode = $0 })) {
+                ForEach(GerbeePDFDisplayMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
+            }.pickerStyle(.menu).labelsHidden().frame(width: 220)
+            Text("页面滤镜仅作用于显示层（非破坏性），缩略图、导出图片、打印始终按原文档颜色输出。")
+                .font(.caption).foregroundStyle(.secondary)
+            Spacer()
+        }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var aiTab: some View {
+        AIExternalSettingsView()
     }
 
     private var finderTab: some View {
@@ -551,5 +576,146 @@ struct AnnotationSheet: View {
             progress(1)
             return "批注已添加（⌘Z 撤销，⌘S 保存）"
         }
+    }
+}
+
+
+/// 设置 → AI 助手：外部 API 默认关闭、开启前必须确认上传告知、API Key 存入系统钥匙串。
+struct AIExternalSettingsView: View {
+    @State private var config: ExternalAIConfig = ExternalAIConfigStore.load()
+    @State private var baseURL: String = ExternalAIConfigStore.load().baseURL
+    @State private var model: String = ExternalAIConfigStore.load().model
+    @State private var apiKeyInput: String = ""
+    @State private var keySaved = ExternalAIConfigStore.hasAPIKey()
+    @State private var showConfirm = false
+    @State private var status = ""
+    @State private var availability: AIAvailability = AIAssistantService.availability()
+    @State private var testResult = ""
+    @State private var testing = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("本地优先，默认完全离线").font(.headline)
+            Text("AI 助手优先使用 Apple 设备端模型（FoundationModels，需 macOS 26+），不可用时自动降级为本地抽取式摘要，全程不联网。外部 API 仅作为可选增强，默认关闭。")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider()
+            HStack {
+                Image(systemName: availability.available ? "checkmark.seal.fill" : "cpu")
+                    .foregroundStyle(availability.available ? .green : .secondary)
+                Text("当前本地引擎：\(availability.engine.displayName)").font(.callout)
+            }
+            Text(availability.reason).font(.caption).foregroundStyle(.secondary)
+            Divider()
+            Toggle("启用外部 API（OpenAI 兼容端点，会把相关文档片段发送到外部服务）", isOn: Binding(
+                get: { config.enabled },
+                set: { newValue in
+                    if newValue {
+                        if !config.uploadConfirmed { showConfirm = true }
+                        else { config.enabled = true; ExternalAIConfigStore.save(config); refresh() }
+                    } else {
+                        ExternalAIConfigStore.disableAndResetConfirmation()
+                        config = ExternalAIConfigStore.load()
+                        refresh()
+                    }
+                }
+            )).disabled(false)
+            GroupBox("端点与模型") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack { Text("Base URL").frame(width: 72, alignment: .leading)
+                        TextField("https://api.example.com/v1", text: $baseURL).textFieldStyle(.roundedBorder) }
+                    HStack { Text("模型").frame(width: 72, alignment: .leading)
+                        TextField("模型名称", text: $model).textFieldStyle(.roundedBorder) }
+                    HStack {
+                        Text("API Key").frame(width: 72, alignment: .leading)
+                        SecureField(keySaved ? "已保存到钥匙串（输入新 Key 可替换）" : "输入 API Key", text: $apiKeyInput)
+                            .textFieldStyle(.roundedBorder)
+                        Button("保存到钥匙串") {
+                            let ok = ExternalAIConfigStore.saveAPIKey(apiKeyInput)
+                            status = ok ? "API Key 已保存到系统钥匙串" : "保存 Key 失败（钥匙串不可用）"
+                            apiKeyInput = ""
+                            keySaved = ExternalAIConfigStore.hasAPIKey()
+                            refresh()
+                        }.disabled(apiKeyInput.trimmingCharacters(in: .whitespaces).isEmpty)
+                        if keySaved {
+                            Button("清除") {
+                                ExternalAIConfigStore.deleteAPIKey()
+                                keySaved = false
+                                status = "已清除钥匙串中的 API Key"
+                                refresh()
+                            }
+                        }
+                    }
+                    Text(keySaved ? "状态：已保存 API Key（钥匙串）" : "状态：尚未保存 API Key")
+                        .font(.caption2).foregroundStyle(.secondary)
+                    HStack {
+                        Button("保存配置") {
+                            config.baseURL = baseURL
+                            config.model = model
+                            ExternalAIConfigStore.save(config)
+                            config = ExternalAIConfigStore.load()
+                            refresh()
+                            status = "配置已保存（API Key 仅存钥匙串，不写入配置文件）"
+                        }
+                        Button("测试连接") { testConnection() }
+                            .disabled(testing || baseURL.trimmingCharacters(in: .whitespaces).isEmpty || model.trimmingCharacters(in: .whitespaces).isEmpty || !keySaved)
+                        if testing { ProgressView().controlSize(.small) }
+                        Spacer()
+                        Text(status).font(.caption2).foregroundStyle(.secondary)
+                    }
+                    if !testResult.isEmpty {
+                        Text(testResult).font(.caption2).foregroundStyle(testResult.hasPrefix("连接成功") ? .green : .orange)
+                    }
+                }.padding(4)
+            }
+            Text("提交到端点：\(baseURL.isEmpty ? "—" : baseURL)/chat/completions").font(.caption2).foregroundStyle(.tertiary)
+            Spacer()
+        }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+        .onAppear { config = ExternalAIConfigStore.load(); availability = AIAssistantService.availability(); keySaved = ExternalAIConfigStore.hasAPIKey() }
+        .alert("确认启用外部 API？", isPresented: $showConfirm) {
+            Button("取消", role: .cancel) { showConfirm = false }
+            Button("同意并开启") {
+                ExternalAIConfigStore.confirmUpload()
+                config = ExternalAIConfigStore.load()
+                config.enabled = true
+                ExternalAIConfigStore.save(config)
+                showConfirm = false
+                refresh()
+            }
+        } message: {
+            Text(ExternalAIUploadGate.confirmationMessage)
+        }
+    }
+
+    private func testConnection() {
+        guard let key = ExternalAIConfigStore.apiKey() else { testResult = "尚未在钥匙串中保存 API Key"; return }
+        var cfg = config
+        cfg.baseURL = baseURL
+        cfg.model = model
+        cfg.enabled = true
+        cfg.uploadConfirmed = true
+        testing = true
+        testResult = "正在测试连接…"
+        Task {
+            do {
+                let reply = try await ExternalAIClient.chat(config: cfg, apiKey: key,
+                                                            system: "你是连接测试助手。", user: "请只回复 OK。",
+                                                            temperature: 0, maxTokens: 16)
+                await MainActor.run {
+                    testing = false
+                    testResult = "连接成功：" + String(reply.prefix(60))
+                }
+            } catch {
+                await MainActor.run {
+                    testing = false
+                    testResult = "连接失败：" + error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func refresh() {
+        config = ExternalAIConfigStore.load()
+        keySaved = ExternalAIConfigStore.hasAPIKey()
+        availability = AIAssistantService.availability()
     }
 }

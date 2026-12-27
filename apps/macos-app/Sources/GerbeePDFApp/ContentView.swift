@@ -104,12 +104,16 @@ struct GerbeePDFApp: App {
             ContentView()
                 .environmentObject(state)
                 .environmentObject(updater)
+                .preferredColorScheme(state.appearance.colorScheme)
                 .frame(minWidth: 900, minHeight: 620)
                 .modifier(EnableFullScreenModifier())
                 .background(WindowAccessor { window in
                     window.configureForGerbeeMainWindow()
                 })
-                .onAppear { FinderRequestBridge.start() }
+                .onAppear {
+                    FinderRequestBridge.start()
+                    state.appearance.apply()
+                }
         }
         .commands {
             CommandGroup(replacing: .newItem) {
@@ -144,8 +148,7 @@ struct GerbeePDFApp: App {
                     if state.document != nil { state.showImportSheet = true }
                     else { NotificationCenter.default.post(name: .gerbeeOpenImportSheet, object: nil) }
                 }
-                Button("批量工作流…") { state.showWorkflowSheet = true }
-                    .disabled(state.document == nil)
+                Button("批量工作流…") { state.showWorkflowBatchSheet = true }
                 Button("对比两个 PDF…") { state.showCompareSheet = true }
                     .disabled(state.document == nil)
                 Button("修复 PDF…") { state.showRepairSheet = true }
@@ -294,6 +297,7 @@ struct ContentView: View {
                         .frame(width: 280)
                     Text(state.busyMessage).font(.headline)
                     Text("\(Int(state.progress * 100))%").monospacedDigit().foregroundStyle(.secondary)
+                    Button("取消当前操作") { state.cancelActiveTask() }.controlSize(.small)
                 }
                 .padding(24)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
@@ -338,6 +342,19 @@ struct ContentView: View {
         .sheet(isPresented: $state.showImportSheet) { ImportSheet() }
         .sheet(isPresented: $state.showWorkflowSheet) { WorkflowSheet() }
         .sheet(isPresented: $state.showPrintSheet) { PrintSheet() }
+        .sheet(isPresented: $state.showPrepressChainSheet) { PrepressChainSheet() }
+        .sheet(isPresented: $state.showRenameSheet) { RenameSheet() }
+        .sheet(isPresented: $state.showInterleaveSheet) { InterleaveSheet() }
+        .sheet(isPresented: $state.showMarkdownExportSheet) { MarkdownExportSheet() }
+        .sheet(isPresented: $state.showBleedSheet) { BleedSheet() }
+        .sheet(isPresented: $state.showStraddleSealSheet) { StraddleSealSheet() }
+        .sheet(isPresented: $state.showBatchStampSheet) { BatchStampSheet() }
+        .sheet(isPresented: $state.showStructuredDataSheet) { StructuredDataSheet() }
+        .sheet(isPresented: $state.showAIAssistantSheet) { AIAssistantSheet() }
+        .sheet(isPresented: $state.showInvoicePackSheet) { InvoicePackSheet() }
+        .sheet(isPresented: $state.showRenameFromListSheet) { RenameFromListSheet() }
+        .sheet(isPresented: $state.showOutlineSheet) { OutlineSheet() }
+        .sheet(isPresented: $state.showWorkflowBatchSheet) { WorkflowBatchSheet() }
         .alert("提示", isPresented: Binding(get: { state.errorMessage != nil }, set: { if !$0 { state.errorMessage = nil } })) {
             Button("好") { state.errorMessage = nil }
         } message: { Text(state.errorMessage ?? "") }
@@ -456,11 +473,23 @@ enum OpenPanel {
 
 struct MainWorkspace: View {
     @EnvironmentObject var state: AppState
+    @State private var sidebarTab = 0
 
     var body: some View {
         NavigationSplitView {
-            SidebarView()
-                .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
+            VStack(spacing: 0) {
+                Picker("侧栏", selection: $sidebarTab) {
+                    Label("页面", systemImage: "square.grid.2x2").tag(0)
+                    Label("书签", systemImage: "bookmark").tag(1)
+                }.pickerStyle(.segmented).padding(.horizontal, 8).padding(.vertical, 6)
+                Divider()
+                if sidebarTab == 0 {
+                    SidebarView()
+                } else {
+                    BookmarkTreeView()
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
         } detail: {
             VStack(spacing: 0) {
                 if state.needsPassword {
@@ -635,6 +664,23 @@ struct DocumentHeaderBar: View {
                     }
                     .menuStyle(.borderlessButton)
                     .help("选择缩放比例（最高支持 6400%）")
+
+                    Menu {
+                        ForEach(GerbeePDFDisplayMode.allCases, id: \.self) { mode in
+                            Button {
+                                state.pdfDisplayMode = mode
+                            } label: {
+                                HStack {
+                                    Text(mode.displayName)
+                                    if state.pdfDisplayMode == mode { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: state.pdfDisplayMode == .original ? "eye" : "eye.trianglebadge.exclamationmark")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .help("页面显示模式（仅显示层，不影响文档颜色/打印/导出）")
 
                     Button { state.zoomIn() } label: {
                         Image(systemName: "plus.magnifyingglass")
@@ -1365,7 +1411,7 @@ struct PDFViewWrapper: NSViewRepresentable {
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         view.displaysPageBreaks = true
-        view.backgroundColor = NSColor.windowBackgroundColor
+        view.backgroundColor = NSColor.underPageBackgroundColor
         view.document = doc
         view.configureDropHandling()
         view.isHandToolEnabled = state.isHandPanTool
@@ -1404,6 +1450,7 @@ struct PDFViewWrapper: NSViewRepresentable {
         PrintService.Console.shared.currentPDFView = nsView
         PrintService.Console.shared.currentDocumentURL = state.documentURL
         nsView.isHandToolEnabled = state.isHandPanTool
+        nsView.applyDisplayMode(state.pdfDisplayMode)
         if nsView.document !== doc {
             nsView.document = doc
             nsView.configureDropHandling()
@@ -1757,6 +1804,8 @@ enum OutputNaming {
 extension Notification.Name {
     static let gerbeeJumpToPage = Notification.Name("com.gerbee.GerbeePDF.jumpToPage")
     static let gerbeeOpenImportSheet = Notification.Name("com.gerbee.GerbeePDF.openImportSheet")
+    static let gerbeeBookmarksChanged = Notification.Name("com.gerbee.GerbeePDF.bookmarksChanged")
+    static let gerbeeDisplayModeChanged = Notification.Name("com.gerbee.GerbeePDF.displayModeChanged")
     static let gerbeeZoomCommand = Notification.Name("com.gerbee.GerbeePDF.zoomCommand")
 }
 
@@ -1862,6 +1911,11 @@ enum FinderRequestBridge {
                 }
                 return "已压缩 \(inputs.count) 个 PDF（共节省 \(PDFCompressor.formatBytes(savedTotal))）"
             }
+        case .renameBatch:
+            // 打开批量重命名面板并预填所选 PDF（Finder 右键「按内容批量重命名…」）
+            state.pendingRenameURLs = urls.filter { $0.pathExtension.lowercased() == "pdf" }
+            state.showRenameSheet = true
+
         case .exportImages:
             // 多选时逐个导出到各自 <文件名>-图片 目录
             let targets = urls.filter { $0.pathExtension.lowercased() == "pdf" }

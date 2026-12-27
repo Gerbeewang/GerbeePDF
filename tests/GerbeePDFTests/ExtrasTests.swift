@@ -232,7 +232,8 @@ final class ExtrasTests: XCTestCase {
         let out = tmp.appendingPathComponent("html.pdf")
         let pages = try PDFImportService.importToPDF(inputURL: html, outputURL: out)
         XCTAssertEqual(pages, 1)
-        let text = try PDFDocumentService.open(url: out).page(at: 0)?.string ?? ""
+        let doc = try PDFDocumentService.open(url: out)
+        let text = doc.page(at: 0)?.string ?? ""
         XCTAssertTrue(text.contains("标题"))
         XCTAssertTrue(text.contains("Hello"))
 

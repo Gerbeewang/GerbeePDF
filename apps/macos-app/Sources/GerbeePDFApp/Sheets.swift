@@ -310,18 +310,26 @@ struct CompressSheet: View {
     @State private var targetMB: Double = 5
     @State private var targetKB: Double = 0
     @State private var keepResult = true
+    @State private var exactMode = false
+    @State private var tolerance: Double = 2
+    @State private var strictBelow = false
+    @State private var keepText = true
+    @State private var preferQuality = true
+    @State private var resultSummary = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             Text("压缩 PDF").font(.title2.bold())
-            Picker("压缩档位", selection: $preset) {
-                ForEach(CompressionPreset.allCases, id: \.self) { Text($0.displayName).tag($0) }
-            }.pickerStyle(.radioGroup)
-            Text(preset.detail).font(.caption).foregroundStyle(.secondary)
-                .padding(.leading, 22)
-            Divider()
-            Toggle("按目标体积自动调整", isOn: $useTarget)
-            if useTarget {
+            Toggle("精确目标体积（±\(Int(tolerance))% 求解，连续调节 DPI 与质量）", isOn: $exactMode)
+            if !exactMode {
+                Picker("压缩档位", selection: $preset) {
+                    ForEach(CompressionPreset.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                }.pickerStyle(.radioGroup)
+                Text(preset.detail).font(.caption).foregroundStyle(.secondary).padding(.leading, 22)
+                Divider()
+                Toggle("按目标体积自动调整", isOn: $useTarget)
+            }
+            if useTarget || exactMode {
                 HStack {
                     Text("目标")
                     TextField("5", value: $targetMB, format: .number)
@@ -331,28 +339,59 @@ struct CompressSheet: View {
                         .textFieldStyle(.roundedBorder).frame(width: 80)
                     Text("KB")
                 }
-                Text("会从所选档位开始逐级增强压缩，直到达到目标体积或到达极限档位。").font(.caption).foregroundStyle(.secondary)
             }
-            Text("说明：轻度及以上档位会把页面重编码为 JPEG（默认保留隐藏文本层，仍可搜索/选中；无损档保留文本与矢量）。")
-                .font(.caption).foregroundStyle(.secondary)
+            if exactMode {
+                HStack {
+                    Text("误差策略")
+                    Picker("", selection: $strictBelow) {
+                        Text("±\(Int(tolerance))%").tag(false)
+                        Text("严格 ≤ 目标").tag(true)
+                    }.labelsHidden().frame(width: 150)
+                    Text("容差 %")
+                    TextField("2", value: $tolerance, format: .number).frame(width: 46)
+                }
+                HStack {
+                    Toggle("保留文本层（仍可搜索）", isOn: $keepText)
+                    Picker("优先级", selection: $preferQuality) {
+                        Text("清晰优先").tag(true); Text("体积优先").tag(false)
+                    }.frame(width: 180)
+                }.font(.callout)
+                Text("连续参数二分求解：先固定 DPI 二分 JPEG 质量，仍超标再二分 DPI（72–600）；每轮整本渲染评估。达不到目标时会给出最小可达体积与建议。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("说明：轻度及以上档位会把页面重编码为 JPEG（默认保留隐藏文本层，仍可搜索/选中；无损档保留文本与矢量）。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if !resultSummary.isEmpty {
+                Text(resultSummary).font(.caption.monospaced()).foregroundStyle(.secondary)
+            }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("开始压缩") { runCompress() }.buttonStyle(.borderedProminent)
                     .disabled(state.documentURL == nil)
             }
-        }.padding(22).frame(width: 520)
+        }.padding(22).frame(width: 560)
     }
+
 
     private func runCompress() {
         guard let url = state.documentURL else { return }
         let out = state.makeWorkingSnapshotURL(prefix: "compress")
-        let target: Int64? = useTarget ? Int64(max(0, targetMB * 1024 * 1024 + targetKB * 1024)) : nil
+        let target: Int64? = (useTarget || exactMode) ? Int64(max(0, targetMB * 1024 * 1024 + targetKB * 1024)) : nil
         let pr = preset
         let password = state.currentPassword
         let page = state.currentPageIndex
+        let exact = exactMode
+        let token = state.activeTaskToken
+        let opts = SizeTargetSolver.Options(targetBytes: target ?? 1, tolerancePercent: tolerance,
+                                            strictBelow: strictBelow, preferQuality: preferQuality,
+                                            keepTextLayer: keepText, password: password,
+                                            isCancelled: { token.isCancelled })
+        let keep = keepResult
+        _ = keep
         dismiss()
-        state.runTask("正在压缩…", onSuccess: { _ in
+        state.runTask(exact ? "正在精确求解目标体积…" : "正在压缩…", onSuccess: { _ in
             Task { @MainActor in
                 state.openEditedResult(
                     url: out,
@@ -364,6 +403,13 @@ struct CompressSheet: View {
                 )
             }
         }) { progress in
+            if exact {
+                guard target != nil, target! > 0 else { throw PDFEngineError.invalidSelection("请填写有效的目标体积") }
+                let r = try SizeTargetSolver.solve(inputURL: url, outputURL: out, options: opts, progress: progress)
+                var msg = "精确压缩：\(PDFCompressor.formatBytes(r.originalBytes)) → \(PDFCompressor.formatBytes(r.finalBytes))（目标 \(PDFCompressor.formatBytes(r.targetBytes))，误差 \(String(format: "%+.1f", r.errorPercent))%，DPI \(Int(r.usedDPI))，质量 \(String(format: "%.2f", r.usedQuality))，耗时 \(String(format: "%.1f", r.elapsed))s）"
+                if !r.note.isEmpty { msg += "；\(r.note)" }
+                return msg
+            }
             let r = try PDFCompressor.compress(.init(inputURL: url, outputURL: out, preset: pr, targetBytes: target, password: password), progress: progress)
             var msg = "压缩完成：\(PDFCompressor.formatBytes(r.originalBytes)) → \(PDFCompressor.formatBytes(r.compressedBytes))（节省 \(String(format: "%.0f", r.savedPercent))%，⌘Z 撤销，⌘S 保存）"
             if !r.note.isEmpty { msg += "；\(r.note)" }
@@ -518,18 +564,43 @@ struct BookmarkSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var items: [BookmarkItem] = []
     @State private var newTitle = ""
+    @State private var sourceMode = 0 // 0 手工 1 目录页解析 2 标题层级
+    @State private var tocOffset = "0"
+    @State private var status = ""
+    @State private var lossless = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("书签管理").font(.title2.bold())
-            Text("注意：写入书签会通过重建 PDF 的方式持久化大纲，页内批注/表单可能丢失；建议在批注前完成书签。")
+            Text("支持手工添加、从目录页解析（点线 + 页码）或从标题层级自动生成；写入时默认「无损回填」保留页面批注与表单（外观流可能变化）。")
                 .font(.caption).foregroundStyle(.orange)
+            HStack {
+                Button("读取现有书签") { loadExisting() }
+                Button("从目录页解析") { parseTOCClick() }
+                Button("从标题层级生成") { fromHeadings() }
+                Spacer()
+                Button("导入 TXT/CSV…") { importFile() }.controlSize(.small)
+                Button("导出 TXT…") { exportFile(csv: false) }.controlSize(.small).disabled(items.isEmpty)
+                Button("导出 CSV…") { exportFile(csv: true) }.controlSize(.small).disabled(items.isEmpty)
+            }
+            HStack {
+                Text("目录页码偏移")
+                TextField("0", text: $tocOffset).frame(width: 50)
+                Text("（正数表示印刷页码 1 对应实际更后面的页）").font(.caption2).foregroundStyle(.secondary)
+                Toggle("无损写入（保留批注/表单）", isOn: $lossless)
+            }.font(.callout)
             List {
-                ForEach($items) { $item in
+                ForEach(Array(BookmarkService.flatten(items).enumerated()), id: \.element.item.id) { _, pair in
                     HStack {
-                        TextField("标题", text: $item.title)
-                        Text("第 \(item.pageIndex + 1) 页").font(.caption).foregroundStyle(.secondary)
-                        Button { items.removeAll { $0.id == item.id } } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                        Spacer().frame(width: CGFloat(pair.depth) * 14)
+                        if pair.depth == 0 {
+                            TextField("标题", text: bindingForTitle(pair.item.id))
+                        } else {
+                            TextField("标题", text: bindingForTitle(pair.item.id)).font(.caption)
+                        }
+                        Stepper("第 \(pair.item.pageIndex + 1) 页", value: bindingForPage(pair.item.id), in: 1...max(1, state.summary?.pageCount ?? 999))
+                            .font(.caption2).frame(width: 130)
+                        Button { removeItem(pair.item.id) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
                     }
                 }
             }.frame(minHeight: 160)
@@ -540,45 +611,137 @@ struct BookmarkSheet: View {
                     items.append(BookmarkItem(title: newTitle, pageIndex: state.currentPageIndex))
                     newTitle = ""
                 }
-                Button("读取现有书签") { loadExisting() }
+                Button("子书签") {
+                    guard !newTitle.isEmpty, items.last != nil else { return }
+                    let child = BookmarkItem(title: newTitle, pageIndex: state.currentPageIndex)
+                    let idx = items.count - 1
+                    items[idx].children.append(child)
+                    newTitle = ""
+                }.disabled(items.isEmpty)
+                Text(status).font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("保存书签") { save() }.buttonStyle(.borderedProminent)
+                Button("保存书签") { save() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
             }
+        }.padding(22).frame(width: 680)
+    }
+
+    private func bindingForTitle(_ id: UUID) -> Binding<String> {
+        Binding(
+            get: { find(id, in: items)?.title ?? "" },
+            set: { newVal in update(id, in: &items) { $0.title = newVal } })
+    }
+
+    private func bindingForPage(_ id: UUID) -> Binding<Int> {
+        Binding(
+            get: { (find(id, in: items)?.pageIndex ?? 0) + 1 },
+            set: { newVal in update(id, in: &items) { $0.pageIndex = max(0, newVal - 1) } })
+    }
+
+    private func find(_ id: UUID, in list: [BookmarkItem]) -> BookmarkItem? {
+        for b in list {
+            if b.id == id { return b }
+            if let f = find(id, in: b.children) { return f }
         }
-        .padding(22).frame(width: 620, height: 420)
-        .onAppear { loadExisting() }
+        return nil
+    }
+
+    private func update(_ id: UUID, in list: inout [BookmarkItem], _ transform: (inout BookmarkItem) -> Void) {
+        for i in list.indices {
+            if list[i].id == id { transform(&list[i]); return }
+            update(id, in: &list[i].children, transform)
+        }
+    }
+
+    private func removeItem(_ id: UUID) {
+        func removeFrom(_ list: inout [BookmarkItem]) -> Bool {
+            if let idx = list.firstIndex(where: { $0.id == id }) { list.remove(at: idx); return true }
+            for i in list.indices { if removeFrom(&list[i].children) { return true } }
+            return false
+        }
+        _ = removeFrom(&items)
     }
 
     private func loadExisting() {
         guard let doc = state.document else { return }
         items = DocumentEnhancement.readBookmarks(from: doc)
+        status = "已读取 \(BookmarkService.countBookmarks(items)) 条"
+    }
+
+    private func parseTOCClick() {
+        guard let url = state.documentURL else { return }
+        let offset = BookmarkService.parseOffset(tocOffset)
+        let pw = state.currentPassword
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let r = try? BookmarkService.parseTOC(url: url, password: pw, offset: offset) {
+                let bms = r.entries.map { BookmarkItem(title: $0.title, pageIndex: $0.resolvedPageIndex ?? max(0, $0.printedPage - 1)) }
+                DispatchQueue.main.async {
+                    items = bms
+                    status = "目录解析：\(bms.count) 条（偏移 \(r.estimatedOffset)）"
+                }
+            } else {
+                DispatchQueue.main.async { status = "未解析到目录条目（需点线+页码格式）" }
+            }
+        }
+    }
+
+    private func fromHeadings() {
+        guard let url = state.documentURL else { return }
+        let pw = state.currentPassword
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let layout = try? LayoutAnalyzer.analyze(url: url, options: LayoutOptions(useOCR: false), password: pw) {
+                let bms = BookmarkService.bookmarksFromHeadings(layout: layout)
+                DispatchQueue.main.async {
+                    items = bms
+                    status = "标题层级生成：\(BookmarkService.countBookmarks(bms)) 条"
+                }
+            }
+        }
+    }
+
+    private func importFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.plainText, .commaSeparatedText, .text]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let u = panel.url, let text = try? String(contentsOf: u, encoding: .utf8) else { return }
+        items = u.pathExtension.lowercased() == "csv" ? BookmarkService.importCSV(text) : BookmarkService.importTXT(text)
+        status = "已导入 \(BookmarkService.countBookmarks(items)) 条"
+    }
+
+    private func exportFile(csv: Bool) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = csv ? "bookmarks.csv" : "bookmarks.txt"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let u = panel.url else { return }
+        let content = csv ? BookmarkService.exportCSV(items) : BookmarkService.exportTXT(items)
+        try? content.write(to: u, atomically: true, encoding: .utf8)
+        status = "已导出：\(u.lastPathComponent)"
     }
 
     private func save() {
         guard let url = state.documentURL else { return }
         let out = state.makeWorkingSnapshotURL(prefix: "bookmarks")
-        let bms = items
         let password = state.currentPassword
         let page = state.currentPageIndex
+        let bms = items
+        let useLossless = lossless
         dismiss()
         state.runTask("正在写入书签…", onSuccess: { _ in
             Task { @MainActor in
-                state.openEditedResult(
-                    url: out,
-                    password: password,
-                    actionName: "更新书签",
-                    keepingPage: page,
-                    keepSaveTarget: true,
-                    markUnsaved: true
-                )
+                state.openEditedResult(url: out, password: password, actionName: "书签管理",
+                                       keepingPage: page, keepSaveTarget: true, markUnsaved: true)
             }
         }) { progress in
+            if useLossless {
+                let r = try BookmarkService.writeLossless(bms, to: url, outputURL: out, password: password)
+                progress(1)
+                return "书签已写入（\(r.bookmarkCount) 条，保留批注 \(r.preservedAnnotationCount)/表单 \(r.preservedFormCount)，⌘Z 撤销，⌘S 保存）"
+            }
             try DocumentEnhancement.writeBookmarks(bms, to: url, outputURL: out, password: password)
             progress(1)
-            return "书签已更新（共 \(bms.count) 条，⌘Z 撤销，⌘S 保存）"
+            return "书签已写入（\(BookmarkService.countBookmarks(bms)) 条，⌘Z 撤销，⌘S 保存）"
         }
     }
 }
@@ -693,6 +856,7 @@ struct MetadataSheet: View {
                         toolButton("一页拆两半", "rectangle.split.2x1", .green) { st in st.showHalveSheet = true }
                         toolButton("颜色与色域", "paintpalette", .purple) { st in st.showColorSheet = true }
                         toolButton("打印", "printer", .gray) { st in st.showPrintSheet = true }
+                        toolButton("印前处理链", "wand.and.stars", .cyan) { st in st.showPrepressChainSheet = true }
                     }
 
                     sectionHeader("批注、表单与印章")
@@ -711,7 +875,7 @@ struct MetadataSheet: View {
                     sectionHeader("安全与隐私")
                     LazyVGrid(columns: gridColumns, spacing: 10) {
                         toolButton("加密 / 解密", "lock", .blue) { st in st.showEncryptSheet = true }
-                        toolButton("真涂黑脱敏", "rectangle.fill", .black) { st in st.showRedactSheet = true }
+                        toolButton("真涂黑脱敏", "rectangle.fill", .primary) { st in st.showRedactSheet = true }
                         toolButton("清理元数据", "eraser", .orange) { st in runClearMetadata(st) }
                         toolButton("编辑文档属性", "tag", .cyan) { st in st.showEditMetadataSheet = true }
                         toolButton("离线 OCR", "text.viewfinder", .green) { st in st.showOCRCSheet = true }
@@ -725,7 +889,18 @@ struct MetadataSheet: View {
                         toolButton("对比 PDF", "arrow.left.arrow.right", .blue) { st in st.showCompareSheet = true }
                         toolButton("修复 PDF", "wrench.and.screwdriver", .yellow) { st in st.showRepairSheet = true }
                         toolButton("元素体积分析", "chart.pie", .pink) { st in st.showVolumeSheet = true }
-                        toolButton("批量工作流", "gearshape.2", .indigo) { st in st.showWorkflowSheet = true }
+                        toolButton("批量工作流", "gearshape.2", .indigo) { st in st.showWorkflowBatchSheet = true }
+                        toolButton("批量重命名", "pencil.and.outline", .mint) { st in st.showRenameSheet = true }
+                        toolButton("奇偶交错合并", "arrow.left.arrow.right.square", .indigo) { st in st.showInterleaveSheet = true }
+                        toolButton("导出 Markdown", "doc.richtext", .teal) { st in st.showMarkdownExportSheet = true }
+                        toolButton("出血与裁切线", "square.dashed", .orange) { st in st.showBleedSheet = true }
+                        toolButton("骑缝章", "seal", .red) { st in st.showStraddleSealSheet = true }
+                        toolButton("批量盖章", "seal.fill", .pink) { st in st.showBatchStampSheet = true }
+                        toolButton("表格/键值导出", "tablecells", .teal) { st in st.showStructuredDataSheet = true }
+                        toolButton("AI 助手", "sparkles", .purple) { st in st.showAIAssistantSheet = true }
+                        toolButton("发票识别拼版", "doc.text.image", .green) { st in st.showInvoicePackSheet = true }
+                        toolButton("按清单改名", "list.bullet.rectangle", .brown) { st in st.showRenameFromListSheet = true }
+                        toolButton("文字转曲", "a.square", .indigo) { st in st.showOutlineSheet = true }
                     }
                 }
                 .padding(.trailing, 8)

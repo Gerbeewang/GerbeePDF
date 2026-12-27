@@ -81,6 +81,17 @@ final class AppState: ObservableObject {
     @Published var pendingMergeFiles: [URL] = []
     @Published var pendingMergeSourceURL: URL?
 
+    // 外观与页面显示模式（#14）
+    @Published var appearance: AppAppearance = AppAppearance.load() {
+        didSet { appearance.save(); appearance.apply() }
+    }
+    @Published var pdfDisplayMode: GerbeePDFDisplayMode = GerbeePDFDisplayMode.load() {
+        didSet {
+            pdfDisplayMode.save()
+            NotificationCenter.default.post(name: .gerbeeDisplayModeChanged, object: pdfDisplayMode)
+        }
+    }
+
     // 搜索
     @Published var searchQuery = ""
     @Published var searchHits: [SearchHit] = []
@@ -91,6 +102,10 @@ final class AppState: ObservableObject {
     // 任务状态
     @Published var isBusy = false
     @Published var busyMessage = ""
+    /// 当前运行任务的取消标记（线程安全；供精确求解等长任务检查）
+    let activeTaskToken = CancellationToken()
+    func cancelActiveTask() { activeTaskToken.cancel() }
+    nonisolated func isActiveTaskCancelled() -> Bool { activeTaskToken.isCancelled }
     @Published var progress: Double = 0
     @Published var toast: String?
     @Published var errorMessage: String?
@@ -131,11 +146,27 @@ final class AppState: ObservableObject {
     @Published var showImportSheet = false
     @Published var showWorkflowSheet = false
     @Published var showPrintSheet = false
+    @Published var showPrepressChainSheet = false
+    @Published var showRenameSheet = false
+    /// Finder / 外部入口传入的待重命名文件列表
+    @Published var pendingRenameURLs: [URL] = []
+    @Published var showInterleaveSheet = false
+    @Published var showMarkdownExportSheet = false
+    @Published var showBleedSheet = false
+    @Published var showStraddleSealSheet = false
+    @Published var showBatchStampSheet = false
+    @Published var showStructuredDataSheet = false
+    @Published var showAIAssistantSheet = false
+    @Published var showInvoicePackSheet = false
+    @Published var showRenameFromListSheet = false
+    @Published var showOutlineSheet = false
+    @Published var showWorkflowBatchSheet = false
 
     // 任务队列（并发请求排队执行，不丢弃）
     private struct QueuedTask {
         let message: String
         let onSuccess: (@MainActor (String) -> Void)?
+        let onFailure: (@MainActor (String) -> Void)?
         let operation: @Sendable (@escaping ProgressHandler) throws -> String
     }
     private var taskQueue: [QueuedTask] = []
@@ -717,16 +748,19 @@ final class AppState: ObservableObject {
 
     /// 执行一个后台任务；若当前正忙则排队，等前一个任务结束后自动执行（不丢弃）。
     func runTask(_ message: String, onSuccess: (@MainActor (String) -> Void)? = nil,
+                 onFailure: (@MainActor (String) -> Void)? = nil,
                  operation: @escaping @Sendable (@escaping ProgressHandler) throws -> String) {
         if isBusy {
-            taskQueue.append(QueuedTask(message: message, onSuccess: onSuccess, operation: operation))
+            taskQueue.append(QueuedTask(message: message, onSuccess: onSuccess, onFailure: onFailure, operation: operation))
             return
         }
-        startTask(message, onSuccess: onSuccess, operation: operation)
+        startTask(message, onSuccess: onSuccess, onFailure: onFailure, operation: operation)
     }
 
     private func startTask(_ message: String, onSuccess: (@MainActor (String) -> Void)?,
+                           onFailure: (@MainActor (String) -> Void)?,
                            operation: @escaping @Sendable (@escaping ProgressHandler) throws -> String) {
+        activeTaskToken.reset()
         isBusy = true
         busyMessage = message
         progress = 0
@@ -746,6 +780,7 @@ final class AppState: ObservableObject {
                 await MainActor.run {
                     self.isBusy = false
                     self.errorMessage = error.localizedDescription
+                    onFailure?(error.localizedDescription)
                     self.runNextQueuedTask()
                 }
             }
@@ -755,7 +790,7 @@ final class AppState: ObservableObject {
     private func runNextQueuedTask() {
         guard !isBusy, !taskQueue.isEmpty else { return }
         let next = taskQueue.removeFirst()
-        startTask(next.message, onSuccess: next.onSuccess, operation: next.operation)
+        startTask(next.message, onSuccess: next.onSuccess, onFailure: next.onFailure, operation: next.operation)
     }
 
     func showToast(_ message: String) {
@@ -844,4 +879,14 @@ final class AppState: ObservableObject {
         let path = url.standardizedFileURL.path
         return path.hasPrefix(tmp) || path.hasPrefix("/private/tmp/") || path.hasPrefix("/tmp/")
     }
+}
+
+
+/// 跨线程取消标记（锁保护）。
+final class CancellationToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    func reset() { lock.lock(); cancelled = false; lock.unlock() }
+    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
 }
