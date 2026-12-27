@@ -66,6 +66,7 @@ func printUsage() {
       compare <left.pdf> <right.pdf> [--mode both|text|visual] [--threshold 0.01] [--pages 1-10] [--dpi 150] [--pair index|smart] [--no-denoise] [--shift 1] [--ocr] [--out report.md] [--json report.json] [--pdf-highlight report.pdf]
       import <doc> --out <pdf> [--landscape] [--paper a4|a3|a5|letter|legal|210x297mm] [--margin 56] [--margin 10mm] [--font 14] [--scale 1.0] [--html-engine webkit|text] [--libreoffice] [--fit contain|original|cover] [--retry] [--out-dir <目录>]
       workflow <pdf> --out <pdf> --steps "compress:balanced;watermark:机密;grayscale;flatten"
+      rename <文件或目录...> [--rule invoice|contract|waybill|title] [--template "{发票号码}_{开票日期:yyyyMMdd}"] [--regex "字段=正则"] [--dry-run] [--apply] [--conflict suffix|skip] [--force] [--undo] [--csv map.csv]
     """)
 }
 
@@ -74,7 +75,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -780,6 +781,69 @@ case "workflow":
         let r = try PDFWorkflowRunner.run(inputURL: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), steps: steps, password: password)
         for line in r.log { print(line) }
         print("工作流完成 -> \(outPath)")
+    } catch { fail(error.localizedDescription) }
+
+case "rename":
+    do {
+        if switches.contains("undo") {
+            let r = RenameEngine.undoLast()
+            print("已撤销重命名：恢复 \(r.restored) 个文件" + (r.failed.isEmpty ? "" : "，失败 \(r.failed.count) 个：\(r.failed.joined(separator: "；"))"))
+            break
+        }
+        guard !pos.isEmpty else { fail("用法: gerbeepdf rename <文件或目录...> --rule invoice --template \"{发票号码}_{日期}\" [--dry-run] [--apply]") }
+        // 收集文件（PDF）
+        var urls: [URL] = []
+        for path in pos {
+            let u = URL(fileURLWithPath: path)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue {
+                let items = (try? FileManager.default.contentsOfDirectory(at: u, includingPropertiesForKeys: nil)) ?? []
+                urls.append(contentsOf: items.filter { $0.pathExtension.lowercased() == "pdf" }
+                    .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending })
+            } else {
+                urls.append(u)
+            }
+        }
+        guard !urls.isEmpty else { fail("未找到可处理的 PDF 文件") }
+        let ruleSet = FieldRuleSet.byID(flags["rule"] ?? "invoice") ?? .invoice
+        var custom: [FieldRule] = []
+        if let regexSpec = flags["regex"] {
+            // 格式 "字段名=正则"
+            let parts = regexSpec.split(separator: "=", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                custom.append(FieldRule(name: parts[0], pattern: parts[1], position: .regex))
+            } else { fail("--regex 格式应为 字段名=正则") }
+        }
+        let policy: RenameConflictPolicy = (flags["conflict"] ?? "suffix") == "skip" ? .skip : .appendSuffix
+        let template = flags["template"] ?? "{发票号码}_{开票日期:yyyyMMdd}"
+        let options = RenameEngine.PreviewOptions(ruleSet: ruleSet, template: template,
+                                                 conflictPolicy: policy, customRules: custom,
+                                                 allowOCRFallback: !switches.contains("no-ocr"))
+        let items = try RenameEngine.plan(urls: urls, options: options, password: password)
+        print("重命名预览（规则：\(ruleSet.displayName)，模板：\(template)）")
+        for it in items {
+            let status: String
+            if it.isReady { status = "就绪" }
+            else if !it.missingFields.isEmpty { status = "待确认" }
+            else if it.conflict { status = "冲突" }
+            else { status = "跳过" }
+            print("[\(status)] \(it.originalName) -> \(it.newName)  \(it.fieldSummary)\(it.reason.isEmpty ? "" : "  （\(it.reason)）")")
+        }
+        if let csvPath = flags["csv"] {
+            try RenameEngine.exportMappingCSV(items: items).write(toFile: csvPath, atomically: true, encoding: .utf8)
+            print("对照表 -> \(csvPath)")
+        }
+        let ready = items.filter { $0.isReady }
+        print("可安全改名 \(ready.count) 个 / 共 \(items.count) 个")
+        if switches.contains("apply") && !switches.contains("dry-run") {
+            let r = RenameEngine.apply(items: items)
+            let ok = r.results.filter { $0.success }.count
+            let fail = r.results.filter { !$0.success }
+            print("已执行重命名：成功 \(ok) 个，失败 \(fail.count) 个（可用 rename --undo 撤销）")
+            for f in fail { print("失败：\(URL(fileURLWithPath: f.originalPath).lastPathComponent)：\(f.error ?? "")") }
+        } else {
+            print("试运行：未修改任何文件（加 --apply 执行）")
+        }
     } catch { fail(error.localizedDescription) }
 
 default:

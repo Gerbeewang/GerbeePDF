@@ -339,6 +339,7 @@ struct ContentView: View {
         .sheet(isPresented: $state.showWorkflowSheet) { WorkflowSheet() }
         .sheet(isPresented: $state.showPrintSheet) { PrintSheet() }
         .sheet(isPresented: $state.showPrepressChainSheet) { PrepressChainSheet() }
+        .sheet(isPresented: $state.showRenameSheet) { RenameSheet() }
         .alert("提示", isPresented: Binding(get: { state.errorMessage != nil }, set: { if !$0 { state.errorMessage = nil } })) {
             Button("好") { state.errorMessage = nil }
         } message: { Text(state.errorMessage ?? "") }
@@ -1863,6 +1864,10 @@ enum FinderRequestBridge {
                 }
                 return "已压缩 \(inputs.count) 个 PDF（共节省 \(PDFCompressor.formatBytes(savedTotal))）"
             }
+        case .renameBatch:
+            // 打开批量重命名面板并预填所选 PDF（Finder 右键「按内容批量重命名…」）
+            state.showRenameSheet = true
+
         case .exportImages:
             // 多选时逐个导出到各自 <文件名>-图片 目录
             let targets = urls.filter { $0.pathExtension.lowercased() == "pdf" }
