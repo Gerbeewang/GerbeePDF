@@ -774,6 +774,7 @@ struct MetadataSheet: View {
                         toolButton("奇偶交错合并", "arrow.left.arrow.right.square", .indigo) { st in st.showInterleaveSheet = true }
                         toolButton("导出 Markdown", "doc.richtext", .teal) { st in st.showMarkdownExportSheet = true }
                         toolButton("出血与裁切线", "square.dashed", .orange) { st in st.showBleedSheet = true }
+                        toolButton("骑缝章", "seal", .red) { st in st.showStraddleSealSheet = true }
                     }
                 }
                 .padding(.trailing, 8)

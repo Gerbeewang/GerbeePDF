@@ -65,6 +65,7 @@ func printUsage() {
       repair <pdf> --out <pdf> [--diagnose-only] [--report report.json] [--strength light|standard|salvage] [--allow-permission-bypass] [--deskew] [--password pw]
       flatten <pdf> --out <pdf> [--pages 1-3] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--keep-metadata]
       color <pdf> --mode grayscale|invert|adjust|cmyk --out <pdf> [--keep-vector] [--binarize 180] [--background-only] [--brightness 0] [--contrast 1] [--saturation 1] [--dpi 150]
+      straddle-seal <pdf> --seal seal.png --out <pdf> [--edge left|right|top] [--width 40mm] [--height 40mm] [--offset 5mm] [--pages all|odd|even|first|last|1-10]
       bleed <pdf> --out <pdf> [--bleed 3mm] [--mode extend|marks] [--fill edge|scale|white] [--marks crop,fold,register,colorbar,info] [--fold-at 105mm] [--mark-area 5mm]
       metadata <pdf> --out <pdf> [--title T] [--author A] [--subject S] [--keywords "k1,k2"] [--created YYYY-MM-DD] [--modified YYYY-MM-DD] [--out-dir <目录>]
       prepress <pdf> --out <pdf> [--flatten] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--grayscale|--invert] [--keep-vector] [--binarize 180] [--background-only] [--title T]
@@ -682,6 +683,26 @@ case "color":
     do {
         try ColorService.convert(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
         print("\(mode.displayName)完成 -> \(outPath)")
+    } catch { fail(error.localizedDescription) }
+
+case "straddle-seal":
+    guard let inPath = pos.first, let outPath = flags["out"], let sealPath = flags["seal"] else {
+        fail("用法: gerbeepdf straddle-seal <pdf> --seal seal.png --out out.pdf [--edge left|right|top] [--width 40mm] [--height 40mm] [--offset 5mm] [--pages all|odd|even|1-10]")
+    }
+    do {
+        let edge: StraddleEdge = StraddleEdge(rawValue: (flags["edge"] ?? "left").lowercased()) ?? .left
+        let url = URL(fileURLWithPath: inPath)
+        let doc = try PDFDocumentService.open(url: url, password: password)
+        let pages = try StraddleSealService.PageSelectorCLI.parse(flags["pages"], total: doc.pageCount)
+        let width = LengthUnit.parsePoints(flags["width"] ?? "40mm", defaultUnit: .mm) ?? LengthUnit.mm.toPoints(40)
+        let height = LengthUnit.parsePoints(flags["height"] ?? "40mm", defaultUnit: .mm) ?? LengthUnit.mm.toPoints(40)
+        let offset = LengthUnit.parsePoints(flags["offset"] ?? "5mm", defaultUnit: .mm) ?? LengthUnit.mm.toPoints(5)
+        let options = StraddleSealService.Options(imageURL: URL(fileURLWithPath: sealPath), edge: edge,
+                                                  totalWidth: width, height: height, offsetFromEdge: offset,
+                                                  pageIndices: pages)
+        let r = try StraddleSealService.apply(url: url, outputURL: URL(fileURLWithPath: outPath), options: options, password: password)
+        print("骑缝章完成：\(r.sealedPages.count) 页参与（\(edge.displayName)）-> \(outPath)")
+        for w in r.warnings { print("警告：\(w)") }
     } catch { fail(error.localizedDescription) }
 
 case "bleed":

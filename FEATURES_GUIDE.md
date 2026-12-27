@@ -62,6 +62,7 @@
 | 书签 | 点「更多」→「书签」→ 点「读取现有书签」或输入新书签标题 → 点「添加到当前页（第 N 页）」→ 点「保存书签」。注意：写入书签会重建 PDF，批注/表单可能丢失，建议先做书签再批注。 |
 | 水印 | 点「更多」→「水印」→ 输入水印文字、字号、透明度、布局（居中斜向 / 平铺 / 四角）、颜色、范围 → 点「添加水印」。 |
 | 页眉页脚 | 点「更多」→「页眉页脚」→ 在页眉 / 页脚的左、中、右输入文字，可用占位符 `{page}` 当前页、`{pages}` 总页数、`{title}` 标题、`{date}` 日期 → 点「应用」。 |
+| 骑缝章（跨页印章） | 点「更多」→「骑缝章」→ 选择章图（建议透明 PNG）→ 选装订边（左 / 右 / 顶）、章总宽/高（mm）、距装订边偏移、参与页（全部 / 奇数 / 偶数 / 自定义如 `1-10`）→ 预览分段示意 → 点「盖骑缝章」。每页只贴一段，打印装订后拼成完整印章；不使用私有 AP key，透明背景保留，页面内容保持矢量。 |
 | 拍平批注与表单 | 点「更多」→「拍平批注表单」→ 勾选需要保留的内容（**保留/叠加文本层**：扫描件先离线 OCR 后可搜索；**固化表单当前值**；保留链接外观 / 书签 / 文档元数据 / 彩色批注）→ 可点「预览对比」查看处理前后缩略图 → 点「开始拍平」。批注外观保留、文字仍可搜索，表单/链接等交互元素被移除。 |
 
 ## 六、安全与隐私
@@ -141,6 +142,7 @@
 | 加密 / 解密 | `gerbeepdf encrypt file.pdf --password secret --out enc.pdf`；`gerbeepdf decrypt enc.pdf --password secret --out dec.pdf` |
 | 清理元数据 | `gerbeepdf clean-meta file.pdf --out clean.pdf` |
 | 真涂黑 | `gerbeepdf redact file.pdf --page 1 --rect 40,740,200,40 --out red.pdf` |
+| 骑缝章 | `gerbeepdf straddle-seal file.pdf --seal seal.png --out out.pdf [--edge left|right|top] [--width 40mm] [--height 40mm] [--offset 5mm] [--pages all|odd|even|1-10]` |
 | 体积分析 | `gerbeepdf analyze file.pdf` |
 | OCR | `gerbeepdf ocr scan.pdf --out searchable.pdf` |
 | 导出 Word | `gerbeepdf word file.pdf --out out.rtf` |
