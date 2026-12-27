@@ -1729,6 +1729,15 @@ struct PrepressChainSheet: View {
 // MARK: - 文档对比
 
 /// 线程安全的对比结果暂存盒（替代非隔离静态变量，避免并发数据竞争）。
+/// 对比取消标记（线程安全，供 CompareOptions.isCancelled 与 UI 取消按钮共享）。
+final class CompareCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    func reset() { lock.lock(); cancelled = false; lock.unlock() }
+    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+}
+
 final class CompareResultBox: @unchecked Sendable {
     static let shared = CompareResultBox()
     private let lock = NSLock()
@@ -1760,6 +1769,7 @@ struct CompareSheet: View {
     @State private var maskImage: NSImage?
     @State private var overlayImage: NSImage?
     @State private var isComparing = false
+    @State private var cancelFlag = CompareCancelFlag()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1793,7 +1803,10 @@ struct CompareSheet: View {
             }.font(.caption)
             if let r = result {
                 Divider()
-                Text("共 \(r.totalPages) 页：一致 \(r.identicalPages) 页，有差异 \(r.changedPages) 页（左 \(r.leftPageCount) 页 / 右 \(r.rightPageCount) 页）\(r.usedSmartPairing ? " · 智能配对" : "")").font(.headline)
+                Text("共 \(r.totalPages) 页：一致 \(r.identicalPages) 页，有差异 \(r.changedPages) 页（左 \(r.leftPageCount) 页 / 右 \(r.rightPageCount) 页）\(r.usedSmartPairing ? " · 智能配对" : "")\(r.skippedByFingerprintCount > 0 ? " · 指纹跳过 \(r.skippedByFingerprintCount) 页" : "")").font(.headline)
+                if r.skippedByFingerprintCount > 0 {
+                    Text("页面指纹一致的页已直接判定为一致，未进行全分辨率像素渲染。").font(.caption2).foregroundStyle(.secondary)
+                }
                 HStack(alignment: .top, spacing: 10) {
                     List(Array(r.allPages.enumerated()), id: \.offset) { idx, d in
                         Button {
@@ -1847,7 +1860,10 @@ struct CompareSheet: View {
                     Button("导出 JSON…") { exportReport(kind: 1, result: r) }.controlSize(.small)
                     Button("导出高亮 PDF…") { exportReport(kind: 2, result: r) }.controlSize(.small)
                     Spacer()
-                    if isComparing { ProgressView().controlSize(.small) }
+                    if isComparing {
+                        ProgressView().controlSize(.small)
+                        Button("取消对比") { cancelFlag.cancel() }.controlSize(.small)
+                    }
                 }
             }
             HStack {
@@ -1868,10 +1884,13 @@ struct CompareSheet: View {
 
     private func run() {
         guard let left = state.documentURL, let right = otherURL else { return }
+        cancelFlag.reset()
+        let flag = cancelFlag
         let opts = CompareOptions(mode: mode, dpi: CGFloat(dpi), threshold: threshold,
                                   pairByIndex: !pairSmart, denoise: denoise,
                                   ignoreShift: ignoreShift, ocrScans: ocrScans,
-                                  detailedTextDiff: true)
+                                  detailedTextDiff: true,
+                                  isCancelled: { flag.isCancelled })
         let password = state.currentPassword
         let rpw: String? = otherPassword.isEmpty ? nil : otherPassword
         isComparing = true
@@ -1880,13 +1899,16 @@ struct CompareSheet: View {
                 self.result = r
                 self.selectedPage = 0
                 self.renderCompareImages()
-                self.isComparing = false
             }
+            self.isComparing = false
+        }, onFailure: { _ in
+            self.isComparing = false
         }) { progress in
             let r = try PDFCompareService.compare(left: left, right: right, options: opts,
                                                   password: password, rightPassword: rpw, progress: progress)
             CompareResultBox.shared.store(r)
-            return "对比完成：\(r.changedPages) 页有差异 / 共 \(r.totalPages) 页"
+            let skip = r.skippedByFingerprintCount > 0 ? "（指纹跳过 \(r.skippedByFingerprintCount) 页）" : ""
+            return "对比完成：\(r.changedPages) 页有差异 / 共 \(r.totalPages) 页\(skip)"
         }
     }
 

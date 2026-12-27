@@ -1012,7 +1012,8 @@ case "compare":
                                      detailedTextDiff: true)
         let r = try PDFCompareService.compare(left: leftURL, right: rightURL, options: options,
                                               password: password, rightPassword: flags["right-password"])
-        print("共 \(r.totalPages) 页：一致 \(r.identicalPages) 页，差异 \(r.changedPages) 页\(r.usedSmartPairing ? "（智能配对）" : "")")
+        let skipInfo = r.skippedByFingerprintCount > 0 ? "（指纹跳过 \(r.skippedByFingerprintCount) 页）" : ""
+        print("共 \(r.totalPages) 页：一致 \(r.identicalPages) 页，差异 \(r.changedPages) 页\(r.usedSmartPairing ? "（智能配对）" : "")\(skipInfo)")
         for d in r.differences {
             print("第 \(d.pageIndex + 1) 页: \(d.status) \(d.percentText)  \(d.textSummary)")
             for td in d.textDiffs {

@@ -9,6 +9,7 @@ import CoreImage
 import PDFConvertKit
 import PDFCompressKit
 import PDFOCRKit
+import CryptoKit
 
 // MARK: - 修复报告模型
 
@@ -1800,9 +1801,12 @@ public struct CompareOptions: Sendable {
     public var ocrScans: Bool
     /// 详细输出文字差异（行级 + 字符级）。
     public var detailedTextDiff: Bool
+    /// 可选取消标记（UI/批量调用方在页间检查；命中后抛出 PDFEngineError.cancelled）。
+    public var isCancelled: (@Sendable () -> Bool)?
 
     public init(mode: Mode = .both, dpi: CGFloat = 72, threshold: Double = 0.01, pairByIndex: Bool = false,
-                denoise: Bool = true, ignoreShift: Int = 0, ocrScans: Bool = false, detailedTextDiff: Bool = true) {
+                denoise: Bool = true, ignoreShift: Int = 0, ocrScans: Bool = false, detailedTextDiff: Bool = true,
+                isCancelled: (@Sendable () -> Bool)? = nil) {
         self.mode = mode
         self.dpi = max(36, min(dpi, 300))
         self.threshold = threshold
@@ -1811,6 +1815,43 @@ public struct CompareOptions: Sendable {
         self.ignoreShift = ignoreShift
         self.ocrScans = ocrScans
         self.detailedTextDiff = detailedTextDiff
+        self.isCancelled = isCancelled
+    }
+}
+
+/// 页面指纹：渲染低分辨率缩略图（默认 64px 最长边）并取 RGBA 像素 SHA-256 前 16 字节。
+/// 用于在逐页详细对比前快速跳过内容完全相同的页（渲染成本远低于全分辨率对比）。
+public enum PageFingerprint {
+    public struct Value: Sendable, Equatable {
+        public var digest: String
+        public var size: (Int, Int)
+        public init(digest: String, size: (Int, Int)) {
+            self.digest = digest; self.size = size
+        }
+        public static func == (a: Value, b: Value) -> Bool {
+            a.digest == b.digest && a.size.0 == b.size.0 && a.size.1 == b.size.1
+        }
+    }
+
+    /// 计算页面指纹。低分辨率缩略图对微小抗锯齿差异不敏感，适合快速判定「完全相同」页。
+    public static func fingerprint(for page: PDFPage, maxPixelDimension: CGFloat = 64) -> Value? {
+        guard let cg = PDFExtrasSupport.renderRGB(page: page, dpi: 72, maxPixelDimension: maxPixelDimension),
+              let rgba = rgbaBytes(of: cg) else { return nil }
+        let digest = SHA256.hash(data: Data(rgba)).prefix(16).map { String(format: "%02x", $0) }.joined()
+        return Value(digest: digest, size: (cg.width, cg.height))
+    }
+
+    /// 把 CGImage 归一化为紧凑 RGBA8 字节（白底），避免不同色彩空间/位深导致指纹不一致。
+    static func rgbaBytes(of image: CGImage) -> [UInt8]? {
+        let w = image.width, h = image.height
+        guard w > 0, h > 0 else { return nil }
+        var buffer = [UInt8](repeating: 255, count: w * h * 4)
+        guard let ctx = CGContext(data: &buffer, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 255, alpha: 1))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return buffer
     }
 }
 
@@ -1838,8 +1879,10 @@ public enum PDFCompareService {
         public var maskPNG: Data?
         /// 视觉差异高亮叠加图（PNG 数据）
         public var overlayPNG: Data?
-        /// 是否通过页面指纹跳过渲染
+        /// 是否通过页面指纹跳过渲染（两侧低分辨率指纹一致，直接判定一致，不进行高分辨率渲染）
         public var skippedByFingerprint: Bool
+        /// 两侧页面指纹是否相同
+        public var fingerprintMatched: Bool
         /// 一侧缺失（smart pairing 标记）
         public var onlyLeft: Bool
         public var onlyRight: Bool
@@ -1852,7 +1895,8 @@ public enum PDFCompareService {
                     leftPixelSize: (Int, Int), rightPixelSize: (Int, Int),
                     leftPageIndex: Int? = nil, rightPageIndex: Int? = nil,
                     textDiffs: [TextDiff] = [], maskPNG: Data? = nil, overlayPNG: Data? = nil,
-                    skippedByFingerprint: Bool = false, onlyLeft: Bool = false, onlyRight: Bool = false) {
+                    skippedByFingerprint: Bool = false, fingerprintMatched: Bool = false,
+                    onlyLeft: Bool = false, onlyRight: Bool = false) {
             self.pageIndex = pageIndex
             self.differenceRatio = differenceRatio
             self.status = status
@@ -1865,6 +1909,7 @@ public enum PDFCompareService {
             self.maskPNG = maskPNG
             self.overlayPNG = overlayPNG
             self.skippedByFingerprint = skippedByFingerprint
+            self.fingerprintMatched = fingerprintMatched
             self.onlyLeft = onlyLeft
             self.onlyRight = onlyRight
         }
@@ -1883,6 +1928,8 @@ public enum PDFCompareService {
         public var textDiffs: [TextDiff]
         /// 是否使用了智能配对
         public var usedSmartPairing: Bool
+        /// 通过页面指纹快速跳过的页数
+        public var skippedByFingerprintCount: Int = 0
     }
 
     /// 兼容旧调用（默认参数：按页号、视觉+文本简略）。
@@ -1930,6 +1977,24 @@ public enum PDFCompareService {
             rightLines = rightTexts.map { [TextLineBox(text: $0, bounds: .zero)] }
         }
 
+        // 1.5) 取消检查 + 页面指纹（低分辨率缩略图哈希，快速跳过完全相同页）
+        func checkCancelled() throws {
+            if options.isCancelled?() == true { throw PDFEngineError.cancelled }
+        }
+        try checkCancelled()
+        var leftFP: [Int: PageFingerprint.Value] = [:]
+        var rightFP: [Int: PageFingerprint.Value] = [:]
+        if options.mode == .visual || options.mode == .both {
+            for i in 0..<lCount {
+                try checkCancelled()
+                if let p = leftDoc.page(at: i), let fp = PageFingerprint.fingerprint(for: p) { leftFP[i] = fp }
+            }
+            for i in 0..<rCount {
+                try checkCancelled()
+                if let p = rightDoc.page(at: i), let fp = PageFingerprint.fingerprint(for: p) { rightFP[i] = fp }
+            }
+        }
+
         // 2) 配对
         let pairs: [PagePair]
         var usedSmart = false
@@ -1949,7 +2014,9 @@ public enum PDFCompareService {
         var identical = 0, changed = 0
         let totalPairs = max(1, pairs.count)
 
+        var skippedCount = 0
         for (pi, pair) in pairs.enumerated() {
+            try checkCancelled()
             let leftPage = pair.leftIndex.flatMap { leftDoc.page(at: $0) }
             let rightPage = pair.rightIndex.flatMap { rightDoc.page(at: $0) }
             guard let lp = leftPage, let rp = rightPage else {
@@ -1999,9 +2066,26 @@ public enum PDFCompareService {
             var overlayPNG: Data? = nil
             var lPixel = (0, 0), rPixel = (0, 0)
             var sameByFingerprint = false
+            var fingerprintMatched = false
             if options.mode == .visual || options.mode == .both {
-                // 指纹快速跳过：先渲染极小缩略图比较
-                if let li = PDFExtrasSupport.renderRGB(page: lp, dpi: options.dpi, maxPixelDimension: 1400),
+                // 指纹快速跳过：两侧低分辨率指纹完全一致 → 直接判定视觉一致，跳过全分辨率渲染与像素比较。
+                if let li = pair.leftIndex, let ri = pair.rightIndex,
+                   let lf = leftFP[li], let rf = rightFP[ri], lf == rf {
+                    fingerprintMatched = true
+                    sameByFingerprint = true
+                    skippedCount += 1
+                    ratio = 0
+                    // 页面像素尺寸仍从指纹尺寸换算记录（低分辨率），保证 UI 信息可用
+                    if let lpDisp = Optional(PDFExtrasSupport.displaySize(of: lp)),
+                       let rpDisp = Optional(PDFExtrasSupport.displaySize(of: rp)) {
+                        let maxSide = max(lpDisp.width, lpDisp.height)
+                        let s = maxSide > 0 ? min(1, 64 / maxSide) : 1
+                        lPixel = (max(1, Int((lpDisp.width * s).rounded())), max(1, Int((lpDisp.height * s).rounded())))
+                        let maxSideR = max(rpDisp.width, rpDisp.height)
+                        let sr = maxSideR > 0 ? min(1, 64 / maxSideR) : 1
+                        rPixel = (max(1, Int((rpDisp.width * sr).rounded())), max(1, Int((rpDisp.height * sr).rounded())))
+                    }
+                } else if let li = PDFExtrasSupport.renderRGB(page: lp, dpi: options.dpi, maxPixelDimension: 1400),
                    let ri = PDFExtrasSupport.renderRGB(page: rp, dpi: options.dpi, maxPixelDimension: 1400) {
                     lPixel = (li.width, li.height); rPixel = (ri.width, ri.height)
                     let res = VisualDiff.diffMask(left: li, right: ri, threshold: 24,
@@ -2016,9 +2100,10 @@ public enum PDFCompareService {
                                 overlayPNG = PDFExtrasSupport.encode(over, format: .png)
                             }
                         }
-                    } else {
-                        sameByFingerprint = true
                     }
+                } else {
+                    // 渲染失败：保守视为有差异
+                    ratio = 1
                 }
             }
             let visualSame = ratio < options.threshold
@@ -2033,7 +2118,7 @@ public enum PDFCompareService {
                                    textSummary: textSummary, leftPixelSize: lPixel, rightPixelSize: rPixel,
                                    leftPageIndex: pair.leftIndex, rightPageIndex: pair.rightIndex,
                                    textDiffs: pageDiffs, maskPNG: maskPNG, overlayPNG: overlayPNG,
-                                   skippedByFingerprint: sameByFingerprint)
+                                   skippedByFingerprint: sameByFingerprint, fingerprintMatched: fingerprintMatched)
             allPages.append(d)
             allTextDiffs.append(contentsOf: pageDiffs)
             if isSame {
@@ -2047,7 +2132,7 @@ public enum PDFCompareService {
         return CompareResult(leftPageCount: lCount, rightPageCount: rCount, differences: diffs,
                              identicalPages: identical, changedPages: changed,
                              totalPages: pairs.count, allPages: allPages, textDiffs: allTextDiffs,
-                             usedSmartPairing: usedSmart)
+                             usedSmartPairing: usedSmart, skippedByFingerprintCount: skippedCount)
     }
 
     /// 行级文字差异：把两页的行数组做 LCS 对齐，连续删除/插入合并为 changed + 字符级 diff。

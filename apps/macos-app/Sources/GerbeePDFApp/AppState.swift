@@ -160,6 +160,7 @@ final class AppState: ObservableObject {
     private struct QueuedTask {
         let message: String
         let onSuccess: (@MainActor (String) -> Void)?
+        let onFailure: (@MainActor (String) -> Void)?
         let operation: @Sendable (@escaping ProgressHandler) throws -> String
     }
     private var taskQueue: [QueuedTask] = []
@@ -741,15 +742,17 @@ final class AppState: ObservableObject {
 
     /// 执行一个后台任务；若当前正忙则排队，等前一个任务结束后自动执行（不丢弃）。
     func runTask(_ message: String, onSuccess: (@MainActor (String) -> Void)? = nil,
+                 onFailure: (@MainActor (String) -> Void)? = nil,
                  operation: @escaping @Sendable (@escaping ProgressHandler) throws -> String) {
         if isBusy {
-            taskQueue.append(QueuedTask(message: message, onSuccess: onSuccess, operation: operation))
+            taskQueue.append(QueuedTask(message: message, onSuccess: onSuccess, onFailure: onFailure, operation: operation))
             return
         }
-        startTask(message, onSuccess: onSuccess, operation: operation)
+        startTask(message, onSuccess: onSuccess, onFailure: onFailure, operation: operation)
     }
 
     private func startTask(_ message: String, onSuccess: (@MainActor (String) -> Void)?,
+                           onFailure: (@MainActor (String) -> Void)?,
                            operation: @escaping @Sendable (@escaping ProgressHandler) throws -> String) {
         isBusy = true
         busyMessage = message
@@ -770,6 +773,7 @@ final class AppState: ObservableObject {
                 await MainActor.run {
                     self.isBusy = false
                     self.errorMessage = error.localizedDescription
+                    onFailure?(error.localizedDescription)
                     self.runNextQueuedTask()
                 }
             }
@@ -779,7 +783,7 @@ final class AppState: ObservableObject {
     private func runNextQueuedTask() {
         guard !isBusy, !taskQueue.isEmpty else { return }
         let next = taskQueue.removeFirst()
-        startTask(next.message, onSuccess: next.onSuccess, operation: next.operation)
+        startTask(next.message, onSuccess: next.onSuccess, onFailure: next.onFailure, operation: next.operation)
     }
 
     func showToast(_ message: String) {

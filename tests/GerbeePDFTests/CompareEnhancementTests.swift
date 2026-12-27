@@ -174,3 +174,69 @@ final class CompareEnhancementTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(withOCR.changedPages, 1, "OCR 对比应发现扫描件文字差异")
     }
 }
+
+extension CompareEnhancementTests {
+    func testPageFingerprintSkipsIdenticalPages() throws {
+        let a = tmp.appendingPathComponent("fpa.pdf")
+        let b = tmp.appendingPathComponent("fpb.pdf")
+        // 3 页：第 1 页相同、第 2 页相同、第 3 页不同
+        try Self.makePDF(a, pages: [["Same page one"], ["Same page two"], ["Original third page"]])
+        try Self.makePDF(b, pages: [["Same page one"], ["Same page two"], ["Changed third page"]])
+        let opts = CompareOptions(mode: .visual, dpi: 96, threshold: 0.01, pairByIndex: true, detailedTextDiff: false)
+        let r = try PDFCompareService.compare(left: a, right: b, options: opts)
+        XCTAssertEqual(r.skippedByFingerprintCount, 2, "前两页指纹一致，应被跳过")
+        XCTAssertEqual(r.identicalPages, 2)
+        XCTAssertEqual(r.changedPages, 1)
+        XCTAssertTrue(r.allPages[0].skippedByFingerprint)
+        XCTAssertTrue(r.allPages[0].fingerprintMatched)
+        XCTAssertNil(r.allPages[0].maskPNG, "指纹跳过的页不应做全分辨率渲染/掩码")
+        XCTAssertFalse(r.allPages[2].skippedByFingerprint)
+        XCTAssertFalse(r.allPages[2].fingerprintMatched)
+
+        // 纯文字模式不做视觉渲染，也不走指纹跳过
+        let textResult = try PDFCompareService.compare(left: a, right: b,
+                                                       options: CompareOptions(mode: .text, pairByIndex: true))
+        XCTAssertEqual(textResult.skippedByFingerprintCount, 0)
+
+        // 指纹本身：相同页面指纹一致、不同页面指纹不同
+        let da = try PDFDocumentService.open(url: a), db = try PDFDocumentService.open(url: b)
+        let fa0 = PageFingerprint.fingerprint(for: da.page(at: 0)!)
+        let fb0 = PageFingerprint.fingerprint(for: db.page(at: 0)!)
+        let fa2 = PageFingerprint.fingerprint(for: da.page(at: 2)!)
+        let fb2 = PageFingerprint.fingerprint(for: db.page(at: 2)!)
+        XCTAssertNotNil(fa0); XCTAssertEqual(fa0, fb0)
+        XCTAssertNotEqual(fa2, fb2)
+    }
+
+    func testCompareCancellationThrows() throws {
+        let a = tmp.appendingPathComponent("ca.pdf")
+        let b = tmp.appendingPathComponent("cb.pdf")
+        try Self.makePDF(a, pages: [["Page A1"], ["Page A2"], ["Page A3"]])
+        try Self.makePDF(b, pages: [["Page B1"], ["Page B2"], ["Page B3"]])
+        // 立即取消：应在首页前抛出 cancelled
+        let opts = CompareOptions(mode: .both, pairByIndex: true, isCancelled: { true })
+        XCTAssertThrowsError(try PDFCompareService.compare(left: a, right: b, options: opts)) { err in
+            guard case PDFEngineError.cancelled = err else {
+                return XCTFail("应抛出 PDFEngineError.cancelled，实际：\(err)")
+            }
+        }
+        // 进度回调阶段取消：收到第一次进度后置位，下一次检查应抛出
+        let flag = CancelAfterFirstProgress()
+        let opts2 = CompareOptions(mode: .visual, pairByIndex: true, isCancelled: { flag.isCancelled })
+        XCTAssertThrowsError(try PDFCompareService.compare(left: a, right: b, options: opts2, progress: { _ in flag.mark() })) { err in
+            guard case PDFEngineError.cancelled = err else {
+                return XCTFail("中途取消应抛出 cancelled，实际：\(err)")
+            }
+        }
+        // 未取消正常完成
+        let r = try PDFCompareService.compare(left: a, right: b, options: CompareOptions(mode: .text, pairByIndex: true))
+        XCTAssertEqual(r.totalPages, 3)
+    }
+}
+
+private final class CancelAfterFirstProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func mark() { lock.lock(); value = true; lock.unlock() }
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return value }
+}
