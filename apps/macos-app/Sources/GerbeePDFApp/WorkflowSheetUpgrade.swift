@@ -2,10 +2,20 @@
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 import SwiftUI
 import PDFCoreKit
+import PDFCompressKit
 import PDFConvertKit
 import PDFExtrasKit
 import AppKit
 import UniformTypeIdentifiers
+
+/// 线程安全取消标记（后台队列读取、主线程设置）。
+final class WorkflowCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    func reset() { lock.lock(); cancelled = false; lock.unlock() }
+    func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+}
 
 /// #10 升级版批量工作流面板：多文件/文件夹、内置模板、保存/加载/导入导出 JSON、
 /// 步骤增删排序、失败策略与单文件重试、并发、取消、dry-run、结果表与报告导出。
@@ -25,12 +35,13 @@ struct WorkflowBatchSheet: View {
     @State private var summary: WorkflowBatchSummary?
     @State private var running = false
     @State private var statusText = ""
-    @State private var cancelFlag = false
+    @State private var cancelFlag = WorkflowCancelFlag()
     @State private var savedWorkflows: [WorkflowDefinition] = []
     @State private var mergeInputsText = ""
     @State private var moveDest = ""
     @State private var copyDest = ""
     @State private var stampSealPath = ""
+    @State private var selectedStepIndex: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -73,17 +84,16 @@ struct WorkflowBatchSheet: View {
                     Text("流水线步骤").font(.caption.bold()).foregroundStyle(.secondary)
                     List {
                         ForEach(Array(workflow.steps.enumerated()), id: \.offset) { idx, step in
-                            HStack(spacing: 4) {
-                                Text("\(idx + 1).").foregroundStyle(.secondary).frame(width: 20, alignment: .trailing)
-                                Text(step.title).font(.caption).lineLimit(1)
-                                Spacer()
-                                Button { move(idx, -1) } label: { Image(systemName: "arrow.up") }.buttonStyle(.borderless).disabled(idx == 0)
-                                Button { move(idx, 1) } label: { Image(systemName: "arrow.down") }.buttonStyle(.borderless).disabled(idx == workflow.steps.count - 1)
-                                Button { workflow.steps.remove(at: idx) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
-                            }
+                            stepRow(idx: idx, step: step)
                         }
                         .onMove { from, to in workflow.steps.move(fromOffsets: from, toOffset: to) }
                     }.frame(height: 150)
+                    .onChange(of: workflow.steps) { _, newSteps in
+                        if let i = selectedStepIndex, i >= newSteps.count { selectedStepIndex = nil }
+                    }
+                    if let idx = selectedStepIndex, idx < workflow.steps.count {
+                        stepEditor(idx: idx)
+                    }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("步骤库（点按添加）").font(.caption.bold()).foregroundStyle(.secondary)
@@ -152,7 +162,7 @@ struct WorkflowBatchSheet: View {
                     .disabled(inputs.isEmpty || outputDir == nil || workflow.steps.isEmpty || running)
                 if running {
                     ProgressView().controlSize(.small)
-                    Button("取消") { cancelFlag = true }.controlSize(.small)
+                    Button("取消") { cancelFlag.cancel() }.controlSize(.small)
                 }
                 if !statusText.isEmpty { Text(statusText).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                 Spacer()
@@ -208,6 +218,103 @@ struct WorkflowBatchSheet: View {
         }
     }
 
+    private func stepRow(idx: Int, step: PDFWorkflowRunner.Step) -> some View {
+        HStack(spacing: 4) {
+            Text("\(idx + 1).").foregroundStyle(.secondary).frame(width: 20, alignment: .trailing)
+            Button {
+                selectedStepIndex = (selectedStepIndex == idx) ? nil : idx
+            } label: {
+                Text(step.title).font(.caption).lineLimit(1)
+            }.buttonStyle(.plain).foregroundStyle(selectedStepIndex == idx ? Color.accentColor : Color.primary)
+            Spacer()
+            Button { move(idx, -1) } label: { Image(systemName: "arrow.up") }.buttonStyle(.borderless).disabled(idx == 0)
+            Button { move(idx, 1) } label: { Image(systemName: "arrow.down") }.buttonStyle(.borderless).disabled(idx == workflow.steps.count - 1)
+            Button { workflow.steps.remove(at: idx) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+        }
+    }
+
+    /// 选中步骤的参数编辑器（覆盖常见步骤：压缩/水印/页眉页脚/元数据/加密解密/重命名/提取字段/盖章/涂黑/修复/转曲/合并/拆分/移动复制）。
+    @ViewBuilder
+    private func stepEditor(idx: Int) -> some View {
+        let step = workflow.steps[idx]
+        VStack(alignment: .leading, spacing: 4) {
+            Text("步骤 \(idx + 1) 参数：\(step.title)").font(.caption2.bold()).foregroundStyle(.secondary)
+            switch step {
+            case .compress(let preset, _):
+                Picker("压缩预设", selection: Binding(get: { preset }, set: { p in setStep(idx, .compress(preset: p, targetBytes: nil)) })) {
+                    ForEach(CompressionPreset.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                }.controlSize(.small)
+            case .watermark(let text, let opacity, let layout):
+                TextField("水印文本", text: Binding(get: { text }, set: { v in setStep(idx, .watermark(text: v, opacity: opacity, layout: layout)) }))
+                    .textFieldStyle(.roundedBorder).font(.caption)
+                HStack {
+                    Text("不透明度 \(Int(opacity * 100))%")
+                    Slider(value: Binding(get: { opacity }, set: { v in setStep(idx, .watermark(text: text, opacity: v, layout: layout)) }), in: 0.05...1)
+                }
+                Picker("布局", selection: Binding(get: { layout }, set: { v in setStep(idx, .watermark(text: text, opacity: opacity, layout: v)) })) {
+                    ForEach(WatermarkOptions.Layout.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.controlSize(.small)
+            case .headerFooter(let header, let footer):
+                TextField("页眉 左|中|右", text: Binding(get: { header }, set: { v in setStep(idx, .headerFooter(header: v, footer: footer)) })).textFieldStyle(.roundedBorder).font(.caption)
+                TextField("页脚 左|中|右", text: Binding(get: { footer }, set: { v in setStep(idx, .headerFooter(header: header, footer: v)) })).textFieldStyle(.roundedBorder).font(.caption)
+            case .setMetadata(let title, let author, let subject, let keywords):
+                TextField("标题", text: Binding(get: { title }, set: { v in setStep(idx, .setMetadata(title: v, author: author, subject: subject, keywords: keywords)) })).textFieldStyle(.roundedBorder).font(.caption)
+                TextField("作者", text: Binding(get: { author }, set: { v in setStep(idx, .setMetadata(title: title, author: v, subject: subject, keywords: keywords)) })).textFieldStyle(.roundedBorder).font(.caption)
+                TextField("主题", text: Binding(get: { subject }, set: { v in setStep(idx, .setMetadata(title: title, author: author, subject: v, keywords: keywords)) })).textFieldStyle(.roundedBorder).font(.caption)
+                TextField("关键词（逗号分隔）", text: Binding(get: { keywords }, set: { v in setStep(idx, .setMetadata(title: title, author: author, subject: subject, keywords: v)) })).textFieldStyle(.roundedBorder).font(.caption)
+            case .rename(let ruleID, let template, let conflict):
+                TextField("规则（invoice/contract/waybill/title）", text: Binding(get: { ruleID }, set: { v in setStep(idx, .rename(ruleID: v, template: template, conflict: conflict)) })).textFieldStyle(.roundedBorder).font(.caption)
+                TextField("模板", text: Binding(get: { template }, set: { v in setStep(idx, .rename(ruleID: ruleID, template: v, conflict: conflict)) })).textFieldStyle(.roundedBorder).font(.caption)
+                TextField("冲突（suffix/skip）", text: Binding(get: { conflict }, set: { v in setStep(idx, .rename(ruleID: ruleID, template: template, conflict: v)) })).textFieldStyle(.roundedBorder).font(.caption)
+            case .extractFields(let ruleID, let format):
+                HStack {
+                    Text("规则"); TextField("invoice", text: Binding(get: { ruleID }, set: { v in setStep(idx, .extractFields(ruleID: v, format: format)) })).textFieldStyle(.roundedBorder).frame(width: 90)
+                    Text("格式"); TextField("json", text: Binding(get: { format }, set: { v in setStep(idx, .extractFields(ruleID: ruleID, format: v)) })).textFieldStyle(.roundedBorder).frame(width: 60)
+                }.font(.caption)
+            case .stamp(let sealPath, let position, let marginMM, let page, let sizeMM):
+                TextField("章图路径", text: Binding(get: { sealPath }, set: { v in setStep(idx, .stamp(sealPath: v, position: position, marginMM: marginMM, page: page, sizeMM: sizeMM)) })).textFieldStyle(.roundedBorder).font(.caption)
+                HStack {
+                    Text("位置"); TextField("bottom-right", text: Binding(get: { position }, set: { v in setStep(idx, .stamp(sealPath: sealPath, position: v, marginMM: marginMM, page: page, sizeMM: sizeMM)) })).textFieldStyle(.roundedBorder).frame(width: 90)
+                    Text("页"); TextField("last", text: Binding(get: { page }, set: { v in setStep(idx, .stamp(sealPath: sealPath, position: position, marginMM: marginMM, page: v, sizeMM: sizeMM)) })).textFieldStyle(.roundedBorder).frame(width: 50)
+                    Text("距边mm"); TextField("15", value: Binding(get: { marginMM }, set: { v in setStep(idx, .stamp(sealPath: sealPath, position: position, marginMM: v, page: page, sizeMM: sizeMM)) }), format: .number).frame(width: 40)
+                }.font(.caption)
+            case .encrypt(let pw):
+                SecureField("加密密码", text: Binding(get: { pw }, set: { v in setStep(idx, .encrypt(password: v)) })).textFieldStyle(.roundedBorder).font(.caption)
+            case .decrypt(let pw):
+                SecureField("解密密码", text: Binding(get: { pw }, set: { v in setStep(idx, .decrypt(password: v)) })).textFieldStyle(.roundedBorder).font(.caption)
+            case .redact(let page, let rect):
+                HStack {
+                    Text("页"); TextField("1", value: Binding(get: { page }, set: { v in setStep(idx, .redact(page: v, rect: rect)) }), format: .number).frame(width: 40)
+                    Text("区域 x,y,w,h"); TextField("40,700,200,40", text: Binding(get: { rect }, set: { v in setStep(idx, .redact(page: page, rect: v)) })).textFieldStyle(.roundedBorder)
+                }.font(.caption)
+            case .repair(let strength):
+                TextField("强度 light/standard/salvage", text: Binding(get: { strength }, set: { v in setStep(idx, .repair(strength: v)) })).textFieldStyle(.roundedBorder).font(.caption)
+            case .outline(let missingFont):
+                TextField("缺失字体策略 abort/approx/box/rasterize", text: Binding(get: { missingFont }, set: { v in setStep(idx, .outline(missingFont: v)) })).textFieldStyle(.roundedBorder).font(.caption)
+            case .merge(let inputs):
+                TextField("额外输入路径（逗号分隔）", text: Binding(get: { inputs.joined(separator: ",") }, set: { v in setStep(idx, .merge(inputs: v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })) })).textFieldStyle(.roundedBorder).font(.caption)
+            case .split(let mode, let n):
+                HStack {
+                    Text("模式"); TextField("each/n", text: Binding(get: { mode }, set: { v in setStep(idx, .split(mode: v, n: n)) })).textFieldStyle(.roundedBorder).frame(width: 70)
+                    Text("每 N 页"); TextField("1", value: Binding(get: { n }, set: { v in setStep(idx, .split(mode: mode, n: v)) }), format: .number).frame(width: 40)
+                }.font(.caption)
+            case .move(let d):
+                TextField("目标目录", text: Binding(get: { d }, set: { v in setStep(idx, .move(destination: v)) })).textFieldStyle(.roundedBorder).font(.caption)
+            case .copy(let d):
+                TextField("复制目录", text: Binding(get: { d }, set: { v in setStep(idx, .copy(destination: v)) })).textFieldStyle(.roundedBorder).font(.caption)
+            default:
+                Text("此步骤无需参数").font(.caption2).foregroundStyle(.secondary)
+            }
+        }.padding(6)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+    }
+
+    private func setStep(_ idx: Int, _ step: PDFWorkflowRunner.Step) {
+        guard idx < workflow.steps.count else { return }
+        workflow.steps[idx] = step
+    }
+
     private func stepButton(_ title: String, make: @escaping () -> PDFWorkflowRunner.Step) -> some View {
         Button(title) { workflow.steps.append(make()) }.buttonStyle(.plain).font(.caption).foregroundStyle(Color.accentColor)
     }
@@ -260,7 +367,7 @@ struct WorkflowBatchSheet: View {
 
     private func runWorkflow(dryRunOnly: Bool) {
         guard let outDir = outputDir else { return }
-        cancelFlag = false
+        cancelFlag.reset()
         running = true
         outcomes = []
         summary = nil
@@ -284,7 +391,7 @@ struct WorkflowBatchSheet: View {
                 return
             }
             let s = WorkflowBatchRunner.run(inputs: ins, workflow: wf, options: options,
-                                            isCancelled: { cancelFlag }) { event in
+                                            isCancelled: { cancelFlag.isCancelled }) { event in
                 if case .fileFinished(_, let r) = event.kind {
                     DispatchQueue.main.async {
                         outcomes.append(r)

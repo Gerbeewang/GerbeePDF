@@ -17,6 +17,7 @@ struct OutlineSheet: View {
     @State private var confirmed = false
     @State private var result: OutlineService.Result?
     @State private var working = false
+    @State private var analyzeOnly = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -26,6 +27,7 @@ struct OutlineSheet: View {
             Text("注意：转曲后不可搜索，请确认后再执行。").font(.caption).foregroundStyle(.orange)
             HStack {
                 Toggle("我已了解转曲后文字不可搜索", isOn: $confirmed)
+                Toggle("仅分析字体并展示报告（不保存转曲结果）", isOn: $analyzeOnly)
                 Picker("范围", selection: $scope) {
                     Text("全部页面").tag(0); Text("选中页").tag(1); Text("当前页").tag(2)
                 }.frame(width: 220)
@@ -59,7 +61,7 @@ struct OutlineSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("开始转曲") { run() }.buttonStyle(.borderedProminent)
+                Button(analyzeOnly ? "开始分析" : "开始转曲") { run() }.buttonStyle(.borderedProminent)
                     .disabled(state.documentURL == nil || !confirmed || working || scope == 1 && state.selectedPages.isEmpty)
             }
         }.padding(22).frame(width: 620, height: 480)
@@ -78,9 +80,19 @@ struct OutlineSheet: View {
         let out = state.makeWorkingSnapshotURL(prefix: "outline")
         let pw = state.currentPassword
         let page = state.currentPageIndex
+        let onlyAnalyze = analyzeOnly
         working = true
-        state.runTask("正在文字转曲…", onSuccess: { _ in
+        state.runTask(onlyAnalyze ? "正在分析字体…" : "正在文字转曲…", onSuccess: { _ in
             working = false
+            let r = OutlineResultBox.shared.take()
+            if let r {
+                result = r
+                if !r.warnings.isEmpty { state.errorMessage = nil }
+            }
+            if onlyAnalyze {
+                // 仅分析：展示结果报告，不打开输出文件，不关闭面板
+                return
+            }
             Task { @MainActor in
                 state.openEditedResult(url: out, password: pw, actionName: "文字转曲",
                                        keepingPage: page, keepSaveTarget: true, markUnsaved: true)
@@ -88,7 +100,18 @@ struct OutlineSheet: View {
             }
         }) { progress in
             let r = try OutlineService.outline(url: url, outputURL: out, options: opts, password: pw, progress: progress)
+            OutlineResultBox.shared.store(r)
             return "转曲完成：\(r.pageCount) 页，缺失字体 \(r.missingFonts.count) 种，最大像素差 \(String(format: "%.2f%%", r.maxPixelDiff * 100))（⌘Z 撤销，⌘S 保存）"
         }
     }
+}
+
+
+/// 线程安全结果箱（OutlineService.Result 包含未标注 Sendable 的 URL/数组，仅通过锁传递）。
+final class OutlineResultBox: @unchecked Sendable {
+    static let shared = OutlineResultBox()
+    private let lock = NSLock()
+    private var value: OutlineService.Result?
+    func store(_ r: OutlineService.Result) { lock.lock(); value = r; lock.unlock() }
+    func take() -> OutlineService.Result? { lock.lock(); defer { value = nil; lock.unlock() }; return value }
 }
