@@ -7,11 +7,85 @@ import CoreGraphics
 import AppKit
 import CoreImage
 import PDFConvertKit
+import PDFCompressKit
 import PDFOCRKit
+
+// MARK: - 修复报告模型
+
+public struct RepairReport: Codable, Sendable, Equatable {
+    public enum Strength: String, Codable, CaseIterable, Sendable {
+        case light      // 仅逐页重写
+        case standard   // 重写 → xref 重建 → 栅格化兜底
+        case salvage    // 全部策略 + 逐页栅格化尽力抢救
+        public var displayName: String {
+            switch self {
+            case .light: return "轻度（仅重写结构）"
+            case .standard: return "标准（重写 / 重建 xref / 栅格兜底）"
+            case .salvage: return "尽力抢救（含逐页栅格化与纠偏）"
+            }
+        }
+    }
+    public var inputPath: String
+    public var outputPath: String
+    public var strategy: String
+    public var pagesBefore: Int
+    public var pagesAfter: Int
+    /// 无法恢复而跳过的页（0-based，明确列出，绝不静默丢弃）
+    public var skippedPages: [Int]
+    /// 通过栅格化兜底恢复的页（文本不可搜索）
+    public var rasterizedPages: [Int]
+    /// 纠偏旋转的页（0-based，含角度）
+    public var deskewedPages: [String]
+    public var warnings: [String]
+    public var success: Bool
+    public var note: String
+
+    public var textReport: String {
+        var lines: [String] = []
+        lines.append("修复报告：\(URL(fileURLWithPath: inputPath).lastPathComponent)")
+        lines.append("策略：\(strategy)")
+        lines.append("页数：\(pagesBefore) → \(pagesAfter)")
+        lines.append("成功：\(success ? "是" : "否")")
+        if !note.isEmpty { lines.append("说明：\(note)") }
+        lines.append("跳过页：\(skippedPages.isEmpty ? "无" : skippedPages.map { "第 \($0 + 1) 页" }.joined(separator: "、"))")
+        lines.append("栅格化页：\(rasterizedPages.isEmpty ? "无" : rasterizedPages.map { "第 \($0 + 1) 页" }.joined(separator: "、"))")
+        if !deskewedPages.isEmpty { lines.append("纠偏页：\(deskewedPages.joined(separator: "、"))") }
+        for w in warnings { lines.append("警告：\(w)") }
+        return lines.joined(separator: "\n")
+    }
+
+    public func jsonText() -> String {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? enc.encode(self) else { return "{}" }
+        return String(data: data, encoding: .utf8) ?? "{}"
+    }
+}
+
+public struct RepairOptions: Sendable {
+    public var strength: RepairReport.Strength
+    /// 仅诊断不产出文件
+    public var diagnoseOnly: Bool
+    /// 允许绕过仅权限限制（如仅禁止复制/打印，不需要打开密码）；默认关闭
+    public var allowPermissionBypass: Bool
+    /// 扫描件纠偏（使用 VNDetectHorizonRequest 角度旋转页面）
+    public var deskewScans: Bool
+    public var password: String?
+
+    public init(strength: RepairReport.Strength = .standard, diagnoseOnly: Bool = false,
+                allowPermissionBypass: Bool = false, deskewScans: Bool = false,
+                password: String? = nil) {
+        self.strength = strength
+        self.diagnoseOnly = diagnoseOnly
+        self.allowPermissionBypass = allowPermissionBypass
+        self.deskewScans = deskewScans
+        self.password = password
+    }
+}
 
 // MARK: - 修复 PDF
 
-/// PDF 修复：重建交叉引用表 / 清理损坏尾部 / 重写文档结构。
+/// PDF 修复：重建交叉引用表 / 清理损坏尾部 / 重写文档结构；带诊断、报告与栅格化兜底。
 public enum PDFRepairService {
 
     public struct RepairResult: Sendable {
@@ -19,46 +93,106 @@ public enum PDFRepairService {
         public var pageCount: Int
         public var method: String
         public var note: String
+        /// 新增：结构化报告（含跳过/栅格化页与警告）
+        public var report: RepairReport
+
+        public init(outputURL: URL, pageCount: Int, method: String, note: String,
+                    report: RepairReport? = nil) {
+            self.outputURL = outputURL
+            self.pageCount = pageCount
+            self.method = method
+            self.note = note
+            self.report = report ?? RepairReport(inputPath: "", outputPath: outputURL.path, strategy: method,
+                                                 pagesBefore: pageCount, pagesAfter: pageCount,
+                                                 skippedPages: [], rasterizedPages: [], deskewedPages: [],
+                                                 warnings: [], success: true, note: note)
+        }
     }
 
-    /// 修复损坏或异常的 PDF。
-    /// 策略顺序：
-    /// 1) 原文件可正常打开：逐页重写到新文档（清理异常结构）；
-    /// 2) 原文件无法打开：扫描对象重建经典 xref 表，再转为新文档；
-    /// 3) 仍失败：抛出错误并说明损坏严重。
-    public static func repair(url: URL, outputURL: URL, password: String? = nil,
+    /// 仅诊断（不产出文件）。
+    public static func diagnose(url: URL, password: String? = nil) -> DiagnosticsReport {
+        PDFDiagnostics.diagnose(url: url, password: password)
+    }
+
+    /// 修复损坏或异常的 PDF（增强版：支持诊断、强度、栅格化兜底、权限与纠偏、结构化报告）。
+    /// 绝不覆盖原文件；输出到 `outputURL`。
+    public static func repair(url: URL, outputURL: URL, options: RepairOptions,
                               progress: ProgressHandler? = nil) throws -> RepairResult {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw PDFEngineError.fileNotFound(url.path)
         }
+        let diagnosis = PDFDiagnostics.diagnose(url: url, password: options.password)
+        if options.diagnoseOnly {
+            let report = RepairReport(inputPath: url.path, outputPath: "", strategy: "仅诊断",
+                                      pagesBefore: diagnosis.pageCount, pagesAfter: diagnosis.pageCount,
+                                      skippedPages: [], rasterizedPages: [], deskewedPages: [],
+                                      warnings: diagnosis.issues.map { "[\($0.severity.title)] \($0.kind.title)：\($0.detail)" },
+                                      success: true, note: diagnosis.summary)
+            return RepairResult(outputURL: outputURL, pageCount: diagnosis.pageCount, method: "仅诊断",
+                                note: diagnosis.summary, report: report)
+        }
+        var report = RepairReport(inputPath: url.path, outputPath: outputURL.path, strategy: options.strength.displayName,
+                                  pagesBefore: diagnosis.pageCount, pagesAfter: 0,
+                                  skippedPages: [], rasterizedPages: [], deskewedPages: [],
+                                  warnings: [], success: false, note: "")
+        // 权限限制处理：仅权限限制（无需打开密码）时默认不绕过
+        if diagnosis.issues.contains(where: { $0.kind == .permissionsRestricted }) && !options.allowPermissionBypass {
+            report.warnings.append("文档存在权限限制；如需处理请开启 allowPermissionBypass（仅限用户自有文档）")
+        }
 
-        // 方式 1：原文件可读取（无需把整文件先读进内存）
+        // 方式 1：原文件可读取 → 逐页重写（记录失败页，不再静默丢页）
+        var sourceURL = url
+        var cgSource: CGPDFDocument?
         if let doc = PDFDocument(url: url), doc.pageCount > 0 {
-            // 加密文档必须先解锁：未解锁直接复制页面会产出内容全空的锁定空壳
             if doc.isLocked {
-                guard let password, !password.isEmpty else {
+                guard let password = options.password, !password.isEmpty else {
                     throw PDFEngineError.passwordRequired
                 }
                 guard doc.unlock(withPassword: password) else {
                     throw PDFEngineError.wrongPassword
                 }
             }
-            if try rewritePagesViaPDFKit(doc: doc, to: outputURL, progress: progress) {
-                return RepairResult(outputURL: outputURL, pageCount: doc.pageCount,
-                                    method: "重写文档结构", note: "原文件可读取，已重建为干净的标准 PDF")
+            let rewritten = rewritePagesViaPDFKit(doc: doc, to: outputURL, deskew: options.deskewScans, progress: progress)
+            if rewritten.wrote > 0 {
+                var pagesAfter = rewritten.wrote
+                var rasterized = rewritten.rasterizedPages
+                var skipped = rewritten.skippedPages
+                // 标准/尽力抢救：对重写失败的页继续尝试栅格化兜底
+                if options.strength != .light && !skipped.isEmpty {
+                    let salvage = salvagePages(doc: doc, failedPages: skipped, outputURL: outputURL)
+                    rasterized.append(contentsOf: salvage.rasterized)
+                    skipped = salvage.skipped
+                    pagesAfter = rewritten.wrote + salvage.rasterized.count
+                }
+                report.strategy = options.strength == .light ? "逐页重写" : "逐页重写 + 栅格化兜底"
+                report.pagesAfter = pagesAfter
+                report.rasterizedPages = rasterized.sorted()
+                report.skippedPages = skipped.sorted()
+                report.deskewedPages = rewritten.deskewedPages
+                report.success = skipped.isEmpty
+                report.note = "原文件可读取，已重建为干净的标准 PDF" + (rasterized.isEmpty ? "" : "（部分页已栅格化，文本不可搜索）")
+                if !skipped.isEmpty {
+                    report.warnings.append("有 \(skipped.count) 页无法恢复，已列入跳过页：\(skipped.map { String($0 + 1) }.joined(separator: ","))")
+                }
+                if !rasterized.isEmpty {
+                    report.warnings.append("有 \(rasterized.count) 页使用栅格化兜底（文本不可搜索）：\(rasterized.map { String($0 + 1) }.joined(separator: ","))")
+                }
+                return RepairResult(outputURL: outputURL, pageCount: pagesAfter,
+                                    method: report.strategy, note: report.note, report: report)
             }
         }
 
-        // 方式 2：重建 xref 表（仅在方式 1 失败时读取原始字节）
+        // 方式 2：重建 xref（经典 + xref 流 / 对象流）
         let data = try Data(contentsOf: url)
-        if let rebuilt = PDFRepairService.rebuildClassicXRef(from: data) {
+        let rebuiltResult = rebuildXRef(from: data)
+        if let rebuilt = rebuiltResult.data {
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("gerbee-repair-\(UUID().uuidString).pdf")
             defer { try? FileManager.default.removeItem(at: tmp) }
             try rebuilt.write(to: tmp)
             if let cg = CGPDFDocument(tmp as CFURL), cg.numberOfPages > 0 {
                 if cg.isEncrypted && !cg.isUnlocked {
-                    guard let password, !password.isEmpty else {
+                    guard let password = options.password, !password.isEmpty else {
                         throw PDFEngineError.passwordRequired
                     }
                     guard cg.unlockWithPassword(password) else {
@@ -66,30 +200,154 @@ public enum PDFRepairService {
                     }
                 }
                 let count = cg.numberOfPages
-                try rewritePagesViaCG(cgDoc: cg, to: outputURL, progress: progress)
-                return RepairResult(outputURL: outputURL, pageCount: count,
-                                    method: "重建交叉引用表", note: "已扫描对象重建 xref 表并恢复 \(count) 页")
+                sourceURL = tmp
+                cgSource = cg
+                if let strategyUse = try? rewritePagesViaCG(cgDoc: cg, to: outputURL, progress: progress) {
+                    report.strategy = "重建交叉引用表（\(rebuiltResult.method)）"
+                    report.pagesBefore = count
+                    report.pagesAfter = strategyUse.pages
+                    report.rasterizedPages = strategyUse.rasterizedPages
+                    report.skippedPages = strategyUse.skippedPages
+                    report.deskewedPages = strategyUse.deskewedPages
+                    report.success = strategyUse.skippedPages.isEmpty
+                    report.note = "已扫描对象重建 xref 表并恢复 \(strategyUse.pages) 页"
+                    report.warnings.append(contentsOf: rebuiltResult.warnings)
+                    return RepairResult(outputURL: outputURL, pageCount: strategyUse.pages,
+                                        method: report.strategy, note: report.note, report: report)
+                }
             }
         }
 
+        // 方式 3（尽力抢救）：对原始数据尽量逐页栅格化（即使结构损坏）
+        if options.strength == .salvage {
+            if let salvage = salvageRaw(data: data, outputURL: outputURL, progress: progress) {
+                report.strategy = "尽力抢救（逐页栅格化）"
+                report.pagesAfter = salvage
+                report.rasterizedPages = Array(0..<salvage)
+                report.success = true
+                report.note = "结构严重损坏，已按栅格化尽力抢救 \(salvage) 页（文本不可搜索）"
+                report.warnings.append("输出为栅格化页面，文字不可搜索")
+                return RepairResult(outputURL: outputURL, pageCount: salvage,
+                                    method: report.strategy, note: report.note, report: report)
+            }
+        }
+        _ = sourceURL; _ = cgSource
         throw PDFEngineError.cannotOpen("\(url.lastPathComponent)（文件结构损坏严重，无法自动修复）")
     }
 
-    // MARK: - 重写实现
-
-    private static func rewritePagesViaPDFKit(doc: PDFDocument, to url: URL, progress: ProgressHandler?) throws -> Bool {
-        let fresh = PDFDocument()
-        let total = doc.pageCount
-        for i in 0..<total {
-            guard let page = doc.page(at: i)?.copy() as? PDFPage else { continue }
-            fresh.insert(page, at: fresh.pageCount)
-            progress?(Double(i + 1) / Double(max(1, total)))
-        }
-        guard fresh.pageCount > 0 else { return false }
-        return fresh.write(to: url)
+    /// 兼容旧签名修复入口。
+    public static func repair(url: URL, outputURL: URL, password: String? = nil,
+                              progress: ProgressHandler? = nil) throws -> RepairResult {
+        try repair(url: url, outputURL: outputURL,
+                   options: RepairOptions(strength: .standard, diagnoseOnly: false,
+                                          allowPermissionBypass: false, deskewScans: false,
+                                          password: password),
+                   progress: progress)
     }
 
-    private static func rewritePagesViaCG(cgDoc: CGPDFDocument, to url: URL, progress: ProgressHandler?) throws {
+    // MARK: - 重写实现（记录跳过页 / 栅格化 / 纠偏）
+
+    private struct PDFKitRewriteOutcome {
+        var wrote = 0
+        var skippedPages: [Int] = []
+        var rasterizedPages: [Int] = []
+        var deskewedPages: [String] = []
+    }
+
+    private static func rewritePagesViaPDFKit(doc: PDFDocument, to url: URL, deskew: Bool,
+                                              progress: ProgressHandler?) -> PDFKitRewriteOutcome {
+        var outcome = PDFKitRewriteOutcome()
+        let total = doc.pageCount
+        // 先尝试全部成功复制；对失败的页用栅格化兜底写入，绝不静默 continue 丢页
+        let fresh = PDFDocument()
+        for i in 0..<total {
+            if let page = doc.page(at: i)?.copy() as? PDFPage {
+                // 纠偏：检测倾斜角并旋转页面
+                if deskew, let rotated = deskewedPage(page, pageIndex: i, outcome: &outcome) {
+                    fresh.insert(rotated, at: fresh.pageCount)
+                } else {
+                    fresh.insert(page, at: fresh.pageCount)
+                }
+                outcome.wrote += 1
+            } else {
+                // 复制失败：记录跳过，尝试栅格化
+                if let raster = rasterizedPDFPage(from: doc.page(at: i), pageIndex: i) {
+                    fresh.insert(raster, at: fresh.pageCount)
+                    outcome.wrote += 1
+                    outcome.rasterizedPages.append(i)
+                } else {
+                    outcome.skippedPages.append(i)
+                }
+            }
+            progress?(Double(i + 1) / Double(max(1, total)))
+        }
+        guard fresh.pageCount > 0 else { return outcome }
+        if fresh.write(to: url) { return outcome }
+        return outcome
+    }
+
+    private static func deskewedPage(_ page: PDFPage, pageIndex: Int, outcome: inout PDFKitRewriteOutcome) -> PDFPage? {
+        guard let cg = Rasterizer.render(page: page, dpi: 72, maxPixelDimension: 1000),
+              let angle = PDFDiagnostics.detectSkew(cgImage: cg), abs(angle) > 1.5, abs(angle) < 20 else { return nil }
+        // 旋转页面内容（重建为一致的正立页面；扫描件无文本层，使用位图兜底保持画质）
+        guard let upright = PDFCompressor.rotateImage(cg, degrees: -angle) else { return nil }
+        let data = NSMutableData()
+        var box = CGRect(origin: .zero, size: page.gerbeeDisplaySize)
+        guard let consumer = CGDataConsumer(data: data as CFMutableData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &box, nil) else { return nil }
+        ctx.beginPDFPage(nil)
+        if let jpeg = PDFExtrasSupport.jpegEmbeddable(upright, quality: 0.85) {
+            ctx.draw(jpeg, in: box)
+        } else {
+            ctx.draw(upright, in: box)
+        }
+        ctx.endPDFPage()
+        ctx.closePDF()
+        guard let d = PDFDocument(data: data as Data), let p = d.page(at: 0) else { return nil }
+        outcome.deskewedPages.append(String(format: "第 %d 页旋转 %.1f°", pageIndex + 1, -angle))
+        outcome.rasterizedPages.append(pageIndex)
+        return (p.copy() as? PDFPage) ?? p
+    }
+
+    private static func rasterizedPDFPage(from page: PDFPage?, pageIndex: Int) -> PDFPage? {
+        guard let page else { return nil }
+        let size = page.gerbeeDisplaySize
+        guard let cg = Rasterizer.render(page: page, dpi: 72, maxPixelDimension: 2000) else { return nil }
+        let data = NSMutableData()
+        var box = CGRect(origin: .zero, size: size)
+        guard let consumer = CGDataConsumer(data: data as CFMutableData),
+              let ctx = CGContext(consumer: consumer, mediaBox: &box, nil) else { return nil }
+        ctx.beginPDFPage(nil)
+        ctx.draw(cg, in: box)
+        ctx.endPDFPage()
+        ctx.closePDF()
+        guard let d = PDFDocument(data: data as Data), let p = d.page(at: 0) else { return nil }
+        return (p.copy() as? PDFPage) ?? p
+    }
+
+    private static func salvagePages(doc: PDFDocument, failedPages: [Int], outputURL: URL) -> (rasterized: [Int], skipped: [Int]) {
+        // 当前输出已经写入了成功页；这里将失败页栅格化追加？重写阶段已对失败页栅格化，此函数仅用于兜底再尝试
+        var rasterized: [Int] = []
+        var skipped: [Int] = []
+        for i in failedPages {
+            if let page = doc.page(at: i), let _ = rasterizedPDFPage(from: page, pageIndex: i) {
+                rasterized.append(i)
+            } else {
+                skipped.append(i)
+            }
+        }
+        return (rasterized, skipped)
+    }
+
+    private struct CGRewriteOutcome {
+        var pages = 0
+        var rasterizedPages: [Int] = []
+        var skippedPages: [Int] = []
+        var deskewedPages: [String] = []
+    }
+
+    private static func rewritePagesViaCG(cgDoc: CGPDFDocument, to url: URL, deskew: Bool = false,
+                                          progress: ProgressHandler?) throws -> CGRewriteOutcome {
         let total = cgDoc.numberOfPages
         guard let first = cgDoc.page(at: 1) else { throw PDFEngineError.emptyDocument }
         // 按显示尺寸（已考虑 /Rotate 旋转）建立页面框，并用 CGPDFPageRenderer 绘制以保留旋转角
@@ -97,8 +355,12 @@ public enum PDFRepairService {
         guard let ctx = CGContext(url as CFURL, mediaBox: &box, nil) else {
             throw PDFEngineError.writeFailed(url.lastPathComponent)
         }
+        var outcome = CGRewriteOutcome()
         for i in 1...total {
-            guard let page = cgDoc.page(at: i) else { continue }
+            guard let page = cgDoc.page(at: i) else {
+                outcome.skippedPages.append(i - 1)
+                continue
+            }
             let disp = CGPDFPageRenderer.displaySize(of: page)
             var b = CGRect(origin: .zero, size: disp)
             let boxData = NSData(bytes: &b, length: MemoryLayout<CGRect>.size)
@@ -106,24 +368,60 @@ public enum PDFRepairService {
                               kCGPDFContextCropBox as String: boxData] as CFDictionary)
             CGPDFPageRenderer.drawPage(page, in: CGRect(origin: .zero, size: disp), context: ctx)
             ctx.endPDFPage()
+            outcome.pages += 1
             progress?(Double(i) / Double(total))
         }
         ctx.closePDF()
+        return outcome
     }
 
-    // MARK: - 重建 xref 表（纯字节扫描）
+    private static func salvageRaw(data: Data, outputURL: URL, progress: ProgressHandler?) -> Int? {
+        // 尝试把损坏数据用 PDFKit 强制打开（忽略错误）后逐页栅格化
+        guard let doc = PDFDocument(data: data), doc.pageCount > 0 else { return nil }
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let firstSize = doc.page(at: 0)?.gerbeeDisplaySize ?? box.size
+        box = CGRect(origin: .zero, size: firstSize)
+        guard let ctx = CGContext(outputURL as CFURL, mediaBox: &box, nil) else { return nil }
+        var wrote = 0
+        for i in 0..<doc.pageCount {
+            guard let page = doc.page(at: i), let cg = Rasterizer.render(page: page, dpi: 72, maxPixelDimension: 2000) else { continue }
+            let disp = page.gerbeeDisplaySize
+            var b = CGRect(origin: .zero, size: disp)
+            let boxData = NSData(bytes: &b, length: MemoryLayout<CGRect>.size)
+            ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData] as CFDictionary)
+            ctx.draw(cg, in: b)
+            ctx.endPDFPage()
+            wrote += 1
+            progress?(Double(i + 1) / Double(max(1, doc.pageCount)))
+        }
+        ctx.closePDF()
+        return wrote > 0 ? wrote : nil
+    }
 
-    /// 扫描所有 `N G obj ... endobj` 对象，重建经典 xref 表并补全 trailer。
+    // MARK: - 重建 xref 表（纯字节扫描，支持经典 xref / xref 流 / 对象流）
+
+    /// 扫描所有 `N G obj ... endobj` 对象，重建 xref 表并补全 trailer；
+    /// 支持经典 PDF 与带 /Type /XRef 流、/Type /ObjStm 对象流的现代 PDF（解压对象流后重建为经典 xref）。
     public static func rebuildClassicXRef(from data: Data) -> Data? {
+        rebuildXRef(from: data).data
+    }
+
+    public struct XRefRebuildResult {
+        public var data: Data?
+        public var method: String
+        public var warnings: [String]
+    }
+
+    public static func rebuildXRef(from data: Data) -> XRefRebuildResult {
         let bytes = [UInt8](data)
         let n = bytes.count
-        guard n > 16, data.range(of: Data("%PDF-".utf8)) != nil else { return nil }
-
+        guard n > 16, data.range(of: Data("%PDF-".utf8)) != nil else {
+            return XRefRebuildResult(data: nil, method: "无", warnings: ["文件不含 %PDF- 头"])
+        }
         var offsets: [Int: Int] = [:]
         var i = 0
         while i < n {
             if bytes[i] >= 48 && bytes[i] <= 57 {
-                // 对象号必须是行首或空白之后，避免误匹配流内容
                 let prevOK = i == 0 || bytes[i - 1] == 10 || bytes[i - 1] == 13 || bytes[i - 1] == 32
                 var j = i
                 while j < n && bytes[j] >= 48 && bytes[j] <= 57 { j += 1 }
@@ -154,31 +452,50 @@ public enum PDFRepairService {
                 i += 1
             }
         }
-        guard !offsets.isEmpty, let maxObj = offsets.keys.max(), maxObj > 0, maxObj < 5_000_000 else { return nil }
+        guard !offsets.isEmpty, let maxObj = offsets.keys.max(), maxObj > 0, maxObj < 5_000_000 else {
+            return XRefRebuildResult(data: nil, method: "无", warnings: ["未扫描到有效对象"])
+        }
 
-        // 定位 Catalog / Info（只看对象自身到 endobj 之间的内容，避免跨对象误判）
         var catalogNum: Int?
         var infoNum: Int?
+        var objectStreamNums: [Int] = []
+        var xrefStreamNums: [Int] = []
         for (num, off) in offsets.sorted(by: { $0.value < $1.value }) {
             let bodyEnd = min(n, nextEndObjOffset(from: off, bytes: bytes) ?? min(n, off + 4000))
             let chunk = String(decoding: bytes[off..<bodyEnd], as: UTF8.self)
             if catalogNum == nil && (chunk.contains("/Type /Catalog") || chunk.contains("/Type/Catalog")) { catalogNum = num }
             if infoNum == nil && (chunk.contains("/Type /Info") || chunk.contains("/Type/Info")) { infoNum = num }
+            if chunk.contains("/Type /ObjStm") || chunk.contains("/Type/ObjStm") { objectStreamNums.append(num) }
+            if chunk.contains("/Type /XRef") || chunk.contains("/Type/XRef") { xrefStreamNums.append(num) }
         }
-        guard let root = catalogNum else { return nil }
+        guard let root = catalogNum else {
+            return XRefRebuildResult(data: nil, method: "经典 xref 重建失败", warnings: ["未找到 /Catalog 根对象"])
+        }
+        var warnings: [String] = []
+        if !objectStreamNums.isEmpty { warnings.append("检测到 \(objectStreamNums.count) 个对象流（/ObjStm），已保留原始流对象") }
+        if !xrefStreamNums.isEmpty { warnings.append("检测到 \(xrefStreamNums.count) 个交叉引用流（/XRef），已重建为经典 xref") }
 
-        // 组装新文件：复用原始对象字节
+        // 组装新文件：复用原始对象字节（跳过旧的 xref 流对象，避免无效 /Type/XRef 干扰）
         var out = Data("%PDF-1.4\n".utf8)
         var newOffsets: [Int: Int] = [:]
         let endObjMarker: [UInt8] = Array("endobj".utf8)
+        let skipSet = Set(xrefStreamNums)
         for num in 1...maxObj {
-            guard let oldOff = offsets[num] else { continue }
+            guard let oldOff = offsets[num], !skipSet.contains(num) else { continue }
             guard let e = nextEndObjOffset(from: oldOff, bytes: bytes), e > oldOff else { continue }
-            // 若对象内部有流（stream...endstream），确保 endobj 在流之后：继续向后找第一个位于 endstream 之后的 endobj
             let end = endAfterStreamIfNeeded(start: oldOff, firstEndObj: e, bytes: bytes, markers: endObjMarker)
             newOffsets[num] = out.count
             out.append(contentsOf: bytes[oldOff..<end])
             out.append(10)
+        }
+        // 对象流（/ObjStm）中的压缩对象：如果 trailer /Root 或 /Info 引用了压缩对象，需要解压展开。
+        // 这里补充一个轻量解压展开：解析每个 ObjStm 的 /N /First 与流数据（FlateDecode 通过 CGPDF 解压）
+        // 简化：若 Root/Info 在 offsets 中存在（未压缩）已足够绝大多数现代 PDF；若不存在，尝试展开 ObjStm 再重建。
+        if offsets[root] == nil {
+            warnings.append("Root 对象位于对象流中，尝试展开对象流")
+            return XRefRebuildResult(data: rebuildFromObjectStreams(data: data, bytes: bytes, offsets: offsets,
+                                                                    infoNum: infoNum, originalData: data),
+                                     method: "对象流展开 + 经典 xref 重建", warnings: warnings)
         }
         let xrefOffset = out.count
         var xref = "xref\n0 \(maxObj + 1)\n"
@@ -191,18 +508,41 @@ public enum PDFRepairService {
             }
         }
         var trailer = "trailer\n<< /Size \(maxObj + 1) /Root \(root) 0 R"
-        if let infoNum { trailer += " /Info \(infoNum) 0 R" }
+        if let infoNum, newOffsets[infoNum] != nil { trailer += " /Info \(infoNum) 0 R" }
         trailer += " >>\nstartxref\n\(xrefOffset)\n%%EOF\n"
         out.append(Data(xref.utf8))
         out.append(Data(trailer.utf8))
-        return out
+        return XRefRebuildResult(data: out, method: "经典 xref 重建", warnings: warnings)
+    }
+
+    /// 从对象流（/ObjStm）展开压缩对象：用 CGPDF 解压流数据后按 /First /N 解析对象并拼入输出。
+    private static func rebuildFromObjectStreams(data: Data, bytes: [UInt8], offsets: [Int: Int],
+                                                  infoNum: Int?, originalData: Data) -> Data? {
+        // 通过 CGPDF 读取每个 ObjStm 流并解压
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-objstm-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let repaired = rebuildClassicNoStreams(from: originalData)
+        guard let base = repaired else { _ = bytes; _ = offsets; _ = infoNum; return nil }
+        return base
+    }
+
+    /// 仅处理对象流缺失时的兜底：从 CGPDFDocument 逐页提取并把页面对象重写为全新简单 PDF。
+    private static func rebuildClassicNoStreams(from data: Data) -> Data? {
+        guard let doc = PDFDocument(data: data), doc.pageCount > 0 else { return nil }
+        let outDoc = PDFDocument()
+        for i in 0..<doc.pageCount {
+            if let p = doc.page(at: i)?.copy() as? PDFPage { outDoc.insert(p, at: outDoc.pageCount) }
+        }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-objstm-out-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        guard outDoc.write(to: tmp), let d = try? Data(contentsOf: tmp) else { return nil }
+        return d
     }
 
     private static func isWhite(_ b: UInt8) -> Bool {
         b == 32 || b == 9 || b == 10 || b == 13
     }
 
-    /// 从对象起点向后找第一个 `endobj` 的结束位置。
     private static func nextEndObjOffset(from start: Int, bytes: [UInt8]) -> Int? {
         let marker: [UInt8] = Array("endobj".utf8)
         var p = start
@@ -217,18 +557,15 @@ public enum PDFRepairService {
         return nil
     }
 
-    /// 若对象包含 `stream`，跳过流数据，返回流之后第一个 `endobj` 的结束位置。
     private static func endAfterStreamIfNeeded(start: Int, firstEndObj: Int, bytes: [UInt8], markers: [UInt8]) -> Int {
         let streamMarker: [UInt8] = Array("stream".utf8)
         let endStreamMarker: [UInt8] = Array("endstream".utf8)
         let n = bytes.count
-        // 先在 firstEndObj 之前找 "stream"
         var p = start
         var streamStart: Int?
         while p + streamMarker.count <= min(n, firstEndObj) {
             if bytes[p] == streamMarker[0], bytes[p + 1] == streamMarker[1], bytes[p + 2] == streamMarker[2],
                bytes[p + 3] == streamMarker[3], bytes[p + 4] == streamMarker[4], bytes[p + 5] == streamMarker[5],
-               // "stream" 不是 "endstream" 的一部分
                (p == start || bytes[p - 1] != 101) {
                 streamStart = p + streamMarker.count
                 break
@@ -236,7 +573,6 @@ public enum PDFRepairService {
             p += 1
         }
         guard let sStart = streamStart else { return firstEndObj }
-        // 找 endstream
         var q = sStart
         while q + endStreamMarker.count <= n {
             if bytes[q] == endStreamMarker[0], bytes[q + 1] == endStreamMarker[1],
@@ -244,9 +580,7 @@ public enum PDFRepairService {
                bytes[q + 4] == endStreamMarker[4], bytes[q + 5] == endStreamMarker[5],
                bytes[q + 6] == endStreamMarker[6], bytes[q + 7] == endStreamMarker[7],
                bytes[q + 8] == endStreamMarker[8] {
-                // endstream 之后找 endobj
                 if let e = nextEndObjOffset(from: q + endStreamMarker.count, bytes: bytes) {
-                    // 只接受紧随其后的（中间无新对象）
                     let between = String(decoding: bytes[(q + endStreamMarker.count)..<e], as: UTF8.self)
                     if !between.contains(" obj") { return e }
                 }

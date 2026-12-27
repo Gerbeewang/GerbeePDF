@@ -1020,71 +1020,130 @@ struct HalveSheet: View {
 struct RepairSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
-    @State private var inputCandidates = ""
     @State private var repairPassword = ""
+    @State private var strength: RepairReport.Strength = .standard
+    @State private var diagnoseOnly = false
+    @State private var allowPermissionBypass = false
+    @State private var deskew = false
+    @State private var issues: [DiagnosticIssue] = []
+    @State private var summary = ""
+    @State private var lastReportText = ""
+    @State private var lastReport: RepairReport?
+    @State private var diagnosing = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("修复 PDF").font(.title2.bold())
-            Text("尝试修复打不开或结构损坏的 PDF：自动重建交叉引用表、清理损坏尾部并逐页重写。").font(.callout).foregroundStyle(.secondary)
+            Text("先诊断问题清单，再分级修复：逐页重写 → 重建交叉引用表 → 栅格化兜底（文本不可搜索但绝不静默丢页）。原文件只读，输出新文件。")
+                .font(.callout).foregroundStyle(.secondary)
             if state.documentURL != nil {
                 Text("当前文档：\(state.displayFileName)").font(.caption).foregroundStyle(.secondary)
             }
-            Text("也可以选择一个无法打开的 PDF 文件来修复。").font(.caption).foregroundStyle(.secondary)
             SecureField("加密 PDF 的打开密码（若加密则填）", text: $repairPassword).textFieldStyle(.roundedBorder).frame(width: 280)
             HStack {
-                Button("修复当前文档") { repair(state.documentURL) }.disabled(state.documentURL == nil)
-                Button("选择损坏文件…") { pickAndRepair() }
+                Picker("修复强度", selection: $strength) {
+                    ForEach(RepairReport.Strength.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                }.frame(width: 280)
+                Toggle("扫描件纠偏", isOn: $deskew)
+                Toggle("仅诊断（不产出文件）", isOn: $diagnoseOnly)
+            }
+            Toggle("允许绕过仅权限限制（仅限自有文档）", isOn: $allowPermissionBypass)
+                .font(.caption).foregroundStyle(.orange)
+            HStack {
+                Button("诊断当前文档") { diagnose(state.documentURL) }.disabled(state.documentURL == nil || diagnosing)
+                Button("选择文件诊断/修复…") { pickAndRepair() }
+                if diagnosing { ProgressView().controlSize(.small) }
                 Spacer()
+                Button("修复当前文档") { repair(state.documentURL) }.disabled(state.documentURL == nil || diagnoseOnly)
                 Button("关闭") { dismiss() }
             }
-        }.padding(22).frame(width: 520)
+            if !summary.isEmpty { Text("诊断结论：\(summary)").font(.caption).foregroundStyle(.secondary) }
+            if !issues.isEmpty {
+                List(issues) { issue in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(issue.severity.title).font(.caption2).foregroundStyle(severityColor(issue.severity)).bold().frame(width: 34)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("\(issue.kind.title)\(issue.pages.isEmpty ? "" : "（第 \(issue.pages.map { String($0 + 1) }.joined(separator: ",")) 页）")")
+                                .font(.caption.bold())
+                            Text(issue.detail).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }.frame(minHeight: 120, maxHeight: 180)
+            }
+            if !lastReportText.isEmpty {
+                ScrollView {
+                    Text(lastReportText).font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: 120)
+                    .padding(6).background(Color(nsColor: .textBackgroundColor)).clipShape(RoundedRectangle(cornerRadius: 4))
+            }
+        }.padding(22).frame(width: 620, height: 540)
+    }
+
+    private func severityColor(_ s: DiagnosticSeverity) -> Color {
+        s == .error ? .red : (s == .warning ? .orange : .blue)
+    }
+
+    private func diagnose(_ url: URL?) {
+        guard let url else { return }
+        let pw: String? = repairPassword.isEmpty ? (state.documentURL == url ? state.currentPassword : nil) : repairPassword
+        diagnosing = true
+        Task.detached(priority: .userInitiated) {
+            let report = PDFDiagnostics.diagnose(url: url, password: pw)
+            await MainActor.run {
+                diagnosing = false
+                issues = report.issues
+                summary = report.summary
+                lastReportText = report.textReport
+            }
+        }
     }
 
     private func pickAndRepair() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.pdf]
         panel.allowsMultipleSelection = false
-        panel.message = "选择需要修复的 PDF 文件"
+        panel.message = "选择需要诊断或修复的 PDF 文件"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        dismiss()
         repair(url)
     }
 
     private func repair(_ url: URL?) {
         guard let url else { return }
         let isCurrentDoc = (url == state.documentURL)
-        let password: String? = isCurrentDoc ? (state.currentPassword ?? (repairPassword.isEmpty ? nil : repairPassword)) : (repairPassword.isEmpty ? nil : repairPassword)
+        let password: String? = !repairPassword.isEmpty ? repairPassword : (isCurrentDoc ? state.currentPassword : nil)
+        let options = RepairOptions(strength: strength, diagnoseOnly: false,
+                                    allowPermissionBypass: allowPermissionBypass,
+                                    deskewScans: deskew, password: password)
         let page = state.currentPageIndex
-        if isCurrentDoc {
+        if isCurrentDoc && !diagnoseOnly {
             let out = state.makeWorkingSnapshotURL(prefix: "repair")
             dismiss()
             state.runTask("正在修复…", onSuccess: { _ in
                 Task { @MainActor in
-                    state.openEditedResult(
-                        url: out,
-                        password: password,
-                        actionName: "修复 PDF",
-                        keepingPage: page,
-                        keepSaveTarget: true,
-                        markUnsaved: true
-                    )
+                    state.openEditedResult(url: out, password: password, actionName: "修复 PDF",
+                                           keepingPage: page, keepSaveTarget: true, markUnsaved: true)
                 }
             }) { progress in
-                let r = try PDFRepairService.repair(url: url, outputURL: out, password: password, progress: progress)
-                return "修复完成（\(r.method)，\(r.pageCount) 页，⌘Z 撤销，⌘S 保存）"
+                let r = try PDFRepairService.repair(url: url, outputURL: out, options: options, progress: progress)
+                return "修复完成（\(r.method)，\(r.pageCount) 页）：\(r.note)"
             }
         } else {
             let panel = NSSavePanel()
             panel.allowedContentTypes = [.pdf]
             panel.canCreateDirectories = true
             panel.directoryURL = url.deletingLastPathComponent()
-            panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + "-修复.pdf"
+            panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + (diagnoseOnly ? "-诊断报告.json" : "-修复.pdf")
             guard panel.runModal() == .OK, let out = panel.url else { return }
-            state.runTask("正在修复…", onSuccess: { _ in
-                Task { @MainActor in state.open(url: out, password: password) }
+            state.runTask("正在处理…", onSuccess: { _ in
+                if !diagnoseOnly {
+                    Task { @MainActor in state.open(url: out, password: password) }
+                }
             }) { progress in
-                let r = try PDFRepairService.repair(url: url, outputURL: out, password: password, progress: progress)
+                let r = try PDFRepairService.repair(url: url, outputURL: out, options: options, progress: progress)
+                if diagnoseOnly {
+                    try r.report.jsonText().write(to: out, atomically: true, encoding: .utf8)
+                    return "诊断报告已导出：\(out.lastPathComponent)"
+                }
                 return "修复完成（\(r.method)，\(r.pageCount) 页）：\(out.lastPathComponent)"
             }
         }

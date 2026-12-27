@@ -338,4 +338,22 @@ public enum PDFCompressor {
     public static func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
+
+    /// 将位图按指定角度（度，顺时针为正）旋转，返回新位图（用于扫描件纠偏）。
+    public static func rotateImage(_ image: CGImage, degrees: CGFloat) -> CGImage? {
+        let radians = degrees * .pi / 180
+        let w = image.width, h = image.height
+        let swap = abs(abs(degrees.truncatingRemainder(dividingBy: 180)) - 90) < 1
+        let outW = swap ? h : w, outH = swap ? w : h
+        guard let ctx = CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
+        ctx.translateBy(x: CGFloat(outW) / 2, y: CGFloat(outH) / 2)
+        ctx.rotate(by: radians)
+        ctx.draw(image, in: CGRect(x: -CGFloat(w) / 2, y: -CGFloat(h) / 2, width: CGFloat(w), height: CGFloat(h)))
+        return ctx.makeImage()
+    }
+
 }

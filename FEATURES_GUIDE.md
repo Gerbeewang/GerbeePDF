@@ -80,7 +80,7 @@
 | 导出 Word | 点「更多」→「导出 Word」→ 选策略（可编辑 RTF / 保版面需可选 LibreOffice 扩展）→「选择输出并导出」。 |
 | 导入并转为 PDF | 文件菜单 →「导入文档并转为 PDF…」→ 点「选择文件…」选 HTML / Word（.doc/.docx/.odt）/ RTF / 纯文本 / Markdown → 可设纸张方向、页边距、字号、页码 → 点「转换并打开」。 |
 | 对比两个 PDF | 点「更多」→「对比 PDF」（或文件菜单 →「对比两个 PDF…」）→ 选对比文件 → 选模式（文字 / 视觉 / 两者）、智能配对（按内容相似度自动对齐错位页）、抗噪去锯齿、容忍位移 px、扫描件 OCR 对比、阈值/DPI → 点「开始对比」。结果左侧列出每页状态与差异；右侧可切换**并排 / 叠加 / 差异掩码**预览（红=旧有、绿=新增、黄=变化），下方列出**行级差异**（`+` 新增 / `-` 删除 / `~` 修改及字符级标记），可导出 Markdown / JSON / 高亮批注 PDF 报告。 |
-| 修复 PDF | 点「更多」→「修复 PDF」（或文件菜单 →「修复 PDF…」）→ 点「修复当前文档」或「选择损坏文件…」。会先尝试逐页重写，失败时扫描对象重建交叉引用表。 |
+| 修复 PDF | 点「更多」→「修复 PDF」（或文件菜单 →「修复 PDF…」）→ 先点「诊断当前文档」查看**问题清单**（xref 损坏 / 增量更新残留 / xref 流与对象流 / 未嵌入字体 / 加密 / 空白页 / 无法渲染页 / 扫描件歪斜 / 尺寸异常，含严重度与涉及页）→ 选**修复强度**（轻度 / 标准 / 尽力抢救）、可选「扫描件纠偏」「仅诊断」「允许绕过仅权限限制（仅限自有文档）」→ 点「修复当前文档」或「选择文件诊断/修复…」。修复后显示结构化报告（页数前后、跳过页、栅格化页、警告），**绝不静默丢页**，原文件只读。 |
 | 颜色与色域 | 点「更多」→「颜色与色域」→ 选模式（转为灰度 / 反色 / 调整色彩 / 转换为 CMYK）→ 灰度可勾「**保持矢量**（文字仍可选中/搜索）」与「**二值化**阈值」；反色可勾「**仅背景反色**（文字保持黑色）」→ 可点「预览对比」看前后缩略图 → 调到需要的亮度 / 对比度 / 饱和度与输出 DPI → 点「开始转换」。 |
 | 印前处理链（拍平 + 转色 + 改属性） | 点「更多」→「印前处理链」→ 勾选要组合的步骤（拍平含保留文本层/固化表单/书签/元数据；颜色转换含矢量灰度/二值化/仅背景反色；文档属性）→ 点「执行印前处理链」，一次输出单个新文件。 |
 | 元素体积分析 | 点「更多」→「元素体积分析」，列出文档中体积最大的对象（图片、字体、内容流等），可帮你判断该怎么压缩。 |
@@ -146,7 +146,7 @@
 | 小册子 | `gerbeepdf booklet file.pdf --out booklet.pdf [--per-sheet 2|4] [--paper a4] [--landscape] [--marks] [--fold] [--pages 1-8]` |
 | 海报分块 | `gerbeepdf poster file.pdf --out poster.pdf --scale 2` |
 | 一页拆两半 | `gerbeepdf halve file.pdf --out half.pdf --vertical` |
-| 修复 PDF | `gerbeepdf repair broken.pdf --out fixed.pdf` |
+| 修复 PDF | `gerbeepdf repair broken.pdf --out fixed.pdf [--diagnose-only] [--strength light|standard|salvage] [--report report.json] [--deskew] [--allow-permission-bypass]` |
 | 拍平批注表单 | `gerbeepdf flatten file.pdf --out flat.pdf [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--keep-metadata]` |
 | 颜色与色域 | `gerbeepdf color file.pdf --mode grayscale --out gray.pdf [--keep-vector] [--binarize 180] [--background-only]`（`invert/adjust/cmyk`） |
 | 编辑文档属性 | `gerbeepdf metadata file.pdf --out meta.pdf --title "标题" --author "作者" --keywords "k1,k2" --created 2026-01-01 --modified 2026-02-01`（批量：`gerbeepdf metadata --out-dir ./out --title "标题" a.pdf b.pdf`） |

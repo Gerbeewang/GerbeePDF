@@ -58,7 +58,7 @@ func printUsage() {
       booklet <pdf> --out <pdf> [--per-sheet 2|4] [--paper a4] [--landscape] [--gap 0] [--margin 0] [--marks] [--fold] [--pages 1-3] [--border]
       poster <pdf> --out <pdf> [--scale 2] [--cols N --rows N] [--overlap 0] [--pages 1-3]
       halve <pdf> --out <pdf> [--vertical]
-      repair <pdf> --out <pdf>
+      repair <pdf> --out <pdf> [--diagnose-only] [--report report.json] [--strength light|standard|salvage] [--allow-permission-bypass] [--deskew] [--password pw]
       flatten <pdf> --out <pdf> [--pages 1-3] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--keep-metadata]
       color <pdf> --mode grayscale|invert|adjust|cmyk --out <pdf> [--keep-vector] [--binarize 180] [--background-only] [--brightness 0] [--contrast 1] [--saturation 1] [--dpi 150]
       metadata <pdf> --out <pdf> [--title T] [--author A] [--subject S] [--keywords "k1,k2"] [--created YYYY-MM-DD] [--modified YYYY-MM-DD] [--out-dir <目录>]
@@ -74,7 +74,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -533,11 +533,39 @@ case "halve":
     } catch { fail(error.localizedDescription) }
 
 case "repair":
-    guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf>") }
+    guard let inPath = pos.first else { fail("需要 <pdf> --out <pdf> [--diagnose-only]") }
+    let url = URL(fileURLWithPath: inPath)
+    let diagnoseOnly = switches.contains("diagnose-only") || flags["out"] == nil
+    let strength: RepairReport.Strength
+    switch (flags["strength"] ?? "standard").lowercased() {
+    case "light": strength = .light
+    case "salvage": strength = .salvage
+    default: strength = .standard
+    }
     do {
-        let r = try PDFRepairService.repair(url: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath), password: password)
-        print("修复完成（\(r.method)，\(r.pageCount) 页）-> \(outPath)")
-        if !r.note.isEmpty { print(r.note) }
+        if diagnoseOnly && flags["out"] == nil {
+            let report = PDFDiagnostics.diagnose(url: url, password: password)
+            print(report.textReport)
+            if let rp = flags["report"] { try report.jsonText().write(toFile: rp, atomically: true, encoding: .utf8); print("诊断报告 -> \(rp)") }
+            break
+        }
+        guard let outPath = flags["out"] else { fail("需要 --out <pdf> 或 --diagnose-only") }
+        let options = RepairOptions(strength: strength, diagnoseOnly: diagnoseOnly,
+                                    allowPermissionBypass: switches.contains("allow-permission-bypass"),
+                                    deskewScans: switches.contains("deskew"),
+                                    password: password)
+        let r = try PDFRepairService.repair(url: url, outputURL: URL(fileURLWithPath: outPath), options: options)
+        print(r.report.textReport)
+        if let rp = flags["report"] {
+            try r.report.jsonText().write(toFile: rp, atomically: true, encoding: .utf8)
+            print("修复报告 -> \(rp)")
+        }
+        if diagnoseOnly {
+            print("仅诊断模式，未写出修复文件")
+        } else {
+            print("修复完成（\(r.method)，\(r.pageCount) 页）-> \(outPath)")
+            if !r.note.isEmpty { print(r.note) }
+        }
     } catch { fail(error.localizedDescription) }
 
 case "flatten":
