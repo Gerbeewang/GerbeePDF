@@ -216,3 +216,68 @@ final class BleedTests: XCTestCase {
         XCTAssertEqual(o.marks.foldAtMM.first ?? 0, 105, accuracy: 0.01)
     }
 }
+
+extension BleedTests {
+    func testEdgeExtendBleedStripsAdhereToTrimAndStayOutOfMarkArea() throws {
+        // 原页为满版蓝色，验证左/下出血条带位于 trim 紧邻处（不是画到纸边 x=0/y=0）
+        let srcFull = tmp.appendingPathComponent("full.pdf")
+        var box = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let c = CGContext(srcFull as CFURL, mediaBox: &box, nil)!
+        c.beginPDFPage(nil)
+        c.setFillColor(CGColor(red: 0.1, green: 0.3, blue: 0.9, alpha: 1)); c.fill(box)
+        c.endPDFPage(); c.closePDF()
+        let out = tmp.appendingPathComponent("full-bleed.pdf")
+        let b = LengthUnit.mm.toPoints(3), mark = LengthUnit.mm.toPoints(5)
+        let opts = BleedService.Options(bleed: b, mode: .extend, fillMode: .edgeExtend,
+                                        marks: .init(cropMarks: true), markArea: mark)
+        _ = try BleedService.apply(url: srcFull, outputURL: out, options: opts)
+        let page = try PDFDocumentService.open(url: out).page(at: 0)!
+        let img = PDFExtrasSupport.renderRGB(page: page, dpi: 72)!
+        let rep = NSBitmapImageRep(cgImage: img)
+        let scale: CGFloat = 1.0
+        let trim = page.bounds(for: .trimBox)
+        let mediaH = page.bounds(for: .mediaBox).height
+        // 位图坐标 (x, yTop)：yTop = mediaH - pdfY
+        // 紧贴 trim 左侧 1pt：（trim.minX - 1）应为蓝色
+        let midY = Int((mediaH - trim.midY) * scale)
+        let xLeftInside = Int((trim.minX - 1) * scale)
+        let cLeft = rep.colorAt(x: xLeftInside, y: midY)!
+        XCTAssertGreaterThan(cLeft.blueComponent, 0.7, "左出血条带应紧贴成品区左侧")
+        // 标记区最左（x=1）应为白纸/标记区，不应被正文蓝色污染
+        let cFarLeft = rep.colorAt(x: 1, y: midY)!
+        XCTAssertGreaterThan(cFarLeft.redComponent + cFarLeft.greenComponent + cFarLeft.blueComponent, 2.5,
+                             "标记区最左侧不应被正文图像污染（应保持白底）")
+        // 下出血条带：trim.minY - 1 应为蓝色；最底 1pt 应为白底
+        let xMid = Int(trim.midX * scale)
+        let cBottomInside = rep.colorAt(x: xMid, y: Int((mediaH - (trim.minY - 1)) * scale))!
+        XCTAssertGreaterThan(cBottomInside.blueComponent, 0.7, "下出血条带应紧贴成品区下侧")
+        let cFarBottom = rep.colorAt(x: xMid, y: rep.pixelsHigh - 2)!
+        XCTAssertGreaterThan(cFarBottom.redComponent + cFarBottom.greenComponent + cFarBottom.blueComponent, 2.5,
+                             "标记区最底部不应被正文图像污染")
+    }
+
+    func testScaleOverflowDoesNotSpillIntoMarkArea() throws {
+        let srcFull = tmp.appendingPathComponent("full2.pdf")
+        var box = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let c = CGContext(srcFull as CFURL, mediaBox: &box, nil)!
+        c.beginPDFPage(nil)
+        c.setFillColor(CGColor(red: 0.9, green: 0.2, blue: 0.1, alpha: 1)); c.fill(box)
+        c.endPDFPage(); c.closePDF()
+        let out = tmp.appendingPathComponent("full-scale.pdf")
+        let b = LengthUnit.mm.toPoints(3), mark = LengthUnit.mm.toPoints(5)
+        let opts = BleedService.Options(bleed: b, mode: .extend, fillMode: .scaleOverflow,
+                                        marks: .init(cropMarks: true), markArea: mark)
+        _ = try BleedService.apply(url: srcFull, outputURL: out, options: opts)
+        let page = try PDFDocumentService.open(url: out).page(at: 0)!
+        let img = PDFExtrasSupport.renderRGB(page: page, dpi: 72)!
+        let rep = NSBitmapImageRep(cgImage: img)
+        let mediaH = page.bounds(for: .mediaBox).height
+        // 标记区（media 左上角 2pt 内）应为白底，不被放大图像铺满
+        let cornerColor = rep.colorAt(x: 2, y: 2)!
+        XCTAssertGreaterThan(cornerColor.redComponent + cornerColor.greenComponent + cornerColor.blueComponent, 2.5, "scaleOverflow 不应溢入标记区")
+        // 成品区中心应为红色
+        let trim = page.bounds(for: .trimBox)
+        let center = rep.colorAt(x: Int(trim.midX), y: Int(mediaH - trim.midY))!
+        XCTAssertGreaterThan(center.redComponent, 0.7)
+    }
+}

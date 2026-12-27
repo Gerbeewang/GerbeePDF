@@ -240,12 +240,14 @@ public enum BleedService {
             BleedPageSupport.drawPage(page, in: CGRect(origin: .zero, size: trimSize), context: ctx)
             ctx.restoreGState()
         case .scaleOverflow:
-            // 放大裁切：等比放大到覆盖整个 media（含出血）并居中，使成品区内容比例与原设计一致
-            let s = max(media.width / trimSize.width, media.height / trimSize.height)
+            // 放大裁切：等比放大到覆盖整个 bleedBox（含出血，不含标记区）并居中，避免正文图素溢入裁切线/色标区
+            let bleedBox = CGRect(x: trimBox.minX - bleed, y: trimBox.minY - bleed,
+                                  width: trimSize.width + bleed * 2, height: trimSize.height + bleed * 2)
+            let s = max(bleedBox.width / trimSize.width, bleedBox.height / trimSize.height)
             let w = trimSize.width * s, h = trimSize.height * s
-            let dst = CGRect(x: media.midX - w / 2, y: media.midY - h / 2, width: w, height: h)
+            let dst = CGRect(x: bleedBox.midX - w / 2, y: bleedBox.midY - h / 2, width: w, height: h)
             ctx.saveGState()
-            ctx.clip(to: media)
+            ctx.clip(to: bleedBox)
             BleedPageSupport.drawPage(page, in: dst, context: ctx)
             ctx.restoreGState()
         case .edgeExtend:
@@ -265,30 +267,34 @@ public enum BleedService {
             let topStrip = cg.cropping(to: CGRect(x: 0, y: 0, width: w, height: 1))
             // 注意 CGImage 坐标（左上原点）：bottom 行 = y=h-1，top 行 = y=0
             ctx.saveGState()
+            let leftX = trimBox.minX - bleed
+            let rightX = trimBox.maxX
+            let bottomY = trimBox.minY - bleed
+            let topY = trimBox.maxY
             if let l = leftStrip {
-                ctx.draw(l, in: CGRect(x: 0, y: trimBox.minY, width: bleed, height: trimSize.height))
+                ctx.draw(l, in: CGRect(x: leftX, y: trimBox.minY, width: bleed, height: trimSize.height))
             }
             if let r = rightStrip {
-                ctx.draw(r, in: CGRect(x: trimBox.maxX, y: trimBox.minY, width: bleed, height: trimSize.height))
+                ctx.draw(r, in: CGRect(x: rightX, y: trimBox.minY, width: bleed, height: trimSize.height))
             }
             if let b = bottomStrip {
-                ctx.draw(b, in: CGRect(x: trimBox.minX, y: 0, width: trimSize.width, height: bleed))
+                ctx.draw(b, in: CGRect(x: trimBox.minX, y: bottomY, width: trimSize.width, height: bleed))
             }
             if let t = topStrip {
-                ctx.draw(t, in: CGRect(x: trimBox.minX, y: trimBox.maxY, width: trimSize.width, height: bleed))
+                ctx.draw(t, in: CGRect(x: trimBox.minX, y: topY, width: trimSize.width, height: bleed))
             }
-            // 四角：用角像素拉伸
+            // 四角：用角像素拉伸，紧贴 trim 四角并落在出血区内
             if let cornerBL = cg.cropping(to: CGRect(x: 0, y: h - 1, width: 1, height: 1)) {
-                ctx.draw(cornerBL, in: CGRect(x: 0, y: 0, width: bleed, height: bleed))
+                ctx.draw(cornerBL, in: CGRect(x: leftX, y: bottomY, width: bleed, height: bleed))
             }
             if let cornerBR = cg.cropping(to: CGRect(x: w - 1, y: h - 1, width: 1, height: 1)) {
-                ctx.draw(cornerBR, in: CGRect(x: trimBox.maxX, y: 0, width: bleed, height: bleed))
+                ctx.draw(cornerBR, in: CGRect(x: rightX, y: bottomY, width: bleed, height: bleed))
             }
             if let cornerTL = cg.cropping(to: CGRect(x: 0, y: 0, width: 1, height: 1)) {
-                ctx.draw(cornerTL, in: CGRect(x: 0, y: trimBox.maxY, width: bleed, height: bleed))
+                ctx.draw(cornerTL, in: CGRect(x: leftX, y: topY, width: bleed, height: bleed))
             }
             if let cornerTR = cg.cropping(to: CGRect(x: w - 1, y: 0, width: 1, height: 1)) {
-                ctx.draw(cornerTR, in: CGRect(x: trimBox.maxX, y: trimBox.maxY, width: bleed, height: bleed))
+                ctx.draw(cornerTR, in: CGRect(x: rightX, y: topY, width: bleed, height: bleed))
             }
             ctx.restoreGState()
         }
