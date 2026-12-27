@@ -59,7 +59,7 @@
 | 添加批注（高亮 / 便签 / 自由文本） | 阅读界面点「批注」→ 选「高亮」或「便签」、选颜色 → 输入批注内容 → 点「添加并保存」，自动生成 `原文件名-批注.pdf`。 |
 | 填表 | 点「更多」→「填表与签章」→ 在列出字段的输入框填写 → 点「保存表单值」。 |
 | 本地签章 / 签名 | 同一面板里填「签章位置：第 N 页」→ 点「选择签章图片并盖章…」选 PNG / JPG 签章图，自动盖到指定页。 |
-| 书签 | 点「更多」→「书签」→ 点「读取现有书签」或输入新书签标题 → 点「添加到当前页（第 N 页）」→ 点「保存书签」。注意：写入书签会重建 PDF，批注/表单可能丢失，建议先做书签再批注。 |
+| 书签（无损写入 / 目录解析 / 侧边栏树） | 点「更多」→「书签」：可「读取现有书签」/「从目录页解析」（点线+页码自动识别，可设页码偏移，自动按缩进推断层级）/「从标题层级生成」/手工添加（含子书签）/ 导入导出 TXT·CSV；写入默认勾选「**无损写入**（保留批注/表单/元数据，外观流可能变化）」。左侧侧边栏切换「**书签**」标签可查看树形书签：点击跳转、搜索、右键改名/改页/删除、拖拽排序，点右上角保存图标写回文档。 |
 | 水印 | 点「更多」→「水印」→ 输入水印文字、字号、透明度、布局（居中斜向 / 平铺 / 四角）、颜色、范围 → 点「添加水印」。 |
 | 页眉页脚 | 点「更多」→「页眉页脚」→ 在页眉 / 页脚的左、中、右输入文字，可用占位符 `{page}` 当前页、`{pages}` 总页数、`{title}` 标题、`{date}` 日期 → 点「应用」。 |
 | 批量盖章 | 点「更多」→「批量盖章」→ 添加多个 PDF 与一枚或多枚章图 → 选定位方式（**九宫格** 距页边 mm / **绝对坐标** x,y,w,h / **关键词定位** 如「签章处」右侧、下方、左侧、覆盖，扫描件可选 OCR）→ 页选择（first/last/all/odd/even/1-3,5）与章宽（mm）→ 可「预览第一份文件」→「开始批量盖章」输出到指定目录（`原名-盖章.pdf`，可覆盖或自动重名）；单文件失败不影响其余文件。 |
@@ -146,6 +146,7 @@
 | 加密 / 解密 | `gerbeepdf encrypt file.pdf --password secret --out enc.pdf`；`gerbeepdf decrypt enc.pdf --password secret --out dec.pdf` |
 | 清理元数据 | `gerbeepdf clean-meta file.pdf --out clean.pdf` |
 | 真涂黑 | `gerbeepdf redact file.pdf --page 1 --rect 40,740,200,40 --out red.pdf` |
+| 书签（目录解析/导入导出/无损写入） | `gerbeepdf bookmarks file.pdf --out out.pdf [--from-toc] [--offset +1] [--from-headings] [--import toc.txt] [--export toc.csv] [--lossless]` |
 | 骑缝章 | `gerbeepdf straddle-seal file.pdf --seal seal.png --out out.pdf [--edge left|right|top] [--width 40mm] [--height 40mm] [--offset 5mm] [--pages all|odd|even|1-10]` |
 | 发票识别与拼版 | `gerbeepdf invoice-pack a.pdf b.pdf --out packed.pdf [--per-sheet 4] [--paper a4|a5] [--landscape] [--sort order|amount|date] [--json info.json]` |
 | 批量盖章 | `gerbeepdf stamp a.pdf b.pdf --seal seal.png --out ./stamped [--pos bottom-right] [--margin 15mm] [--page last] [--size 40mm]`（也支持 `--keyword 签章处 --keyword-side right`、`--rect x,y,w,h`、`--overwrite`、`--ocr`） |

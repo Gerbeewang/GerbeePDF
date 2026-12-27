@@ -466,11 +466,23 @@ enum OpenPanel {
 
 struct MainWorkspace: View {
     @EnvironmentObject var state: AppState
+    @State private var sidebarTab = 0
 
     var body: some View {
         NavigationSplitView {
-            SidebarView()
-                .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
+            VStack(spacing: 0) {
+                Picker("侧栏", selection: $sidebarTab) {
+                    Label("页面", systemImage: "square.grid.2x2").tag(0)
+                    Label("书签", systemImage: "bookmark").tag(1)
+                }.pickerStyle(.segmented).padding(.horizontal, 8).padding(.vertical, 6)
+                Divider()
+                if sidebarTab == 0 {
+                    SidebarView()
+                } else {
+                    BookmarkTreeView()
+                }
+            }
+            .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
         } detail: {
             VStack(spacing: 0) {
                 if state.needsPassword {
@@ -1767,6 +1779,7 @@ enum OutputNaming {
 extension Notification.Name {
     static let gerbeeJumpToPage = Notification.Name("com.gerbee.GerbeePDF.jumpToPage")
     static let gerbeeOpenImportSheet = Notification.Name("com.gerbee.GerbeePDF.openImportSheet")
+    static let gerbeeBookmarksChanged = Notification.Name("com.gerbee.GerbeePDF.bookmarksChanged")
     static let gerbeeZoomCommand = Notification.Name("com.gerbee.GerbeePDF.zoomCommand")
 }
 

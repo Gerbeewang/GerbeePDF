@@ -56,6 +56,7 @@ func printUsage() {
       analyze <pdf>
 
     P2:
+      bookmarks <pdf> --out out.pdf [--from-toc] [--from-headings] [--import toc.txt|csv] [--offset +2] [--export toc.txt|csv] [--lossless]
       ocr <pdf> [--pages 1-3] [--langs zh-Hans,en-US] [--out <pdf>] [--remove-bg]
       word <pdf> --out <rtf> [--strategy editable|layout]
 
@@ -88,7 +89,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "no-trim", "no-summary", "no-label", "exact", "strict-below", "keep-text", "priority", "images", "no-page-comments", "overwrite", "no-merge-pages", "sheet-per-table", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "no-trim", "no-summary", "no-label", "from-toc", "from-headings", "lossless", "exact", "strict-below", "keep-text", "priority", "images", "no-page-comments", "overwrite", "no-merge-pages", "sheet-per-table", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -569,6 +570,45 @@ case "ocr":
             for r in try OCRService.recognize(url: url, pageIndices: pages, options: options, password: password) {
                 print("--- 第 \(r.pageIndex + 1) 页 ---")
                 print(r.text)
+            }
+        }
+    } catch { fail(error.localizedDescription) }
+
+case "bookmarks":
+    guard let inPath = pos.first else { fail("用法: gerbeepdf bookmarks <pdf> --out out.pdf [--from-toc] [--from-headings] [--import toc.txt] [--export toc.txt]") }
+    let url = URL(fileURLWithPath: inPath)
+    do {
+        var bookmarks: [BookmarkItem] = []
+        if switches.contains("from-toc") {
+            let parsed = try BookmarkService.parseTOC(url: url, password: password, offset: BookmarkService.parseOffset(flags["offset"]))
+            bookmarks = parsed.entries.map { BookmarkItem(title: $0.title, pageIndex: $0.resolvedPageIndex ?? max(0, $0.printedPage - 1)) }
+            print("目录页解析：\(parsed.entries.count) 条（偏移 \(parsed.estimatedOffset)）")
+        } else if switches.contains("from-headings") {
+            let layout = try LayoutAnalyzer.analyze(url: url, options: LayoutOptions(useOCR: switches.contains("ocr")), password: password)
+            bookmarks = BookmarkService.bookmarksFromHeadings(layout: layout)
+            print("标题层级生成：\(BookmarkService.countBookmarks(bookmarks)) 条")
+        } else if let importPath = flags["import"] {
+            let text = try String(contentsOfFile: importPath, encoding: .utf8)
+            bookmarks = importPath.lowercased().hasSuffix(".csv") ? BookmarkService.importCSV(text) : BookmarkService.importTXT(text)
+            print("导入：\(BookmarkService.countBookmarks(bookmarks)) 条")
+        } else {
+            let doc = try PDFDocumentService.open(url: url, password: password)
+            bookmarks = DocumentEnhancement.readBookmarks(from: doc)
+            print("读取现有书签：\(BookmarkService.countBookmarks(bookmarks)) 条")
+        }
+        if let exportPath = flags["export"] {
+            let content = exportPath.lowercased().hasSuffix(".csv") ? BookmarkService.exportCSV(bookmarks) : BookmarkService.exportTXT(bookmarks)
+            try content.write(toFile: exportPath, atomically: true, encoding: .utf8)
+            print("书签已导出 -> \(exportPath)")
+        }
+        if let outPath = flags["out"] {
+            if switches.contains("lossless") {
+                let r = try BookmarkService.writeLossless(bookmarks, to: url, outputURL: URL(fileURLWithPath: outPath), password: password)
+                print("无损写入书签 \(r.bookmarkCount) 条（保留批注 \(r.preservedAnnotationCount)、表单 \(r.preservedFormCount)）-> \(outPath)")
+                for w in r.warnings { print("提示：\(w)") }
+            } else {
+                try DocumentEnhancement.writeBookmarks(bookmarks, to: url, outputURL: URL(fileURLWithPath: outPath), password: password)
+                print("书签已写入 \(BookmarkService.countBookmarks(bookmarks)) 条 -> \(outPath)")
             }
         }
     } catch { fail(error.localizedDescription) }

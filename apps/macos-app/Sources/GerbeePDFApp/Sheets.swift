@@ -561,18 +561,43 @@ struct BookmarkSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var items: [BookmarkItem] = []
     @State private var newTitle = ""
+    @State private var sourceMode = 0 // 0 手工 1 目录页解析 2 标题层级
+    @State private var tocOffset = "0"
+    @State private var status = ""
+    @State private var lossless = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("书签管理").font(.title2.bold())
-            Text("注意：写入书签会通过重建 PDF 的方式持久化大纲，页内批注/表单可能丢失；建议在批注前完成书签。")
+            Text("支持手工添加、从目录页解析（点线 + 页码）或从标题层级自动生成；写入时默认「无损回填」保留页面批注与表单（外观流可能变化）。")
                 .font(.caption).foregroundStyle(.orange)
+            HStack {
+                Button("读取现有书签") { loadExisting() }
+                Button("从目录页解析") { parseTOCClick() }
+                Button("从标题层级生成") { fromHeadings() }
+                Spacer()
+                Button("导入 TXT/CSV…") { importFile() }.controlSize(.small)
+                Button("导出 TXT…") { exportFile(csv: false) }.controlSize(.small).disabled(items.isEmpty)
+                Button("导出 CSV…") { exportFile(csv: true) }.controlSize(.small).disabled(items.isEmpty)
+            }
+            HStack {
+                Text("目录页码偏移")
+                TextField("0", text: $tocOffset).frame(width: 50)
+                Text("（正数表示印刷页码 1 对应实际更后面的页）").font(.caption2).foregroundStyle(.secondary)
+                Toggle("无损写入（保留批注/表单）", isOn: $lossless)
+            }.font(.callout)
             List {
-                ForEach($items) { $item in
+                ForEach(Array(BookmarkService.flatten(items).enumerated()), id: \.element.item.id) { _, pair in
                     HStack {
-                        TextField("标题", text: $item.title)
-                        Text("第 \(item.pageIndex + 1) 页").font(.caption).foregroundStyle(.secondary)
-                        Button { items.removeAll { $0.id == item.id } } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                        Spacer().frame(width: CGFloat(pair.depth) * 14)
+                        if pair.depth == 0 {
+                            TextField("标题", text: bindingForTitle(pair.item.id))
+                        } else {
+                            TextField("标题", text: bindingForTitle(pair.item.id)).font(.caption)
+                        }
+                        Stepper("第 \(pair.item.pageIndex + 1) 页", value: bindingForPage(pair.item.id), in: 1...max(1, state.summary?.pageCount ?? 999))
+                            .font(.caption2).frame(width: 130)
+                        Button { removeItem(pair.item.id) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
                     }
                 }
             }.frame(minHeight: 160)
@@ -583,45 +608,137 @@ struct BookmarkSheet: View {
                     items.append(BookmarkItem(title: newTitle, pageIndex: state.currentPageIndex))
                     newTitle = ""
                 }
-                Button("读取现有书签") { loadExisting() }
+                Button("子书签") {
+                    guard !newTitle.isEmpty, let last = items.last else { return }
+                    let child = BookmarkItem(title: newTitle, pageIndex: state.currentPageIndex)
+                    let idx = items.count - 1
+                    items[idx].children.append(child)
+                    newTitle = ""
+                }.disabled(items.isEmpty)
+                Text(status).font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("保存书签") { save() }.buttonStyle(.borderedProminent)
+                Button("保存书签") { save() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
             }
+        }.padding(22).frame(width: 680)
+    }
+
+    private func bindingForTitle(_ id: UUID) -> Binding<String> {
+        Binding(
+            get: { find(id, in: items)?.title ?? "" },
+            set: { newVal in update(id, in: &items) { $0.title = newVal } })
+    }
+
+    private func bindingForPage(_ id: UUID) -> Binding<Int> {
+        Binding(
+            get: { (find(id, in: items)?.pageIndex ?? 0) + 1 },
+            set: { newVal in update(id, in: &items) { $0.pageIndex = max(0, newVal - 1) } })
+    }
+
+    private func find(_ id: UUID, in list: [BookmarkItem]) -> BookmarkItem? {
+        for b in list {
+            if b.id == id { return b }
+            if let f = find(id, in: b.children) { return f }
         }
-        .padding(22).frame(width: 620, height: 420)
-        .onAppear { loadExisting() }
+        return nil
+    }
+
+    private func update(_ id: UUID, in list: inout [BookmarkItem], _ transform: (inout BookmarkItem) -> Void) {
+        for i in list.indices {
+            if list[i].id == id { transform(&list[i]); return }
+            update(id, in: &list[i].children, transform)
+        }
+    }
+
+    private func removeItem(_ id: UUID) {
+        func removeFrom(_ list: inout [BookmarkItem]) -> Bool {
+            if let idx = list.firstIndex(where: { $0.id == id }) { list.remove(at: idx); return true }
+            for i in list.indices { if removeFrom(&list[i].children) { return true } }
+            return false
+        }
+        _ = removeFrom(&items)
     }
 
     private func loadExisting() {
         guard let doc = state.document else { return }
         items = DocumentEnhancement.readBookmarks(from: doc)
+        status = "已读取 \(BookmarkService.countBookmarks(items)) 条"
+    }
+
+    private func parseTOCClick() {
+        guard let url = state.documentURL else { return }
+        let offset = BookmarkService.parseOffset(tocOffset)
+        let pw = state.currentPassword
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let r = try? BookmarkService.parseTOC(url: url, password: pw, offset: offset) {
+                let bms = r.entries.map { BookmarkItem(title: $0.title, pageIndex: $0.resolvedPageIndex ?? max(0, $0.printedPage - 1)) }
+                DispatchQueue.main.async {
+                    items = bms
+                    status = "目录解析：\(bms.count) 条（偏移 \(r.estimatedOffset)）"
+                }
+            } else {
+                DispatchQueue.main.async { status = "未解析到目录条目（需点线+页码格式）" }
+            }
+        }
+    }
+
+    private func fromHeadings() {
+        guard let url = state.documentURL else { return }
+        let pw = state.currentPassword
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let layout = try? LayoutAnalyzer.analyze(url: url, options: LayoutOptions(useOCR: false), password: pw) {
+                let bms = BookmarkService.bookmarksFromHeadings(layout: layout)
+                DispatchQueue.main.async {
+                    items = bms
+                    status = "标题层级生成：\(BookmarkService.countBookmarks(bms)) 条"
+                }
+            }
+        }
+    }
+
+    private func importFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.plainText, .commaSeparatedText, .text]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let u = panel.url, let text = try? String(contentsOf: u, encoding: .utf8) else { return }
+        items = u.pathExtension.lowercased() == "csv" ? BookmarkService.importCSV(text) : BookmarkService.importTXT(text)
+        status = "已导入 \(BookmarkService.countBookmarks(items)) 条"
+    }
+
+    private func exportFile(csv: Bool) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = csv ? "bookmarks.csv" : "bookmarks.txt"
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let u = panel.url else { return }
+        let content = csv ? BookmarkService.exportCSV(items) : BookmarkService.exportTXT(items)
+        try? content.write(to: u, atomically: true, encoding: .utf8)
+        status = "已导出：\(u.lastPathComponent)"
     }
 
     private func save() {
         guard let url = state.documentURL else { return }
         let out = state.makeWorkingSnapshotURL(prefix: "bookmarks")
-        let bms = items
         let password = state.currentPassword
         let page = state.currentPageIndex
+        let bms = items
+        let useLossless = lossless
         dismiss()
         state.runTask("正在写入书签…", onSuccess: { _ in
             Task { @MainActor in
-                state.openEditedResult(
-                    url: out,
-                    password: password,
-                    actionName: "更新书签",
-                    keepingPage: page,
-                    keepSaveTarget: true,
-                    markUnsaved: true
-                )
+                state.openEditedResult(url: out, password: password, actionName: "书签管理",
+                                       keepingPage: page, keepSaveTarget: true, markUnsaved: true)
             }
         }) { progress in
+            if useLossless {
+                let r = try BookmarkService.writeLossless(bms, to: url, outputURL: out, password: password)
+                progress(1)
+                return "书签已写入（\(r.bookmarkCount) 条，保留批注 \(r.preservedAnnotationCount)/表单 \(r.preservedFormCount)，⌘Z 撤销，⌘S 保存）"
+            }
             try DocumentEnhancement.writeBookmarks(bms, to: url, outputURL: out, password: password)
             progress(1)
-            return "书签已更新（共 \(bms.count) 条，⌘Z 撤销，⌘S 保存）"
+            return "书签已写入（\(BookmarkService.countBookmarks(bms)) 条，⌘Z 撤销，⌘S 保存）"
         }
     }
 }
