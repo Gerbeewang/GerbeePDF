@@ -40,6 +40,7 @@ public struct WorkflowDefinition: Codable, Sendable, Equatable, Identifiable {
         WorkflowDefinition(name: "发票归档（OCR → 提取字段 → 重命名 → 压缩）", steps: [
             .ocr,
             .extractFields(ruleID: "invoice", format: "json"),
+            .rename(ruleID: "invoice", template: "{发票号码}_{开票日期:yyyyMMdd}", conflict: "suffix"),
             .compress(preset: .balanced, targetBytes: nil),
         ], outputNaming: .suffix, continueOnError: true),
         WorkflowDefinition(name: "合同脱敏（涂黑 → 拍平 → 改属性）", steps: [

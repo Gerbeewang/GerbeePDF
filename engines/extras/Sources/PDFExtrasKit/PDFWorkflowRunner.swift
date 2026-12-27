@@ -220,6 +220,9 @@ public enum PDFWorkflowRunner {
         let baseName = inputURL.deletingPathExtension().lastPathComponent
         var moveDestination: URL?
         var copyDestination: URL?
+        /// #2 rename 步骤解析出的最终文件名（不含扩展名）；结束后按此名写出输出文件，不修改原输入文件。
+        var renamedBaseName: String?
+        var renameConflictPolicy = "suffix"
         var stepIndex = 0
         // 记录最后一次设置文档属性；后续步骤可能重写页面导致属性丢失，结束时重新应用一次
         var metadataToApply: MetadataService.DocumentMetadata?
@@ -346,25 +349,38 @@ public enum PDFWorkflowRunner {
                     current = out
                     log.append("文字转曲")
                 case .stamp(let sealPath, let position, let marginMM, let page, let sizeMM):
-                    let (placement, _) = try BatchStampService.parseCLIPlacement(seal: URL(fileURLWithPath: sealPath), pos: position, margin: "\(marginMM)mm", page: page, size: "\(sizeMM)mm", keyword: nil, keywordSide: nil, keywordGap: nil, absRect: nil)
-                    _ = try BatchStampService.stamp(url: current, outputURL: out, placements: [placement], password: password)
-                    current = out
-                    log.append("盖章完成")
-                case .rename(let ruleID, let template, let conflict):
-                    let ruleSet = FieldRuleSet.byID(ruleID) ?? .invoice
-                    let targetURL = PDFDocumentService.uniqueFileURL(directory: outputURL.deletingLastPathComponent(),
-                                                                      baseName: FileNameTemplate.makeBaseName(template: template, fields: [:], originalBaseName: baseName, index: 1), ext: "pdf")
-                    let plan = try RenameEngine.plan(urls: [current], options: .init(ruleSet: ruleSet, template: template, conflictPolicy: conflict == "skip" ? .skip : .appendSuffix), password: password)
-                    if let item = plan.first, item.isReady {
-                        try FileManager.default.moveItem(at: current, to: item.newURL)
-                        current = item.newURL
-                        log.append("已重命名：\(item.newName)")
-                    } else {
-                        try FileManager.default.copyItem(at: current, to: out)
-                        current = out
-                        log.append("字段不足，未重命名（保留原文件名）")
+                    let trimmedPath = sealPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmedPath.isEmpty else {
+                        throw PDFEngineError.invalidSelection("盖章步骤缺少章图路径（sealPath）")
                     }
-                    _ = targetURL
+                    let sealURL = URL(fileURLWithPath: trimmedPath)
+                    guard FileManager.default.fileExists(atPath: sealURL.path) else {
+                        throw PDFEngineError.fileNotFound(trimmedPath)
+                    }
+                    let (placement, _) = try BatchStampService.parseCLIPlacement(seal: sealURL, pos: position, margin: "\(marginMM)mm", page: page, size: "\(sizeMM)mm", keyword: nil, keywordSide: nil, keywordGap: nil, absRect: nil)
+                    let stamped = try BatchStampService.stamp(url: current, outputURL: out, placements: [placement], password: password, progress: stepProgress)
+                    current = out
+                    log.append("盖章完成（\(stamped) 页）")
+                case .rename(let ruleID, let template, let conflict):
+                    // 复用 #2 RenameEngine 的规则集/模板渲染/字段完整性检查；不移动原输入文件，只记录最终输出文件名。
+                    let ruleSet = FieldRuleSet.byID(ruleID) ?? .invoice
+                    let conflictPolicy: RenameConflictPolicy = conflict == "skip" ? .skip : .appendSuffix
+                    renameConflictPolicy = conflict
+                    let plan = try RenameEngine.plan(urls: [current],
+                                                     options: .init(ruleSet: ruleSet, template: template, conflictPolicy: conflictPolicy),
+                                                     password: password)
+                    if let item = plan.first, item.missingFields.isEmpty, !item.conflict {
+                        let newBase = (item.newName as NSString).deletingPathExtension
+                        if !newBase.isEmpty && newBase != "未命名" {
+                            renamedBaseName = newBase
+                            log.append("重命名：输出文件名将设为 \(item.newName)")
+                        } else {
+                            log.append("重命名跳过：模板渲染结果为空，保留原文件名")
+                        }
+                    } else {
+                        let reason = plan.first?.reason ?? "字段不足"
+                        log.append("重命名跳过（\(reason)），保留原文件名")
+                    }
                 case .extractFields(let ruleID, let format):
                     let ruleSet = FieldRuleSet.byID(ruleID) ?? .invoice
                     let ext = try ContentFieldExtractor.extract(url: current, rules: ruleSet.rules, password: password)
@@ -436,44 +452,67 @@ public enum PDFWorkflowRunner {
             }
         }
 
-        // 如果整个过程没有产出中间 PDF（例如只有导出图片+OCR），把最后的 PDF 写到 outputURL
-        if !fm.fileExists(atPath: outputURL.path) {
-            if current.path != outputURL.path, fm.fileExists(atPath: current.path), current.path.hasPrefix(workDir.path) {
-                try? fm.copyItem(at: current, to: outputURL)
-            } else if !produced.contains(outputURL) {
-                // 最后一步不是 PDF 产出：把当前结果复制到 outputURL 作为中间产物
+        // 确定最终输出路径：若执行过 rename 步骤，则在输出目录使用重命名后的文件名
+        var finalURL = outputURL
+        if let newBase = renamedBaseName, !newBase.isEmpty {
+            let dir = outputURL.deletingLastPathComponent()
+            let candidate = dir.appendingPathComponent("\(newBase).pdf")
+            if candidate.standardizedFileURL == outputURL.standardizedFileURL {
+                finalURL = outputURL
+            } else if renameConflictPolicy == "skip" && fm.fileExists(atPath: candidate.path) {
+                log.append("重命名目标已存在（\(candidate.lastPathComponent)），保留默认输出名")
+            } else {
+                finalURL = PDFDocumentService.uniqueFileURL(directory: dir, baseName: newBase, ext: "pdf")
+            }
+        }
+        // 把结果写入 finalURL（若最后一步直接写到了 outputURL 且需要改名，则移动过去）
+        if finalURL.standardizedFileURL != outputURL.standardizedFileURL {
+            if fm.fileExists(atPath: outputURL.path),
+               !(fm.fileExists(atPath: finalURL.path) && outputURL.standardizedFileURL == finalURL.standardizedFileURL) {
+                if fm.fileExists(atPath: finalURL.path) { try? fm.removeItem(at: finalURL) }
+                try fm.moveItem(at: outputURL, to: finalURL)
+            }
+            if !fm.fileExists(atPath: finalURL.path), current.standardizedFileURL != finalURL.standardizedFileURL,
+               fm.fileExists(atPath: current.path) {
+                try? fm.copyItem(at: current, to: finalURL)
+            }
+        } else if !fm.fileExists(atPath: outputURL.path) {
+            // 整个过程没有直接产出 PDF（例如只有导出图片/拆分/提取字段）：把当前结果写到 outputURL
+            if current.standardizedFileURL != outputURL.standardizedFileURL, fm.fileExists(atPath: current.path),
+               current.path.hasPrefix(workDir.path) || !produced.contains(outputURL) {
                 try? fm.copyItem(at: current, to: outputURL)
             }
         }
-        // 若中途设置过文档属性且之后还有重写步骤，结束前重新写一次元数据
+        // 若中途设置过文档属性且之后还有重写步骤，结束前重新写一次元数据到最终文件
         if let meta = metadataToApply, metadataAppliedStep >= 0, metadataAppliedStep < steps.count - 1,
-           fm.fileExists(atPath: outputURL.path) {
-            let tmpMeta = outputURL.deletingLastPathComponent()
+           fm.fileExists(atPath: finalURL.path) {
+            let tmpMeta = finalURL.deletingLastPathComponent()
                 .appendingPathComponent(".gerbee-meta-\(UUID().uuidString).pdf")
             do {
-                try MetadataService.write(meta, to: outputURL, outputURL: tmpMeta, password: password)
-                _ = try fm.replaceItemAt(outputURL, withItemAt: tmpMeta)
+                try MetadataService.write(meta, to: finalURL, outputURL: tmpMeta, password: password)
+                _ = try fm.replaceItemAt(finalURL, withItemAt: tmpMeta)
             } catch {
                 try? fm.removeItem(at: tmpMeta)
             }
         }
-        if fm.fileExists(atPath: outputURL.path) { produced.insert(outputURL, at: 0) }
-        var finalURL = outputURL
+        produced.removeAll { $0.standardizedFileURL == outputURL.standardizedFileURL && finalURL.standardizedFileURL != outputURL.standardizedFileURL }
+        if fm.fileExists(atPath: finalURL.path) { produced.insert(finalURL, at: 0) }
         // 处理 move / copy 终止步骤：在全部步骤产出完成后，将输出文件迁移/复制到目标目录
-        if let dest = moveDestination, fm.fileExists(atPath: outputURL.path) {
+        let finalBase = finalURL.deletingPathExtension().lastPathComponent
+        if let dest = moveDestination, fm.fileExists(atPath: finalURL.path) {
             try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-            let target = PDFDocumentService.uniqueFileURL(directory: dest, baseName: baseName, ext: "pdf")
+            let target = PDFDocumentService.uniqueFileURL(directory: dest, baseName: finalBase, ext: "pdf")
             if fm.fileExists(atPath: target.path) { try? fm.removeItem(at: target) }
-            try fm.moveItem(at: outputURL, to: target)
-            produced.removeAll { $0.standardizedFileURL == outputURL.standardizedFileURL }
+            try fm.moveItem(at: finalURL, to: target)
+            produced.removeAll { $0.standardizedFileURL == finalURL.standardizedFileURL }
             produced.insert(target, at: 0)
             finalURL = target
             log.append("已移动到 \(target.path)")
         }
-        if let dest = copyDestination, fm.fileExists(atPath: outputURL.path) {
+        if let dest = copyDestination, fm.fileExists(atPath: finalURL.path) {
             try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-            let target = PDFDocumentService.uniqueFileURL(directory: dest, baseName: baseName, ext: "pdf")
-            try fm.copyItem(at: outputURL, to: target)
+            let target = PDFDocumentService.uniqueFileURL(directory: dest, baseName: finalBase, ext: "pdf")
+            try fm.copyItem(at: finalURL, to: target)
             produced.insert(target, at: 1)
             finalURL = target
             log.append("已复制到 \(target.path)")

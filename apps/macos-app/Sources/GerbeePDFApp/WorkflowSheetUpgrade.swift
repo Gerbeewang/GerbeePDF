@@ -30,6 +30,7 @@ struct WorkflowBatchSheet: View {
     @State private var mergeInputsText = ""
     @State private var moveDest = ""
     @State private var copyDest = ""
+    @State private var stampSealPath = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -98,7 +99,9 @@ struct WorkflowBatchSheet: View {
                             stepButton("+ OCR") { .ocr }
                             stepButton("+ 导出图片") { .exportImages(format: .png, dpi: 150) }
                             stepButton("+ 导出 Word") { .exportWordEditable }
+                            stepButton("+ 按内容重命名") { .rename(ruleID: "invoice", template: "{发票号码}_{开票日期:yyyyMMdd}", conflict: "suffix") }
                             stepButton("+ 提取字段") { .extractFields(ruleID: "invoice", format: "json") }
+                            stepButton("+ 批量盖章") { .stamp(sealPath: "", position: "bottom-right", marginMM: 15, page: "last", sizeMM: 40) }
                             stepButton("+ 修复") { .repair(strength: "standard") }
                             stepButton("+ 文字转曲") { .outline(missingFont: "approx") }
                             stepButton("+ 加密") { .encrypt(password: "") }
@@ -130,6 +133,16 @@ struct WorkflowBatchSheet: View {
                     HStack(spacing: 4) {
                         TextField("复制目录", text: $copyDest).textFieldStyle(.roundedBorder).font(.caption2)
                         Button("选择") { pickDir { copyDest = $0.path } }.controlSize(.mini)
+                    }
+                    Text("盖章步骤章图（PNG）").font(.caption2).foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        TextField("章图路径", text: $stampSealPath).textFieldStyle(.roundedBorder).font(.caption2)
+                        Button("选择") {
+                            let panel = NSOpenPanel()
+                            panel.allowedContentTypes = [.png, .image]
+                            panel.allowsMultipleSelection = false
+                            if panel.runModal() == .OK { stampSealPath = panel.url?.path ?? "" }
+                        }.controlSize(.mini)
                     }
                 }.frame(width: 190)
             }
@@ -187,6 +200,8 @@ struct WorkflowBatchSheet: View {
                 return .move(destination: moveDest)
             case .copy(let destination) where destination.isEmpty && !copyDest.isEmpty:
                 return .copy(destination: copyDest)
+            case .stamp(let sealPath, let position, let marginMM, let page, let sizeMM) where sealPath.isEmpty && !stampSealPath.isEmpty:
+                return .stamp(sealPath: stampSealPath, position: position, marginMM: marginMM, page: page, sizeMM: sizeMM)
             default:
                 return step
             }

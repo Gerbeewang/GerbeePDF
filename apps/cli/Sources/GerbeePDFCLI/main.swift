@@ -81,7 +81,7 @@ func printUsage() {
       prepress <pdf> --out <pdf> [--flatten] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--grayscale|--invert] [--keep-vector] [--binarize 180] [--background-only] [--title T]
       compare <left.pdf> <right.pdf> [--mode both|text|visual] [--threshold 0.01] [--pages 1-10] [--dpi 150] [--pair index|smart] [--no-denoise] [--shift 1] [--ocr] [--out report.md] [--json report.json] [--pdf-highlight report.pdf]
       import <doc> --out <pdf> [--landscape] [--paper a4|a3|a5|letter|legal|210x297mm] [--margin 56] [--margin 10mm] [--font 14] [--scale 1.0] [--html-engine webkit|text] [--libreoffice] [--fit contain|original|cover] [--retry] [--out-dir <目录>]
-      workflow <pdf> --out <pdf> --steps "compress:balanced;watermark:机密;grayscale;flatten"
+      workflow <pdf> --out <pdf> --steps "compress:balanced;watermark:机密;grayscale;flatten;rename:invoice:{发票号码};stamp:/path/seal.png:bottom-right:15:last:40;repair;outline;encrypt:pw;decrypt:pw;redact:1:40,700,200,40"
       run <workflow.json> <输入文件或目录...> --out <输出目录> [--dry-run] [--jobs 4] [--continue-on-error] [--retry] [--report report.csv|report.json] [--template invoice|contract|scan|outline]
       rename-from <list.csv> <目录或文件...> [--match order|key|field] [--key-col 名称] [--field-col 发票号码] [--rule invoice] [--template "{序号:3}_{客户}"] [--dry-run] [--apply] [--undo] [--csv map.csv]
       rename <文件或目录...> [--rule invoice|contract|waybill|title] [--template "{发票号码}_{开票日期:yyyyMMdd}"] [--regex "字段=正则"] [--dry-run] [--apply] [--conflict suffix|skip] [--force] [--undo] [--csv map.csv]
@@ -1146,6 +1146,39 @@ case "workflow":
         case "ocr": steps.append(.ocr)
         case "images": steps.append(.exportImages(format: .png, dpi: 150))
         case "word": steps.append(.exportWordEditable)
+        case "rename":
+            // rename:<rule>:<template>[:<conflict>]，如 rename:invoice:{发票号码}_{开票日期:yyyyMMdd}:suffix
+            let segs = arg.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+            let rule = segs.first?.isEmpty == false ? segs[0] : "invoice"
+            let template = segs.count > 1 && !segs[1].isEmpty ? segs[1] : "{发票号码}_{开票日期:yyyyMMdd}"
+            let conflict = segs.count > 2 && !segs[2].isEmpty ? segs[2] : "suffix"
+            steps.append(.rename(ruleID: rule, template: template, conflict: conflict))
+        case "extractfields", "extract-fields":
+            let segs = arg.split(separator: ":", maxSplits: 1).map(String.init)
+            steps.append(.extractFields(ruleID: segs.first?.isEmpty == false ? segs[0] : "invoice",
+                                        format: segs.count > 1 ? segs[1] : "json"))
+        case "stamp":
+            // stamp:<sealPath>:<position>:<marginMM>:<page>:<sizeMM>（缺省 bottom-right:15:last:40）
+            let segs = arg.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            guard let seal = segs.first, !seal.isEmpty else { fail("stamp 步骤需要章图路径，如 stamp:/path/seal.png:bottom-right:15:last:40") }
+            let pos = segs.count > 1 && !segs[1].isEmpty ? segs[1] : "bottom-right"
+            let margin = segs.count > 2 ? Double(segs[2]) ?? 15 : 15
+            let page = segs.count > 3 && !segs[3].isEmpty ? segs[3] : "last"
+            let size = segs.count > 4 ? Double(segs[4]) ?? 40 : 40
+            steps.append(.stamp(sealPath: seal, position: pos, marginMM: margin, page: page, sizeMM: size))
+        case "repair":
+            steps.append(.repair(strength: arg.isEmpty ? "standard" : arg))
+        case "outline":
+            steps.append(.outline(missingFont: arg.isEmpty ? "approx" : arg))
+        case "encrypt":
+            steps.append(.encrypt(password: arg))
+        case "decrypt":
+            steps.append(.decrypt(password: arg))
+        case "redact":
+            let segs = arg.split(separator: ":", maxSplits: 1).map(String.init)
+            let page = segs.first.flatMap { Int($0) } ?? 1
+            let rect = segs.count > 1 && !segs[1].isEmpty ? segs[1] : "40,700,200,40"
+            steps.append(.redact(page: page, rect: rect))
         default: fail("未知工作流步骤: \(t)")
         }
     }

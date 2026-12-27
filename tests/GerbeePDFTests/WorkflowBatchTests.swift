@@ -29,7 +29,7 @@ final class WorkflowBatchTests: XCTestCase {
         for i in 0..<pages {
             ctx.beginPDFPage(nil)
             ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(box)
-            let a = NSAttributedString(string: "Workflow page \(i + 1) 发票号码：12345678", attributes: [.font: NSFont.systemFont(ofSize: 20)])
+            let a = NSAttributedString(string: "Workflow page \(i + 1) 发票号码：12345678 开票日期：2026-01-01", attributes: [.font: NSFont.systemFont(ofSize: 20)])
             ctx.textPosition = CGPoint(x: 40, y: 500); CTLineDraw(CTLineCreateWithAttributedString(a), ctx)
             ctx.endPDFPage()
         }
@@ -272,5 +272,117 @@ final class WorkflowBatchTests: XCTestCase {
         try Data("x".utf8).write(to: root.appendingPathComponent("note.txt"))
         XCTAssertEqual(WorkflowBatchRunner.collectInputs(paths: [root], recursive: false).count, 1)
         XCTAssertEqual(WorkflowBatchRunner.collectInputs(paths: [root], recursive: true).count, 2)
+    }
+}
+
+extension WorkflowBatchTests {
+    static func makeSealPNG(_ url: URL) throws {
+        let w = 200, h = 100
+        let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setFillColor(CGColor(red: 0.85, green: 0.1, blue: 0.1, alpha: 0.95))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        let rep = NSBitmapImageRep(cgImage: ctx.makeImage()!)
+        try rep.representation(using: .png, properties: [:])!.write(to: url)
+    }
+
+    func testRenameStepAppliesTemplateWithoutTouchingInput() throws {
+        let dir = tmp.appendingPathComponent("rename-step")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let input = dir.appendingPathComponent("原始文件.pdf")
+        try Self.makePDF(input, pages: 1)
+        let originalData = try Data(contentsOf: input)
+        let outDir = tmp.appendingPathComponent("rename-out")
+
+        // 发票规则：发票号码 + 开票日期（文本来自 makePDF：发票号码：12345678）
+        let r = try PDFWorkflowRunner.run(inputURL: input, outputURL: outDir.appendingPathComponent("未命名.pdf"),
+                                          steps: [.rename(ruleID: "invoice", template: "{发票号码}_{开票日期:yyyyMMdd}", conflict: "suffix")])
+        XCTAssertEqual(r.finalURL.lastPathComponent, "12345678_20260101.pdf", "应按模板生成新文件名，实际：\(r.finalURL.lastPathComponent)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: r.finalURL.path))
+        XCTAssertTrue(r.log.joined().contains("重命名"))
+        // 原输入文件必须保持不变，不被 move 走或修改
+        XCTAssertTrue(FileManager.default.fileExists(atPath: input.path))
+        XCTAssertEqual(try Data(contentsOf: input), originalData, "rename 步骤不得修改原输入文件")
+        // 输入目录不应多出重命名后的文件
+        let dirFiles = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertEqual(dirFiles, ["原始文件.pdf"])
+
+        // 字段缺失时自动跳过重命名，保留默认输出名并成功完成
+        let rMissing = try PDFWorkflowRunner.run(inputURL: input, outputURL: outDir.appendingPathComponent("missing.pdf"),
+                                                 steps: [.rename(ruleID: "contract", template: "{合同编号}_{日期:yyyyMMdd}", conflict: "skip")])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rMissing.finalURL.path))
+        XCTAssertEqual(rMissing.finalURL.lastPathComponent, "missing.pdf", "缺字段时应保留默认输出名")
+        XCTAssertTrue(rMissing.log.joined().contains("跳过"), "缺字段应记录跳过日志：\(rMissing.log)")
+    }
+
+    func testRenameStepInBatchRunner() throws {
+        let dir = tmp.appendingPathComponent("rename-batch")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let input = dir.appendingPathComponent("a.pdf")
+        try Self.makePDF(input, pages: 1)
+        let outDir = tmp.appendingPathComponent("rename-batch-out")
+        let wf = WorkflowDefinition(name: "重命名", steps: [
+            .rename(ruleID: "invoice", template: "{发票号码}_{开票日期:yyyyMMdd}", conflict: "suffix"),
+        ])
+        let summary = WorkflowBatchRunner.run(inputs: [input], workflow: wf,
+                                              options: .init(outputDirectory: outDir, naming: .suffix))
+        XCTAssertEqual(summary.succeeded, 1, summary.outcomes.first?.error ?? "")
+        let outPath = summary.outcomes.first?.outputPath ?? ""
+        XCTAssertEqual(URL(fileURLWithPath: outPath).lastPathComponent, "12345678_20260101.pdf", "批量运行 rename 输出应按模板命名，实际：\(outPath)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: input.path), "批量 rename 不应移动原输入")
+    }
+
+    func testStampStepSingleAndBatchRunner() throws {
+        let dir = tmp.appendingPathComponent("stamp-step")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let input = dir.appendingPathComponent("doc.pdf")
+        try Self.makePDF(input, pages: 2)
+        let seal = tmp.appendingPathComponent("seal.png")
+        try Self.makeSealPNG(seal)
+        let outDir = tmp.appendingPathComponent("stamp-out")
+
+        // 单文件：盖到最后一页右下角
+        let out = outDir.appendingPathComponent("stamped.pdf")
+        let r = try PDFWorkflowRunner.run(inputURL: input, outputURL: out,
+                                          steps: [.stamp(sealPath: seal.path, position: "bottom-right", marginMM: 15, page: "last", sizeMM: 40)])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: r.finalURL.path))
+        XCTAssertTrue(r.log.joined().contains("盖章"))
+        let doc = try PDFDocumentService.open(url: r.finalURL)
+        XCTAssertEqual(doc.pageCount, 2)
+        // 渲染第 2 页右下角区域，应出现章图红色像素；第 1 页不应出现
+        func redPixelCount(page: PDFPage) -> Int {
+            guard let img = PDFExtrasSupport.renderRGB(page: page, dpi: 72) else { return 0 }
+            let rep = NSBitmapImageRep(cgImage: img)
+            var c = 0
+            for y in 0..<rep.pixelsHigh {
+                for x in 0..<rep.pixelsWide {
+                    if let col = rep.colorAt(x: x, y: y), col.redComponent > 0.5, col.greenComponent < 0.35 { c += 1 }
+                }
+            }
+            return c
+        }
+        XCTAssertGreaterThan(redPixelCount(page: doc.page(at: 1)!), 100, "末页应盖上红色章图")
+        XCTAssertEqual(redPixelCount(page: doc.page(at: 0)!), 0, "首页不应被盖章（page=last）")
+
+        // 批量运行：两页都盖（page=all）
+        let wf = WorkflowDefinition(name: "盖章", steps: [
+            .stamp(sealPath: seal.path, position: "top-right", marginMM: 10, page: "all", sizeMM: 30),
+        ])
+        let summary = WorkflowBatchRunner.run(inputs: [input], workflow: wf,
+                                              options: .init(outputDirectory: outDir.appendingPathComponent("batch"), naming: .suffix))
+        XCTAssertEqual(summary.succeeded, 1, summary.outcomes.first?.error ?? "")
+        let outPath = summary.outcomes.first?.outputPath ?? ""
+        let stamped = try PDFDocumentService.open(url: URL(fileURLWithPath: outPath))
+        XCTAssertGreaterThan(redPixelCount(page: stamped.page(at: 0)!), 100, "all 模式下首页应盖章")
+        XCTAssertGreaterThan(redPixelCount(page: stamped.page(at: 1)!), 100, "all 模式下末页应盖章")
+
+        // 章图缺失应明确失败（而不是静默不盖章）
+        let bad = WorkflowBatchRunner.runOne(input: input,
+                                             workflow: WorkflowDefinition(name: "bad", steps: [.stamp(sealPath: "/tmp/no-such-seal-\(UUID().uuidString).png", position: "center", marginMM: 10, page: "first", sizeMM: 30)]),
+                                             options: .init(outputDirectory: outDir.appendingPathComponent("bad"), naming: .keep))
+        XCTAssertFalse(bad.success, "章图不存在时步骤应失败")
+        XCTAssertNotNil(bad.error)
     }
 }
