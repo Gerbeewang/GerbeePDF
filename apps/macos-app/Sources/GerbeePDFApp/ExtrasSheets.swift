@@ -2402,6 +2402,7 @@ struct PrintSheet: View {
     @State private var copies = 1
     @State private var autoRotate = true
     @State private var outputTarget = 0 // 0 打印机 1 另存为 PDF
+    @State private var localPassword = ""
 
     private var selectedPageCount: Int { state.selectedPages.count }
 
@@ -2426,9 +2427,7 @@ struct PrintSheet: View {
             Text("打印").font(.title2.bold())
             Text("使用系统打印对话框（⌘P 可直接打印当前文档；这里可预设页范围 / 缩放 / 纸张 / 边距 / 份数，或另存为 PDF）。")
                 .font(.callout).foregroundStyle(.secondary)
-            SecureField("加密 PDF 的打开密码（若当前文档已解锁可留空）", text: Binding(
-                get: { state.currentPassword ?? "" },
-                set: { state.currentPassword = $0.isEmpty ? nil : $0 }))
+            SecureField("加密 PDF 的打开密码（若当前文档已解锁可留空）", text: $localPassword)
                 .textFieldStyle(.roundedBorder).frame(width: 320)
             Picker("打印方式", selection: $mode) {
                 Text("直接打印当前文档").tag(0)
@@ -2517,15 +2516,13 @@ struct PrintSheet: View {
         guard let url = state.documentURL else { return }
         let m = mode, c = max(1, columns), r = max(1, rows), land = landscape
         let cfg = config
-        let password = state.currentPassword
+        let password: String? = localPassword.isEmpty ? state.currentPassword : localPassword
         if m == 1 {
             dismiss()
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-print-\(UUID().uuidString).pdf")
             state.runTask("正在生成打印版…", onSuccess: { _ in
                 Task { @MainActor in
-                    PrintService.print(url: tmp)
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                    try? FileManager.default.removeItem(at: tmp)
+                    PrintService.print(url: tmp, config: cfg, applyLayout: false)
                 }
             }) { progress in
                 try PageLayoutService.nUp(url: url, options: .init(columns: c, rows: r, landscape: land,
@@ -2557,9 +2554,7 @@ struct PrintSheet: View {
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-print-\(UUID().uuidString).pdf")
             state.runTask("正在准备打印…", onSuccess: { _ in
                 Task { @MainActor in
-                    PrintService.print(url: tmp)
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                    try? FileManager.default.removeItem(at: tmp)
+                    PrintService.print(url: tmp, config: cfg, applyLayout: false)
                 }
             }) { progress in
                 let res = try PrintPreparation.preparePDF(url: url, config: cfg, outputURL: tmp, password: password, progress: progress)

@@ -25,6 +25,7 @@ public enum PrintService {
         public weak var currentPDFView: PDFView?
         public weak var currentDocument: PDFDocument?
         public var currentDocumentURL: URL?
+        public var currentPassword: String?
 
         private override init() {
             super.init()
@@ -36,9 +37,9 @@ public enum PrintService {
             if let view = currentPDFView, let doc = view.document {
                 let config = PrintConfig()
                 let prepared = prepareForView(view: view, doc: doc, config: config)
-                let info = makePrintInfo(config: config, document: doc)
+                let info = makePrintInfo(config: config, document: doc, prepared: prepared != nil)
                 view.print(with: info, autoRotate: config.autoRotate, pageScaling: scaling(for: config, sourcePageCount: doc.pageCount, prepared: prepared))
-                cleanup(prepared)
+                scheduleCleanup(prepared)
             } else if let doc = currentDocument {
                 PrintService.print(document: doc, jobTitle: currentDocumentURL?.deletingPathExtension().lastPathComponent)
             } else if let url = currentDocumentURL, let doc = PDFDocument(url: url), !doc.isLocked {
@@ -56,13 +57,10 @@ public enum PrintService {
             }
             if let view = currentPDFView, let doc = view.document {
                 let prepared = prepareForView(view: view, doc: doc, config: config)
-                let info = makePrintInfo(config: config, document: doc)
-                if let url = currentDocumentURL {
-                    info.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = url
-                }
+                let info = makePrintInfo(config: config, document: doc, prepared: prepared != nil)
                 let mode = scaling(for: config, sourcePageCount: doc.pageCount, prepared: prepared)
                 view.print(with: info, autoRotate: config.autoRotate, pageScaling: mode)
-                cleanup(prepared)
+                scheduleCleanup(prepared)
                 return true
             }
             if let doc = currentDocument ?? currentDocumentURL.flatMap({ PDFDocument(url: $0) }) {
@@ -79,7 +77,9 @@ public enum PrintService {
             return false
         }
 
-        private func makePrintInfo(config: PrintConfig, document: PDFDocument) -> NSPrintInfo {
+        private var pendingPrintCleanup: [URL] = []
+
+        private func makePrintInfo(config: PrintConfig, document: PDFDocument, prepared: Bool = false) -> NSPrintInfo {
             let info = NSPrintInfo.shared.copy() as! NSPrintInfo
             info.horizontalPagination = .fit
             info.verticalPagination = .fit
@@ -92,21 +92,22 @@ public enum PrintService {
                 info.paperSize = size
                 info.orientation = size.width > size.height ? .landscape : .portrait
             }
-            // 四边距
-            info.leftMargin = config.margins.left
-            info.rightMargin = config.margins.right
-            info.topMargin = config.margins.top
-            info.bottomMargin = config.margins.bottom
-            // 份数
+            // 份数（始终生效）
             info.dictionary()[NSPrintInfo.AttributeKey.copies] = NSNumber(value: max(1, config.copies))
-            // 缩放（自定义百分比 / 实际大小走 scalingFactor；适应纸张/宽度交给 PDFPrintScalingMode）
-            switch config.scaling {
-            case .actualSize:
-                info.scalingFactor = 1.0
-            case .custom:
-                info.scalingFactor = max(0.05, min(config.customScalePercent / 100.0, 5.0))
-            case .fitPage, .fitWidth:
-                break
+            if !prepared {
+                // 未经过 PrintPreparation 预排版时才在系统打印设置上应用边距/缩放，避免对已排版 PDF 双倍叠加
+                info.leftMargin = config.margins.left
+                info.rightMargin = config.margins.right
+                info.topMargin = config.margins.top
+                info.bottomMargin = config.margins.bottom
+                switch config.scaling {
+                case .actualSize:
+                    info.scalingFactor = 1.0
+                case .custom:
+                    info.scalingFactor = max(0.05, min(config.customScalePercent / 100.0, 5.0))
+                case .fitPage, .fitWidth:
+                    break
+                }
             }
             return info
         }
@@ -134,7 +135,7 @@ public enum PrintService {
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("gerbee-print-\(UUID().uuidString).pdf")
             do {
-                _ = try PrintPreparation.preparePDF(url: url, config: config, outputURL: tmp)
+                _ = try PrintPreparation.preparePDF(url: url, config: config, outputURL: tmp, password: currentPassword)
                 if let preparedDoc = PDFDocument(url: tmp) {
                     view.document = preparedDoc
                 }
@@ -144,14 +145,19 @@ public enum PrintService {
             }
         }
 
-        private func cleanup(_ url: URL?) {
+        private func scheduleCleanup(_ url: URL?) {
             guard let url else { return }
             if let doc = currentDocument ?? currentDocumentURL.flatMap({ PDFDocument(url: $0) }) {
                 currentPDFView?.document = doc
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            // 系统打印面板可能等待用户确认较长时间：延迟清理并挂在应用退出时兜底删除
+            pendingPrintCleanup.append(url)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 180) { [weak self] in
                 try? FileManager.default.removeItem(at: url)
+                self?.pendingPrintCleanup.removeAll { $0 == url }
             }
+            // 应用退出时临时打印文件留在系统临时目录，由系统清理；这里仅在打印操作完成后延迟删除
+            _ = url
         }
 
         private func scaling(for config: PrintConfig, sourcePageCount: Int, prepared: URL?) -> PDFPrintScalingMode {
@@ -167,24 +173,26 @@ public enum PrintService {
     /// 打印已构建好的 PDF 文档（带系统打印面板）。
     public static func print(document: PDFDocument, jobTitle: String? = nil,
                              scalingMode: PDFPrintScalingMode = .pageScaleToFit,
-                             config: PrintConfig? = nil) {
+                             config: PrintConfig? = nil, applyLayout: Bool = true) {
         let info = NSPrintInfo.shared.copy() as! NSPrintInfo
         info.horizontalPagination = .fit
         info.verticalPagination = .fit
         info.isHorizontallyCentered = true
         info.isVerticallyCentered = true
         if let config {
-            if let paper = config.paper == .original ? nil : (config.paper == .custom ? config.customPaperSize : config.paper.portraitSize) {
-                info.paperSize = paper
-                info.orientation = paper.width > paper.height ? .landscape : .portrait
-            }
-            info.leftMargin = config.margins.left
-            info.rightMargin = config.margins.right
-            info.topMargin = config.margins.top
-            info.bottomMargin = config.margins.bottom
             info.dictionary()[NSPrintInfo.AttributeKey.copies] = NSNumber(value: max(1, config.copies))
-            if config.scaling == .actualSize { info.scalingFactor = 1.0 }
-            if config.scaling == .custom { info.scalingFactor = max(0.05, min(config.customScalePercent / 100.0, 5.0)) }
+            if applyLayout {
+                if let paper = config.paper == .original ? nil : (config.paper == .custom ? config.customPaperSize : config.paper.portraitSize) {
+                    info.paperSize = paper
+                    info.orientation = paper.width > paper.height ? .landscape : .portrait
+                }
+                info.leftMargin = config.margins.left
+                info.rightMargin = config.margins.right
+                info.topMargin = config.margins.top
+                info.bottomMargin = config.margins.bottom
+                if config.scaling == .actualSize { info.scalingFactor = 1.0 }
+                if config.scaling == .custom { info.scalingFactor = max(0.05, min(config.customScalePercent / 100.0, 5.0)) }
+            }
         }
         let mode: PDFPrintScalingMode
         if let config {
@@ -204,9 +212,11 @@ public enum PrintService {
     }
 
     /// 打印文件路径的 PDF。
-    public static func print(url: URL, scalingMode: PDFPrintScalingMode = .pageScaleToFit) {
+    public static func print(url: URL, scalingMode: PDFPrintScalingMode = .pageScaleToFit,
+                             config: PrintConfig? = nil, applyLayout: Bool = true) {
         guard let doc = PDFDocument(url: url) else { return }
-        print(document: doc, jobTitle: url.deletingPathExtension().lastPathComponent, scalingMode: scalingMode)
+        print(document: doc, jobTitle: url.deletingPathExtension().lastPathComponent, scalingMode: scalingMode,
+              config: config, applyLayout: applyLayout)
     }
 
     /// 「另存为 PDF」：不弹打印机对话框，直接把按配置排版后的结果写到指定文件。
