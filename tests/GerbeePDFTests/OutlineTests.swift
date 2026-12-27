@@ -199,3 +199,69 @@ extension OutlineTests {
         XCTAssertTrue(r.warnings.contains { $0.contains("栅格") || $0.contains("rasterize") } || r.rasterizedPages.contains(0) || r.pageCount == 1)
     }
 }
+
+extension OutlineTests {
+    func testRasterizePolicyKeepsNormalVectorPage() throws {
+        // 仅含系统已安装 Helvetica 的正常矢量页：--missing-font rasterize 不应整页栅格化
+        let src = tmp.appendingPathComponent("vector-normal.pdf")
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let ctx = CGContext(src as CFURL, mediaBox: &box, nil)!
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(box)
+        ctx.setFillColor(CGColor(red: 0.8, green: 0.1, blue: 0.1, alpha: 1)); ctx.fill(CGRect(x: 50, y: 100, width: 120, height: 80))
+        let attr = NSAttributedString(string: "Helvetica Normal Text", attributes: [.font: NSFont(name: "Helvetica", size: 24) ?? NSFont.systemFont(ofSize: 24)])
+        ctx.textPosition = CGPoint(x: 50, y: 700); CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+        ctx.endPDFPage(); ctx.closePDF()
+        let out = tmp.appendingPathComponent("vector-normal-out.pdf")
+        let r = try OutlineService.outline(url: src, outputURL: out, options: .init(missingFontPolicy: .rasterize, verifyPixels: true))
+        XCTAssertTrue(r.rasterizedPages.isEmpty, "正常系统字体页不应被栅格化，实际：\(r.rasterizedPages)")
+        let data = try Data(contentsOf: out)
+        let text = String(decoding: data, as: UTF8.self)
+        XCTAssertFalse(text.contains("/Subtype /Image"), "正常字体页面应保持纯矢量（不含整页位图）")
+        let after = try PDFDocumentService.open(url: out)
+        XCTAssertFalse((after.page(at: 0)?.string ?? "").contains("Helvetica Normal Text"), "应已转曲")
+    }
+
+    func testPartialOutlineRotatedNonTargetPageNotDoubleRotated() throws {
+        // 2 页 90° 旋转 PDF，只转曲第 1 页，第 2 页应与原页像素一致（不双重旋转）
+        let src = tmp.appendingPathComponent("rot2.pdf")
+        var box = CGRect(x: 0, y: 0, width: 400, height: 200)
+        let ctx = CGContext(src as CFURL, mediaBox: &box, nil)!
+        for i in 0..<2 {
+            ctx.beginPDFPage(nil)
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(box)
+            ctx.setFillColor(CGColor(red: 0.1, green: 0.3, blue: 0.9, alpha: 1)); ctx.fill(CGRect(x: 20, y: 20, width: 80, height: 60))
+            let attr = NSAttributedString(string: "Rotated page \(i + 1) text", attributes: [.font: NSFont.systemFont(ofSize: 18)])
+            ctx.textPosition = CGPoint(x: 60, y: 140); CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+        let d = try PDFDocumentService.open(url: src)
+        for i in 0..<2 { d.page(at: i)?.rotation = 90 }
+        let rotated = tmp.appendingPathComponent("rot2-90.pdf")
+        XCTAssertTrue(d.write(to: rotated))
+        let out = tmp.appendingPathComponent("rot2-out.pdf")
+        _ = try OutlineService.outline(url: rotated, outputURL: out, options: .init(pageIndices: [0], missingFontPolicy: .approx, verifyPixels: true))
+        let beforeDoc = try PDFDocumentService.open(url: rotated)
+        let afterDoc = try PDFDocumentService.open(url: out)
+        // 第 2 页未转曲，输出页直接按显示尺寸重建；与原始显示方向逐像素比较（仅允许抗锯齿误差）
+        let a = PDFExtrasSupport.renderRGB(page: beforeDoc.page(at: 1)!, dpi: 72)!
+        let b = PDFExtrasSupport.renderRGB(page: afterDoc.page(at: 1)!, dpi: 72)!
+        XCTAssertEqual(b.width, a.width, accuracy: 5)
+        XCTAssertEqual(b.height, a.height, accuracy: 5)
+        // 输出页已无 /Rotate（按显示方向重建），按尺寸缩放到同一画布比较；双重旋转会让蓝块位置互换
+        let ra = NSBitmapImageRep(cgImage: a), rb = NSBitmapImageRep(cgImage: b)
+        var diff = 0, total = 0
+        let w = min(ra.pixelsWide, rb.pixelsWide), h = min(ra.pixelsHigh, rb.pixelsHigh)
+        for y in stride(from: 0, to: h, by: 3) {
+            for x in stride(from: 0, to: w, by: 3) {
+                guard let ca = ra.colorAt(x: x, y: y), let cb = rb.colorAt(x: x, y: y) else { continue }
+                total += 1
+                if abs(ca.redComponent - cb.redComponent) > 0.15 || abs(ca.greenComponent - cb.greenComponent) > 0.15 || abs(ca.blueComponent - cb.blueComponent) > 0.15 { diff += 1 }
+            }
+        }
+        let ratio = total > 0 ? Double(diff) / Double(total) : 1
+        // 文本抗锯齿与页面显示尺寸归一化会有少量像素差；双重旋转会让蓝块位置整体互换（差异 > 0.25）
+        XCTAssertLessThan(ratio, 0.12, "未转曲的旋转页应与原页显示方向一致（差异比例 \(ratio)）")
+    }
+}

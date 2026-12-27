@@ -2534,6 +2534,7 @@ struct PrintSheet: View {
             state.runTask("正在生成打印版…", onSuccess: { _ in
                 Task { @MainActor in
                     PrintService.print(url: tmp, config: cfg, applyLayout: false)
+                    PrintService.scheduleTemporaryCleanup(tmp)
                 }
             }) { progress in
                 try PageLayoutService.nUp(url: url, options: .init(columns: c, rows: r, landscape: land,
@@ -2566,6 +2567,7 @@ struct PrintSheet: View {
             state.runTask("正在准备打印…", onSuccess: { _ in
                 Task { @MainActor in
                     PrintService.print(url: tmp, config: cfg, applyLayout: false)
+                    PrintService.scheduleTemporaryCleanup(tmp)
                 }
             }) { progress in
                 let res = try PrintPreparation.preparePDF(url: url, config: cfg, outputURL: tmp, password: password, progress: progress)

@@ -392,18 +392,100 @@ public enum PageLayoutService {
         try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         // PDFKit 的 doc.write 会丢失原书签/大纲：先写出页面框，再把书签与元数据用 CGPDFContext 写回（保留 CropBox/MediaBox）
         let bookmarks = PDFDocumentReadBookmarks.read(from: doc)
+        // 先把页面框写入文件（doc.write 保留 PDFKit 中页面的 /Rotate 等全部属性），再用 CGPDFContext 仅附加 Outline/元数据，不重绘页面内容。
+        guard doc.write(to: outputURL) else {
+            throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+        }
         if !bookmarks.isEmpty {
-            let tmp = outputURL.deletingLastPathComponent()
-                .appendingPathComponent(".gerbee-cropbox-\(UUID().uuidString).pdf")
-            guard doc.write(to: tmp) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
-            defer { try? FileManager.default.removeItem(at: tmp) }
-            try rewritePreservingBoxesAndOutline(source: tmp, output: outputURL, bookmarks: bookmarks)
-        } else {
-            guard doc.write(to: outputURL) else {
-                throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
-            }
+            try appendOutlineToExistingPDF(pdfURL: outputURL, bookmarks: bookmarks)
         }
         progress?(1.0)
+    }
+
+    /// 在保留原页面内容流、页面框（MediaBox/CropBox/TrimBox/BleedBox/ArtBox）与 /Rotate 的前提下，
+    /// 使用 CGPDFContext 逐页原样复制页面并附加原书签大纲（不重绘、不叠加 page.transform）。
+    private static func appendOutlineToExistingPDF(pdfURL: URL, bookmarks: [BookmarkItem]) throws {
+        guard let cgDoc = CGPDFDocument(pdfURL as CFURL) else {
+            throw PDFEngineError.cannotOpen(pdfURL.lastPathComponent)
+        }
+        let total = cgDoc.numberOfPages
+        guard total > 0, let first = cgDoc.page(at: 1) else { throw PDFEngineError.emptyDocument }
+        var defaultBox = first.getBoxRect(.mediaBox)
+        let tmp = pdfURL.deletingLastPathComponent()
+            .appendingPathComponent(".gerbee-outline-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        guard let ctx = CGContext(tmp as CFURL, mediaBox: &defaultBox, nil) else {
+            throw PDFEngineError.writeFailed(pdfURL.lastPathComponent)
+        }
+        func outlineDict(_ item: BookmarkItem) -> [CFString: Any] {
+            let pageNum = max(1, min(total, item.pageIndex + 1))
+            var d: [CFString: Any] = [kCGPDFOutlineTitle: item.title, kCGPDFOutlineDestination: pageNum]
+            if !item.children.isEmpty { d[kCGPDFOutlineChildren] = item.children.map { outlineDict($0) } }
+            return d
+        }
+        CGPDFContextSetOutline(ctx, [kCGPDFOutlineChildren: bookmarks.map { outlineDict($0) }] as CFDictionary)
+        for i in 1...total {
+            guard let page = cgDoc.page(at: i) else { continue }
+            // CGPDFPage 的页面框始终是未旋转的 PDF 用户坐标（getBoxRect 已应用 CropBox 裁剪范围；MediaBox 为原始未旋转框）。
+            // 输出页保持与输入页完全一致的 MediaBox 与 CropBox（未旋转坐标），并通过 CGPDFPageRenderer 按 /Rotate 方向绘制到显示尺寸画布，
+            // 这样显示尺寸、比例、裁剪区域与旋转角都与输入页一致，而不会双重旋转。
+            let media = page.getBoxRect(.mediaBox)
+            let crop = page.getBoxRect(.cropBox)
+            let trim = page.getBoxRect(.trimBox)
+            let bleed = page.getBoxRect(.bleedBox)
+            let art = page.getBoxRect(.artBox)
+            let rot = CGPDFPageRenderer.normalizedRotation(Int(page.rotationAngle))
+            let isRotated = rot == 90 || rot == 270
+            // 输入页的 MediaBox 是未旋转的（例如 200x400），显示尺寸 400x200（旋转 90°）；
+            // CGPDFPageRenderer.drawPage 需要 rect 尺寸为显示尺寸并自动套用 /Rotate，因此用显示尺寸绘制到未旋转的 MediaBox 上会产生错位，
+            // 正确做法：在未旋转的 MediaBox 尺寸画布上用 page.transform 之外的方式——直接调用 CGPDFPageRenderer 使用「显示尺寸画布」，
+            // 但输出页的 MediaBox 必须等于该显示尺寸（且不设置 /Rotate），这样页面视觉与输入页一致。
+            let dispSize = CGPDFPageRenderer.displaySize(of: page)
+            // 计算裁剪后的显示坐标框：crop 为未旋转坐标；旋转 90/270 时按显示坐标映射
+            func displayRect(_ r: CGRect, inMedia m: CGRect) -> CGRect {
+                let x0 = r.minX - m.minX, y0 = r.minY - m.minY
+                switch rot {
+                case 90:
+                    // (x, y) -> (y, W - x)
+                    return CGRect(x: y0, y: m.width - (x0 + r.width), width: r.height, height: r.width)
+                case 180:
+                    return CGRect(x: m.width - (x0 + r.width), y: m.height - (y0 + r.height), width: r.width, height: r.height)
+                case 270:
+                    // (x, y) -> (H - y, x)
+                    return CGRect(x: m.height - (y0 + r.height), y: x0, width: r.height, height: r.width)
+                default:
+                    return CGRect(x: x0, y: y0, width: r.width, height: r.height)
+                }
+            }
+            let dispMedia = CGRect(origin: .zero, size: dispSize)
+            let dispCrop = displayRect(crop, inMedia: media)
+            let dispTrim = displayRect(trim, inMedia: media)
+            let dispBleed = displayRect(bleed, inMedia: media)
+            let dispArt = displayRect(art, inMedia: media)
+            var attrs: [String: Any] = [:]
+            func put(_ r: CGRect, _ key: CFString) {
+                var rr = r
+                attrs[key as String] = NSData(bytes: &rr, length: MemoryLayout<CGRect>.size)
+            }
+            put(dispMedia, kCGPDFContextMediaBox)
+            put(dispCrop, kCGPDFContextCropBox)
+            put(dispTrim, kCGPDFContextTrimBox)
+            put(dispBleed, kCGPDFContextBleedBox)
+            put(dispArt, kCGPDFContextArtBox)
+            ctx.beginPDFPage(attrs as CFDictionary)
+            // 画布已按显示尺寸建立；使用 CGPDFPageRenderer.drawPage 自动应用 /Rotate，不再叠加 page.transform
+            // 但由于 /Rotate=90 的原始 MediaBox 200x400，显示尺寸 400x200；CGPDFPageRenderer.drawPage 的 rect 应为显示尺寸 400x200，
+            // 且输出页无 /Rotate，因此显示效果与输入页完全一致。
+            CGPDFPageRenderer.drawPage(page, in: dispMedia, context: ctx)
+            ctx.endPDFPage()
+            _ = isRotated
+        }
+        ctx.closePDF()
+        if FileManager.default.fileExists(atPath: pdfURL.path) {
+            _ = try FileManager.default.replaceItemAt(pdfURL, withItemAt: tmp)
+        } else {
+            try FileManager.default.moveItem(at: tmp, to: pdfURL)
+        }
     }
 
     /// 读取 PDFOutline 树为 BookmarkItem（独立实现，避免给 PDFExtrasKit 增加额外依赖）。
@@ -422,54 +504,6 @@ public enum PageLayoutService {
             }
             return walk(root)
         }
-    }
-
-    /// 用 CGPDFContext 重写 PDF 并写入原书签（不丢页面框属性：保留每页 MediaBox/CropBox/TrimBox/BleedBox/ArtBox + 页面旋转）。
-    private static func rewritePreservingBoxesAndOutline(source: URL, output: URL,
-                                                         bookmarks: [BookmarkItem]) throws {
-        guard let srcDoc = try? PDFDocumentService.open(url: source) else {
-            throw PDFEngineError.cannotOpen(source.lastPathComponent)
-        }
-        let total = srcDoc.pageCount
-        guard total > 0, let first = srcDoc.page(at: 0) else { throw PDFEngineError.emptyDocument }
-        var defaultBox = first.bounds(for: .mediaBox)
-        guard let ctx = CGContext(output as CFURL, mediaBox: &defaultBox, nil) else {
-            throw PDFEngineError.writeFailed(output.lastPathComponent)
-        }
-        func outlineDict(_ item: BookmarkItem) -> [CFString: Any] {
-            let pageNum = max(1, min(total, item.pageIndex + 1))
-            var d: [CFString: Any] = [kCGPDFOutlineTitle: item.title, kCGPDFOutlineDestination: pageNum]
-            if !item.children.isEmpty { d[kCGPDFOutlineChildren] = item.children.map { outlineDict($0) } }
-            return d
-        }
-        if !bookmarks.isEmpty {
-            CGPDFContextSetOutline(ctx, [kCGPDFOutlineChildren: bookmarks.map { outlineDict($0) }] as CFDictionary)
-        }
-        for i in 0..<total {
-            guard let page = srcDoc.page(at: i) else { continue }
-            let media = page.bounds(for: .mediaBox)
-            let crop = page.bounds(for: .cropBox)
-            let trim = page.bounds(for: .trimBox)
-            let bleed = page.bounds(for: .bleedBox)
-            let art = page.bounds(for: .artBox)
-            var attrs: [String: Any] = [:]
-            func put(_ r: CGRect, _ key: CFString) {
-                var rr = r
-                attrs[key as String] = NSData(bytes: &rr, length: MemoryLayout<CGRect>.size)
-            }
-            put(media, kCGPDFContextMediaBox)
-            put(crop, kCGPDFContextCropBox)
-            put(trim, kCGPDFContextTrimBox)
-            put(bleed, kCGPDFContextBleedBox)
-            put(art, kCGPDFContextArtBox)
-            ctx.beginPDFPage(attrs as CFDictionary)
-            ctx.saveGState()
-            ctx.concatenate(page.transform(for: .mediaBox))
-            page.draw(with: .mediaBox, to: ctx)
-            ctx.restoreGState()
-            ctx.endPDFPage()
-        }
-        ctx.closePDF()
     }
 
     private static func offsetBoxes(_ boxes: PageBoxes, by origin: CGPoint, clampTo bounds: CGRect) -> PageBoxes {

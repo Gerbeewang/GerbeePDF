@@ -321,3 +321,46 @@ extension ImageExtractEnhancementTests {
         _ = box; _ = pdf
     }
 }
+
+extension ImageExtractEnhancementTests {
+    func testFormXObjectInheritingPageResourcesNotSkipped() throws {
+        // 手工 PDF：页面内容流调用 /Fm1 Do，/Fm1 无自身 /Resources，继承页面资源调用 /Im1 Do；
+        // --skip-unused 应识别 /Im1 被引用并提取。
+        let pdf = tmp.appendingPathComponent("form-inherit.pdf")
+        var out = Data("%PDF-1.4\n".utf8)
+        var offsets: [Int: Int] = [:]
+        func addObj(_ num: Int, _ body: String, stream: Data? = nil) {
+            offsets[num] = out.count
+            out.append(Data("\(num) 0 obj\n".utf8))
+            out.append(Data(body.utf8))
+            if let s = stream {
+                out.append(Data("\nstream\n".utf8)); out.append(s); out.append(Data("\nendstream".utf8))
+            }
+            out.append(Data("\nendobj\n".utf8))
+        }
+        // 4x4 RGB 蓝图
+        let img = Data([UInt8](repeating: 0, count: 4*4*3))
+        let pageContent = Data("q /Fm1 Do Q\n".utf8)
+        let formStream = Data("q /Im1 Do Q\n".utf8)
+        addObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+        addObj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        // Page Resources 同时含 /Fm1 与 /Im1；Form 对象本身没有 /Resources
+        addObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Fm1 5 0 R /Im1 6 0 R >> >> /Contents 4 0 R >>")
+        addObj(4, "<< /Length \(pageContent.count) >>", stream: pageContent)
+        addObj(5, "<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Length \(formStream.count) >>", stream: formStream)
+        addObj(6, "<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length \(img.count) >>", stream: img)
+        let xref = out.count
+        out.append(Data("xref\n0 7\n0000000000 65535 f \n".utf8))
+        for i in 1...6 {
+            if let o = offsets[i] { out.append(Data(String(format: "%010d 00000 n \n", o).utf8)) }
+            else { out.append(Data("0000000000 65535 f \n".utf8)) }
+        }
+        out.append(Data("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n".utf8))
+        try out.write(to: pdf)
+        let res = try PDFImageExtractor.extractImages(from: pdf, outputDirectory: tmp.appendingPathComponent("form-out"),
+                                                      options: .init(minPixelSize: 1, skipUnreferenced: true))
+        XCTAssertEqual(res.count, 1, "继承页资源的 Form 内图片不应被 --skip-unused 跳过：\(res.map { $0.resourceName })")
+        XCTAssertEqual(res.first?.resourceName, "Im1")
+        XCTAssertTrue(res.first?.referenced == true)
+    }
+}

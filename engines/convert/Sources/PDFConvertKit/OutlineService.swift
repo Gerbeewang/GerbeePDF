@@ -153,12 +153,13 @@ public enum OutlineService {
             ctx.saveGState()
             if targets.contains(i) {
                 var outcome: RenderOutcome
-                if options.missingFontPolicy == .rasterize && !(fontsOnPage(page).isEmpty) {
-                    // rasterize 策略：直接栅格化整页（保留版式，非矢量），明确标注
+                let pageMissing = pageHasMissingFont(page)
+                if options.missingFontPolicy == .rasterize && pageMissing {
+                    // 仅页面确实含缺失字体时栅格化整页（保留版式，非矢量），正常字体页面继续矢量转曲
                     if let cg = Rasterizer.render(page: page, dpi: 200, maxPixelDimension: 3000) {
                         ctx.draw(cg, in: box)
                         rasterizedPages.append(i)
-                        outcome = RenderOutcome(hadUnresolvableText: false, hadUnsupportedOperator: false)
+                        outcome = RenderOutcome(hadUnresolvableText: true, hadUnsupportedOperator: false)
                     } else {
                         outcome = renderOutlinedPage(page: page, options: options, context: ctx)
                     }
@@ -166,7 +167,6 @@ public enum OutlineService {
                     outcome = renderOutlinedPage(page: page, options: options, context: ctx)
                     if outcome.hadUnresolvableText && options.missingFontPolicy == .rasterize,
                        let cg = Rasterizer.render(page: page, dpi: 200, maxPixelDimension: 3000) {
-                        // 近似字体也无法覆盖时，直接覆盖为栅格化页面（此时 ctx 已有旧内容，用重绘覆盖）
                         ctx.saveGState()
                         ctx.setFillColor(CGColor(gray: 1, alpha: 1))
                         ctx.fill(box)
@@ -187,13 +187,12 @@ public enum OutlineService {
                     warnings.append("第 \(i + 1) 页含未支持的内容流操作符，已尽量保留可见内容（建议对比检查）")
                 }
             } else {
-                // 非目标页：按显示尺寸用页面自身 transform 正确绘制（旋转页不形变/不裁切）
-                let target = CGRect(origin: .zero, size: disp)
+                // 非目标页：输出页按显示尺寸建立（未写 /Rotate），PDFPage.draw 不会自动应用旋转，
+                // 因此需显式套用页面 transform（与目标页绘制约定一致；仅一次，不叠加）。
                 ctx.saveGState()
                 ctx.concatenate(page.transform(for: .mediaBox))
                 page.draw(with: .mediaBox, to: ctx)
                 ctx.restoreGState()
-                _ = target
             }
             ctx.restoreGState()
             ctx.endPDFPage()
@@ -313,7 +312,20 @@ public enum OutlineService {
         let firstFontName = (attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.fontName ?? ""
         let hasCJK = raw.unicodeScalars.contains { $0.value > 0x2E80 }
         let rawFontMissing = !isLikelyInstalledFont(firstFontName)
-        if options.missingFontPolicy == .box && (rawFontMissing || pageHasMissingFont(page)) {
+        let lineFontMissing: Bool = {
+            // 逐 run 检查该行实际字体是否缺失（避免同页混合字体时整页变灰框）
+            let runs = (CTLineGetGlyphRuns(ctLine) as? [CTRun]) ?? []
+            for run in runs {
+                let attrs = CTRunGetAttributes(run) as NSDictionary
+                if let rawFont = attrs[kCTFontAttributeName] {
+                    let f: CTFont = unsafeBitCast(rawFont as AnyObject, to: CTFont.self)
+                    let psName = CTFontCopyPostScriptName(f) as String
+                    if !isLikelyInstalledFont(psName) { return true }
+                }
+            }
+            return false
+        }()
+        if options.missingFontPolicy == .box && (rawFontMissing && lineFontMissing) {
             ctx.saveGState()
             ctx.setStrokeColor(CGColor(gray: 0.5, alpha: 1))
             ctx.setLineWidth(0.5)
@@ -334,7 +346,8 @@ public enum OutlineService {
         let runs = (CTLineGetGlyphRuns(ctLine) as? [CTRun]) ?? []
         for run in runs {
             let runAttrs = CTRunGetAttributes(run) as NSDictionary
-            let ctFont = (runAttrs[kCTFontAttributeName] as! CTFont)
+            guard let rawFont = runAttrs[kCTFontAttributeName] else { continue }
+            let ctFont: CTFont = unsafeBitCast(rawFont as AnyObject, to: CTFont.self)
             let count = CTRunGetGlyphCount(run)
             guard count > 0 else { continue }
             // 字号按 run 字体点大小换算到页面显示坐标：bounds.height 与 CTFont size 的比例

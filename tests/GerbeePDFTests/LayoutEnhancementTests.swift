@@ -281,3 +281,44 @@ extension LayoutEnhancementTests {
         XCTAssertEqual(page.bounds(for: .mediaBox).height, 160, accuracy: 1.5)
     }
 }
+
+extension LayoutEnhancementTests {
+    func testRotatedBookmarkedCropBoxPreservesRotationAndPixels() throws {
+        // 旋转 90° + 含书签的竖版 PDF，执行 crop --mode box，输出应保持竖向比例与接近原页的像素内容
+        let src = tmp.appendingPathComponent("rot-bm.pdf")
+        try Self.makePDF(src, pages: 1, size: CGSize(width: 400, height: 200))
+        let d = try PDFDocumentService.open(url: src)
+        d.page(at: 0)!.rotation = 90
+        let rotated = tmp.appendingPathComponent("rot-bm2.pdf")
+        XCTAssertTrue(d.write(to: rotated))
+        let bm = tmp.appendingPathComponent("rot-bm3.pdf")
+        try DocumentEnhancement.writeBookmarks([BookmarkItem(title: "Ch1", pageIndex: 0)], to: rotated, outputURL: bm)
+        let out = tmp.appendingPathComponent("rot-bm-out.pdf")
+        let opts = PageLayoutService.CropOptions(rect: .zero, insets: EdgeInsetsPt(top: 10, bottom: 10, left: 10, right: 10), mode: .box)
+        let beforeDoc = try PDFDocumentService.open(url: bm)
+        let before = NSBitmapImageRep(cgImage: PDFExtrasSupport.renderRGB(page: beforeDoc.page(at: 0)!, dpi: 72)!)
+        try PageLayoutService.crop(url: bm, options: opts, outputURL: out)
+        let outDoc = try PDFDocumentService.open(url: out)
+        let outPage = outDoc.page(at: 0)!
+        let size = PDFExtrasSupport.displaySize(of: outPage)
+        // 源显示尺寸 200x400，四边内缩 10pt → 180x380（竖向比例），不能变成横向
+        XCTAssertEqual(size.width, 180, accuracy: 1)
+        XCTAssertEqual(size.height, 380, accuracy: 1)
+        XCTAssertGreaterThan(size.height, size.width, "裁剪后应保持竖向比例")
+        // 保留书签
+        XCTAssertEqual(DocumentEnhancement.readBookmarks(from: outDoc).map { $0.title }, ["Ch1"])
+        // 像素比较：裁掉边缘后内容区域应基本一致（缩略到同一显示尺寸比较中心区域）
+        let after = NSBitmapImageRep(cgImage: PDFExtrasSupport.renderRGB(page: outPage, dpi: 72)!)
+        let w = min(before.pixelsWide, after.pixelsWide), h = min(before.pixelsHigh, after.pixelsHigh)
+        var diff = 0, total = 0
+        for y in stride(from: h / 10, to: h - h / 10, by: 4) {
+            for x in stride(from: w / 10, to: w - w / 10, by: 4) {
+                guard let cb = before.colorAt(x: x, y: y), let ca = after.colorAt(x: x, y: y) else { continue }
+                total += 1
+                if abs(cb.redComponent - ca.redComponent) > 0.25 || abs(cb.greenComponent - ca.greenComponent) > 0.25 || abs(cb.blueComponent - ca.blueComponent) > 0.25 { diff += 1 }
+            }
+        }
+        let ratio = total > 0 ? Double(diff) / Double(total) : 1
+        XCTAssertLessThan(ratio, 0.15, "旋转页裁剪框后内容不应被双重旋转（差异比例 \(ratio)）")
+    }
+}

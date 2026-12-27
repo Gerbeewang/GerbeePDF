@@ -344,8 +344,10 @@ public enum PDFWorkflowRunner {
                     activePassword = pw.isEmpty ? activePassword : pw
                     log.append("加密 PDF")
                 case .decrypt(let pw):
-                    try DocumentEnhancement.decrypt(url: current, password: pw.isEmpty ? (password ?? "") : pw, outputURL: out)
+                    let usePW = pw.isEmpty ? (activePassword ?? "") : pw
+                    try DocumentEnhancement.decrypt(url: current, password: usePW, outputURL: out)
                     current = out
+                    activePassword = nil
                     log.append("解密 PDF")
                 case .outline(let missingFont):
                     _ = try OutlineService.outline(url: current, outputURL: out, options: .init(missingFontPolicy: OutlineService.MissingFontPolicy.parse(missingFont)), password: activePassword, progress: stepProgress)

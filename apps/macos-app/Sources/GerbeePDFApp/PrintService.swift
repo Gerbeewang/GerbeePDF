@@ -219,6 +219,13 @@ public enum PrintService {
               config: config, applyLayout: applyLayout)
     }
 
+    /// 打印完成后的临时 PDF 延迟清理（180 秒后删除，避免系统打印面板尚未完成时提前删文件）。
+    public static func scheduleTemporaryCleanup(_ url: URL) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 180) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     /// 「另存为 PDF」：不弹打印机对话框，直接把按配置排版后的结果写到指定文件。
     @discardableResult
     public static func saveAsPDF(config: PrintConfig, to outputURL: URL, password: String? = nil) -> Bool {

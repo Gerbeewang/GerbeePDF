@@ -621,6 +621,7 @@ public extension AIAssistantService {
         guard useFM || useExternal else { return baseline }
 
         var sections: [AISummary.SectionSummary] = []
+        var generatedBy: AIEngineKind?
         for sec in baseline.sections {
             // 找到对应章节文本（按 heading 匹配 chunk）
             let text = chunks.filter { $0.heading == sec.heading && $0.text != $0.heading }
@@ -634,6 +635,7 @@ public extension AIAssistantService {
                         summaryText = try await FoundationModelsBridge.generate(
                             instructions: AIAssistantPrompts.summaryInstructions,
                             prompt: AIAssistantPrompts.sectionPrompt(heading: sec.heading, text: promptText))
+                        if summaryText != nil { generatedBy = .foundationModels }
                     } catch { onError?("本地模型章节摘要失败：\(error.localizedDescription)") }
                 }
                 #endif
@@ -644,6 +646,7 @@ public extension AIAssistantService {
                         config: config, apiKey: key, system: AIAssistantPrompts.summaryInstructions,
                         user: AIAssistantPrompts.sectionPrompt(heading: sec.heading, text: promptText),
                         temperature: 0.2, maxTokens: 256)
+                    if summaryText != nil, generatedBy == nil { generatedBy = .externalAPI }
                 } catch { onError?("外部 API 章节摘要失败：\(error.localizedDescription)") }
             }
             var updated = sec
@@ -671,14 +674,15 @@ public extension AIAssistantService {
                     config: config, apiKey: key, system: AIAssistantPrompts.summaryInstructions,
                     user: AIAssistantPrompts.summaryPrompt(text: promptText, maxChars: 240),
                     temperature: 0.2, maxTokens: 256)
+                if abstractText != nil, generatedBy == nil { generatedBy = .externalAPI }
             } catch { onError?("外部 API 全文摘要失败：\(error.localizedDescription)") }
         }
         if let a = abstractText, !a.isEmpty { abstract = a }
-        // 仅在确实产生生成内容时才标注对应引擎；全部失败则保持 extractive
+        // 按实际成功生成内容的引擎标注；全部失败则保持 extractive
         let changed = abstract != baseline.abstract || zip(sections, baseline.sections).contains { $0.summary != $1.summary }
-        let usedEngine: AIEngineKind = useFM ? .foundationModels : .externalAPI
+        let usedEngine: AIEngineKind? = changed ? generatedBy : nil
         return AISummary(title: baseline.title, abstract: abstract, sections: sections,
-                         engine: changed ? usedEngine : .extractive)
+                         engine: usedEngine ?? .extractive)
     }
 }
 

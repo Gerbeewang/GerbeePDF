@@ -49,16 +49,13 @@ struct BookmarkTreeView: View {
 
     private func reload() {
         guard let doc = state.document else { tree = []; return }
+        let wasEmpty = expanded.isEmpty
         tree = DocumentEnhancement.readBookmarks(from: doc)
-        // 默认全部展开首层根书签（循环外判断 cleared）
-        var firstLoad = true
-        for b in tree {
-            if expanded.isEmpty && firstLoad { expanded.insert(b.id) }
-            firstLoad = false
-            if expanded.isEmpty { expanded.insert(b.id) }
+        // 仅在首次加载（或用户尚未展开过任何节点）时默认展开全部根节点；
+        // 刷新/书签变更时保留用户手动折叠的状态，不再强制重展。
+        if wasEmpty {
+            for b in tree { expanded.insert(b.id) }
         }
-        // 修正：清除折叠残留后，展开所有根节点
-        for b in tree { expanded.insert(b.id) }
     }
 
     private func row(_ item: BookmarkItem, depth: Int) -> AnyView {

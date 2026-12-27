@@ -170,7 +170,8 @@ public enum PDFImageExtractor {
     }
 
     /// 收集 Form XObject 内容流中的 /Do 引用名。
-    private static func collectReferencedNames(inStream stream: CGPDFStreamRef) -> Set<String> {
+    private static func collectReferencedNames(inStream stream: CGPDFStreamRef,
+                                               fallbackResources: CGPDFDictionaryRef? = nil) -> Set<String> {
         guard let table = CGPDFOperatorTableCreate() else { return [] }
         defer { CGPDFOperatorTableRelease(table) }
         let box = DoCollectorBox()
@@ -197,14 +198,15 @@ public enum PDFImageExtractor {
                 dict = p; depth += 1
             } else { break }
         }
-        if let parentRes {
-            let stream2 = CGPDFContentStreamCreateWithStream(stream, parentRes, unsafeBitCast(0, to: CGPDFContentStreamRef.self))
+        // Form 省略自身 /Resources 时继承外层页面的 resources
+        let effectiveRes = parentRes ?? fallbackResources
+        if let effectiveRes {
+            let stream2 = CGPDFContentStreamCreateWithStream(stream, effectiveRes, unsafeBitCast(0, to: CGPDFContentStreamRef.self))
             defer { CGPDFContentStreamRelease(stream2) }
             let scanner = CGPDFScannerCreate(stream2, table, Unmanaged.passUnretained(box).toOpaque())
             CGPDFScannerScan(scanner)
             CGPDFScannerRelease(scanner)
         }
-        
         return box.names
     }
 
@@ -263,7 +265,7 @@ public enum PDFImageExtractor {
                 let formID = UInt(bitPattern: unsafeBitCast(stream, to: UnsafeRawPointer.self))
                 guard !visitedForms.contains(formID) else { continue }
                 visitedForms.insert(formID)
-                let formReferenced = collectReferencedNames(inStream: stream)
+                let formReferenced = collectReferencedNames(inStream: stream, fallbackResources: resources)
                 var formResources: CGPDFDictionaryRef?
                 let childResources: CGPDFDictionaryRef?
                 if CGPDFDictionaryGetDictionary(sd, "Resources", &formResources), let formResources {
