@@ -74,6 +74,7 @@ func printUsage() {
       invoice-pack <pdf...> --out packed.pdf [--per-sheet 4] [--paper a4|a5] [--landscape] [--sort order|amount|date] [--no-trim] [--no-summary] [--json info.json]
       stamp <pdf...> --seal seal.png --out <目录或pdf> [--pos bottom-right|center|top-left|...] [--margin 15mm] [--page last|first|all|odd|even|1-3] [--size 40mm] [--keyword 签章 --keyword-side right --keyword-gap 5mm] [--rect x,y,w,h] [--overwrite] [--ocr]
       straddle-seal <pdf> --seal seal.png --out <pdf> [--edge left|right|top] [--width 40mm] [--height 40mm] [--offset 5mm] [--pages all|odd|even|first|last|1-10]
+      outline <pdf> --out outlined.pdf [--pages 1-3] [--missing-font abort|approx|box] [--no-verify] [--keep-text]
       bleed <pdf> --out <pdf> [--bleed 3mm] [--mode extend|marks] [--fill edge|scale|white] [--marks crop,fold,register,colorbar,info] [--fold-at 105mm] [--mark-area 5mm]
       metadata <pdf> --out <pdf> [--title T] [--author A] [--subject S] [--keywords "k1,k2"] [--created YYYY-MM-DD] [--modified YYYY-MM-DD] [--out-dir <目录>]
       prepress <pdf> --out <pdf> [--flatten] [--keep-text] [--bake-forms] [--keep-links] [--keep-bookmarks] [--grayscale|--invert] [--keep-vector] [--binarize 180] [--background-only] [--title T]
@@ -90,7 +91,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "no-trim", "no-summary", "no-label", "from-toc", "from-headings", "lossless", "exact", "strict-below", "keep-text", "priority", "images", "no-page-comments", "overwrite", "no-merge-pages", "sheet-per-table", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "diagnose-only", "allow-permission-bypass", "deskew", "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split", "no-trim", "no-summary", "no-label", "from-toc", "from-headings", "lossless", "exact", "strict-below", "keep-text", "priority", "images", "no-page-comments", "overwrite", "no-merge-pages", "sheet-per-table", "no-verify", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -912,6 +913,20 @@ case "straddle-seal":
                                                   pageIndices: pages)
         let r = try StraddleSealService.apply(url: url, outputURL: URL(fileURLWithPath: outPath), options: options, password: password)
         print("骑缝章完成：\(r.sealedPages.count) 页参与（\(edge.displayName)）-> \(outPath)")
+        for w in r.warnings { print("警告：\(w)") }
+    } catch { fail(error.localizedDescription) }
+
+case "outline":
+    guard let inPath = pos.first, let outPath = flags["out"] else { fail("用法: gerbeepdf outline <pdf> --out outlined.pdf [--missing-font abort|approx|box]") }
+    do {
+        let opts = OutlineService.Options(pageIndices: flags["pages"].map(parsePageList),
+                                          missingFontPolicy: OutlineService.MissingFontPolicy.parse(flags["missing-font"]),
+                                          verifyPixels: !switches.contains("no-verify"),
+                                          keepInvisibleTextLayer: switches.contains("keep-text"))
+        let r = try OutlineService.outline(url: URL(fileURLWithPath: inPath), outputURL: URL(fileURLWithPath: outPath),
+                                           options: opts, password: password)
+        print("转曲完成：\(r.pageCount) 页，字体 \(r.fonts.count) 种\(r.missingFonts.isEmpty ? "" : "（缺失 \(r.missingFonts.count) 种：\(r.missingFonts.joined(separator: "、"))）")，最大像素差 \(String(format: "%.2f%%", r.maxPixelDiff * 100)) -> \(outPath)")
+        if !r.unconvertiblePages.isEmpty { print("无法转曲页：\(r.unconvertiblePages.map { String($0 + 1) }.joined(separator: ","))") }
         for w in r.warnings { print("警告：\(w)") }
     } catch { fail(error.localizedDescription) }
 

@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+import XCTest
+import PDFKit
+import CoreGraphics
+import AppKit
+import CoreText
+@testable import PDFCoreKit
+@testable import PDFConvertKit
+@testable import PDFExtrasKit
+
+/// #5 文字转曲：输出后文字不可搜索/选中、版式像素差校验、页面尺寸/旋转/图片保持、缺失字体策略。
+final class OutlineTests: XCTestCase {
+    private var tmp: URL!
+
+    override func setUpWithError() throws {
+        tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-outline-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: tmp)
+    }
+
+    static func makeTextPDF(_ url: URL, rotate: Int = 0) throws {
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let ctx = CGContext(url as CFURL, mediaBox: &box, nil)!
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(box)
+        // 图形：红色矩形（应保持矢量/内容不变）
+        ctx.setFillColor(CGColor(red: 0.8, green: 0.1, blue: 0.1, alpha: 1)); ctx.fill(CGRect(x: 400, y: 600, width: 100, height: 80))
+        // 文字：中英文混排
+        let attrs: [(String, NSFont)] = [
+            ("Outline Test 2026", NSFont.boldSystemFont(ofSize: 28)),
+            ("中文测试内容文字转曲", NSFont.systemFont(ofSize: 22)),
+            ("Second line regular text", NSFont.systemFont(ofSize: 16)),
+        ]
+        var y: CGFloat = 740
+        for (text, font) in attrs {
+            let a = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.black])
+            ctx.textPosition = CGPoint(x: 50, y: y); CTLineDraw(CTLineCreateWithAttributedString(a), ctx); y -= 40
+        }
+        ctx.endPDFPage(); ctx.closePDF()
+        if rotate != 0, let d = PDFDocument(url: url) {
+            d.page(at: 0)?.rotation = rotate
+            d.write(to: url)
+        }
+    }
+
+    func testOutlineRemovesTextButKeepsLayout() throws {
+        let src = tmp.appendingPathComponent("text.pdf")
+        try Self.makeTextPDF(src)
+        let before = try PDFDocumentService.open(url: src)
+        XCTAssertTrue((before.page(at: 0)?.string ?? "").contains("Outline Test 2026"))
+        let out = tmp.appendingPathComponent("outlined.pdf")
+        let r = try OutlineService.outline(url: src, outputURL: out, options: .init(missingFontPolicy: .approx, verifyPixels: true, pixelDiffThreshold: 0.12))
+        XCTAssertEqual(r.pageCount, 1)
+        XCTAssertFalse(r.fonts.isEmpty, "应报告字体清单")
+        let after = try PDFDocumentService.open(url: out)
+        let text = after.page(at: 0)?.string ?? ""
+        XCTAssertFalse(text.contains("Outline Test 2026"), "转曲后文字不应可搜索/提取，实际：\(text)")
+        XCTAssertFalse(text.contains("中文测试"), "中文文字也应转为轮廓")
+        // 页面尺寸保持
+        XCTAssertEqual(after.page(at: 0)!.bounds(for: .mediaBox).size, CGSize(width: 595, height: 842))
+        // 红色矩形保持（像素校验）
+        let img = PDFExtrasSupport.renderRGB(page: after.page(at: 0)!, dpi: 72)!
+        let rep = NSBitmapImageRep(cgImage: img)
+        var red = 0
+        for y in 0..<rep.pixelsHigh { for x in 0..<rep.pixelsWide {
+            if let c = rep.colorAt(x: x, y: y), c.redComponent > 0.5, c.greenComponent < 0.4 { red += 1 }
+        }}
+        XCTAssertGreaterThan(red, 1000, "矢量图形应保留")
+        // 像素差应在阈值内
+        XCTAssertLessThanOrEqual(r.maxPixelDiff, 0.12, "转曲后与原页像素差应在阈值内，实际 \(r.maxPixelDiff)")
+    }
+
+    func testRotatedPageOutline() throws {
+        let src = tmp.appendingPathComponent("rot.pdf")
+        try Self.makeTextPDF(src, rotate: 90)
+        let out = tmp.appendingPathComponent("rot-outlined.pdf")
+        let r = try OutlineService.outline(url: src, outputURL: out, options: .init(missingFontPolicy: .approx, verifyPixels: true))
+        let after = try PDFDocumentService.open(url: out)
+        XCTAssertEqual(after.pageCount, 1)
+        XCTAssertNotNil(PDFExtrasSupport.renderRGB(page: after.page(at: 0)!, dpi: 72))
+        XCTAssertFalse(r.warnings.contains { $0.contains("无法") })
+    }
+
+    func testPageRangeOnlyOutlinesSelectedPages() throws {
+        let src = tmp.appendingPathComponent("two.pdf")
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let ctx = CGContext(src as CFURL, mediaBox: &box, nil)!
+        for i in 0..<2 {
+            ctx.beginPDFPage(nil)
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(box)
+            let a = NSAttributedString(string: "Page \(i + 1) outline text", attributes: [.font: NSFont.systemFont(ofSize: 24)])
+            ctx.textPosition = CGPoint(x: 50, y: 500); CTLineDraw(CTLineCreateWithAttributedString(a), ctx)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+        let out = tmp.appendingPathComponent("partial.pdf")
+        let r = try OutlineService.outline(url: src, outputURL: out, options: .init(pageIndices: [0], missingFontPolicy: .approx, verifyPixels: false))
+        XCTAssertEqual(r.pageCount, 2)
+        let after = try PDFDocumentService.open(url: out)
+        XCTAssertFalse((after.page(at: 0)?.string ?? "").contains("outline text"), "选中页应已转曲")
+        XCTAssertTrue((after.page(at: 1)?.string ?? "").contains("outline text"), "未选页应保留文字")
+    }
+
+    func testMissingFontPoliciesAndScannedPDF() throws {
+        let src = tmp.appendingPathComponent("text.pdf")
+        try Self.makeTextPDF(src)
+        // 缺失字体策略 abort：构造一个使用不存在字体的 PDF（通过 PDFKit 无法直接写未知字体，测试 parse + 正常字体不触发 abort）
+        XCTAssertEqual(OutlineService.MissingFontPolicy.parse("abort"), .abort)
+        XCTAssertEqual(OutlineService.MissingFontPolicy.parse("box"), .box)
+        XCTAssertEqual(OutlineService.MissingFontPolicy.parse("approx"), .approx)
+        // 解析字体名去子集前缀
+        XCTAssertEqual(OutlineService.stripSubsetPrefix("ABCDEF+SimSun"), "SimSun")
+        XCTAssertEqual(OutlineService.stripSubsetPrefix("Helvetica"), "Helvetica")
+        // 扫描件（无文字）应不报错且原样输出
+        let scan = tmp.appendingPathComponent("scan.pdf")
+        var box = CGRect(x: 0, y: 0, width: 400, height: 300)
+        let ctx = CGContext(scan as CFURL, mediaBox: &box, nil)!
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(red: 0.2, green: 0.3, blue: 0.8, alpha: 1)); ctx.fill(box)
+        ctx.endPDFPage(); ctx.closePDF()
+        let out = tmp.appendingPathComponent("scan-out.pdf")
+        let r = try OutlineService.outline(url: scan, outputURL: out, options: .init(verifyPixels: true))
+        XCTAssertEqual(r.pageCount, 1)
+        XCTAssertTrue(r.fonts.isEmpty)
+        let after = try PDFDocumentService.open(url: out)
+        XCTAssertNotNil(PDFExtrasSupport.renderRGB(page: after.page(at: 0)!, dpi: 36))
+    }
+}
