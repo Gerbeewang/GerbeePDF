@@ -1211,3 +1211,54 @@ extension RegressionTests {
         XCTAssertTrue(cTexts[1].contains("PageTwoKeep"))
     }
 }
+
+// MARK: - V1-R4-01: CLI 参数按子命令隔离布尔开关
+
+extension RegressionTests {
+    func testCLIPerCommandSwitchIsolation() {
+        // ask --json 是无值开关，不能吞掉 --question
+        let ask = CLIArgumentParser.parse(command: "ask", args: ["doc.pdf", "--json", "--question", "hello", "--top", "3"])
+        XCTAssertEqual(ask.positionals, ["doc.pdf"])
+        XCTAssertTrue(ask.switches.contains("json"))
+        XCTAssertEqual(ask.flags["question"], "hello")
+        XCTAssertEqual(ask.flags["top"], "3")
+
+        // compare --json 是带值选项，不能丢失输出路径
+        let cmp = CLIArgumentParser.parse(command: "compare", args: ["a.pdf", "b.pdf", "--mode", "both", "--json", "cmp.json"])
+        XCTAssertEqual(cmp.positionals, ["a.pdf", "b.pdf"])
+        XCTAssertEqual(cmp.flags["json"], "cmp.json")
+        XCTAssertFalse(cmp.switches.contains("json"))
+        XCTAssertEqual(cmp.flags["mode"], "both")
+
+        // invoice-pack --json 是带值选项
+        let inv = CLIArgumentParser.parse(command: "invoice-pack", args: ["a.pdf", "--out", "p.pdf", "--json", "info.json"])
+        XCTAssertEqual(inv.positionals, ["a.pdf"])
+        XCTAssertEqual(inv.flags["out"], "p.pdf")
+        XCTAssertEqual(inv.flags["json"], "info.json")
+        XCTAssertFalse(inv.switches.contains("json"))
+
+        // nup / booklet --marks 是无值开关，不能吞掉 --out
+        let nup = CLIArgumentParser.parse(command: "nup", args: ["in.pdf", "--marks", "--out", "out.pdf"])
+        XCTAssertEqual(nup.positionals, ["in.pdf"])
+        XCTAssertTrue(nup.switches.contains("marks"))
+        XCTAssertEqual(nup.flags["out"], "out.pdf")
+        let booklet = CLIArgumentParser.parse(command: "booklet", args: ["in.pdf", "--marks", "--out", "out.pdf"])
+        XCTAssertEqual(booklet.positionals, ["in.pdf"])
+        XCTAssertTrue(booklet.switches.contains("marks"))
+        XCTAssertEqual(booklet.flags["out"], "out.pdf")
+
+        // bleed --marks 是带值选项（crop,fold）
+        let bleed = CLIArgumentParser.parse(command: "bleed", args: ["in.pdf", "--marks", "crop,fold", "--out", "out.pdf"])
+        XCTAssertEqual(bleed.positionals, ["in.pdf"])
+        XCTAssertEqual(bleed.flags["marks"], "crop,fold")
+        XCTAssertFalse(bleed.switches.contains("marks"))
+        XCTAssertEqual(bleed.flags["out"], "out.pdf")
+
+        // 旧式 =1 / 1 布尔写法不污染位置参数
+        let img = CLIArgumentParser.parse(command: "images", args: ["in.pdf", "--grayscale=1", "--transparent", "1", "--out", "imgs"])
+        XCTAssertEqual(img.positionals, ["in.pdf"])
+        XCTAssertTrue(img.switches.contains("grayscale"))
+        XCTAssertTrue(img.switches.contains("transparent"))
+        XCTAssertEqual(img.flags["out"], "imgs")
+    }
+}

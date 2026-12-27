@@ -259,7 +259,7 @@ public enum OutlineService {
         CGPDFScannerScan(scanner)
         // 用 PDFKit 逐行绘制矢量文字轮廓（位置/字体/颜色准确）
         var hadUnresolvable = false
-        let missingTexts = state.missingFontTexts
+        let missingRegions = state.missingFontRegions
         if let whole = page.selection(for: page.bounds(for: .mediaBox)) {
             for line in whole.selectionsByLine() {
                 let raw = line.string ?? ""
@@ -267,10 +267,7 @@ public enum OutlineService {
                 guard !trimmed.isEmpty else { continue }
                 let bounds = line.bounds(for: page)
                 guard bounds.width > 0.5, bounds.height > 0.5 else { continue }
-                let lineMissingFont = missingTexts.contains { missing in
-                    let m = normalizeText(missing), l = normalizeText(trimmed)
-                    return !m.isEmpty && (l == m || l.contains(m) || m.contains(l))
-                }
+                let lineMissingFont = lineMatchesMissingFont(trimmed: trimmed, bounds: bounds, regions: missingRegions)
                 drawPDFKitLineOutline(line: line, bounds: bounds, page: page, options: options, context: ctx,
                                       hadUnresolvable: &hadUnresolvable, missingFontLine: lineMissingFont)
             }
@@ -388,6 +385,39 @@ public enum OutlineService {
     }
 
     private static func trimmedOrEmpty(_ s: String) -> String { s }
+
+    /// 按原始字体记录的缺失字体区域匹配 PDFKit 行：优先精确文本相等，其次要求页面坐标框有足够重叠，
+    /// 避免单个缺失字符（如 "a"）通过无界子串匹配误伤同页正常系统字体行。
+    private static func lineMatchesMissingFont(trimmed: String, bounds: CGRect,
+                                               regions: [MissingFontRegion]) -> Bool {
+        let l = normalizeText(trimmed)
+        // 1) 精确相同（单行/整行同文本）直接命中
+        for region in regions where !normalizeText(region.text).isEmpty && normalizeText(region.text) == l {
+            return true
+        }
+        // 2) 位置对齐：按缺失字体文本区域与实际行包围框求中心距离/面积匹配；
+        // 缺失框以同一扫描估算生成，行框来自 PDFKit，二者可能在基线与行高上有偏差，
+        // 但同页不同行在垂直方向相距至少一个行高，可据此区分。
+        let lineCenter = CGPoint(x: bounds.midX, y: bounds.midY)
+        for region in regions {
+            let rb = region.bounds
+            guard rb.width > 0.1, rb.height > 0.1 else { continue }
+            let regionCenter = CGPoint(x: rb.midX, y: rb.midY)
+            let verticalDistance = abs(lineCenter.y - regionCenter.y)
+            let heightLimit = max(bounds.height, rb.height, 12)
+            guard verticalDistance <= heightLimit * 0.75 else { continue }
+            let horizontalDistance = abs(lineCenter.x - regionCenter.x)
+            let widthLimit = max(bounds.width, rb.width, 12)
+            guard horizontalDistance <= widthLimit * 0.85 else { continue }
+            return true
+        }
+        // 3) 较长缺失片段（≥3 字符且占行主体）才允许包含匹配，避免单字符误伤正常行
+        for region in regions {
+            let m = normalizeText(region.text)
+            if m.count >= 3 && l.contains(m) && m.count * 2 >= l.count { return true }
+        }
+        return false
+    }
 
     private static func normalizeText(_ s: String) -> String {
         let collapsed = s.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")

@@ -370,3 +370,66 @@ extension OutlineTests {
         XCTAssertFalse(rawText.contains(" Tj"), "转曲输出不应残留文本操作符")
     }
 }
+
+extension OutlineTests {
+    /// 同页含正常 Helvetica 行 "Normal line with a letter" 与缺失字体单字符 "a"：
+    /// --missing-font box 只能把缺失字体的单字画成灰框，不能误伤正常 Helvetica 行。
+    func testMissingFontShortTextDoesNotAffectNormalLine() throws {
+        let src = tmp.appendingPathComponent("missing-short.pdf")
+        var out = Data("%PDF-1.4\n".utf8)
+        var offs: [Int: Int] = [:]
+        func add(_ n: Int, _ body: String, stream: Data? = nil) {
+            offs[n] = out.count
+            out.append(Data("\(n) 0 obj\n".utf8)); out.append(Data(body.utf8))
+            if let s = stream { out.append(Data("\nstream\n".utf8)); out.append(s); out.append(Data("\nendstream".utf8)) }
+            out.append(Data("\nendobj\n".utf8))
+        }
+        add(1, "<< /Type /Catalog /Pages 2 0 R >>")
+        add(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        add(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 4 0 R >>")
+        let content = "BT /F1 16 Tf 40 220 Td (Normal line with a letter) Tj ET\nBT /F2 16 Tf 40 140 Td (a) Tj ET"
+        add(4, "<< /Length \(content.utf8.count) >>", stream: Data(content.utf8))
+        add(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+        add(6, "<< /Type /Font /Subtype /Type1 /BaseFont /BogusShortFont99 /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 126 /Widths [278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 611 278 278 278 469 556 333 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 278 556 500 722 500 500 500 334 260 334 584] /FontDescriptor 7 0 R >>")
+        add(7, "<< /Type /FontDescriptor /FontName /BogusShortFont99 /Flags 32 /FontBBox [-166 -225 1000 931] /ItalicAngle 0 /Ascent 718 /Descent -207 /CapHeight 718 /StemV 88 >>")
+        let xref = out.count
+        out.append(Data("xref\n0 8\n0000000000 65535 f \n".utf8))
+        for i in 1...7 {
+            if let o = offs[i] { out.append(Data(String(format: "%010d 00000 n \n", o).utf8)) }
+            else { out.append(Data("0000000000 65535 f \n".utf8)) }
+        }
+        out.append(Data("trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n".utf8))
+        try out.write(to: src)
+
+        let outURL = tmp.appendingPathComponent("missing-short-box.pdf")
+        let r = try OutlineService.outline(url: src, outputURL: outURL, options: .init(missingFontPolicy: .box, verifyPixels: false))
+        XCTAssertTrue(r.unconvertiblePages.contains(0))
+        let doc = try PDFDocumentService.open(url: outURL)
+        let img = PDFExtrasSupport.renderRGB(page: doc.page(at: 0)!, dpi: 72)!
+        let rep = NSBitmapImageRep(cgImage: img)
+        // 按 PDF 页面坐标扫描指定行区域（忽略文字抗锯齿产生的浅灰像素：灰色框线为 0.5 灰度）
+        func scan(pdfY range: ClosedRange<Int>) -> (dark: Int, gray: Int, maxGrayRun: Int, nonWhite: Int) {
+            var dark = 0, gray = 0, nonWhite = 0, maxRun = 0
+            for pngY in 0..<rep.pixelsHigh {
+                let pdfY = rep.pixelsHigh - pngY
+                guard range.contains(pdfY) else { continue }
+                var run = 0
+                for x in 30..<min(280, rep.pixelsWide) {
+                    guard let c = rep.colorAt(x: x, y: pngY) else { continue }
+                    let rr = c.redComponent, gg = c.greenComponent, bb = c.blueComponent
+                    if rr < 0.97 { nonWhite += 1 }
+                    if rr < 0.25 && gg < 0.25 && bb < 0.25 { dark += 1 }
+                    let isGray = abs(rr - gg) < 0.05 && abs(gg - bb) < 0.05 && rr > 0.42 && rr < 0.78
+                    if isGray { gray += 1; run += 1; maxRun = max(maxRun, run) } else { run = 0 }
+                }
+            }
+            return (dark, gray, maxRun, nonWhite)
+        }
+        let normal = scan(pdfY: 208...232)
+        let missing = scan(pdfY: 122...152)
+        XCTAssertGreaterThan(normal.dark, 200, "正常 Helvetica 行应保留黑色字形，实际 \(normal)")
+        XCTAssertLessThan(normal.maxGrayRun, 60, "正常 Helvetica 行不应出现整行灰框（连续灰线），实际 \(normal)")
+        XCTAssertLessThan(missing.dark, 15, "缺失字体单字不应绘制黑色字形，实际 \(missing)")
+        XCTAssertGreaterThan(missing.maxGrayRun, 5, "缺失字体单字应绘制灰色占位框（连续边框线），实际 \(missing)")
+    }
+}

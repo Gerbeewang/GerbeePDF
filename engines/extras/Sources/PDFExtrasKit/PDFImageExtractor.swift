@@ -215,10 +215,12 @@ public enum PDFImageExtractor {
 
     /// 合并某资源作用域内「继承该资源字典的 Form」内容流的 /Do 引用名。
     /// 自带 /Resources 的 Form 属于独立作用域，不合并到当前作用域（由其递归提取时单独处理）。
+    /// 仅从 base 出发做可达闭包：未被任何内容流 /Do 调用的 Form 不合并其内部引用，
+    /// 避免死 Form 内图片逃过 --skip-unused。
     private static func mergedReferencedNames(base: Set<String>, resources: CGPDFDictionaryRef,
                                               depth: Int) -> Set<String> {
         var result = base
-        guard depth < 12 else { return result }
+        guard depth < 12, !base.isEmpty else { return result }
         var xobjects: CGPDFDictionaryRef?
         guard CGPDFDictionaryGetDictionary(resources, "XObject", &xobjects), let xobjects else { return result }
         let box = StreamBox()
@@ -232,7 +234,12 @@ public enum PDFImageExtractor {
                 b.dict[name] = stream
             }
         }, Unmanaged.passUnretained(box).toOpaque())
-        for key in box.keys {
+        var queue = Array(base)
+        var visitedForms = Set<UInt>()
+        var steps = 0
+        while !queue.isEmpty, steps < 512 {
+            steps += 1
+            let key = queue.removeLast()
             guard let stream = box.dict[key], let sd = CGPDFStreamGetDictionary(stream) else { continue }
             var subtypePtr: UnsafePointer<CChar>?
             guard CGPDFDictionaryGetName(sd, "Subtype", &subtypePtr), let subtypePtr,
@@ -240,7 +247,12 @@ public enum PDFImageExtractor {
             // 只处理省略自有 /Resources、继承当前作用域的 Form
             var ownResources: CGPDFDictionaryRef?
             if CGPDFDictionaryGetDictionary(sd, "Resources", &ownResources), ownResources != nil { continue }
-            result.formUnion(collectReferencedNames(inStream: stream, fallbackResources: resources))
+            let formID = UInt(bitPattern: unsafeBitCast(stream, to: UnsafeRawPointer.self))
+            guard visitedForms.insert(formID).inserted else { continue }
+            for ref in collectReferencedNames(inStream: stream, fallbackResources: resources)
+                where result.insert(ref).inserted {
+                queue.append(ref)
+            }
         }
         return result
     }

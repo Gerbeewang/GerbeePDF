@@ -54,8 +54,14 @@ final class OutlineInterpreterState {
     var lastDrawnGlyphPaths = 0
     /// true: 文本操作符只标记 hadText，不实际绘制（由外部用 PDFKit 精确行位置绘制轮廓）
     var skipTextGlyphs = false
-    /// skipTextGlyphs 时记录由系统未安装字体绘制的文本（供 --missing-font box 判定行）
-    var missingFontTexts: [String] = []
+    /// skipTextGlyphs 时记录由系统未安装字体绘制的文本及其页面空间包围框（供 --missing-font box 精确匹配行）
+    var missingFontRegions: [MissingFontRegion] = []
+}
+
+/// 内容流扫描阶段捕获的缺失字体文本区域（页面坐标）。
+struct MissingFontRegion {
+    var text: String
+    var bounds: CGRect
 }
 
 struct PageFontInfo {
@@ -648,10 +654,13 @@ extension OutlineInterpreterState {
         let info = fonts[fontKey]
         let baseName = info?.baseFont ?? fontKey
         if skipTextGlyphs {
-            // 初始扫描阶段记录缺失字体文本（PDFKit 之后会把字体替换成系统兜底字体，无法再靠字体名识别）
+            // 初始扫描阶段记录缺失字体文本与页面坐标框（PDFKit 之后会把字体替换成系统兜底字体，无法再靠字体名识别）
             if !baseName.isEmpty, !OutlineService.isLikelyInstalledFont(baseName) {
-                missingFontTexts.append(text)
+                missingFontRegions.append(MissingFontRegion(text: text, bounds: textBoundsInPage(for: text)))
             }
+            let approxWidth = CGFloat(text.count) * fontSize * 0.5
+            textMatrix = CGAffineTransform(translationX: approxWidth, y: 0).concatenating(textMatrix)
+            lineMatrix = CGAffineTransform(translationX: approxWidth, y: 0).concatenating(lineMatrix)
             return
         }
         let resolved = OutlineService.resolveFont(named: baseName)
@@ -711,6 +720,25 @@ extension OutlineInterpreterState {
         let approxWidth = CGFloat(text.count) * fontSize * 0.5
         textMatrix = CGAffineTransform(translationX: approxWidth, y: 0).concatenating(textMatrix)
         lineMatrix = CGAffineTransform(translationX: approxWidth, y: 0).concatenating(lineMatrix)
+    }
+
+    /// 估算当前文本（在当前 textMatrix/ctm 下）映射到页面空间的包围框。
+    func textBoundsInPage(for text: String) -> CGRect {
+        let combined = textMatrix.concatenating(ctm)
+        // PDF 文本渲染矩阵：先按字号/水平缩放/rise 变换，再应用 textMatrix 与 ctm
+        let renderMatrix = CGAffineTransform(a: fontSize * horizScale, b: 0, c: 0, d: fontSize, tx: 0, ty: rise)
+            .concatenating(combined)
+        let emWidth = max(0.3, CGFloat(text.count) * 0.5)
+        let local = CGRect(x: 0, y: -0.22, width: emWidth, height: 1.2)
+        let corners = [
+            CGPoint(x: local.minX, y: local.minY),
+            CGPoint(x: local.maxX, y: local.minY),
+            CGPoint(x: local.minX, y: local.maxY),
+            CGPoint(x: local.maxX, y: local.maxY),
+        ].map { $0.applying(renderMatrix) }
+        let xs = corners.map { $0.x }, ys = corners.map { $0.y }
+        guard let minX = xs.min(), let maxX = xs.max(), let minY = ys.min(), let maxY = ys.max() else { return .zero }
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 
     func drawTextArray(_ array: CGPDFArrayRef, resources: CGPDFDictionaryRef?) {

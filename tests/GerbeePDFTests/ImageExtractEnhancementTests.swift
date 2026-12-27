@@ -422,3 +422,47 @@ extension ImageExtractEnhancementTests {
         XCTAssertFalse(noDedup.first?.note.contains("未引用") ?? false)
     }
 }
+
+extension ImageExtractEnhancementTests {
+    /// 页面内容流无任何 /Do，仅资源里挂了未调用的继承型 Form（内部引用 /Am1 Do）：
+    /// --skip-unused 不应因死 Form 而提取 /Am1。
+    func testUnreferencedInheritedFormDoesNotLeakImagesUnderSkipUnused() throws {
+        let pdf = tmp.appendingPathComponent("unused-form.pdf")
+        var out = Data("%PDF-1.4\n".utf8)
+        var offsets: [Int: Int] = [:]
+        func addObj(_ num: Int, _ body: String, stream: Data? = nil) {
+            offsets[num] = out.count
+            out.append(Data("\(num) 0 obj\n".utf8))
+            out.append(Data(body.utf8))
+            if let s = stream {
+                out.append(Data("\nstream\n".utf8)); out.append(s); out.append(Data("\nendstream".utf8))
+            }
+            out.append(Data("\nendobj\n".utf8))
+        }
+        let img = Data([UInt8](repeating: 70, count: 4 * 4 * 3))
+        let pageContent = Data("q 0.5 0.5 100 100 re f Q\n".utf8) // 无任何 Do
+        let formStream = Data("q /Am1 Do Q\n".utf8)
+        addObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+        addObj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+        addObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << /Am1 5 0 R /FmUnused 6 0 R >> >> /Contents 4 0 R >>")
+        addObj(4, "<< /Length \(pageContent.count) >>", stream: pageContent)
+        addObj(5, "<< /Type /XObject /Subtype /Image /Width 4 /Height 4 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length \(img.count) >>", stream: img)
+        addObj(6, "<< /Type /XObject /Subtype /Form /BBox [0 0 200 200] /Length \(formStream.count) >>", stream: formStream)
+        let xref = out.count
+        out.append(Data("xref\n0 7\n0000000000 65535 f \n".utf8))
+        for i in 1...6 {
+            if let o = offsets[i] { out.append(Data(String(format: "%010d 00000 n \n", o).utf8)) }
+            else { out.append(Data("0000000000 65535 f \n".utf8)) }
+        }
+        out.append(Data("trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n\(xref)\n%%EOF\n".utf8))
+        try out.write(to: pdf)
+
+        let skipRes = try PDFImageExtractor.extractImages(from: pdf, outputDirectory: tmp.appendingPathComponent("unused-skip"),
+                                                          options: .init(minPixelSize: 1, skipUnreferenced: true))
+        XCTAssertEqual(skipRes.count, 0, "未被调用的 Form 内图片不应逃过 --skip-unused：\(skipRes.map { $0.resourceName })")
+        let defaultRes = try PDFImageExtractor.extractImages(from: pdf, outputDirectory: tmp.appendingPathComponent("unused-default"),
+                                                             options: .init(minPixelSize: 1))
+        XCTAssertEqual(defaultRes.count, 1)
+        XCTAssertEqual(defaultRes.first?.referenced, false, "页面无 /Do 调用时图片应标记未引用")
+    }
+}

@@ -88,54 +88,7 @@ func printUsage() {
     """)
 }
 
-/// 已知布尔开关白名单：这些选项永不消耗下一个参数（即使下一个参数以 `--` 开头），
-/// 从根本上避免 `--watermark --text "--机密--"` 这样的文本被误吞。
-let booleanSwitches: Set<String> = [
-    "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
-    "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused",
-    "no-alpha", "list", "original", "fold", "diagnose-only", "allow-permission-bypass", "deskew",
-    "libreoffice", "retry", "dry-run", "apply", "undo", "force", "no-ocr", "flip-back", "split",
-    "no-trim", "no-summary", "no-label", "from-toc", "from-headings", "lossless", "strict-below",
-    "keep-text", "images", "no-page-comments", "overwrite", "no-merge-pages", "sheet-per-table",
-    "no-verify", "continue-on-error", "recursive", "bake-forms", "keep-links", "keep-bookmarks",
-    "keep-metadata", "keep-vector", "background-only", "flatten", "invert", "json", "stop-on-error",
-]
-
-func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
-    var pos: [String] = []
-    var flags: [String: String] = [:]
-    var switches = Set<String>()
-    var i = 0
-    while i < args.count {
-        let a = args[i]
-        if a.hasPrefix("--") {
-            let key = String(a.dropFirst(2))
-            if booleanSwitches.contains(key) {
-                switches.insert(key)
-                i += 1
-                continue
-            }
-            // 带值选项：只有当下一个参数是已知布尔开关时才视为无值开关；
-            // 其余（包括以 `--` 开头的文本值，如 --text "--机密--"）都作为当前选项的值。
-            if i + 1 < args.count {
-                let next = args[i + 1]
-                let nextIsKnownSwitch = next.hasPrefix("--") && booleanSwitches.contains(String(next.dropFirst(2)))
-                if !nextIsKnownSwitch {
-                    flags[key] = next
-                    i += 2
-                    continue
-                }
-            }
-            switches.insert(key)
-            i += 1
-        } else {
-            pos.append(a); i += 1
-        }
-    }
-    return (pos, flags, switches)
-}
-
+// 参数解析（按子命令隔离布尔开关与带值选项，见 PDFCoreKit.CLIArgumentParser）
 func parsePageList(_ s: String) -> [Int] {
     var out: [Int] = []
     for part in s.split(whereSeparator: { ",，;；".contains($0) }) {
@@ -184,7 +137,10 @@ guard let cmd = all.first else { printUsage(); exit(0) }
 if cmd == "help" || cmd == "--help" || cmd == "-h" { printUsage(); exit(0) }
 
 let rest = Array(all.dropFirst())
-let (pos, flags, switches) = parseArgs(rest)
+let parsedArgs = CLIArgumentParser.parse(command: cmd, args: rest)
+let pos = parsedArgs.positionals
+let flags = parsedArgs.flags
+let switches = parsedArgs.switches
 let password = flags["password"]
 
 switch cmd {
@@ -467,8 +423,8 @@ case "images":
     let fmt: ExportImageFormat = (flags["format"]?.lowercased() == "jpg" || flags["format"]?.lowercased() == "jpeg") ? .jpeg : .png
     let dpi = CGFloat(Double(flags["dpi"] ?? "150") ?? 150)
     let pages = flags["pages"].map(parsePageList)
-    let transparent = switches.contains("transparent") || flags["transparent"] == "1" || flags["transparent"] == "true"
-    let grayscale = switches.contains("grayscale") || flags["grayscale"] == "1" || flags["grayscale"] == "true"
+    let transparent = switches.contains("transparent")
+    let grayscale = switches.contains("grayscale")
     do {
         let results = try PDFDocumentService.exportImages(url: url,
             options: .init(outputDirectory: URL(fileURLWithPath: outDir), dpi: dpi, format: fmt,
@@ -502,7 +458,7 @@ case "compress":
                 targetBytes: exactBytes, tolerancePercent: tolerance,
                 strictBelow: switches.contains("strict-below"),
                 preferQuality: preferQuality,
-                keepTextLayer: switches.contains("keep-text") || flags["keep-text"] == "1",
+                keepTextLayer: switches.contains("keep-text"),
                 password: password)
             let r = try SizeTargetSolver.solve(inputURL: URL(fileURLWithPath: inPath),
                                                outputURL: URL(fileURLWithPath: outPath),
