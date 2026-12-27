@@ -97,7 +97,7 @@
 
 | 功能 | 怎么使用（使用教程） |
 |---|---|
-| 批量工作流（可保存流水线） | 点「更多」→「批量工作流」→ 顶部可用**内置模板**（发票归档 / 合同脱敏 / 扫描件转可搜索 / 印前转曲）或**导入/导出/保存 JSON**、从已保存列表加载 → 添加多个输入 PDF 或文件夹 → 右侧**步骤库**点按添加（压缩 / 水印 / 页眉页脚 / 属性 / 灰度 / 反色 / 拍平 / OCR / 导出图片 / Word / 提取字段 / 修复 / 文字转曲 / 加密 / 解密 / 涂黑 / 拆分）→ 上下箭头或拖拽排序 → 选输出目录、命名策略（原名 / -处理后缀 / 覆盖）、是否失败继续、失败自动重试、并发数、是否试运行 → 点「试运行预览」不写文件，或「运行工作流」逐文件显示进度/耗时/状态，失败项可单独「重试」，完成后可导出 CSV / JSON 报告。 |
+| 批量工作流（可保存流水线） | 点「更多」→「批量工作流」→ 顶部可用**内置模板**（发票归档 / 合同脱敏 / 扫描件转可搜索 / 印前转曲）或**导入/导出/保存 JSON**、从已保存列表加载 → 添加多个输入 PDF 或文件夹 → 右侧**步骤库**点按添加（压缩 / 水印 / 页眉页脚 / 属性 / 灰度 / 反色 / 拍平 / OCR / 导出图片 / Word / 提取字段 / 修复 / 文字转曲 / 加密 / 解密 / 涂黑 / 拆分 / **合并附加输入** / **移动到** / **复制到**；右侧可填合并附加输入路径及移动/复制目标目录）→ 上下箭头或拖拽排序 → 选输出目录、命名策略（原名 / -处理后缀 / 覆盖）、是否失败继续、失败自动重试、并发数、是否试运行 → 点「试运行预览」不写文件，或「运行工作流」逐文件显示进度/耗时/状态，失败项可单独「重试」，完成后可导出 CSV / JSON 报告。 |
 | 文字转曲（Create Outlines） | 点「更多」→「文字转曲」→ 确认「我已了解转曲后文字不可搜索」→ 选范围（全部 / 选中页 / 当前页）与缺失字体策略（中止 / 近似系统字体 / 占位方框）→ 可选像素差校验与保留隐藏文本层 → 点「开始转曲」。生成的新文件文字为矢量轮廓不可选中/搜索，线条/图片/页面尺寸与旋转保持不变；结果列出字体清单与像素差。 |
 | 按外部清单批量改名与编号 | 点「更多」→「按清单改名」→ 选择清单 CSV/TSV（GBK/UTF-8 自动识别；XLSX 请先另存为 CSV）→ 添加 PDF 文件夹 → 选匹配方式（**顺序一一对应** / **按关键字匹配文件名**（自动忽略空白/大小写/数字前导零）/ **按提取字段匹配**）→ 设模板（可用清单列名 `{客户}`、`{序号:3}`、`{原文件名}`）→ 点「生成预览」（未匹配项标记「待确认」不会误改）→「执行重命名」→ 可撤销上次。 |
 | 按内文规则批量重命名 | 点「更多」→「批量重命名」（Finder 右键「按内容批量重命名…」也可）→ 添加文件/文件夹 → 选规则模板（发票 / 合同 / 运单 / 通用标题）或填**自定义正则**（字段名=正则）→ 编辑**命名模板**（占位符 `{发票号码}`、`{开票日期:yyyyMMdd}`、`{金额}`、`{序号:3}`、`{原文件名}`）→ 选冲突策略（自动追加 -2 / 冲突跳过）与是否扫描件 OCR → 点「生成预览」查看原名→新名、字段来源与置信度（缺失字段标「待确认」不会改名，可手改新名/取消勾选）→ 点「执行重命名」（只改文件名不改内容）→ 可点「撤销上次重命名」还原。 |
@@ -177,7 +177,7 @@
 | 导入转 PDF | `gerbeepdf import page.html --out page.pdf [--html-engine webkit|text] [--paper a4] [--margin 10mm] [--scale 1.0] [--libreoffice] [--fit contain|original|cover]`（批量：`gerbeepdf import --out-dir ./out --retry a.html b.docx c.png`） |
 | 批量工作流（单文件快速） | `gerbeepdf workflow file.pdf --out out.pdf --steps "compress:balanced;watermark:机密;flatten"` |
 | 批量工作流（JSON 流水线） | `gerbeepdf run workflow.json ./files --out ./out [--dry-run] [--jobs 4] [--continue-on-error] [--retry] [--report report.csv]`（也可 `--template 发票归档` 用内置模板） |
-| 文字转曲 | `gerbeepdf outline file.pdf --out outlined.pdf [--pages 1-3] [--missing-font abort|approx|box] [--no-verify] [--keep-text]` |
+| 文字转曲 | `gerbeepdf outline file.pdf --out outlined.pdf [--pages 1-3] [--missing-font abort|approx|box|rasterize] [--no-verify] [--keep-text]` |
 | 按清单批量改名 | `gerbeepdf rename-from list.csv ./dir --match order|key|field [--key-col 名称] [--field-col 发票号 --field-name 发票号码] --template "{序号:3}_{客户}" [--dry-run] [--apply] [--csv map.csv]`（`rename --undo` 撤销） |
 | 批量重命名（按内文） | `gerbeepdf rename ./dir --rule invoice --template "{发票号码}_{开票日期:yyyyMMdd}" --dry-run`（`--apply` 执行；`--regex "字段=正则"` 自定义；`--conflict suffix|skip`；`--csv map.csv` 导出对照表；`rename --undo` 撤销上次） |
 

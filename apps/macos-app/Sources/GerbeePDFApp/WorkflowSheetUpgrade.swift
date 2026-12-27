@@ -27,6 +27,9 @@ struct WorkflowBatchSheet: View {
     @State private var statusText = ""
     @State private var cancelFlag = false
     @State private var savedWorkflows: [WorkflowDefinition] = []
+    @State private var mergeInputsText = ""
+    @State private var moveDest = ""
+    @State private var copyDest = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -102,6 +105,9 @@ struct WorkflowBatchSheet: View {
                             stepButton("+ 解密") { .decrypt(password: "") }
                             stepButton("+ 涂黑") { .redact(page: 1, rect: "40,700,200,40") }
                             stepButton("+ 拆分") { .split(mode: "each", n: 1) }
+                            stepButton("+ 合并（+输入）") { .merge(inputs: []) }
+                            stepButton("+ 移动到…") { .move(destination: "") }
+                            stepButton("+ 复制到…") { .copy(destination: "") }
                         }
                     }.frame(height: 150)
                 }.frame(width: 170)
@@ -114,6 +120,17 @@ struct WorkflowBatchSheet: View {
                     Toggle("失败自动重试一次", isOn: $retryOnce).font(.caption)
                     Toggle("试运行（不生成文件）", isOn: $dryRun).font(.caption)
                     HStack { Text("并发").font(.caption); Stepper("\(maxConcurrency)", value: $maxConcurrency, in: 1...8).font(.caption) }
+                    Text("合并附加输入（每行一个路径）").font(.caption2).foregroundStyle(.secondary)
+                    TextField("额外 PDF 路径", text: $mergeInputsText).textFieldStyle(.roundedBorder).font(.caption2)
+                    Text("移动/复制目标目录").font(.caption2).foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        TextField("目标目录", text: $moveDest).textFieldStyle(.roundedBorder).font(.caption2)
+                        Button("选择") { pickDir { moveDest = $0.path } }.controlSize(.mini)
+                    }
+                    HStack(spacing: 4) {
+                        TextField("复制目录", text: $copyDest).textFieldStyle(.roundedBorder).font(.caption2)
+                        Button("选择") { pickDir { copyDest = $0.path } }.controlSize(.mini)
+                    }
                 }.frame(width: 190)
             }
             HStack {
@@ -151,6 +168,29 @@ struct WorkflowBatchSheet: View {
             }
         }.padding(22).frame(width: 840, height: 620)
             .onAppear { savedWorkflows = WorkflowStore.loadAll() }
+    }
+
+    private func pickDir(_ set: @escaping (URL) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let u = panel.url { set(u) }
+    }
+
+    private func resolvedSteps() -> [PDFWorkflowRunner.Step] {
+        let mergePaths = mergeInputsText.split(whereSeparator: { $0 == "\n" || $0 == ";" || $0 == "," })
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        return workflow.steps.map { step in
+            switch step {
+            case .merge(let inputs) where inputs.isEmpty:
+                return .merge(inputs: mergePaths)
+            case .move(let destination) where destination.isEmpty && !moveDest.isEmpty:
+                return .move(destination: moveDest)
+            case .copy(let destination) where destination.isEmpty && !copyDest.isEmpty:
+                return .copy(destination: copyDest)
+            default:
+                return step
+            }
+        }
     }
 
     private func stepButton(_ title: String, make: @escaping () -> PDFWorkflowRunner.Step) -> some View {
@@ -210,7 +250,8 @@ struct WorkflowBatchSheet: View {
         outcomes = []
         summary = nil
         statusText = dryRunOnly ? "试运行中…" : "运行中…"
-        let wf = workflow
+        var wf = workflow
+        wf.steps = resolvedSteps()
         let ins = inputs
         let options = WorkflowBatchRunner.RunOptions(outputDirectory: outDir, naming: naming,
                                                      continueOnError: continueOnError, retryFailedOnce: retryOnce,
@@ -250,7 +291,8 @@ struct WorkflowBatchSheet: View {
         guard let outDir = outputDir else { return }
         let opts = WorkflowBatchRunner.RunOptions(outputDirectory: outDir, naming: naming, continueOnError: true,
                                                   password: state.currentPassword)
-        let wf = workflow
+        var wf = workflow
+        wf.steps = resolvedSteps()
         DispatchQueue.global(qos: .userInitiated).async {
             let r = WorkflowBatchRunner.retry(outcome: o, workflow: wf, options: opts)
             DispatchQueue.main.async {

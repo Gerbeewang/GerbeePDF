@@ -100,7 +100,6 @@ public enum StraddleSealService {
         let count = pages.count
         var segRects: [CGRect] = []
         var warnings: [String] = []
-        let passwordValue = password
         // 先计算每页矩形与越界警告
         for (k, idx) in pages.enumerated() {
             guard let page = doc.page(at: idx) else { continue }
@@ -129,7 +128,7 @@ public enum StraddleSealService {
         var pageToSeg: [Int: Int] = [:]
         for (k, idx) in pages.enumerated() { pageToSeg[idx] = k }
         for i in 0..<total {
-            try autoreleasepool {
+            autoreleasepool {
                 guard let page = doc.page(at: i) else { return }
                 let disp = page.gerbeeDisplaySize
                 var box = CGRect(origin: .zero, size: disp)
@@ -158,7 +157,6 @@ public enum StraddleSealService {
             }
         }
         ctx.closePDF()
-        _ = passwordValue
         return Result(outputURL: outputURL, pageCount: total, sealedPages: pages,
                       segmentRects: segRects, warnings: warnings)
     }

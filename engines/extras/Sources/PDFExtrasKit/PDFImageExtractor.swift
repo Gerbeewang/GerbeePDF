@@ -146,7 +146,7 @@ public enum PDFImageExtractor {
 
     /// 收集页面（及递归 Form XObject）内容流中 /Do 操作符引用的 XObject 名称。
     private static func collectReferencedXObjectNames(for page: CGPDFPage) -> Set<String> {
-        var names = Set<String>()
+        let names = Set<String>()
         let stream = CGPDFContentStreamCreateWithPage(page)
         defer { CGPDFContentStreamRelease(stream) }
         guard let table = CGPDFOperatorTableCreate() else { return names }
@@ -168,8 +168,7 @@ public enum PDFImageExtractor {
 
     /// 收集 Form XObject 内容流中的 /Do 引用名。
     private static func collectReferencedNames(inStream stream: CGPDFStreamRef) -> Set<String> {
-        var names = Set<String>()
-        guard let table = CGPDFOperatorTableCreate() else { return names }
+        guard let table = CGPDFOperatorTableCreate() else { return [] }
         defer { CGPDFOperatorTableRelease(table) }
         let box = DoCollectorBox()
         CGPDFOperatorTableSetCallback(table, "Do", { scanner, info in
@@ -180,7 +179,7 @@ public enum PDFImageExtractor {
                 b.names.insert(String(cString: namePtr))
             }
         })
-        guard let formDict = CGPDFStreamGetDictionary(stream) else { return names }
+        guard let formDict = CGPDFStreamGetDictionary(stream) else { return [] }
         var res: CGPDFDictionaryRef?
         var parentRes: CGPDFDictionaryRef?
         var dict: CGPDFDictionaryRef? = formDict
@@ -327,7 +326,7 @@ public enum PDFImageExtractor {
             var cgImage: CGImage?
             var exportData: Data?
             var ext = options.format.fileExtension
-            var note = ""
+            let note = ""
 
             if options.keepOriginalFormat, originalFormat == .jpeg || originalFormat == .jpx {
                 // 逐字节原样导出：直接写 CGPDFStreamCopyData 拿到的原始编码字节
@@ -491,11 +490,6 @@ public enum PDFImageExtractor {
                 // lookup table: can be a stream (CGPDFStreamCopyData) or string
                 var lookupObj: CGPDFObjectRef?
                 if CGPDFArrayGetObject(array, 3, &lookupObj), let lookupObj {
-                    var strPtr: UnsafePointer<UInt8>?
-                    var strLen: Int = 0
-                    if CGPDFObjectGetValue(lookupObj, .string, &strPtr) {
-                        // CGPDFObjectGetValue for string gives UnsafePointer<CChar>? (not bytes); skip fallback
-                    }
                     var lookupStream: CGPDFStreamRef?
                     if CGPDFObjectGetValue(lookupObj, .stream, &lookupStream), let lookupStream {
                         var fmt = CGPDFDataFormat.raw
@@ -511,7 +505,6 @@ public enum PDFImageExtractor {
                             meta.indexLookup = Array(UnsafeBufferPointer(start: bytes, count: len))
                         }
                     }
-                    _ = strPtr; _ = strLen
                 }
             case "Separation", "DeviceN", "DeviceGray", "DeviceRGB":
                 meta.components = 1

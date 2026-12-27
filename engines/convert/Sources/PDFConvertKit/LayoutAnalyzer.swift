@@ -346,7 +346,7 @@ public enum LayoutAnalyzer {
                 merged.append(item)
             }
         }
-        for (r, text, conf) in merged {
+        for (r, text, _) in merged {
             out.append(LayoutLine(text: text, bounds: r, fontSize: max(4, r.height * 0.75), bold: false))
         }
         return out

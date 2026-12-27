@@ -127,7 +127,6 @@ final class PrepressEnhancementTests: XCTestCase {
         doc2.page(at: 0)!.addAnnotation(field)
         doc2.page(at: 0)!.addAnnotation(link)
         doc2.documentAttributes?[PDFDocumentAttribute.titleAttribute] = "RichTitle"
-        let input = tmp.appendingPathComponent("input-all.pdf")
         // PDFKit 写会丢书签？这里直接用 CGPDFContext? 先用 PDFKit 写，再写书签（保留批注？）
         // 用 PDFPage copy 保留批注后写书签会丢批注——构造顺序：先写书签→再用 PDFKit 打开加批注→写回会丢书签；
         // 因此用 PDFKit 写批注到 input，然后用 CGPDFContext outline writer 会丢批注。为避免干扰，分别测试两种能力：

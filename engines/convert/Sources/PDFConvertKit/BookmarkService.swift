@@ -41,7 +41,6 @@ public enum BookmarkService {
         let pattern = #"^\s*(.+?)\s*(?:[.·…．\-_]{2,}|\s{2,})\s*(\d{1,4})\s*$"#
         let regex = try? NSRegularExpression(pattern: pattern)
         var entries: [TOCEntry] = []
-        var differences: [Int: Int] = [:]
         for pi in scanPages where pi >= 0 && pi < total {
             guard let page = doc.page(at: pi) else { continue }
             let text = page.string ?? ""
@@ -56,7 +55,6 @@ public enum BookmarkService {
             }
             // 计算缩进层级（按 minX 聚类）
             let xs = lines.map { $0.indent }.sorted()
-            let baseX = xs.first ?? 0
             var levelX: [CGFloat] = []
             for x in xs where !levelX.contains(where: { abs($0 - x) < 8 }) { levelX.append(x) }
             levelX.sort()
@@ -83,7 +81,6 @@ public enum BookmarkService {
         for i in 0..<entries.count {
             entries[i].resolvedPageIndex = max(0, min(total - 1, entries[i].printedPage - 1 + detectedOffset))
         }
-        _ = differences
         return TOCParseResult(entries: entries, estimatedOffset: detectedOffset, pageCount: total)
     }
 
@@ -180,7 +177,6 @@ public enum BookmarkService {
         return buildTree(flat.map { (title: $0.title, pageIndex: $0.pageIndex, level: $0.level) })
     }
 
-    static let csvEscaper = NSRegularExpression()
     static func csv(_ s: String) -> String {
         if s.contains(",") || s.contains("\"") || s.contains("\n") {
             return "\"" + s.replacingOccurrences(of: "\"", with: "\"\"") + "\""
@@ -192,7 +188,7 @@ public enum BookmarkService {
         var fields: [String] = []
         var cur = ""
         var inQuotes = false
-        var chars = Array(line)
+        let chars = Array(line)
         var i = 0
         while i < chars.count {
             let c = chars[i]
@@ -320,7 +316,7 @@ public enum BookmarkService {
                             newAnn.widgetFieldType = ann.widgetFieldType
                             newAnn.fieldName = fieldName
                             if ann.widgetFieldType == .button {
-                                newAnn.buttonWidgetState = ann.buttonWidgetState ?? .offState
+                                newAnn.buttonWidgetState = ann.buttonWidgetState
                                 newAnn.buttonWidgetStateString = ann.buttonWidgetStateString
                             } else {
                                 newAnn.widgetStringValue = ann.widgetStringValue

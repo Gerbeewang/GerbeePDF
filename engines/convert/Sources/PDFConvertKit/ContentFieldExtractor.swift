@@ -275,7 +275,7 @@ public enum ContentFieldExtractor {
             if !text.isEmpty {
                 pageLines.append(text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
             } else if allowOCRFallback {
-                let ocr = (try? OCRServiceBridge.recognizePage(page: page, pageIndex: i)) ?? []
+                let ocr = OCRServiceBridge.recognizePage(page: page, pageIndex: i) ?? []
                 if !ocr.isEmpty { usedOCR = true }
                 pageLines.append(ocr)
             } else {

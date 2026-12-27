@@ -218,6 +218,8 @@ public enum PDFWorkflowRunner {
         var log: [String] = []
         var produced: [URL] = []
         let baseName = inputURL.deletingPathExtension().lastPathComponent
+        var moveDestination: URL?
+        var copyDestination: URL?
         var stepIndex = 0
         // 记录最后一次设置文档属性；后续步骤可能重写页面导致属性丢失，结束时重新应用一次
         var metadataToApply: MetadataService.DocumentMetadata?
@@ -384,8 +386,49 @@ public enum PDFWorkflowRunner {
                     try DocumentEnhancement.redact(url: current, rectsByPage: [max(0, pageNum - 1): [rect]], outputURL: out, password: password)
                     current = out
                     log.append("已涂黑第 \(pageNum) 页")
-                case .merge, .split, .move, .copy:
-                    throw PDFEngineError.unsupported("步骤「\(step.title)」需要多文件上下文，请使用批量运行器 runBatch")
+                case .merge(let inputs):
+                    let external = inputs.map { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
+                    let mergeInputs = [current] + external
+                    try PDFDocumentService.merge(inputs: mergeInputs, outputURL: out, password: password, progress: stepProgress)
+                    current = out
+                    log.append("合并 \(mergeInputs.count) 个文件")
+                case .split(let mode, let n):
+                    let splitDir = outputURL.deletingLastPathComponent().appendingPathComponent(baseName + "-拆分")
+                    let splitMode: PDFDocumentService.SplitOptions.Mode
+                    switch mode.lowercased() {
+                    case "n", "everyn": splitMode = .everyN(max(1, n))
+                    default: splitMode = .eachPage
+                    }
+                    let outs = try PDFDocumentService.split(url: current,
+                                                            options: .init(mode: splitMode, outputDirectory: splitDir,
+                                                                           fileNamePrefix: baseName),
+                                                            password: password)
+                    produced.append(contentsOf: outs)
+                    log.append("拆分为 \(outs.count) 个文件（\(splitDir.lastPathComponent)）")
+                    if isLast {
+                        // 拆分作为最后一步：主输出路径仍保留一份当前文档，拆出的分页文件已记录在 producedFiles
+                        if current.path != outputURL.path {
+                            if FileManager.default.fileExists(atPath: outputURL.path) { try? FileManager.default.removeItem(at: outputURL) }
+                            try? FileManager.default.copyItem(at: current, to: outputURL)
+                        }
+                        current = outputURL
+                    }
+                case .move(let destination):
+                    if !destination.isEmpty { moveDestination = URL(fileURLWithPath: destination) }
+                    if current.path != out.path {
+                        if FileManager.default.fileExists(atPath: out.path) { try? FileManager.default.removeItem(at: out) }
+                        try FileManager.default.copyItem(at: current, to: out)
+                    }
+                    current = out
+                    log.append("移动到 \(destination.isEmpty ? "（未指定目录）" : destination)")
+                case .copy(let destination):
+                    if !destination.isEmpty { copyDestination = URL(fileURLWithPath: destination) }
+                    if current.path != out.path {
+                        if FileManager.default.fileExists(atPath: out.path) { try? FileManager.default.removeItem(at: out) }
+                        try FileManager.default.copyItem(at: current, to: out)
+                    }
+                    current = out
+                    log.append("复制到 \(destination.isEmpty ? "（未指定目录）" : destination)")
                 default:
                     try FileManager.default.copyItem(at: current, to: out)
                     current = out
@@ -415,7 +458,27 @@ public enum PDFWorkflowRunner {
             }
         }
         if fm.fileExists(atPath: outputURL.path) { produced.insert(outputURL, at: 0) }
+        var finalURL = outputURL
+        // 处理 move / copy 终止步骤：在全部步骤产出完成后，将输出文件迁移/复制到目标目录
+        if let dest = moveDestination, fm.fileExists(atPath: outputURL.path) {
+            try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+            let target = PDFDocumentService.uniqueFileURL(directory: dest, baseName: baseName, ext: "pdf")
+            if fm.fileExists(atPath: target.path) { try? fm.removeItem(at: target) }
+            try fm.moveItem(at: outputURL, to: target)
+            produced.removeAll { $0.standardizedFileURL == outputURL.standardizedFileURL }
+            produced.insert(target, at: 0)
+            finalURL = target
+            log.append("已移动到 \(target.path)")
+        }
+        if let dest = copyDestination, fm.fileExists(atPath: outputURL.path) {
+            try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+            let target = PDFDocumentService.uniqueFileURL(directory: dest, baseName: baseName, ext: "pdf")
+            try fm.copyItem(at: outputURL, to: target)
+            produced.insert(target, at: 1)
+            finalURL = target
+            log.append("已复制到 \(target.path)")
+        }
         progress?(1.0)
-        return Result(finalURL: outputURL, producedFiles: produced, log: log)
+        return Result(finalURL: finalURL, producedFiles: produced, log: log)
     }
 }

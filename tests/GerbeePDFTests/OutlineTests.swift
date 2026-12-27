@@ -105,6 +105,22 @@ final class OutlineTests: XCTestCase {
         XCTAssertTrue((after.page(at: 1)?.string ?? "").contains("outline text"), "未选页应保留文字")
     }
 
+    func testVectorGraphicsStayVectorAndNoTextOperators() throws {
+        let src = tmp.appendingPathComponent("vector.pdf")
+        try Self.makeTextPDF(src)
+        let out = tmp.appendingPathComponent("vector-out.pdf")
+        _ = try OutlineService.outline(url: src, outputURL: out, options: .init(missingFontPolicy: .approx, verifyPixels: true, pixelDiffThreshold: 0.12))
+        let data = try Data(contentsOf: out)
+        let text = String(decoding: data, as: UTF8.self)
+        // 输出包含路径绘制指令（矢量保留），且不包含可提取文字（转曲成功）
+        let doc = try PDFDocumentService.open(url: out)
+        XCTAssertFalse((doc.page(at: 0)?.string ?? "").contains("Outline Test 2026"), "转曲后不应有可选中文字")
+        // 页面含矢量图形对象（内容流中应有填充/描边路径指令，而非整页只有一张位图）
+        // 检查输出文件中不会出现整页覆盖的 /Subtype /Image（原测试 PDF 无图片）
+        XCTAssertFalse(text.contains("/Subtype /Image"), "纯矢量文档转曲后不应被整页栅格化为位图")
+        XCTAssertTrue(text.contains("/Type /Page"), "输出应为有效 PDF 页面")
+    }
+
     func testMissingFontPoliciesAndScannedPDF() throws {
         let src = tmp.appendingPathComponent("text.pdf")
         try Self.makeTextPDF(src)

@@ -159,15 +159,15 @@ public enum PDFDiagnostics {
         // 能否用 PDFKit 打开
         let doc = PDFDocument(url: url)
         var pageCount = 0
-        var isEncrypted = false, isLocked = false
+        var isEncrypted = false
         if let doc {
             isEncrypted = doc.isEncrypted
-            isLocked = doc.isLocked
             if doc.isLocked {
                 issues.append(DiagnosticIssue(kind: .encrypted, severity: .warning, detail: "文档已加密，需要打开密码"))
                 if let password, !password.isEmpty {
-                    if doc.unlock(withPassword: password) { isLocked = false }
-                    else { issues.append(DiagnosticIssue(kind: .encrypted, severity: .error, detail: "提供的密码无法解锁文档")) }
+                    if !doc.unlock(withPassword: password) {
+                        issues.append(DiagnosticIssue(kind: .encrypted, severity: .error, detail: "提供的密码无法解锁文档"))
+                    }
                 }
             }
             if !doc.isLocked {
@@ -307,7 +307,7 @@ public enum PDFDiagnostics {
         var current: CGPDFDictionaryRef? = dict
         var depth = 0
         while let d = current, depth < 32 {
-            if CGPDFDictionaryGetDictionary(d, "Resources", &resources), let r = resources { break }
+            if CGPDFDictionaryGetDictionary(d, "Resources", &resources), resources != nil { break }
             var parent: CGPDFDictionaryRef?
             if CGPDFDictionaryGetDictionary(d, "Parent", &parent), let p = parent {
                 current = p; depth += 1

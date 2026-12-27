@@ -130,14 +130,14 @@ public enum SizeTargetSolver {
         // 如果优先体积：先试最低质量看是否已低于目标；若可以，再向上二分提高质量
         let qMin: CGFloat = 0.05, qMax: CGFloat = 1.0
         // 先评估几个采样点，拟合体积-质量关系（粗略），避免过多整本渲染
-        var lowQ = qMin, highQ = qMax
         var foundAtDpi = false
         // 检查最低质量在初始 DPI 下是否仍超标
         let bytesAtMinQ = try evaluate(dpi: dpi, quality: qMin, to: workFile)
         record(bytes: bytesAtMinQ, dpi: dpi, quality: qMin)
         if bytesAtMinQ > Int64(upperLimit) {
             // 当前 DPI 无法达标 → 阶段 2：降低 DPI 直到达标（二分 DPI）
-            var lowD = options.minDPI, highD = dpi
+            let lowD = options.minDPI
+            let highD = dpi
             let bytesAtMinD = (try? evaluate(dpi: lowD, quality: qMin, to: workFile)) ?? bytesAtMinQ
             record(bytes: bytesAtMinD, dpi: lowD, quality: qMin)
             if bytesAtMinD > Int64(upperLimit) {

@@ -86,8 +86,6 @@ final class LayoutEnhancementTests: XCTestCase {
         let hardDoc = try PDFDocumentService.open(url: hardOut)
         let hp = hardDoc.page(at: 0)!
         XCTAssertEqual(hp.bounds(for: .mediaBox).size, cropRect.size)
-        let hardSize = (try? FileManager.default.attributesOfItem(atPath: hardOut.path)[.size] as? NSNumber)?.int64Value ?? 0
-        let boxSize = (try? FileManager.default.attributesOfItem(atPath: boxOut.path)[.size] as? NSNumber)?.int64Value ?? 0
 
     }
 
@@ -175,7 +173,7 @@ final class LayoutEnhancementTests: XCTestCase {
         // 叠加旋转 90°：输出内容方向应旋转（页面 /Rotate 生效等价于视觉旋转）
         let rotated = tmp.appendingPathComponent("overlay-rot.pdf")
         try PageLayoutService.changePageSize(url: src, options: .init(targetPreset: .custom, customSize: CGSize(width: 400, height: 200),
-                                                                     keepOrientation: false, contentMode: .none, overlayRotation: 90),
+                                                                     keepOrientation: false, contentMode: PageLayoutService.ContentMode.none, overlayRotation: 90),
                                              outputURL: rotated)
         let rp = try PDFDocumentService.open(url: rotated).page(at: 0)!
         XCTAssertEqual(rp.bounds(for: .mediaBox).size, CGSize(width: 400, height: 200))

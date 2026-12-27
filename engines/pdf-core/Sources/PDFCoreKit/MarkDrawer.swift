@@ -131,13 +131,13 @@ public enum BleedService {
             let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; return f.string(from: Date())
         }()
         for i in 0..<total {
-            try autoreleasepool {
+            autoreleasepool {
                 guard let page = doc.page(at: i) else { return }
                 let trim = BleedPageSupport.displaySize(of: page)
                 let geo = layout(trimSize: trim, options: options)
                 var media = geo.media
-                var trimBox = geo.trimBox
-                var bleedBox = geo.bleedBox
+                let trimBox = geo.trimBox
+                let bleedBox = geo.bleedBox
                 let mediaData = NSData(bytes: &media, length: MemoryLayout<CGRect>.size)
                 var attrs: [String: Any] = [kCGPDFContextMediaBox as String: mediaData]
                 var tb = trimBox

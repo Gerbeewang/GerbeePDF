@@ -95,7 +95,7 @@ final class BleedTests: XCTestCase {
         let out = tmp.appendingPathComponent("marks.pdf")
         let opts = BleedService.Options(bleed: LengthUnit.mm.toPoints(3), mode: .extend, fillMode: .white,
                                         marks: .init(cropMarks: true, registration: false))
-        try BleedService.apply(url: src, outputURL: out, options: opts)
+        _ = try BleedService.apply(url: src, outputURL: out, options: opts)
         let doc = try PDFDocumentService.open(url: out)
         let page = doc.page(at: 0)!
         let trim = page.bounds(for: .trimBox)

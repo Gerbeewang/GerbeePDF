@@ -26,7 +26,7 @@ final class ImageExtractEnhancementTests: XCTestCase {
     static func makePDFWithImage(_ url: URL, image: CGImage, pages: Int = 1, extraRect: CGRect? = nil) throws {
         var box = CGRect(x: 0, y: 0, width: 300, height: 200)
         guard let ctx = CGContext(url as CFURL, mediaBox: &box, nil) else { throw PDFEngineError.writeFailed("ctx") }
-        for i in 0..<pages {
+        for _ in 0..<pages {
             ctx.beginPDFPage(nil)
             ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(box)
             ctx.draw(image, in: CGRect(x: 40, y: 40, width: 160, height: 120))

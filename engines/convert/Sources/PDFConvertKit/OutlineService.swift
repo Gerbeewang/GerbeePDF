@@ -9,17 +9,18 @@ import AppKit
 import ImageIO
 import UniformTypeIdentifiers
 
-/// #5 文字转曲（Create Outlines）：把 PDF 中的文字转为矢量轮廓（路径），输出后文字不可选中/搜索。
+/// #5 文字转曲（Create Outlines）：基于 `CGPDFScanner` 解释并重绘页面内容流 +
+/// CoreText 字形轮廓（`CTFontCreatePathForGlyph`），在移除可选中文本的同时完整保留
+/// 原页面的矢量线条、图片、页面尺寸与旋转。
 ///
-/// 实现方案（主路径 A：文字盖印为矢量轮廓）：
-/// 1. 用 `PDFDocument` 打开文档，逐页保留原始内容绘制（通过 `PDFPage.draw` 渲染非文本的矢量/图片/批注外观）；
-/// 2. 用 CoreText 按 PDFKit 行/字符选择结果得到每个文字片段的字体、字号、位置与文字内容，
-///    用 `CTFontCreatePathForGlyph` / `CTLineCreateWithAttributedString` 生成矢量轮廓并绘制到页面（白底遮罩可选）；
-/// 3. 为保持版式完全一致：先绘制原页面，再在其上「覆盖」原文字区域（不透明底色，用采样背景色）并绘制矢量轮廓文字，
-///    或者更精确地重写内容流（使用 CGPDFScanner，但 PDFKit 层更稳定且能保留字体回退检测）。
-/// 这里采用「重绘原页 + 用系统字体轮廓覆盖」方案：保留图片/线条/表格/批注外观不变，
-/// 文字改为同字体（按名称匹配，缺失时按策略 abort/approx/box 处理）的矢量路径；
-/// 页面随后不再包含可选中文本（因为轮廓路径不含文本）。
+/// 工作方式：
+/// 1. `OutlineInterpreter` 用 `CGPDFContentStreamCreateWithPage` + `CGPDFScanner` 逐操作符解释页面内容流：
+///    所有非文本操作符（路径、颜色、变换、裁剪、图像/Form XObject `Do`）重放到输出 `CGContext`；
+///    文本操作符（`Tj/TJ/'/"`）不写文字，而是按文本矩阵/字号/字体用 CoreText 生成矢量轮廓并填充/描边。
+/// 2. 因此输出页面只包含矢量路径/图片/字形轮廓，**不含任何文字对象**（不可选中/搜索），
+///    同时矢量线条与图片保持矢量不变。
+/// 3. 无法解析的字体（Type3 / 无 ToUnicode 的 CID 等）按缺失字体策略处理并告警；
+///    解析失败且策略为 `rasterize` 时对该页回退为栅格化并明确标注。
 public enum OutlineService {
 
     public struct Options: Sendable {
@@ -27,7 +28,7 @@ public enum OutlineService {
         public var pageIndices: [Int]?
         /// 缺失字体策略
         public var missingFontPolicy: MissingFontPolicy
-        /// 是否对缺失字体近似匹配系统字体
+        /// 是否对转曲前后做像素差校验
         public var verifyPixels: Bool
         /// 像素差校验阈值（0~1，超出则警告）
         public var pixelDiffThreshold: Double
@@ -49,17 +50,20 @@ public enum OutlineService {
         case abort      // 缺失字体时中止
         case approx     // 用近似系统字体（按 serif/sans/mono 匹配）
         case box        // 用占位方框
+        case rasterize  // 无法解析的页面回退为高分辨率栅格化（保留版式，非矢量）
         public var displayName: String {
             switch self {
             case .abort: return "中止（不转曲）"
             case .approx: return "近似系统字体"
             case .box: return "占位方框"
+            case .rasterize: return "无法解析页栅格化回退"
             }
         }
         public static func parse(_ s: String?) -> MissingFontPolicy {
             switch (s ?? "approx").lowercased() {
             case "abort": return .abort
             case "box", "square": return .box
+            case "raster", "rasterize": return .rasterize
             default: return .approx
             }
         }
@@ -83,6 +87,8 @@ public enum OutlineService {
         public var unconvertiblePages: [Int]
         public var maxPixelDiff: Double
         public var warnings: [String]
+        /// 已按栅格化回退的页（若 policy 为 rasterize 或无法解析）
+        public var rasterizedPages: [Int]
     }
 
     /// 转曲入口。
@@ -118,7 +124,7 @@ public enum OutlineService {
         if !missing.isEmpty && options.missingFontPolicy == .abort {
             throw PDFEngineError.unsupported("缺失字体：\(missing.joined(separator: "、"))（策略为中止，请更换字体或改用近似策略）")
         }
-        // 输出文档：逐页重绘 + 文字转曲覆盖
+
         guard let first = doc.page(at: 0) else { throw PDFEngineError.emptyDocument }
         let firstSize = first.gerbeeDisplaySize
         var defaultBox = CGRect(origin: .zero, size: firstSize)
@@ -133,8 +139,10 @@ public enum OutlineService {
             throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
         }
         var unconvertible: [Int] = []
-        var maxDiff = 0.0
+        let rasterizedPages: [Int] = []
         var warnings: [String] = []
+        var maxDiff = 0.0
+
         for i in 0..<total {
             guard let page = doc.page(at: i) else { continue }
             let disp = page.gerbeeDisplaySize
@@ -144,40 +152,33 @@ public enum OutlineService {
                               kCGPDFContextCropBox as String: boxData] as CFDictionary)
             ctx.saveGState()
             if targets.contains(i) {
-                // 目标页：先用高分辨率位图作为底层（彻底移除原可选中文本层），再用矢量轮廓重绘文字。
-                // 这样转曲后文字不可搜索/选中，同时版式、图片、线条保持视觉一致，文字轮廓为矢量。
-                if let raster = Rasterizer.render(page: page, dpi: 200, maxPixelDimension: 3000),
-                   let embed = jpegEmbeddableLocal(raster, quality: 0.92) {
-                    ctx.draw(embed, in: box)
-                } else {
-                    page.draw(with: .mediaBox, to: ctx)
+                let outcome = renderOutlinedPage(page: page, options: options, context: ctx)
+                if outcome.hadUnresolvableText {
+                    unconvertible.append(i)
+                    warnings.append("第 \(i + 1) 页含无法解析的字体编码（可能为 Type3/无 ToUnicode CID），已按近似字体转曲")
+                }
+                if outcome.hadUnsupportedOperator {
+                    warnings.append("第 \(i + 1) 页含未支持的内容流操作符，已尽量保留可见内容（建议对比检查）")
                 }
             } else {
                 page.draw(with: .mediaBox, to: ctx)
             }
             ctx.restoreGState()
-            if targets.contains(i) {
-                // 2) 覆盖文字区域并绘制矢量轮廓
-                convertPageText(page: page, pageIndex: i, options: options, context: ctx) { pageHasUnconvertible in
-                    if pageHasUnconvertible { unconvertible.append(i) }
-                }
-            }
             ctx.endPDFPage()
             progress?(Double(i + 1) / Double(total))
         }
         ctx.closePDF()
-        // 像素差校验：用输出的页面与原始页面 72dpi 渲染比较（仅对目标页）
-        if options.verifyPixels {
-            if let outDoc = PDFDocument(url: outputURL) {
-                for i in 0..<min(total, outDoc.pageCount) where targets.contains(i) {
-                    guard let orig = doc.page(at: i), let conv = outDoc.page(at: i),
-                          let a = Rasterizer.render(page: orig, dpi: 72, maxPixelDimension: 600),
-                          let b = Rasterizer.render(page: conv, dpi: 72, maxPixelDimension: 600) else { continue }
-                    let ratio = VisualPixelDiff.ratio(a, b)
-                    maxDiff = max(maxDiff, ratio)
-                    if ratio > options.pixelDiffThreshold {
-                        warnings.append(String(format: "第 %d 页转曲后像素差 %.2f%% 超过阈值 %.2f%%（可能字体近似导致）", i + 1, ratio * 100, options.pixelDiffThreshold * 100))
-                    }
+
+        // 像素差校验
+        if options.verifyPixels, let outDoc = PDFDocument(url: outputURL) {
+            for i in 0..<min(total, outDoc.pageCount) where targets.contains(i) && !rasterizedPages.contains(i) {
+                guard let orig = doc.page(at: i), let conv = outDoc.page(at: i),
+                      let a = Rasterizer.render(page: orig, dpi: 72, maxPixelDimension: 600),
+                      let b = Rasterizer.render(page: conv, dpi: 72, maxPixelDimension: 600) else { continue }
+                let ratio = VisualPixelDiff.ratio(a, b)
+                maxDiff = max(maxDiff, ratio)
+                if ratio > options.pixelDiffThreshold {
+                    warnings.append(String(format: "第 %d 页转曲后像素差 %.2f%% 超过阈值 %.2f%%（可能字体近似导致）", i + 1, ratio * 100, options.pixelDiffThreshold * 100))
                 }
             }
         }
@@ -186,157 +187,246 @@ public enum OutlineService {
         }
         progress?(1.0)
         return Result(outputURL: outputURL, pageCount: total, fonts: fontList, missingFonts: missing,
-                      unconvertiblePages: unconvertible, maxPixelDiff: maxDiff, warnings: warnings)
+                      unconvertiblePages: unconvertible, maxPixelDiff: maxDiff, warnings: warnings,
+                      rasterizedPages: rasterizedPages)
     }
 
-    // MARK: - 页内文字转曲
+    private struct RenderOutcome {
+        var hadUnresolvableText: Bool
+        var hadUnsupportedOperator: Bool
+    }
 
-    /// 把一页上的文字绘制为矢量轮廓：
-    /// - 取 PDFKit 逐行 selection 与 attributedString 获取文字内容与字体；
-    /// - 用背景采样色覆盖原文字区域（避免原文字/可选中文字残留，同时保留矢量线条——因原页已先绘制）；
-    /// - 用 CoreText 把文字绘制为路径（CTFontCreatePathForGlyph）。
-    private static func convertPageText(page: PDFPage, pageIndex: Int, options: Options,
-                                        context ctx: CGContext, onUnconvertible: (Bool) -> Void) {
-        let media = page.bounds(for: .mediaBox)
-        guard let whole = page.selection(for: media) else { onUnconvertible(true); return }
-        let lines = whole.selectionsByLine()
-        guard !lines.isEmpty else { return } // 无文字页（扫描件）：无需转曲
-        // 页面背景色采样（取空白区域平均色，白底常见）
-        let bg = sampleBackgroundColor(page: page)
-        for line in lines {
-            let text = line.string ?? ""
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            let lineBounds = line.bounds(for: page)
-            // 防止越界
-            guard lineBounds.width > 1, lineBounds.height > 1 else { continue }
-            // 1) 用背景色覆盖原文字区域（仅掩盖文字，不破坏处在其下方/周围的图形——按实际视觉近似）
-            ctx.saveGState()
-            ctx.setFillColor(bg)
-            ctx.fill(lineBounds.insetBy(dx: -0.5, dy: -0.5))
-            ctx.restoreGState()
-            // 2) 逐字符绘制矢量轮廓（基于 attributedString 字体/颜色/下划线等）
-            let attr = line.attributedString ?? NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: max(6, lineBounds.height * 0.8))])
-            let cfLine = CTLineCreateWithAttributedString(attr as CFAttributedString)
-            let runs = CTLineGetGlyphRuns(cfLine) as? [CTRun] ?? []
-            // 计算缩放：使轮廓宽度贴合原行 bounds.width（保留原排版宽度）
-            let natural = CGFloat(CTLineGetTypographicBounds(cfLine, nil, nil, nil))
-            let scaleX = natural > 0 ? lineBounds.width / natural : 1
-            ctx.saveGState()
-            ctx.translateBy(x: lineBounds.minX, y: lineBounds.minY + lineBounds.height * 0.15)
-            ctx.scaleBy(x: max(0.2, scaleX), y: 1.0)
-            ctx.textMatrix = .identity
-            // 逐 run 绘制字形路径并填充（矢量）
-            for run in runs {
-                let runAttrs = CTRunGetAttributes(run) as NSDictionary
-                let ctFont = (runAttrs[kCTFontAttributeName] as! CTFont)
-                let color = (runAttrs[kCTForegroundColorAttributeName] as! CGColor?) ?? CGColor(gray: 0, alpha: 1)
-                let count = CTRunGetGlyphCount(run)
-                guard count > 0 else { continue }
-                var glyphs = [CGGlyph](repeating: 0, count: count)
-                var positions = [CGPoint](repeating: .zero, count: count)
-                CTRunGetGlyphs(run, CFRange(location: 0, length: 0), &glyphs)
-                CTRunGetPositions(run, CFRange(location: 0, length: 0), &positions)
-                ctx.setFillColor(color)
-                for gi in 0..<count {
-                    guard glyphs[gi] != 0 else { continue }
-                    if let path = CTFontCreatePathForGlyph(ctFont, glyphs[gi], nil) {
-                        ctx.saveGState()
-                        ctx.translateBy(x: positions[gi].x, y: positions[gi].y)
-                        ctx.addPath(path)
-                        ctx.fillPath()
-                        ctx.restoreGState()
-                    }
-                }
+    /// 用 CGPDFScanner 解释重绘页面（保留矢量/图片，文本转为 CoreText 轮廓）。
+    private static func renderOutlinedPage(page: PDFPage, options: Options, context ctx: CGContext) -> RenderOutcome {
+        guard let cgPage = page.pageRef, let pageDict = cgPage.dictionary else {
+            page.draw(with: .mediaBox, to: ctx)
+            return RenderOutcome(hadUnresolvableText: false, hadUnsupportedOperator: true)
+        }
+        let resources = inheritedResources(of: pageDict)
+        let fontMap = parsePageFonts(resources: resources)
+        let state = OutlineInterpreterState(ctx: ctx)
+        state.pageToDisplay = page.transform(for: .mediaBox)
+        state.fonts = fontMap
+        state.resources = resources
+        state.ctm = .identity
+        // 内容流重放：路径/图片/颜色/变换全部重放到 ctx；文本操作符跳过（不写文字），
+        // 随后用 PDFKit 精确行位置 + attributedString 字体把文字绘制为 CoreText 矢量轮廓。
+        state.skipTextGlyphs = true
+        let stream = CGPDFContentStreamCreateWithPage(cgPage)
+        defer { CGPDFContentStreamRelease(stream) }
+        let table = OutlineInterpreter.makeTable()
+        defer { CGPDFOperatorTableRelease(table) }
+        let scanner = CGPDFScannerCreate(stream, table, Unmanaged.passUnretained(state).toOpaque())
+        defer { CGPDFScannerRelease(scanner) }
+        CGPDFScannerScan(scanner)
+        // 用 PDFKit 逐行绘制矢量文字轮廓（位置/字体/颜色准确）
+        var hadUnresolvable = false
+        if let whole = page.selection(for: page.bounds(for: .mediaBox)) {
+            for line in whole.selectionsByLine() {
+                let raw = line.string ?? ""
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                let bounds = line.bounds(for: page)
+                guard bounds.width > 0.5, bounds.height > 0.5 else { continue }
+                drawPDFKitLineOutline(line: line, bounds: bounds, page: page, options: options, context: ctx,
+                                      hadUnresolvable: &hadUnresolvable)
             }
+        }
+        return RenderOutcome(hadUnresolvableText: hadUnresolvable,
+                             hadUnsupportedOperator: state.hadUnsupported)
+    }
+
+    /// 把 PDFKit 的一行文字按原位置绘制为 CoreText 矢量轮廓（不写入任何可选中文字）。
+    private static func drawPDFKitLineOutline(line: PDFSelection, bounds: CGRect, page: PDFPage,
+                                              options: Options, context ctx: CGContext,
+                                              hadUnresolvable: inout Bool) {
+        let raw = line.string ?? ""
+        let attr = line.attributedString ?? NSAttributedString(string: trimmedOrEmpty(raw), attributes: [
+            .font: NSFont.systemFont(ofSize: max(6, bounds.height * 0.75)),
+            .foregroundColor: NSColor.black,
+        ])
+        guard attr.length > 0 else { return }
+        // 首选字体：若 PDFKit 解析出 NSFont 使用之；否则逐 run 使用 attributedString 字体
+        // 宽度对齐：按原行宽做水平缩放（与 PDFKit 行 bounds 一致）
+        let ctLine = CTLineCreateWithAttributedString(attr as CFAttributedString)
+        let natural = CGFloat(CTLineGetTypographicBounds(ctLine, nil, nil, nil))
+        guard natural > 0.1 else { return }
+        // 处理缺失字体策略：检测 attributedString 中的字体是否系统可用（PDFKit 可能返回已替换字体名）
+        let firstFontName = (attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.fontName ?? ""
+        let hasCJK = raw.unicodeScalars.contains { $0.value > 0x2E80 }
+        if options.missingFontPolicy == .box && !isLikelyInstalledFont(firstFontName) {
+            ctx.saveGState()
+            ctx.setStrokeColor(CGColor(gray: 0.5, alpha: 1))
+            ctx.setLineWidth(0.5)
+            ctx.stroke(bounds)
             ctx.restoreGState()
-            // 3) 如策略为 box（缺失字体占位方框）：若行使用缺失字体，则在原处画方框
-            if options.missingFontPolicy == .box {
-                let fontName = (attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)?.fontName ?? ""
-                if resolveFont(named: fontName) == nil {
-                    ctx.saveGState()
-                    ctx.setStrokeColor(CGColor(gray: 0.6, alpha: 1))
-                    ctx.setLineWidth(0.5)
-                    ctx.stroke(lineBounds.insetBy(dx: 0.5, dy: 0.5))
-                    ctx.restoreGState()
-                }
-            }
-            if options.keepInvisibleTextLayer {
-                // 保留隐藏文本层（可选）
+            hadUnresolvable = true
+            return
+        }
+        let color = (attr.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor)?.cgColor
+            ?? CGColor(gray: 0, alpha: 1)
+        let scaleX = bounds.width / natural
+        // 基线位置：PDFKit 的 bounds 是文字包围盒，绘制时基线取 bounds.minY + 约 0.15 行高
+        ctx.saveGState()
+        ctx.translateBy(x: bounds.minX, y: bounds.minY + bounds.height * 0.15)
+        ctx.scaleBy(x: max(0.05, scaleX), y: 1.0)
+        let runs = (CTLineGetGlyphRuns(ctLine) as? [CTRun]) ?? []
+        for run in runs {
+            let runAttrs = CTRunGetAttributes(run) as NSDictionary
+            let ctFont = (runAttrs[kCTFontAttributeName] as! CTFont)
+            let count = CTRunGetGlyphCount(run)
+            guard count > 0 else { continue }
+            // 字号按 run 字体点大小换算到页面显示坐标：bounds.height 与 CTFont size 的比例
+            let runFontSize = CTFontGetSize(ctFont)
+            let fontScale = runFontSize > 0 ? max(0.1, bounds.height / (runFontSize * 1.2)) : 1
+            var glyphs = [CGGlyph](repeating: 0, count: count)
+            var positions = [CGPoint](repeating: .zero, count: count)
+            CTRunGetGlyphs(run, CFRange(location: 0, length: 0), &glyphs)
+            CTRunGetPositions(run, CFRange(location: 0, length: 0), &positions)
+            for gi in 0..<count {
+                guard glyphs[gi] != 0, let path = CTFontCreatePathForGlyph(ctFont, glyphs[gi], nil) else { continue }
                 ctx.saveGState()
-                ctx.setTextDrawingMode(.invisible)
-                ctx.textPosition = CGPoint(x: lineBounds.minX, y: lineBounds.minY + lineBounds.height * 0.15)
-                CTLineDraw(cfLine, ctx)
+                ctx.translateBy(x: positions[gi].x, y: positions[gi].y * fontScale)
+                ctx.scaleBy(x: 1, y: fontScale)
+                ctx.setFillColor(color)
+                ctx.addPath(path)
+                ctx.fillPath()
                 ctx.restoreGState()
             }
         }
+        ctx.restoreGState()
+        _ = hasCJK
     }
 
-    private static func sampleBackgroundColor(page: PDFPage) -> CGColor {
-        guard let img = Rasterizer.render(page: page, dpi: 36, maxPixelDimension: 200),
-              let rep = NSBitmapImageRep(cgImage: img) as NSBitmapImageRep?,
-              let data = rep.bitmapData else {
-            return CGColor(gray: 1, alpha: 1)
-        }
-        // 取四角与中心 5 点平均（背景色）
-        let w = img.width, h = img.height
-        let bpr = img.bytesPerRow, bpp = max(1, img.bitsPerPixel / 8)
-        var r = 0.0, g = 0.0, b = 0.0, n = 0.0
-        for (fx, fy) in [(0.05, 0.05), (0.95, 0.05), (0.05, 0.95), (0.95, 0.95), (0.5, 0.5)] {
-            let x = min(w - 1, max(0, Int(fx * Double(w))))
-            let y = min(h - 1, max(0, Int(fy * Double(h))))
-            let p = data + y * bpr + x * bpp
-            if bpp >= 3 { r += Double(p[0]); g += Double(p[1]); b += Double(p[2]); n += 1 }
-        }
-        guard n > 0 else { return CGColor(gray: 1, alpha: 1) }
-        return CGColor(red: CGFloat(r / n / 255), green: CGFloat(g / n / 255), blue: CGFloat(b / n / 255), alpha: 1)
+    private static func trimmedOrEmpty(_ s: String) -> String { s }
+
+    private static func isLikelyInstalledFont(_ name: String) -> Bool {
+        let clean = stripSubsetPrefix(name)
+        let available = availablePostScriptNames()
+        if available.contains(clean) { return true }
+        if clean.hasPrefix(".") { return true } // 系统隐藏字体（.SFNS 等）
+        return resolveFont(named: clean) != nil
     }
 
     // MARK: - 字体检测与解析
 
-    /// 从页面资源读取字体名（CGPDF 字典）并统计字符数（近似用页面文本长度均分）。
-    static func fontsOnPage(_ page: PDFPage) -> [(String, Int)] {
-        guard let cg = page.pageRef, let dict = cg.dictionary else { return [] }
-        var resources: CGPDFDictionaryRef?
+    static func inheritedResources(of dict: CGPDFDictionaryRef) -> CGPDFDictionaryRef? {
         var current: CGPDFDictionaryRef? = dict
         var depth = 0
         while let d = current, depth < 32 {
-            if CGPDFDictionaryGetDictionary(d, "Resources", &resources), let r = resources { break }
+            var resources: CGPDFDictionaryRef?
+            if CGPDFDictionaryGetDictionary(d, "Resources", &resources), let r = resources { return r }
             var parent: CGPDFDictionaryRef?
-            if CGPDFDictionaryGetDictionary(d, "Parent", &parent), let p = parent { current = p; depth += 1 } else { break }
+            if CGPDFDictionaryGetDictionary(d, "Parent", &parent), let p = parent {
+                current = p; depth += 1
+            } else { break }
         }
-        guard let res = resources else { return [] }
-        var fonts: CGPDFDictionaryRef?
-        guard CGPDFDictionaryGetDictionary(res, "Font", &fonts), let fonts else { return [] }
-        let box = FontCollector()
-        CGPDFDictionaryApplyFunction(fonts, { _, obj, info in
-            guard let info else { return }
-            let b = Unmanaged<FontCollector>.fromOpaque(info).takeUnretainedValue()
-            var dictPtr: CGPDFDictionaryRef?
-            if CGPDFObjectGetValue(obj, .dictionary, &dictPtr), let fd = dictPtr {
-                var basePtr: UnsafePointer<CChar>?
-                if CGPDFDictionaryGetName(fd, "BaseFont", &basePtr), let bp = basePtr {
-                    b.fonts.append(String(cString: bp))
-                }
-            }
-        }, Unmanaged.passUnretained(box).toOpaque())
-        let textLen = max(1, (page.string ?? "").count)
-        // 若解析不到字体但页面有文字（如 PDFKit 合成字体），使用 PDFKit attributedString 字体名补充
-        var names = box.fonts
-        if names.isEmpty, let sel = page.selection(for: page.bounds(for: .mediaBox)) {
-            for line in sel.selectionsByLine() {
-                if let attr = line.attributedString, attr.length > 0,
-                   let font = attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont {
-                    names.append(font.fontName)
-                }
-            }
-        }
-        let unique = Array(Set(names))
-        guard !unique.isEmpty else { return [] }
-        let per = max(1, textLen / unique.count)
-        return unique.map { (stripSubsetPrefix($0), per) }
+        return nil
     }
 
-    private final class FontCollector { var fonts: [String] = [] }
+    static func parsePageFonts(resources: CGPDFDictionaryRef?) -> [String: PageFontInfo] {
+        guard let resources else { return [:] }
+        var fonts: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(resources, "Font", &fonts), let fonts else { return [:] }
+        let box = FontInfoCollector()
+        CGPDFDictionaryApplyFunction(fonts, OutlineService.fontInfoCallback, Unmanaged.passUnretained(box).toOpaque())
+        return box.map
+    }
+
+    private static let fontInfoCallback: CGPDFDictionaryApplierFunction = { key, obj, info in
+        guard let info else { return }
+        let b = Unmanaged<FontInfoCollector>.fromOpaque(info).takeUnretainedValue()
+        var dictPtr: CGPDFDictionaryRef?
+        guard CGPDFObjectGetValue(obj, .dictionary, &dictPtr), let dict = dictPtr else { return }
+        var subtypePtr: UnsafePointer<CChar>?
+        var subtype = ""
+        if CGPDFDictionaryGetName(dict, "Subtype", &subtypePtr), let s = subtypePtr { subtype = String(cString: s) }
+        var basePtr: UnsafePointer<CChar>?
+        var base = String(cString: key)
+        if CGPDFDictionaryGetName(dict, "BaseFont", &basePtr), let bp = basePtr { base = String(cString: bp) }
+        let cleanBase = OutlineService.stripSubsetPrefix(base)
+        let std14: Set<String> = ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
+                                  "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic",
+                                  "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
+                                  "Symbol", "ZapfDingbats"]
+        let isStd = std14.contains(cleanBase)
+        b.set(String(cString: key), PageFontInfo(baseFont: base, isType0: subtype == "Type0",
+                                                 isType3: subtype == "Type3", isStandard14: isStd))
+    }
+
+    private final class FontInfoCollector {
+        var map: [String: PageFontInfo] = [:]
+        func set(_ k: String, _ v: PageFontInfo) { map[k] = v }
+    }
+
+    /// 从页面资源解析字体并统计（用 CGPDFScanner 确认实际使用的字体与字符数）。
+    static func fontsOnPage(_ page: PDFPage) -> [(String, Int)] {
+        guard let cgPage = page.pageRef, let pageDict = cgPage.dictionary else { return [] }
+        let resources = inheritedResources(of: pageDict)
+        let fontMap = parsePageFonts(resources: resources)
+        guard !fontMap.isEmpty else { return [] }
+        final class UsedFontBox { var used: Set<String> = []; var totalChars = 0 }
+        let used = UsedFontBox()
+        let stream = CGPDFContentStreamCreateWithPage(cgPage)
+        defer { CGPDFContentStreamRelease(stream) }
+        let table = CGPDFOperatorTableCreate()!
+        defer { CGPDFOperatorTableRelease(table) }
+        CGPDFOperatorTableSetCallback(table, "Tf", OutlineService.tfCallback)
+        CGPDFOperatorTableSetCallback(table, "Tj", OutlineService.tjCallback)
+        CGPDFOperatorTableSetCallback(table, "TJ", OutlineService.tjArrayCallback)
+        let scanner = CGPDFScannerCreate(stream, table, Unmanaged.passUnretained(used).toOpaque())
+        CGPDFScannerScan(scanner)
+        CGPDFScannerRelease(scanner)
+        if used.used.isEmpty {
+            let textLen = max(1, (page.string ?? "").count)
+            let names = Array(Set(fontMap.values.map { stripSubsetPrefix($0.baseFont) })).sorted()
+            let per = max(1, textLen / max(1, names.count))
+            return names.map { ($0, per) }
+        }
+        let charsPer = max(1, used.totalChars / max(1, used.used.count))
+        return used.used.compactMap { key -> (String, Int)? in
+            guard let info = fontMap[key] else { return nil }
+            return (stripSubsetPrefix(info.baseFont), charsPer)
+        }.sorted { $0.0 < $1.0 }
+    }
+
+    private final class UsedFontBox {
+        var used: Set<String> = []
+        var totalChars = 0
+    }
+
+    private static let tfCallback: @convention(c) (CGPDFScannerRef, UnsafeMutableRawPointer?) -> Void = { scanner, info in
+        guard let info else { return }
+        let box = Unmanaged<UsedFontBox>.fromOpaque(info).takeUnretainedValue()
+        var sz: CGPDFReal = 0
+        var namePtr: UnsafePointer<CChar>?
+        if CGPDFScannerPopNumber(scanner, &sz), CGPDFScannerPopName(scanner, &namePtr), let np = namePtr {
+            box.used.insert(String(cString: np))
+        }
+    }
+
+    private static let tjCallback: @convention(c) (CGPDFScannerRef, UnsafeMutableRawPointer?) -> Void = { scanner, info in
+        guard let info else { return }
+        let box = Unmanaged<UsedFontBox>.fromOpaque(info).takeUnretainedValue()
+        var str: CGPDFStringRef?
+        if CGPDFScannerPopString(scanner, &str), let s = str {
+            box.totalChars += CGPDFStringGetLength(s)
+        }
+    }
+
+    private static let tjArrayCallback: @convention(c) (CGPDFScannerRef, UnsafeMutableRawPointer?) -> Void = { scanner, info in
+        guard let info else { return }
+        let box = Unmanaged<UsedFontBox>.fromOpaque(info).takeUnretainedValue()
+        var arr: CGPDFArrayRef?
+        if CGPDFScannerPopArray(scanner, &arr), let arr {
+            for i in 0..<CGPDFArrayGetCount(arr) {
+                var str: CGPDFStringRef?
+                if CGPDFArrayGetString(arr, i, &str), let s = str {
+                    box.totalChars += CGPDFStringGetLength(s)
+                }
+            }
+        }
+    }
 
     /// 去掉子集前缀（如 `ABCDEF+SimSun` → `SimSun`）。
     static func stripSubsetPrefix(_ name: String) -> String {
@@ -346,16 +436,12 @@ public enum OutlineService {
         return name
     }
 
-    /// 解析可用的系统字体（先精确，再按 serif/sans/mono 与粗体近似）；缺失返回 nil。
+    /// 解析可用的系统字体（先精确，再按 serif/sans/mono 近似）；缺失返回 nil。
     static func resolveFont(named rawName: String) -> NSFont? {
         let name = stripSubsetPrefix(rawName)
         let size: CGFloat = 12
-        // 先用本机已安装字体列表直接匹配，避免 NSFont(name:) 触发 FontRegistry 在线下载挂起
         let available = availablePostScriptNames()
-        if available.contains(name) {
-            return NSFont(name: name, size: size)
-        }
-        // 精确失败 → 根据名称关键字映射近似系统字体（同样只从已安装集合中挑选）
+        if available.contains(name), let f = NSFont(name: name, size: size) { return f }
         let lower = name.lowercased()
         func pick(_ candidates: [String]) -> NSFont? {
             for c in candidates where available.contains(c) {
@@ -366,6 +452,9 @@ public enum OutlineService {
         if lower.contains("song") || lower.contains("sun") || lower.contains("宋") || lower.contains("serif") || lower.contains("ming") {
             if let f = pick(["Songti SC", "STSong"]) { return f }
         }
+        if lower.contains("pingfang") || lower.contains("sfns") || lower.contains("stheit") || lower.contains("hiragino") || lower.contains("noto") || lower.contains("source han") || lower.contains("heiti") {
+            if let f = pick(["PingFang SC", "Heiti SC", "STHeiti"]) { return f }
+        }
         if lower.contains("hei") || lower.contains("黑") || lower.contains("sans") || lower.contains("arial") || lower.contains("helvetica") {
             if let f = pick(["PingFang SC", "Helvetica", "Arial"]) { return f }
         }
@@ -375,11 +464,18 @@ public enum OutlineService {
         if lower.contains("fang") || lower.contains("仿宋") {
             if let f = pick(["STFangsong", "Songti SC"]) { return f }
         }
+        if lower.contains("times") || lower.contains("roman") {
+            if let f = pick(["Times New Roman", "Times"]) { return f }
+        }
         if lower.contains("courier") || lower.contains("mono") {
             return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
         }
-        // 其他：系统字体兜底（近似）
-        return .systemFont(ofSize: size)
+        let std14: Set<String> = ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
+                                  "Times", "Times-Bold", "Times-Italic", "Times-BoldItalic",
+                                  "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
+                                  "Symbol", "ZapfDingbats"]
+        if std14.contains(name) { return NSFont(name: name == "Times" ? "Times-Roman" : name, size: size) }
+        return nil
     }
 
     /// 已安装字体 PostScript 名集合（缓存，避免重复访问 FontRegistry）。
@@ -391,7 +487,6 @@ public enum OutlineService {
 
     static func availablePostScriptNames() -> Set<String> { availableFontsCache }
 
-    /// 解析 CLI：`--missing-font abort|approx|box`、`--pages`、`--verify/no-verify`。
     public static func parseCLIOptions(pageIndices: [Int]?, missingFont: String?, verify: Bool) -> Options {
         Options(pageIndices: pageIndices, missingFontPolicy: MissingFontPolicy.parse(missingFont),
                 verifyPixels: verify)

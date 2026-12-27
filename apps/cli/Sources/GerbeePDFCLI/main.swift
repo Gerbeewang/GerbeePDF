@@ -1267,12 +1267,12 @@ case "run":
             for line in WorkflowBatchRunner.dryRunPlan(inputs: inputs, workflow: workflow, options: options) { print(line) }
             break
         }
-        let summary = WorkflowBatchRunner.run(inputs: inputs, workflow: workflow, options: options) { event in
+        let summary = WorkflowBatchRunner.run(inputs: inputs, workflow: workflow, options: options, onEvent: { event in
             if case .fileFinished(_, let r) = event.kind {
                 let name = URL(fileURLWithPath: r.inputPath).lastPathComponent
                 print((r.success ? "OK  " : "FAIL ") + name + (r.error.map { "：\($0)" } ?? " -> \(r.outputPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "-")") + String(format: "（%.2fs）", r.duration))
             }
-        }
+        })
         print("批量工作流完成：成功 \(summary.succeeded) / \(summary.total)，失败 \(summary.failed)，耗时 \(String(format: "%.2f", summary.duration))s" + (summary.cancelled ? "（已取消）" : ""))
         if let rp = flags["report"] {
             if rp.lowercased().hasSuffix(".json") {

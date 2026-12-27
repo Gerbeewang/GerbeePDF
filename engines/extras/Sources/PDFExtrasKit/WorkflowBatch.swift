@@ -321,7 +321,7 @@ public enum WorkflowBatchRunner {
                 let r = try PDFWorkflowRunner.run(inputURL: input, outputURL: out, steps: workflow.steps,
                                                   password: options.password)
                 let produced = r.producedFiles.map { $0.path }
-                return WorkflowFileOutcome(inputPath: input.path, outputPath: out.path, success: true,
+                return WorkflowFileOutcome(inputPath: input.path, outputPath: r.finalURL.path, success: true,
                                            error: nil, duration: Date().timeIntervalSince(started),
                                            producedFiles: produced, log: r.log, attempts: attempt)
             } catch {

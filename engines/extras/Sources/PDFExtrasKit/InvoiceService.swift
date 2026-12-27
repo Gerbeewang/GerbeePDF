@@ -7,7 +7,6 @@ import PDFConvertKit
 import Vision
 import CoreGraphics
 import AppKit
-import PDFExtrasKit
 
 /// #16 发票 / 单据智能识别与拼版。
 public enum InvoiceService {
@@ -267,7 +266,7 @@ public enum InvoiceService {
             for idx in start..<end {
                 let info = ordered[idx]
                 let slot = idx - start
-                var cell = geom.cellRect(slot: slot)
+                let cell = geom.cellRect(slot: slot)
                 guard let d = try? doc(for: info.sourcePath),
                       let page = d.page(at: min(max(0, info.pageIndex), max(0, d.pageCount - 1))) else { continue }
                 // 标签区（发票号 + 金额）

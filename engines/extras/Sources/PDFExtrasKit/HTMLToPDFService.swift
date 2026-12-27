@@ -86,7 +86,6 @@ public final class HTMLToPDFService: NSObject, WKNavigationDelegate {
 
     private func run(htmlURL: URL, outputURL: URL, options: Options, progress: ProgressHandler?) async throws -> Result {
         let config = WKWebViewConfiguration()
-        config.preferences.javaScriptEnabled = options.allowJavaScript
         config.defaultWebpagePreferences.allowsContentJavaScript = options.allowJavaScript
         // 自定义 scheme handler 拦截文件读取：只允许 html 所在目录内的文件
         let baseDir = htmlURL.deletingLastPathComponent().standardizedFileURL

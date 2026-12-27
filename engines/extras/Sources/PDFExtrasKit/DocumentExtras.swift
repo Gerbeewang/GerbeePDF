@@ -1837,7 +1837,6 @@ public enum PDFCompareService {
         for (pi, pair) in pairs.enumerated() {
             let leftPage = pair.leftIndex.flatMap { leftDoc.page(at: $0) }
             let rightPage = pair.rightIndex.flatMap { rightDoc.page(at: $0) }
-            let displayIndex = pair.leftIndex ?? pair.rightIndex ?? pi
             guard let lp = leftPage, let rp = rightPage else {
                 changed += 1
                 let onlyLeft = rightPage == nil && leftPage != nil

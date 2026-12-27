@@ -196,6 +196,73 @@ final class WorkflowBatchTests: XCTestCase {
         XCTAssertEqual(outlined.pageCount, 2)
     }
 
+    func testMergeSplitMoveCopySteps() throws {
+        let dir = tmp.appendingPathComponent("steps")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let a = dir.appendingPathComponent("a.pdf"), b = dir.appendingPathComponent("b.pdf"), extra = dir.appendingPathComponent("extra.pdf")
+        try Self.makePDF(a, pages: 2); try Self.makePDF(b, pages: 2); try Self.makePDF(extra, pages: 1)
+        let outDir = tmp.appendingPathComponent("steps-out")
+        // merge 步骤：把额外文件合并进来
+        let mergeOut = outDir.appendingPathComponent("merged.pdf")
+        let rMerge = try PDFWorkflowRunner.run(inputURL: a, outputURL: mergeOut,
+                                               steps: [.merge(inputs: [extra.path])])
+        let mergedDoc = try PDFDocumentService.open(url: mergeOut)
+        XCTAssertEqual(mergedDoc.pageCount, 3, "merge 应把当前文档与额外输入合并")
+        XCTAssertTrue(rMerge.log.joined().contains("合并"))
+        // split 步骤：按每页拆分
+        let splitOutDir = outDir.appendingPathComponent("split-base")
+        let splitWorkDir = outDir.appendingPathComponent("split-work")
+        try FileManager.default.createDirectory(at: splitWorkDir, withIntermediateDirectories: true)
+        let splitBase = splitWorkDir.appendingPathComponent("split-src.pdf")
+        let rSplit = try PDFWorkflowRunner.run(inputURL: a, outputURL: splitBase, steps: [.split(mode: "each", n: 1)])
+        let splitFiles = rSplit.producedFiles.filter { $0.path.contains("拆分") && $0.lastPathComponent.hasPrefix("a-") }
+        XCTAssertGreaterThanOrEqual(splitFiles.count, 2, "split 步骤应产出拆分的文件")
+        _ = splitOutDir
+        // move 步骤
+        let moveDest = outDir.appendingPathComponent("moved")
+        let moveBase = outDir.appendingPathComponent("move-work.pdf")
+        let rMove = try PDFWorkflowRunner.run(inputURL: a, outputURL: moveBase, steps: [.move(destination: moveDest.path)])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rMove.finalURL.path), "move 结果应存在于目标目录")
+        XCTAssertTrue(rMove.finalURL.path.hasPrefix(moveDest.path), "move 终态文件应位于目标目录")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: moveBase.path), "move 后原输出位置不应残留")
+        // copy 步骤
+        let copyDest = outDir.appendingPathComponent("copied")
+        let copyBase = outDir.appendingPathComponent("copy-work.pdf")
+        let rCopy = try PDFWorkflowRunner.run(inputURL: a, outputURL: copyBase, steps: [.copy(destination: copyDest.path)])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copyBase.path), "copy 应保留原输出")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rCopy.finalURL.path))
+        XCTAssertTrue(rCopy.finalURL.path.hasPrefix(copyDest.path), "copy 终态文件应位于目标目录")
+        XCTAssertTrue(rCopy.producedFiles.contains { $0.path == rCopy.finalURL.path })
+    }
+
+    func testMergeSplitMoveCopyInBatchRunner() throws {
+        let dir = tmp.appendingPathComponent("batch-steps")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let a = dir.appendingPathComponent("a.pdf")
+        try Self.makePDF(a, pages: 2)
+        let outDir = tmp.appendingPathComponent("batch-steps-out")
+        // 批处理中 move 步骤
+        let wf = WorkflowDefinition(name: "move", steps: [.grayscale, .move(destination: outDir.appendingPathComponent("moved").path)])
+        let summary = WorkflowBatchRunner.run(inputs: [a], workflow: wf,
+                                              options: .init(outputDirectory: outDir, naming: .suffix))
+        XCTAssertEqual(summary.succeeded, 1)
+        let outPath = summary.outcomes.first?.outputPath ?? ""
+        XCTAssertTrue(outPath.contains("moved"), "批处理 move 结果路径应在目标目录，实际：\(outPath)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outPath))
+        // 批处理中 split 步骤
+        let wfSplit = WorkflowDefinition(name: "split", steps: [.split(mode: "each", n: 1)])
+        let s2 = WorkflowBatchRunner.run(inputs: [a], workflow: wfSplit,
+                                         options: .init(outputDirectory: outDir.appendingPathComponent("split-out"), naming: .suffix))
+        XCTAssertEqual(s2.succeeded, 1)
+        let produced = s2.outcomes.first?.producedFiles ?? []
+        XCTAssertTrue(produced.contains { $0.contains("拆分") }, "批处理 split 应产出拆分文件，实际：\(produced)")
+        // 批处理中 merge 步骤（额外输入不存在时应仍能成功，不崩溃）
+        let wfMerge = WorkflowDefinition(name: "merge", steps: [.merge(inputs: [])])
+        let s3 = WorkflowBatchRunner.run(inputs: [a], workflow: wfMerge,
+                                         options: .init(outputDirectory: outDir.appendingPathComponent("merge-out"), naming: .suffix))
+        XCTAssertEqual(s3.succeeded, 1)
+    }
+
     func testCollectInputsFolderAndRecursive() throws {
         let root = tmp.appendingPathComponent("tree")
         let sub = root.appendingPathComponent("sub")

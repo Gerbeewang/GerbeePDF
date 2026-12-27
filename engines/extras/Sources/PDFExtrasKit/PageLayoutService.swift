@@ -376,7 +376,7 @@ public enum PageLayoutService {
             let userRectFull = page.rotation == 0
                 ? displayRectToMediaRect(cropDisplay, page: page)
                 : userSpaceRect(fromDisplay: cropDisplay, displaySize: disp, rotation: rot).offsetBy(dx: currentMedia.minX, dy: currentMedia.minY)
-            var media = userRectFull.intersection(currentMedia)
+            let media = userRectFull.intersection(currentMedia)
             guard !media.isNull, media.width > 1, media.height > 1 else {
                 throw PDFEngineError.invalidSelection("裁剪区域与页面区域无交集")
             }

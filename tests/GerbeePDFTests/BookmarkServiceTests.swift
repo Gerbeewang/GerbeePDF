@@ -138,7 +138,7 @@ final class BookmarkServiceTests: XCTestCase {
         let pdf = tmp.appendingPathComponent("headings.pdf")
         var box = CGRect(x: 0, y: 0, width: 595, height: 842)
         let ctx = CGContext(pdf as CFURL, mediaBox: &box, nil)!
-        for (i, title) in ["报告标题", "第一章 背景", "第二章 方法"].enumerated() {
+        for (_, title) in ["报告标题", "第一章 背景", "第二章 方法"].enumerated() {
             ctx.beginPDFPage(nil)
             ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); ctx.fill(box)
             let a = NSAttributedString(string: title, attributes: [.font: NSFont.boldSystemFont(ofSize: 24)])

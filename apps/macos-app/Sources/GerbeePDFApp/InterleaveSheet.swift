@@ -95,8 +95,8 @@ struct InterleaveSheet: View {
             evenCount = (try? PDFDocumentService.open(url: e, password: evenPWD.isEmpty ? state.currentPassword : evenPWD).pageCount) ?? 0
         }
         guard oddCount > 0, evenCount > 0 else {
-            if let o = oddURL, oddCount == 0 { planError = "无法打开奇数页文档（或需要密码）" }
-            if let e = evenURL, evenCount == 0 { planError = "无法打开偶数页文档（或需要密码）" }
+            if oddURL != nil, oddCount == 0 { planError = "无法打开奇数页文档（或需要密码）" }
+            if evenURL != nil, evenCount == 0 { planError = "无法打开偶数页文档（或需要密码）" }
             return
         }
         do {

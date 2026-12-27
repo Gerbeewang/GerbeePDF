@@ -609,7 +609,7 @@ struct BookmarkSheet: View {
                     newTitle = ""
                 }
                 Button("子书签") {
-                    guard !newTitle.isEmpty, let last = items.last else { return }
+                    guard !newTitle.isEmpty, items.last != nil else { return }
                     let child = BookmarkItem(title: newTitle, pageIndex: state.currentPageIndex)
                     let idx = items.count - 1
                     items[idx].children.append(child)

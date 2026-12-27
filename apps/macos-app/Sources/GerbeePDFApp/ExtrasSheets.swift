@@ -79,7 +79,7 @@ struct ExtractImagesSheet: View {
                         }
                         Spacer()
                         if let url = img.fileURL {
-                            Text(ByteCountFormatter.string(fromByteCount: Int64(max(0, (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? img.byteSize) ?? img.byteSize), countStyle: .file))
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(max(0, (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? img.byteSize)), countStyle: .file))
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
                     }.padding(.vertical, 2)
@@ -1134,13 +1134,14 @@ struct RepairSheet: View {
             panel.directoryURL = url.deletingLastPathComponent()
             panel.nameFieldStringValue = url.deletingPathExtension().lastPathComponent + (diagnoseOnly ? "-诊断报告.json" : "-修复.pdf")
             guard panel.runModal() == .OK, let out = panel.url else { return }
+            let onlyDiagnose = diagnoseOnly
             state.runTask("正在处理…", onSuccess: { _ in
-                if !diagnoseOnly {
+                if !onlyDiagnose {
                     Task { @MainActor in state.open(url: out, password: password) }
                 }
             }) { progress in
                 let r = try PDFRepairService.repair(url: url, outputURL: out, options: options, progress: progress)
-                if diagnoseOnly {
+                if onlyDiagnose {
                     try r.report.jsonText().write(to: out, atomically: true, encoding: .utf8)
                     return "诊断报告已导出：\(out.lastPathComponent)"
                 }
