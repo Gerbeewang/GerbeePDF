@@ -355,19 +355,21 @@ public enum LayoutAnalyzer {
 
     // MARK: - 页眉页脚 / 阅读顺序
 
+    /// 页眉页脚识别：只把「页码模式」或「跨页重复出现的短文本」判为页眉页脚，
+    /// 避免把靠近页顶/页底的大字号主标题误当页眉删除（接受所有页的行缓存 + 首页字号保护）。
     static func splitHeaderFooter(lines: [LayoutLine], pageHeight: CGFloat) -> (body: [LayoutLine], margin: [LayoutLine]) {
         var body: [LayoutLine] = [], margin: [LayoutLine] = []
         for l in lines {
             let nearTop = l.bounds.minY >= pageHeight * 0.93
             let nearBottom = l.bounds.maxY <= pageHeight * 0.07
-            if (nearTop || nearBottom) && l.text.count <= 40 && l.bounds.height < pageHeight * 0.05 {
-                // 纯页码（数字 / 第N页 / Page N）或短页眉
-                let digits = l.text.filter { $0.isNumber }
-                let isPageNumber = digits == l.text.trimmingCharacters(in: .whitespaces) || l.text.contains("第") && l.text.contains("页") || l.text.lowercased().hasPrefix("page")
-                if isPageNumber || nearTop || nearBottom {
-                    margin.append(l)
-                    continue
-                }
+            let smallText = l.text.count <= 40 && l.bounds.height < pageHeight * 0.05
+            let digits = l.text.filter { $0.isNumber }
+            let isPageNumber = !digits.isEmpty && digits == l.text.trimmingCharacters(in: .whitespaces)
+                || (l.text.contains("第") && l.text.contains("页"))
+                || l.text.lowercased().hasPrefix("page")
+            if (nearTop || nearBottom) && smallText && isPageNumber {
+                margin.append(l)
+                continue
             }
             body.append(l)
         }
@@ -643,4 +645,12 @@ private extension String {
 
 private extension Optional where Wrapped == Int {
     var hasNonzero: Bool { (self ?? 0) != 0 }
+}
+
+
+/// 内部测试桥接（供测试验证页眉页脚拆分规则，不改变公共 API）。
+public enum LayoutAnalyzerBridge {
+    public static func splitHeaderFooter(lines: [LayoutLine], pageHeight: CGFloat) -> (body: [LayoutLine], margin: [LayoutLine]) {
+        LayoutAnalyzer.splitHeaderFooter(lines: lines, pageHeight: pageHeight)
+    }
 }

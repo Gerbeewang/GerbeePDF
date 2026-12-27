@@ -23,6 +23,7 @@ struct StructuredDataSheet: View {
     @State private var stats = ""
     @State private var selectedTable = 0
     @State private var editableRows: [[String]] = []
+    @State private var sheetPerTable = false
 
     private var pageIndices: [Int]? { scope == 1 ? [state.currentPageIndex] : nil }
 
@@ -53,6 +54,7 @@ struct StructuredDataSheet: View {
             HStack {
                 Button(mode == 0 ? "识别表格" : "提取键值") { runExtract() }.disabled(state.documentURL == nil || working)
                 if working { ProgressView().controlSize(.small) }
+                if mode == 0 { Toggle("每张表导出独立文件", isOn: $sheetPerTable).font(.caption2) }
                 Text(stats).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("取消") { dismiss() }
@@ -170,6 +172,29 @@ struct StructuredDataSheet: View {
     }
 
     private func export() {
+        if mode == 0 && sheetPerTable {
+            // 每张表导出独立文件（按所选格式）到目录
+            let panel = NSOpenPanel()
+            panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+            panel.prompt = "导出到此目录"
+            if let dir = state.outputAnchorURL?.deletingLastPathComponent() { panel.directoryURL = dir }
+            guard panel.runModal() == .OK, let dir = panel.url else { return }
+            do {
+                let ext = format.fileExtension
+                let base = state.outputAnchorURL?.deletingPathExtension().lastPathComponent ?? "data"
+                for (i, table) in tables.enumerated() {
+                    let out = PDFDocumentService.uniqueFileURL(directory: dir, baseName: "\(base)-表\(i + 1)", ext: ext)
+                    switch format {
+                    case .csv: try TabularExport.csvString(rows: table.rows).write(to: out, atomically: true, encoding: .utf8)
+                    case .xls: try TabularExport.spreadsheetML(tables: [table]).write(to: out, atomically: true, encoding: .utf8)
+                    case .json: try TabularExport.jsonData(tables: [table]).write(to: out)
+                    }
+                }
+                state.showToast("已导出 \(tables.count) 个表格文件到 \(dir.lastPathComponent)")
+                dismiss()
+            } catch { state.errorMessage = error.localizedDescription }
+            return
+        }
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         let ext = format.fileExtension

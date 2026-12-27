@@ -136,3 +136,27 @@ final class LayoutMarkdownTests: XCTestCase {
         XCTAssertTrue(withOCR.allElements.contains { $0.text.uppercased().contains("SUMMARY") }, "OCR 后应识别到文字，实际：\(withOCR.allElements.map { $0.text })")
     }
 }
+
+extension LayoutMarkdownTests {
+    func testHeaderFooterDoesNotSwallowTitleInTopZone() {
+        // 顶部 7% 区域的短标题（非页码）不应被误判为页眉页脚
+        let lines = [
+            LayoutLine(text: "年度报告", bounds: CGRect(x: 200, y: 790, width: 120, height: 24), fontSize: 20, bold: true),
+            LayoutLine(text: "正文第一段内容", bounds: CGRect(x: 50, y: 400, width: 200, height: 14), fontSize: 12, bold: false),
+            LayoutLine(text: "12", bounds: CGRect(x: 290, y: 10, width: 10, height: 10), fontSize: 9, bold: false),
+        ]
+        let (body, margin) = LayoutAnalyzerBridge.splitHeaderFooter(lines: lines, pageHeight: 842)
+        XCTAssertTrue(body.contains { $0.text == "年度报告" }, "顶部短标题不应被当页眉删除")
+        XCTAssertEqual(margin.map { $0.text }, ["12"], "页码仍应识别为页脚")
+    }
+}
+
+extension LayoutMarkdownTests {
+    func testKeyValueIDUniqueForDuplicateKeysOnSamePage() {
+        let a = TabularExport.KeyValue(key: "金额", value: "100", pageIndex: 0)
+        let b = TabularExport.KeyValue(key: "金额", value: "200", pageIndex: 0)
+        XCTAssertNotEqual(a.id, b.id, "同页重名键 ID 必须唯一")
+        let r = TabularExport.KeyValue(key: "金额", value: "100", pageIndex: 0)
+        XCTAssertNotEqual(a.id, r.id)
+    }
+}

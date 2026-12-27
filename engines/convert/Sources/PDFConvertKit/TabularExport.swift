@@ -28,13 +28,23 @@ public enum TabularExport {
 
     /// 键值对（发票 / 订单等）。
     public struct KeyValue: Codable, Sendable, Equatable, Identifiable {
-        public var id: String { "\(key)-\(pageIndex)" }
+        /// 稳定唯一 ID（同页重名键也不冲突，避免 SwiftUI Table 身份碰撞）
+        public var id: String
         public var key: String
         public var value: String
         public var pageIndex: Int
         public var confidence: Double
-        public init(key: String, value: String, pageIndex: Int = 0, confidence: Double = 0.9) {
-            self.key = key; self.value = value; self.pageIndex = pageIndex; self.confidence = confidence
+        public init(id: String = UUID().uuidString, key: String, value: String, pageIndex: Int = 0, confidence: Double = 0.9) {
+            self.id = id; self.key = key; self.value = value; self.pageIndex = pageIndex; self.confidence = confidence
+        }
+        enum CodingKeys: String, CodingKey { case id, key, value, pageIndex, confidence }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+            key = try c.decode(String.self, forKey: .key)
+            value = try c.decode(String.self, forKey: .value)
+            pageIndex = try c.decodeIfPresent(Int.self, forKey: .pageIndex) ?? 0
+            confidence = try c.decodeIfPresent(Double.self, forKey: .confidence) ?? 0.9
         }
     }
 
