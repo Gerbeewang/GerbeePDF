@@ -628,6 +628,64 @@ private struct PageSizePreview: View {
     }
 }
 
+// MARK: - 拼版预览画布
+
+struct ImpositionPreviewCanvas: View {
+    let preview: ImpositionPreview
+
+    var body: some View {
+        if preview.sheets.isEmpty {
+            Text("没有可预览的页面").font(.caption).foregroundStyle(.secondary)
+        } else {
+            ScrollView(.horizontal, showsIndicators: true) {
+                HStack(spacing: 12) {
+                    ForEach(preview.sheets, id: \.sheetIndex) { sheet in
+                        GeometryReader { geo in
+                            let scale = min(geo.size.width / max(1, sheet.size.width), geo.size.height / max(1, sheet.size.height))
+                            let w = sheet.size.width * scale
+                            let h = sheet.size.height * scale
+                            ZStack(alignment: .topLeading) {
+                                Rectangle().fill(Color.white).frame(width: w, height: h)
+                                    .shadow(radius: 1)
+                                ForEach(Array(sheet.cells.enumerated()), id: \.offset) { _, cell in
+                                    let cellView = CGRect(x: cell.rect.minX * scale,
+                                                          y: (sheet.size.height - cell.rect.maxY) * scale,
+                                                          width: cell.rect.width * scale,
+                                                          height: cell.rect.height * scale)
+                                    Rectangle()
+                                        .stroke(Color.accentColor.opacity(0.55), lineWidth: 0.8)
+                                        .frame(width: cellView.width, height: cellView.height)
+                                        .overlay(Text(cell.pageIndex.map { "\($0 + 1)" } ?? "白")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(cell.pageIndex == nil ? Color.secondary : Color.accentColor))
+                                        .position(x: cellView.midX, y: cellView.midY)
+                                }
+                                ForEach(sheet.foldLinesVerticalX, id: \.self) { x in
+                                    Path { p in
+                                        p.move(to: CGPoint(x: x * scale, y: 0))
+                                        p.addLine(to: CGPoint(x: x * scale, y: h))
+                                    }.stroke(Color.orange, style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                                }
+                                ForEach(sheet.foldLinesHorizontalY, id: \.self) { y in
+                                    Path { p in
+                                        p.move(to: CGPoint(x: 0, y: (sheet.size.height - y) * scale))
+                                        p.addLine(to: CGPoint(x: w, y: (sheet.size.height - y) * scale))
+                                    }.stroke(Color.orange, style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                                }
+                            }
+                        }
+                        .frame(width: 150, height: 200)
+                        .overlay(alignment: .bottom) {
+                            Text("第 \(sheet.sheetIndex + 1) 张").font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                }.padding(8)
+            }
+            Text("页序：\(preview.pageOrderText)").font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+        }
+    }
+}
+
 // MARK: - N 合 1
 
 struct NUpSheet: View {
@@ -635,63 +693,114 @@ struct NUpSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var columns = 2
     @State private var rows = 2
+    @State private var paperChoice = 0   // 0 A4 1 A3 2 A5 3 Letter 4 自定义
     @State private var landscape = false
-    @State private var gap: Double = 8
-    @State private var margin: Double = 24
+    @State private var gapMM: Double = 3
+    @State private var marginMM: Double = 8
     @State private var drawBorder = true
     @State private var showPageNumbers = false
+    @State private var drawCropMarks = false
+    @State private var drawRegistration = false
+    @State private var autoRotate = true
+    @State private var rangeKind = 0    // 0 全部 1 自定义
+    @State private var customRange = ""
+    @State private var customW = "210"; @State private var customH = "297"
 
     private var perSheet: Int { max(1, columns * rows) }
+    private var totalPages: Int { state.summary?.pageCount ?? 0 }
+
+    private var paperSize: CGSize {
+        switch paperChoice {
+        case 1: return CGSize(width: 841.89, height: 1190.55)
+        case 2: return CGSize(width: 419.53, height: 595.28)
+        case 3: return CGSize(width: 612, height: 792)
+        case 4:
+            return CGSize(width: LengthUnit.mm.toPoints(Double(customW) ?? 210),
+                          height: LengthUnit.mm.toPoints(Double(customH) ?? 297))
+        default: return CGSize(width: 595.28, height: 841.89)
+        }
+    }
+
+    private var currentOptions: PageLayoutService.NUpOptions {
+        var pageIndices: [Int]?
+        if rangeKind == 1, let groups = try? PDFDocumentService.parsePageRanges(customRange) {
+            pageIndices = groups.flatMap { $0 }
+        }
+        return PageLayoutService.NUpOptions(columns: columns, rows: rows, paperSize: paperSize,
+                                            landscape: landscape, gap: LengthUnit.mm.toPoints(gapMM),
+                                            margin: LengthUnit.mm.toPoints(marginMM),
+                                            drawBorder: drawBorder, showPageNumbers: showPageNumbers,
+                                            drawCropMarks: drawCropMarks,
+                                            drawRegistration: drawRegistration,
+                                            autoRotate: autoRotate, pageIndices: pageIndices)
+    }
+
+    private var preview: ImpositionPreview {
+        ImpositionPreview.nUp(totalPages: max(1, totalPages), options: currentOptions)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("N 合 1（每张纸多页）").font(.title2.bold())
-            Text("把多页缩排放到一张纸上，适合打印讲义、资料。").font(.callout).foregroundStyle(.secondary)
+            Text("把多页缩排放到一张纸上，适合打印讲义、资料；支持 mm 输入、自动旋转与印前裁切线/套准标记。").font(.callout).foregroundStyle(.secondary)
             HStack {
                 Text("每行"); TextField("2", value: $columns, format: .number).frame(width: 50)
                 Text("页 × 每列"); TextField("2", value: $rows, format: .number).frame(width: 50)
                 Text("页 = 每张 \(perSheet) 页").foregroundStyle(.secondary)
+                Spacer()
+                Picker("纸张", selection: $paperChoice) {
+                    Text("A4").tag(0); Text("A3").tag(1); Text("A5").tag(2); Text("Letter").tag(3); Text("自定义").tag(4)
+                }.frame(width: 170)
+                Picker("方向", selection: $landscape) {
+                    Text("纵向").tag(false); Text("横向").tag(true)
+                }.labelsHidden().frame(width: 90)
+            }
+            if paperChoice == 4 {
+                HStack {
+                    Text("纸张宽"); TextField("210", text: $customW).frame(width: 60); Text("mm")
+                    Text("高"); TextField("297", text: $customH).frame(width: 60); Text("mm")
+                }
             }
             HStack {
-                Text("输出纸张"); Picker("", selection: $landscape) {
-                    Text("A4 纵向").tag(false); Text("A4 横向").tag(true)
-                }.labelsHidden()
+                Text("页间距"); TextField("3", value: $gapMM, format: .number).frame(width: 56); Text("mm")
+                Text("外边距"); TextField("8", value: $marginMM, format: .number).frame(width: 56); Text("mm")
             }
             HStack {
-                Text("页间距"); TextField("8", value: $gap, format: .number).frame(width: 60)
-                Text("外边距"); TextField("24", value: $margin, format: .number).frame(width: 60)
-                Text("pt")
+                Toggle("自动旋转", isOn: $autoRotate)
+                Toggle("绘制页框", isOn: $drawBorder)
+                Toggle("显示页码", isOn: $showPageNumbers)
+            }.font(.callout)
+            HStack {
+                Toggle("裁切线", isOn: $drawCropMarks)
+                Toggle("套准标记", isOn: $drawRegistration)
+            }.font(.callout)
+            HStack {
+                Picker("页范围", selection: $rangeKind) {
+                    Text("全部页面").tag(0); Text("自定义").tag(1)
+                }.frame(width: 150)
+                if rangeKind == 1 { TextField("如 1-3,5", text: $customRange).textFieldStyle(.roundedBorder).frame(width: 110) }
             }
-            Toggle("绘制页框", isOn: $drawBorder)
-            Toggle("显示每页页码", isOn: $showPageNumbers)
-            Text("快捷键：2×1 / 2×2（4 合 1）/ 3×2（6 合 1）常用组合。").font(.caption).foregroundStyle(.secondary)
+            Text("排布预览（第 1 张纸；共 \(preview.sheets.count) 张）").font(.caption).foregroundStyle(.secondary)
+            ImpositionPreviewCanvas(preview: preview).frame(height: 230)
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("生成 N 合 1 PDF") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
             }
-        }.padding(22).frame(width: 540)
+        }.padding(22).frame(width: 640, height: 580)
     }
 
     private func run() {
         guard let url = state.documentURL else { return }
-        let options = PageLayoutService.NUpOptions(columns: columns, rows: rows, landscape: landscape,
-                                                   gap: CGFloat(gap), margin: CGFloat(margin),
-                                                   drawBorder: drawBorder, showPageNumbers: showPageNumbers)
+        let options = currentOptions
         let out = state.makeWorkingSnapshotURL(prefix: "nup")
         let password = state.currentPassword
-        let sheetCount = perSheet   // 后台闭包只读局部常量（主线程隔离的视图状态不能跨并发域引用）
+        let sheetCount = perSheet
         dismiss()
         state.runTask("正在拼版…", onSuccess: { _ in
             Task { @MainActor in
-                state.openEditedResult(
-                    url: out,
-                    password: password,
-                    actionName: "\(sheetCount) 合 1 拼版",
-                    keepingPage: 0,
-                    keepSaveTarget: true,
-                    markUnsaved: true
-                )
+                state.openEditedResult(url: out, password: password, actionName: "\(sheetCount) 合 1 拼版",
+                                       keepingPage: 0, keepSaveTarget: true, markUnsaved: true)
             }
         }) { progress in
             try PageLayoutService.nUp(url: url, options: options, outputURL: out, password: password, progress: progress)
@@ -706,54 +815,87 @@ struct BookletSheet: View {
     @EnvironmentObject var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var landscape = true
-    @State private var margin: Double = 0
-    @State private var gap: Double = 0
+    @State private var marginMM: Double = 0
+    @State private var gapMM: Double = 0
     @State private var drawBorder = false
+    @State private var pagesPerSheet = 2
+    @State private var drawFoldLine = true
+    @State private var drawCropMarks = false
+    @State private var autoRotate = true
+    @State private var rangeKind = 0
+    @State private var customRange = ""
+
+    private var totalPages: Int { state.summary?.pageCount ?? 0 }
+
+    private var options: PageLayoutService.BookletOptions {
+        var pageIndices: [Int]?
+        if rangeKind == 1, let groups = try? PDFDocumentService.parsePageRanges(customRange) {
+            pageIndices = groups.flatMap { $0 }
+        }
+        return PageLayoutService.BookletOptions(landscape: landscape,
+                                                gap: LengthUnit.mm.toPoints(gapMM),
+                                                margin: LengthUnit.mm.toPoints(marginMM),
+                                                drawBorder: drawBorder,
+                                                pagesPerSheet: pagesPerSheet,
+                                                pageIndices: pageIndices,
+                                                drawFoldLine: drawFoldLine,
+                                                drawCropMarks: drawCropMarks,
+                                                autoRotate: autoRotate)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("生成小册子（对折装订）").font(.title2.bold())
-            Text("按“对折骑马钉”顺序重排页面：每张纸左右各一页，双面打印后对折即可装订成册。页数会自动补足到 4 的倍数（补白页）。").font(.callout).foregroundStyle(.secondary)
-            Text("当前文档共 \(state.summary?.pageCount ?? 0) 页 → 补足为 \(((state.summary?.pageCount ?? 0) + 3) / 4 * 4) 页（\(((state.summary?.pageCount ?? 0) + 3) / 4) 张纸，双面）").font(.caption).foregroundStyle(.secondary)
-            Picker("输出纸张", selection: $landscape) {
+            Text("按骑马钉顺序重排页面：2 页/张为每张纸左右各一页；4 页/张为一张纸正反 4 页（页序 8,1,2,7 / 6,3,4,5）。双面打印后对折即可装订。").font(.callout).foregroundStyle(.secondary)
+            Picker("每张页数", selection: $pagesPerSheet) {
+                Text("2 页/张（对折）").tag(2)
+                Text("4 页/张（2×2）").tag(4)
+            }.pickerStyle(.segmented).frame(width: 320)
+            Picker("纸张", selection: $landscape) {
                 Text("A4 横向（推荐，对折成 A5）").tag(true)
                 Text("A4 纵向").tag(false)
             }.pickerStyle(.segmented)
             HStack {
-                Text("页间距"); TextField("0", value: $gap, format: .number).frame(width: 60)
-                Text("外边距"); TextField("0", value: $margin, format: .number).frame(width: 60)
+                Text("页间距"); TextField("0", value: $gapMM, format: .number).frame(width: 56); Text("mm")
+                Text("外边距"); TextField("0", value: $marginMM, format: .number).frame(width: 56); Text("mm")
+                Picker("范围", selection: $rangeKind) {
+                    Text("全部").tag(0); Text("自定义").tag(1)
+                }.frame(width: 110)
+                if rangeKind == 1 { TextField("1-8", text: $customRange).textFieldStyle(.roundedBorder).frame(width: 70) }
             }
-            Toggle("绘制页框（打印对齐参考）", isOn: $drawBorder)
+            HStack {
+                Toggle("折线", isOn: $drawFoldLine)
+                Toggle("裁切线", isOn: $drawCropMarks)
+                Toggle("自动旋转", isOn: $autoRotate)
+                Toggle("页框", isOn: $drawBorder)
+            }.font(.callout)
+            let pv = ImpositionPreview.booklet(totalPages: max(1, totalPages), options: options)
+            Text("页序预览（共 \(pv.sheets.count) 张纸）").font(.caption).foregroundStyle(.secondary)
+            ImpositionPreviewCanvas(preview: pv).frame(height: 220)
             Text("提示：先用普通打印机双面（长边翻转）打印，再沿中线对折，按页码顺序装订。").font(.caption).foregroundStyle(.orange)
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
                 Button("生成小册子") { run() }.buttonStyle(.borderedProminent).disabled(state.documentURL == nil)
             }
-        }.padding(22).frame(width: 560)
+        }.padding(22).frame(width: 640, height: 600)
     }
 
     private func run() {
         guard let url = state.documentURL else { return }
-        let options = PageLayoutService.BookletOptions(landscape: landscape, gap: CGFloat(gap),
-                                                       margin: CGFloat(margin), drawBorder: drawBorder)
+        let opts = options
         let out = state.makeWorkingSnapshotURL(prefix: "booklet")
         let password = state.currentPassword
+        let per = pagesPerSheet
         dismiss()
         state.runTask("正在生成小册子…", onSuccess: { _ in
             Task { @MainActor in
-                state.openEditedResult(
-                    url: out,
-                    password: password,
-                    actionName: "生成小册子",
-                    keepingPage: 0,
-                    keepSaveTarget: true,
-                    markUnsaved: true
-                )
+                state.openEditedResult(url: out, password: password, actionName: "生成小册子",
+                                       keepingPage: 0, keepSaveTarget: true, markUnsaved: true)
             }
         }) { progress in
-            let padded = try PageLayoutService.makeBooklet(url: url, options: options, outputURL: out, password: password, progress: progress)
-            return "小册子已生成（共 \(padded) 页 → \(padded / 4) 张纸双面，⌘Z 撤销，⌘S 保存）"
+            let padded = try PageLayoutService.makeBooklet(url: url, options: opts, outputURL: out, password: password, progress: progress)
+            return "小册子已生成（共 \(padded) 页，每张 \(per) 页，⌘Z 撤销，⌘S 保存）"
         }
     }
 }

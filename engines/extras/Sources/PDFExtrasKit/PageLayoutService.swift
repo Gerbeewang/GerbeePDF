@@ -6,6 +6,176 @@ import PDFKit
 import CoreGraphics
 import AppKit
 
+// MARK: - 公共纸张几何（供 N 合 1 / 小册子 / 出血 / 发票拼版复用）
+
+/// 印前标记绘制（裁切线 / 折线 / 套准十字 / 色标 / 页面信息）。
+/// 与 #7 出血位共用；所有坐标由调用方以 pt 传入。
+public enum MarkDrawer {
+
+    public enum CropMarkStyle: String, CaseIterable, Sendable, Codable {
+        case corner      // 四角 L 形短线
+        case cornerAndMid // 四角 + 四边中点
+        public var displayName: String { self == .corner ? "四角裁切线" : "四角 + 四边中点" }
+    }
+
+    /// 画裁切线（成品区之外，长度 3–5mm、线宽 0.25pt、100% K，不进入成品区）。
+    /// - Parameters:
+    ///   - trimRect: 成品区（输出页坐标系，pt）
+    ///   - pageRect: 整张输出页（含标记区）
+    ///   - length: 裁切线长度（pt，默认 3mm ≈ 8.5pt）
+    ///   - offset: 裁切线距成品区的偏移（pt，默认 1.5mm ≈ 4.25pt）
+    ///   - lineWidth: 线宽（pt，默认 0.25）
+    public static func drawCropMarks(trimRect: CGRect, pageRect: CGRect, context ctx: CGContext,
+                                     length: CGFloat = LengthUnit.mm.toPoints(3),
+                                     offset: CGFloat = LengthUnit.mm.toPoints(1.5),
+                                     lineWidth: CGFloat = 0.25,
+                                     style: CropMarkStyle = .corner) {
+        ctx.saveGState()
+        ctx.setStrokeColor(CGColor(gray: 0, alpha: 1))
+        ctx.setLineWidth(lineWidth)
+        let l = max(2, length)
+        let o = max(0, offset)
+        // 四角
+        addCornerMarks(trimRect: trimRect, pageRect: pageRect, context: ctx, length: l, offset: o)
+        if style == .cornerAndMid {
+            let midX = trimRect.midX, midY = trimRect.midY
+            // 上边中点竖直短线（在成品区外，向上）
+            drawLine(ctx, CGPoint(x: midX, y: trimRect.maxY + o), CGPoint(x: midX, y: trimRect.maxY + o + l))
+            drawLine(ctx, CGPoint(x: midX, y: trimRect.minY - o), CGPoint(x: midX, y: trimRect.minY - o - l))
+            drawLine(ctx, CGPoint(x: trimRect.minX - o, y: midY), CGPoint(x: trimRect.minX - o - l, y: midY))
+            drawLine(ctx, CGPoint(x: trimRect.maxX + o, y: midY), CGPoint(x: trimRect.maxX + o + l, y: midY))
+        }
+        ctx.restoreGState()
+    }
+
+    private static func addCornerMarks(trimRect: CGRect, pageRect: CGRect, context ctx: CGContext,
+                                       length l: CGFloat, offset o: CGFloat) {
+        // 左下
+        drawLine(ctx, CGPoint(x: trimRect.minX - o, y: trimRect.minY), CGPoint(x: trimRect.minX - o - l, y: trimRect.minY))
+        drawLine(ctx, CGPoint(x: trimRect.minX, y: trimRect.minY - o), CGPoint(x: trimRect.minX, y: trimRect.minY - o - l))
+        // 右下
+        drawLine(ctx, CGPoint(x: trimRect.maxX + o, y: trimRect.minY), CGPoint(x: trimRect.maxX + o + l, y: trimRect.minY))
+        drawLine(ctx, CGPoint(x: trimRect.maxX, y: trimRect.minY - o), CGPoint(x: trimRect.maxX, y: trimRect.minY - o - l))
+        // 左上
+        drawLine(ctx, CGPoint(x: trimRect.minX - o, y: trimRect.maxY), CGPoint(x: trimRect.minX - o - l, y: trimRect.maxY))
+        drawLine(ctx, CGPoint(x: trimRect.minX, y: trimRect.maxY + o), CGPoint(x: trimRect.minX, y: trimRect.maxY + o + l))
+        // 右上
+        drawLine(ctx, CGPoint(x: trimRect.maxX + o, y: trimRect.maxY), CGPoint(x: trimRect.maxX + o + l, y: trimRect.maxY))
+        drawLine(ctx, CGPoint(x: trimRect.maxX, y: trimRect.maxY + o), CGPoint(x: trimRect.maxX, y: trimRect.maxY + o + l))
+    }
+
+    /// 画折线（虚线，位置给定 x / y 坐标，在整页/成品区内）。
+    public static func drawFoldLines(verticalX: [CGFloat] = [], horizontalY: [CGFloat] = [],
+                                     from: CGFloat, to: CGFloat, pageRect: CGRect,
+                                     context ctx: CGContext, lineWidth: CGFloat = 0.25) {
+        ctx.saveGState()
+        ctx.setStrokeColor(CGColor(gray: 0, alpha: 1))
+        ctx.setLineWidth(lineWidth)
+        ctx.setLineDash(phase: 0, lengths: [3, 2])
+        for x in verticalX where x > pageRect.minX && x < pageRect.maxX {
+            drawLine(ctx, CGPoint(x: x, y: from), CGPoint(x: x, y: to))
+        }
+        for y in horizontalY where y > pageRect.minY && y < pageRect.maxY {
+            drawLine(ctx, CGPoint(x: pageRect.minX, y: y), CGPoint(x: pageRect.maxX, y: y))
+        }
+        ctx.restoreGState()
+    }
+
+    /// 画套准十字（圆 + 十字，可放在四角外侧）。
+    public static func drawRegistrationMarks(centers: [CGPoint], radius: CGFloat = LengthUnit.mm.toPoints(2),
+                                             lineWidth: CGFloat = 0.25, context ctx: CGContext) {
+        ctx.saveGState()
+        ctx.setStrokeColor(CGColor(gray: 0, alpha: 1))
+        ctx.setLineWidth(lineWidth)
+        for c in centers {
+            let r = max(2, radius)
+            ctx.strokeEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
+            drawLine(ctx, CGPoint(x: c.x - r * 1.4, y: c.y), CGPoint(x: c.x + r * 1.4, y: c.y))
+            drawLine(ctx, CGPoint(x: c.x, y: c.y - r * 1.4), CGPoint(x: c.x, y: c.y + r * 1.4))
+        }
+        ctx.restoreGState()
+    }
+
+    /// 画色标条（CMYK 小色块，仅作标记，不改变文档色彩空间）。
+    public static func drawColorBar(at origin: CGPoint, blockSize: CGFloat = LengthUnit.mm.toPoints(4),
+                                    context ctx: CGContext) {
+        let patches: [[CGFloat]] = [
+            [0, 0, 0, 1], [1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0],
+            [0, 0, 0, 0.5], [0, 0, 0, 0.25],
+        ]
+        ctx.saveGState()
+        let cs = CGColorSpaceCreateDeviceCMYK()
+        for (i, comps) in patches.enumerated() {
+            if let color = CGColor(colorSpace: cs, components: comps) {
+                ctx.setFillColor(color)
+                ctx.fill(CGRect(x: origin.x + CGFloat(i) * blockSize, y: origin.y, width: blockSize, height: blockSize))
+            }
+        }
+        ctx.restoreGState()
+    }
+
+    /// 画页面信息文字（文件名 / 页码 / 日期等）。
+    public static func drawInfoText(_ text: String, at origin: CGPoint, fontSize: CGFloat = 7,
+                                    context ctx: CGContext) {
+        guard !text.isEmpty else { return }
+        let attr = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: fontSize),
+            .foregroundColor: NSColor.black,
+        ])
+        let line = CTLineCreateWithAttributedString(attr)
+        ctx.saveGState()
+        ctx.textPosition = origin
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
+    }
+
+    private static func drawLine(_ ctx: CGContext, _ a: CGPoint, _ b: CGPoint) {
+        ctx.move(to: a)
+        ctx.addLine(to: b)
+        ctx.strokePath()
+    }
+}
+
+/// 公共纸张几何：输出纸张尺寸、边距/间距、网格格子矩形计算。
+public struct SheetGeometry: Sendable, Equatable {
+    public var paperSize: CGSize
+    public var columns: Int
+    public var rows: Int
+    public var margin: CGFloat
+    public var gap: CGFloat
+    /// 行列排序：默认先左到右，再从上到下。
+    public init(paperSize: CGSize, columns: Int, rows: Int, margin: CGFloat, gap: CGFloat) {
+        self.paperSize = paperSize
+        self.columns = max(1, columns)
+        self.rows = max(1, rows)
+        self.margin = max(0, margin)
+        self.gap = max(0, gap)
+    }
+
+    public var cellSize: CGSize {
+        let w = (paperSize.width - margin * 2 - gap * CGFloat(columns - 1)) / CGFloat(columns)
+        let h = (paperSize.height - margin * 2 - gap * CGFloat(rows - 1)) / CGFloat(rows)
+        return CGSize(width: max(1, w), height: max(1, h))
+    }
+
+    public var isValid: Bool {
+        cellSize.width > 10 && cellSize.height > 10
+    }
+
+    /// 第 slot 个格子的矩形（从左到右、从上到下）。
+    public func cellRect(slot: Int) -> CGRect {
+        let col = slot % columns
+        let rowFromTop = slot / columns
+        let sz = cellSize
+        let x = margin + CGFloat(col) * (sz.width + gap)
+        let y = paperSize.height - margin - CGFloat(rowFromTop + 1) * sz.height - CGFloat(rowFromTop) * gap
+        return CGRect(x: x, y: y, width: sz.width, height: sz.height)
+    }
+
+    /// 整页（输出纸）矩形。
+    public var pageRect: CGRect { CGRect(origin: .zero, size: paperSize) }
+}
+
 /// 页面级扩展操作：裁剪、修改页面尺寸、N 合 1、小册子、海报分块。
 public enum PageLayoutService {
 
@@ -574,7 +744,7 @@ public enum PageLayoutService {
         public var columns: Int
         /// 每列页数
         public var rows: Int
-        /// 输出纸张尺寸（pt）。默认 A4 纵向。
+        /// 输出纸张尺寸（pt，纵向宽高；landscape 时交换）。默认 A4。
         public var paperSize: CGSize
         /// 纸张方向（true 横向）
         public var landscape: Bool
@@ -586,10 +756,22 @@ public enum PageLayoutService {
         public var drawBorder: Bool
         /// 每页下方显示页码
         public var showPageNumbers: Bool
+        /// 裁切线（在格子外/格内边缘？印前裁切线画在格子外侧）
+        public var drawCropMarks: Bool
+        /// 折线（小册子中心折线/分隔线）
+        public var drawFoldLines: Bool
+        /// 套准标记（四角/外侧）
+        public var drawRegistration: Bool
+        /// 自动旋转：页面与格子宽高比相反时旋转 90° 放入
+        public var autoRotate: Bool
+        /// 仅拼版指定页（0-based；nil 全部）
+        public var pageIndices: [Int]?
 
         public init(columns: Int = 2, rows: Int = 2, paperSize: CGSize = CGSize(width: 595.28, height: 841.89),
                     landscape: Bool = false, gap: CGFloat = 8, margin: CGFloat = 24,
-                    drawBorder: Bool = true, showPageNumbers: Bool = false) {
+                    drawBorder: Bool = true, showPageNumbers: Bool = false,
+                    drawCropMarks: Bool = false, drawFoldLines: Bool = false, drawRegistration: Bool = false,
+                    autoRotate: Bool = false, pageIndices: [Int]? = nil) {
             self.columns = max(1, columns)
             self.rows = max(1, rows)
             self.paperSize = paperSize
@@ -598,6 +780,11 @@ public enum PageLayoutService {
             self.margin = max(0, margin)
             self.drawBorder = drawBorder
             self.showPageNumbers = showPageNumbers
+            self.drawCropMarks = drawCropMarks
+            self.drawFoldLines = drawFoldLines
+            self.drawRegistration = drawRegistration
+            self.autoRotate = autoRotate
+            self.pageIndices = pageIndices
         }
 
         public var perSheet: Int { max(1, columns * rows) }
@@ -609,25 +796,29 @@ public enum PageLayoutService {
         let doc = try PDFDocumentService.open(url: url, password: password)
         let total = doc.pageCount
         guard total > 0 else { throw PDFEngineError.emptyDocument }
+        let orderedPages: [Int]
+        if let indices = options.pageIndices {
+            let valid = indices.filter { $0 >= 0 && $0 < total }
+            guard !valid.isEmpty else { throw PDFEngineError.invalidSelection("未选择有效页面") }
+            orderedPages = valid
+        } else {
+            orderedPages = Array(0..<total)
+        }
         let cols = max(1, options.columns), rows = max(1, options.rows)
         let perSheet = cols * rows
         let pageW = options.landscape ? options.paperSize.height : options.paperSize.width
         let pageH = options.landscape ? options.paperSize.width : options.paperSize.height
         let sheetSize = CGSize(width: pageW, height: pageH)
+        let geom = SheetGeometry(paperSize: sheetSize, columns: cols, rows: rows, margin: options.margin, gap: options.gap)
+        guard geom.isValid else {
+            throw PDFEngineError.invalidSelection("纸张过小或页边距/间距过大")
+        }
         guard let ctx = PDFExtrasSupport.beginPDFContext(at: outputURL, pageSize: sheetSize) else {
             throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
         }
 
-        let margin = options.margin
-        let gap = options.gap
-        let cellW = (pageW - margin * 2 - gap * CGFloat(cols - 1)) / CGFloat(cols)
-        let cellH = (pageH - margin * 2 - gap * CGFloat(rows - 1)) / CGFloat(rows)
-        guard cellW > 10, cellH > 10 else {
-            throw PDFEngineError.invalidSelection("纸张过小或页边距/间距过大")
-        }
-
-        var pageIndex = 0
-        while pageIndex < total {
+        var cursor = 0
+        while cursor < orderedPages.count {
             var box = CGRect(origin: .zero, size: sheetSize)
             let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
             ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
@@ -635,34 +826,55 @@ public enum PageLayoutService {
             ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
             ctx.fill(box)
             for slot in 0..<perSheet {
-                let idx = pageIndex + slot
-                guard idx < total, let page = doc.page(at: idx) else { break }
-                let col = slot % cols
-                // 第一行排在纸张顶部
-                let rowFromTop = slot / cols
-                let cellX = margin + CGFloat(col) * (cellW + gap)
-                let cellY = pageH - margin - CGFloat(rowFromTop + 1) * cellH - CGFloat(rowFromTop) * gap
-                let cellRect = CGRect(x: cellX, y: cellY, width: cellW, height: cellH)
-                PDFExtrasSupport.drawPage(page, in: cellRect, context: ctx)
+                let idx = cursor + slot
+                guard idx < orderedPages.count, let page = doc.page(at: orderedPages[idx]) else { break }
+                let cellRect = geom.cellRect(slot: slot)
+                var rotation = 0
+                if options.autoRotate {
+                    let disp = PDFExtrasSupport.displaySize(of: page)
+                    let pageLandscape = disp.width > disp.height
+                    let cellLandscape = cellRect.width > cellRect.height
+                    if pageLandscape != cellLandscape { rotation = 90 }
+                }
+                if rotation == 0 {
+                    PDFExtrasSupport.drawPage(page, in: cellRect, context: ctx)
+                } else {
+                    drawPageTransformed(page, in: cellRect, context: ctx, contentMode: .contain, alignment: .center,
+                                        overlayRotation: rotation, clipToRect: true)
+                }
                 if options.drawBorder {
                     ctx.setStrokeColor(CGColor(gray: 0.75, alpha: 1))
                     ctx.setLineWidth(0.5)
                     ctx.stroke(cellRect.insetBy(dx: 0.25, dy: 0.25))
                 }
+                if options.drawCropMarks {
+                    MarkDrawer.drawCropMarks(trimRect: cellRect, pageRect: box, context: ctx)
+                }
                 if options.showPageNumbers {
-                    let label = NSAttributedString(string: "\(idx + 1)", attributes: [
+                    let label = NSAttributedString(string: "\(orderedPages[idx] + 1)", attributes: [
                         .font: NSFont.systemFont(ofSize: 8),
                         .foregroundColor: NSColor.gray,
                     ])
                     let line = CTLineCreateWithAttributedString(label)
                     let bounds = CTLineGetBoundsWithOptions(line, [])
-                    ctx.textPosition = CGPoint(x: cellRect.midX - bounds.width / 2, y: max(2, cellY - 11))
+                    ctx.textPosition = CGPoint(x: cellRect.midX - bounds.width / 2, y: max(2, cellRect.minY - 11))
                     CTLineDraw(line, ctx)
                 }
             }
+            if options.drawCropMarks || options.drawRegistration {
+                let markRect = geom.pageRect
+                let corners = [CGPoint(x: markRect.minX + 12, y: markRect.maxY - 12),
+                               CGPoint(x: markRect.maxX - 12, y: markRect.maxY - 12),
+                               CGPoint(x: markRect.minX + 12, y: markRect.minY + 12),
+                               CGPoint(x: markRect.maxX - 12, y: markRect.minY + 12)]
+                if options.drawRegistration {
+                    MarkDrawer.drawRegistrationMarks(centers: corners, context: ctx)
+                }
+                _ = markRect
+            }
             ctx.endPDFPage()
-            pageIndex += perSheet
-            progress?(Double(min(pageIndex, total)) / Double(total))
+            cursor += perSheet
+            progress?(Double(min(cursor, orderedPages.count)) / Double(orderedPages.count))
         }
         ctx.closePDF()
     }
@@ -676,17 +888,80 @@ public enum PageLayoutService {
         /// 页间距
         public var gap: CGFloat
         public var margin: CGFloat
-        /// 每张纸每面印 2 页（对折装订）
         public var drawBorder: Bool
+        /// 每张纸页数：2（对折骑马钉，默认）或 4（四页/张：外侧对 + 内侧对）。
+        public var pagesPerSheet: Int
+        /// 仅拼版指定页（0-based；nil 全部）
+        public var pageIndices: [Int]?
+        /// 绘制中心折线 / 裁切线 / 套准
+        public var drawFoldLine: Bool
+        public var drawCropMarks: Bool
+        public var drawRegistration: Bool
+        /// 自动旋转页面以适配格子
+        public var autoRotate: Bool
 
         public init(paperSize: CGSize = CGSize(width: 595.28, height: 841.89), landscape: Bool = true,
-                    gap: CGFloat = 0, margin: CGFloat = 0, drawBorder: Bool = false) {
+                    gap: CGFloat = 0, margin: CGFloat = 0, drawBorder: Bool = false,
+                    pagesPerSheet: Int = 2, pageIndices: [Int]? = nil,
+                    drawFoldLine: Bool = false, drawCropMarks: Bool = false,
+                    drawRegistration: Bool = false, autoRotate: Bool = false) {
             self.paperSize = paperSize
             self.landscape = landscape
             self.gap = max(0, gap)
             self.margin = max(0, margin)
             self.drawBorder = drawBorder
+            self.pagesPerSheet = pagesPerSheet == 4 ? 4 : 2
+            self.pageIndices = pageIndices
+            self.drawFoldLine = drawFoldLine
+            self.drawCropMarks = drawCropMarks
+            self.drawRegistration = drawRegistration
+            self.autoRotate = autoRotate
         }
+    }
+
+    /// 计算小册子（骑马钉）每张纸的页序（元素为源页索引，nil 表示白页）。
+    /// - 2 页/张：每张纸两列（左, 右）；8 页 → 正面 (8,1)、背面 (2,7)、(6,3)、(4,5)（0-based：7,0 / 1,6 / 5,2 / 3,4）。
+    /// - 4 页/张：每张纸 2×2 格（左上, 右上, 左下, 右下），8 页 → [8,1,2,7,6,3,4,5]（0-based：7,0,1,6,5,2,3,4）。
+    /// 返回按纸张顺序排列的槽位页索引数组（每张纸 pagesPerSheet 个槽位）。
+    public static func bookletSheetSlots(sourcePageCount: Int, pagesPerSheet: Int) -> [[Int?]] {
+        let padded: Int
+        if pagesPerSheet == 4 { padded = ((sourcePageCount + 7) / 8) * 8 }
+        else { padded = ((sourcePageCount + 3) / 4) * 4 }
+        var slots: [[Int?]] = []
+        if pagesPerSheet == 2 {
+            var low = 0, high = padded - 1
+            while low < high {
+                // 正面：高页在左，低页在右
+                slots.append([high < sourcePageCount ? high : nil, low < sourcePageCount ? low : nil])
+                low += 1; high -= 1
+                // 背面：低页在左，高页在右
+                slots.append([low < sourcePageCount ? low : nil, high < sourcePageCount ? high : nil])
+                low += 1; high -= 1
+            }
+            return slots
+        }
+        // 4 页/张：每张纸使用 8 个逻辑页：[top-left, top-right, bottom-left, bottom-right]
+        // 顺序：外侧对 (n,1)、(2,n-1) 后为内侧对 (n-2,3)、(4,n-3) ... 每张纸 4 个槽位
+        // 参考：padded=8 → [7,0,1,6, 5,2,3,4]（0-based）
+        var sheetIndex = 0
+        let sheetCount = padded / 8
+        while sheetIndex < sheetCount {
+            let base = sheetIndex * 4
+            // 第 k 张：正面/背面共 4 个槽位由算法生成
+            let a = padded - 1 - base
+            let b = base
+            let c = base + 1
+            let d = padded - 2 - base
+            let e = padded - 3 - base
+            let f = base + 2
+            let g = base + 3
+            let h = padded - 4 - base
+            let raw = [a, b, c, d, e, f, g, h]
+            // 每张纸 8 个逻辑页 → 4 个槽位（正面 2 槽 + 背面 2 槽合并为一张纸的 4 格）
+            slots.append(raw.map { ($0 >= 0 && $0 < sourcePageCount) ? $0 : nil })
+            sheetIndex += 1
+        }
+        return slots
     }
 
     /// 生成小册子拼版：按“对折骑马钉”顺序重排页面为双面打印顺序，
@@ -698,23 +973,24 @@ public enum PageLayoutService {
         let doc = try PDFDocumentService.open(url: url, password: password)
         let total = doc.pageCount
         guard total > 0 else { throw PDFEngineError.emptyDocument }
-        // 补足到 4 的倍数
-        let padded = ((total + 3) / 4) * 4
-        // 构造每张纸的 (left, right) 页序列表（0-based，nil 为白页）
-        // 例：8 页 -> sheet0 正面 (8,1)，背面 (2,7)；sheet1 正面 (6,3)，背面 (4,5)
-        var sheets: [(left: Int?, right: Int?)] = []
-        var low = 0
-        var high = padded - 1
-        while low < high {
-            // 正面：高页在左，低页在右
-            sheets.append((left: high < total ? high : nil, right: low < total ? low : nil))
-            low += 1
-            high -= 1
-            // 背面：低页在左，高页在右
-            sheets.append((left: low < total ? low : nil, right: high < total ? high : nil))
-            low += 1
-            high -= 1
+        let sourcePages: [Int]
+        if let indices = options.pageIndices {
+            let valid = indices.filter { $0 >= 0 && $0 < total }
+            guard !valid.isEmpty else { throw PDFEngineError.invalidSelection("未选择有效页面") }
+            sourcePages = valid
+        } else {
+            sourcePages = Array(0..<total)
         }
+        let logical = sourcePages.count
+        let perSheet = options.pagesPerSheet // 2 or 4
+        let padded: Int
+        if perSheet == 4 { padded = ((logical + 7) / 8) * 8 } else { padded = ((logical + 3) / 4) * 4 }
+        // 按逻辑页序（sourcePages 映射）计算槽位
+        func logicalPage(_ idx: Int?) -> Int? {
+            guard let idx, idx >= 0, idx < logical else { return nil }
+            return sourcePages[idx]
+        }
+        let rawSlots = bookletSheetSlots(sourcePageCount: logical, pagesPerSheet: perSheet)
 
         let pageW = options.landscape ? options.paperSize.height : options.paperSize.width
         let pageH = options.landscape ? options.paperSize.width : options.paperSize.height
@@ -724,32 +1000,50 @@ public enum PageLayoutService {
         }
         let margin = options.margin
         let gap = options.gap
-        let halfW = (pageW - margin * 2 - gap) / 2
-        let fullH = pageH - margin * 2
-        guard halfW > 10, fullH > 10 else {
+        let cols = 2
+        let rows = perSheet == 4 ? 2 : 1
+        let geom = SheetGeometry(paperSize: sheetSize, columns: cols, rows: rows, margin: margin, gap: gap)
+        guard geom.isValid else {
             throw PDFEngineError.invalidSelection("纸张过小或页边距/间距过大")
         }
 
-        for (si, sheet) in sheets.enumerated() {
+        for (si, slots) in rawSlots.enumerated() {
             var box = CGRect(origin: .zero, size: sheetSize)
             let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
             ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData,
                               kCGPDFContextCropBox as String: boxData] as CFDictionary)
             ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
             ctx.fill(box)
-            let leftRect = CGRect(x: margin, y: margin, width: halfW, height: fullH)
-            let rightRect = CGRect(x: margin + halfW + gap, y: margin, width: halfW, height: fullH)
-            for (slot, rect) in [(sheet.left, leftRect), (sheet.right, rightRect)] {
-                guard let idx = slot, let page = doc.page(at: idx) else { continue }
-                PDFExtrasSupport.drawPage(page, in: rect, context: ctx)
+            for (slotIdx, slotPage) in slots.enumerated() {
+                guard let sourceIdx = logicalPage(slotPage), let page = doc.page(at: sourceIdx), slotIdx < perSheet else { continue }
+                let rect = geom.cellRect(slot: slotIdx)
+                var rotation = 0
+                if options.autoRotate {
+                    let disp = PDFExtrasSupport.displaySize(of: page)
+                    if (disp.width > disp.height) != (rect.width > rect.height) { rotation = 90 }
+                }
+                if rotation == 0 { PDFExtrasSupport.drawPage(page, in: rect, context: ctx) }
+                else { drawPageTransformed(page, in: rect, context: ctx, contentMode: .contain, alignment: .center, overlayRotation: rotation, clipToRect: true) }
                 if options.drawBorder {
                     ctx.setStrokeColor(CGColor(gray: 0.75, alpha: 1))
                     ctx.setLineWidth(0.5)
                     ctx.stroke(rect.insetBy(dx: 0.25, dy: 0.25))
                 }
+                if options.drawCropMarks { MarkDrawer.drawCropMarks(trimRect: rect, pageRect: box, context: ctx) }
+            }
+            if options.drawFoldLine {
+                // 对折线：2 页/张在中间垂直；4 页/张为横纵十字
+                MarkDrawer.drawFoldLines(verticalX: [sheetSize.width / 2],
+                                         horizontalY: perSheet == 4 ? [sheetSize.height / 2] : [],
+                                         from: margin, to: sheetSize.height - margin, pageRect: box, context: ctx)
+            }
+            if options.drawRegistration {
+                let corners = [CGPoint(x: 12, y: sheetSize.height - 12), CGPoint(x: sheetSize.width - 12, y: sheetSize.height - 12),
+                               CGPoint(x: 12, y: 12), CGPoint(x: sheetSize.width - 12, y: 12)]
+                MarkDrawer.drawRegistrationMarks(centers: corners, context: ctx)
             }
             ctx.endPDFPage()
-            progress?(Double(si + 1) / Double(sheets.count))
+            progress?(Double(si + 1) / Double(rawSlots.count))
         }
         ctx.closePDF()
         return padded
@@ -983,6 +1277,32 @@ public enum PageLayoutService {
         return ResizeOptions(targetPreset: preset, customSize: customSize, margin: marginPt,
                              keepOrientation: keepOrientation, orientation: ori,
                              contentMode: cm, alignment: al, overlayRotation: rotation)
+    }
+
+
+    // MARK: - 纸张解析（mm 支持）
+
+    /// 解析纸张尺寸字符串：`a4` / `a3` / `a5` / `letter` / `legal` / `210x297mm` / `595x842`。
+    public static func parsePaperSize(_ raw: String) -> CGSize? {
+        let s = raw.trimmingCharacters(in: .whitespaces).lowercased()
+        switch s {
+        case "a4": return CGSize(width: 595.28, height: 841.89)
+        case "a3": return CGSize(width: 841.89, height: 1190.55)
+        case "a5": return CGSize(width: 419.53, height: 595.28)
+        case "letter": return CGSize(width: 612, height: 792)
+        case "legal": return CGSize(width: 612, height: 1008)
+        default:
+            // 支持 210x297mm / 21x29.7cm / 8.5x11in / 595x842pt / 595x842
+            var text = s
+            var unit: LengthUnit = .pt
+            // 解析形如 210x297mm（单位后缀在末尾）
+            for (suffix, u) in [("mm", LengthUnit.mm), ("cm", .cm), ("in", .inch), ("pt", .pt)] {
+                if text.hasSuffix(suffix) { unit = u; text = String(text.dropLast(suffix.count)); break }
+            }
+            let parts = text.split(whereSeparator: { $0 == "x" || $0 == "*" || $0 == "×" }).compactMap { Double($0) }
+            guard parts.count == 2 else { return nil }
+            return CGSize(width: unit.toPoints(CGFloat(parts[0])), height: unit.toPoints(CGFloat(parts[1])))
+        }
     }
 
 }

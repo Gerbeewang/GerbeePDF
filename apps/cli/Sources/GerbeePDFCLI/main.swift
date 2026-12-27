@@ -54,8 +54,8 @@ func printUsage() {
       extract-images <pdf> --out <目录> [--format png|jpg|tiff|original] [--min 16] [--no-dedup] [--pages 1-3] [--skip-unused] [--no-alpha] [--list]
       crop <pdf> --out <pdf> [--rect x,y,w,h | --insets 10mm] [--mode box|hard] [--pages 1-3] [--out-dir <目录>]
       pagesize <pdf> --size a4|a3|a5|letter|legal|WxH --out <pdf> [--fit contain|cover|stretch|none] [--align center|top-left|...] [--orientation keep|portrait|landscape] [--rotate 0|90|180|270] [--margin 0mm] [--no-scale] [--out-dir <目录>]
-      nup <pdf> --out <pdf> [--cols 2 --rows 2] [--landscape] [--gap 8] [--margin 24] [--no-border] [--page-numbers]
-      booklet <pdf> --out <pdf> [--landscape] [--gap 0] [--margin 0] [--border]
+      nup <pdf> --out <pdf> [--cols 2 --rows 2] [--paper a4|a3|a5|letter|legal|210x297mm] [--landscape] [--gap 8] [--margin 24] [--marks] [--rotate auto] [--pages 1-3] [--no-border] [--page-numbers]
+      booklet <pdf> --out <pdf> [--per-sheet 2|4] [--paper a4] [--landscape] [--gap 0] [--margin 0] [--marks] [--fold] [--pages 1-3] [--border]
       poster <pdf> --out <pdf> [--scale 2] [--cols N --rows N] [--overlap 0] [--pages 1-3]
       halve <pdf> --out <pdf> [--vertical]
       repair <pdf> --out <pdf>
@@ -74,7 +74,7 @@ func printUsage() {
 let booleanSwitches: Set<String> = [
     "remove-bg", "no-dedup", "no-scale", "landscape", "portrait",
     "no-border", "page-numbers", "border", "vertical", "transparent", "grayscale", "help",
-    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
+    "no-rotate", "silent", "print", "no-keep-orientation", "no-denoise", "ocr", "skip-unused", "no-alpha", "list", "original", "marks", "fold", "keep-text", "bake-forms", "keep-links", "keep-bookmarks", "keep-metadata", "keep-vector", "background-only", "flatten",
 ]
 
 func parseArgs(_ args: [String]) -> (positionals: [String], flags: [String: String], switches: Set<String>) {
@@ -475,12 +475,18 @@ case "pagesize":
 
 case "nup":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf>") }
+    let paper = flags["paper"].flatMap { PageLayoutService.parsePaperSize($0) } ?? CGSize(width: 595.28, height: 841.89)
     let options = PageLayoutService.NUpOptions(columns: Int(flags["cols"] ?? "2") ?? 2, rows: Int(flags["rows"] ?? "2") ?? 2,
+                                               paperSize: paper,
                                                landscape: switches.contains("landscape"),
-                                               gap: CGFloat(Double(flags["gap"] ?? "8") ?? 8),
-                                               margin: CGFloat(Double(flags["margin"] ?? "24") ?? 24),
+                                               gap: LengthUnit.parsePoints(flags["gap"] ?? "8", defaultUnit: .pt) ?? 8,
+                                               margin: LengthUnit.parsePoints(flags["margin"] ?? "24", defaultUnit: .pt) ?? 24,
                                                drawBorder: !switches.contains("no-border"),
-                                               showPageNumbers: switches.contains("page-numbers"))
+                                               showPageNumbers: switches.contains("page-numbers"),
+                                               drawCropMarks: switches.contains("marks"),
+                                               drawRegistration: switches.contains("marks"),
+                                               autoRotate: (flags["rotate"] ?? "none").lowercased() == "auto",
+                                               pageIndices: flags["pages"].map(parsePageList))
     do {
         try PageLayoutService.nUp(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
         print("N 合 1 完成 -> \(outPath)")
@@ -488,13 +494,22 @@ case "nup":
 
 case "booklet":
     guard let inPath = pos.first, let outPath = flags["out"] else { fail("需要 <pdf> --out <pdf>") }
-    let options = PageLayoutService.BookletOptions(landscape: switches.contains("landscape") || !switches.contains("portrait"),
-                                                  gap: CGFloat(Double(flags["gap"] ?? "0") ?? 0),
-                                                  margin: CGFloat(Double(flags["margin"] ?? "0") ?? 0),
-                                                  drawBorder: switches.contains("border"))
+    let perSheet = max(2, Int(flags["per-sheet"] ?? "2") ?? 2)
+    let paper = flags["paper"].flatMap { PageLayoutService.parsePaperSize($0) } ?? CGSize(width: 595.28, height: 841.89)
+    let options = PageLayoutService.BookletOptions(paperSize: paper,
+                                                  landscape: switches.contains("landscape") || !switches.contains("portrait"),
+                                                  gap: LengthUnit.parsePoints(flags["gap"] ?? "0", defaultUnit: .pt) ?? 0,
+                                                  margin: LengthUnit.parsePoints(flags["margin"] ?? "0", defaultUnit: .pt) ?? 0,
+                                                  drawBorder: switches.contains("border"),
+                                                  pagesPerSheet: perSheet,
+                                                  pageIndices: flags["pages"].map(parsePageList),
+                                                  drawFoldLine: switches.contains("fold"),
+                                                  drawCropMarks: switches.contains("marks"),
+                                                  drawRegistration: switches.contains("marks"),
+                                                  autoRotate: (flags["rotate"] ?? "none").lowercased() == "auto")
     do {
         let padded = try PageLayoutService.makeBooklet(url: URL(fileURLWithPath: inPath), options: options, outputURL: URL(fileURLWithPath: outPath), password: password)
-        print("小册子已生成（\(padded) 页 -> \(padded / 4) 张纸双面）-> \(outPath)")
+        print("小册子已生成（\(padded) 页，每张 \(perSheet) 页 -> \(padded / (perSheet == 4 ? 8 : 4)) 张纸）-> \(outPath)")
     } catch { fail(error.localizedDescription) }
 
 case "poster":

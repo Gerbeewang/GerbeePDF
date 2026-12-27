@@ -44,8 +44,8 @@
 |---|---|
 | 裁剪页面 | 点「更多」→「裁剪页面」→ 先选**裁剪语义**（真裁剪 / 仅改页面框可恢复，后者同时写 MediaBox+CropBox）→ 选单位（pt / mm / cm / in）与输入方式（坐标 x,y,w,h 或四边边距）→ 在页面预览上**直接拖动裁剪框 / 右下角手柄**实时同步数值 → 选范围（当前页 / 选中页 / 全部）→ 点「执行裁剪」；也可点「添加多个文件…」批量裁剪到指定目录。真裁剪后矢量文字仍可搜索。 |
 | 修改页面尺寸 | 点「更多」→「修改页面尺寸」→ 选目标纸张（A4 / A3 / A5 / Letter / Legal / 自定义，自定义可用 mm/cm/pt/in 输入）→ 选**内容处理**（适应 contain / 填充 cover / 拉伸 stretch / 不缩放 none）→ 设内容**九宫格对齐**、**方向统一**（保持 / 统一纵向 / 统一横向）、**叠加旋转**（90/180/270）与页边距 → 预览目标纸与内容框 → 点「应用」；也可添加多个文件批量应用到指定目录。 |
-| N 合 1（每张纸多页） | 点「更多」→「N 合 1」→ 设置每行页数 × 每列页数（如 2×2 = 每张 4 页）→ 选 A4 纵向 / 横向、页间距、外边距 → 可勾选「绘制页框」「显示每页页码」→ 点「生成 N 合 1 PDF」。 |
-| 小册子（对折装订） | 点「更多」→「小册子」→ 选 A4 横向（对折成 A5）→ 点「生成小册子」。页数自动补足到 4 的倍数；每张纸左右各一页，按双面打印后对折的顺序排列。 |
+| N 合 1（每张纸多页） | 点「更多」→「N 合 1」→ 设置每行页数 × 每列页数、纸张（A4/A3/A5/Letter/自定义 mm）与方向、页间距/外边距（**mm** 输入）→ 勾选「自动旋转」（横页竖格自动转 90°）、「页框」「页码」「裁切线」「套准标记」；可选页范围（全部 / 自定义如 `1-3,5`）→ 下方**实时排布预览**（每张纸格子与页码）+ 页序表 → 点「生成 N 合 1 PDF」。 |
+| 小册子（对折装订） | 点「更多」→「小册子」→ 选 **2 页/张（对折）或 4 页/张（2×2，页序 8,1,2,7 / 6,3,4,5）**、纸张方向、页间距/外边距 mm、页范围 → 勾选折线 / 裁切线 / 自动旋转 → 查看**页序预览** → 点「生成小册子」。页数自动补足；原文件不修改。 |
 | 海报分块 | 点「更多」→「海报分块」→ 拖动「放大倍数」（如 2× 得 2×2 = 4 块）→ 可关闭自动行列改填列 / 行、设分块重叠 → 点「生成海报分块」，得到可拼接打印的 PDF。 |
 | 一页拆两半 | 点「更多」→「一页拆两半」→ 选「左右对半（竖切）」或「上下对半（横切）」→ 点「拆分为两页/原页」。 |
 
@@ -142,8 +142,8 @@
 | 提取内嵌图片 | `gerbeepdf extract-images file.pdf --out ./imgs [--format png|jpg|tiff|original] [--min 16] [--no-dedup] [--pages 1-3] [--skip-unused] [--no-alpha] [--list]` |
 | 裁剪 | `gerbeepdf crop file.pdf --rect 50,50,300,400 --out cropped.pdf`（或 `--insets 10mm`、`--mode box|hard`、`--pages 1-3`；批量用 `--out-dir ./out a.pdf b.pdf`） |
 | 修改页面尺寸 | `gerbeepdf pagesize file.pdf --size a4 --out a4.pdf`（也可 `a3/a5/letter/legal/595x842`；支持 `--fit contain|cover|stretch|none`、`--align center|top-left|...`、`--orientation keep|portrait|landscape`、`--rotate 0|90|180|270`、`--margin 10mm`、`--out-dir ./out a.pdf b.pdf` 批量） |
-| N 合 1 | `gerbeepdf nup file.pdf --out nup.pdf --cols 2 --rows 2` |
-| 小册子 | `gerbeepdf booklet file.pdf --out booklet.pdf` |
+| N 合 1 | `gerbeepdf nup file.pdf --out nup.pdf --cols 2 --rows 2 [--paper a4|210x297mm] [--landscape] [--gap 3mm] [--margin 8mm] [--marks] [--rotate auto] [--pages 1-3]` |
+| 小册子 | `gerbeepdf booklet file.pdf --out booklet.pdf [--per-sheet 2|4] [--paper a4] [--landscape] [--marks] [--fold] [--pages 1-8]` |
 | 海报分块 | `gerbeepdf poster file.pdf --out poster.pdf --scale 2` |
 | 一页拆两半 | `gerbeepdf halve file.pdf --out half.pdf --vertical` |
 | 修复 PDF | `gerbeepdf repair broken.pdf --out fixed.pdf` |
