@@ -2,9 +2,9 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
-## 未发布（双端对齐 · 待实机验收后统一升版打 Tag）
+## v1.1.0 — 2026-12-28
 
-### 中文（`[仅 macOS]` · AI 助手本地大模型与在线 API 完善）
+### 中文（`[双端]` · AI 助手接入本地大模型与在线 API）
 - **AI 助手真正接入大模型（macOS + Windows 双端对齐）**：新增本地 GGUF 模型运行时（llama.cpp b13068，独立 Helper 进程 + Metal/CPU，空闲自动退出释放内存），把 PDF 文本层或扫描件 OCR 文本整篇喂给大模型生成「一句话总结 / 核心要点 / 分章概述 / 结论」与带页码引用（点击跳转）的问答；超长文档自动分块总结再汇总；彻底替代原先的抽取式拼凑总结。
 - **首次使用引导**：首次打开 AI 助手自动弹出引导（仅一次）——可一键下载推荐本地模型（Qwen3.5-4B，约 3GB，全程离线）、或去配置在线 API、或暂不设置；**不强制安装**。
 - **本地模型 / 在线 API 切换**：AI 助手顶部一键切换并选择具体模型/配置；AI 设置面板支持本地模型下载（内置 Qwen3.5-4B/4B-Q8/9B、Qwen3-4B，支持导入任意 GGUF，模型独立存于 `~/Library/Application Support/GerbeePDF/LLMModels`）、推理参数（上下文/温度/最大 tokens/GPU 层数）、内存管理、多 API 配置（OpenAI / DeepSeek / 通义千问 / 硅基流动 / 智谱 GLM / Kimi / OpenRouter / MiniMax / 本地 Ollama 预设，选中自动填 Base URL 与推荐模型；获取模型列表、测试连接、设默认；API Key 仅存系统钥匙串；首次上传确认）。
@@ -13,7 +13,7 @@
 - **Windows 端对齐**：新增 Windows CPU x64 的 `LLMHelper.exe`（托管 llama.cpp `llama-server.exe`）、本地模型目录/下载/导入/推理参数/内存管理、多 API 配置与主流服务商预设（OpenAI / DeepSeek / 通义千问 / 硅基流动 / 智谱 GLM / Kimi / OpenRouter / MiniMax / Ollama）、首次使用引导、自动 OCR 文本喂给大模型总结/问答（OpenAI 兼容 + Ollama 风格响应解析）。
 - 打包脚本纳入 LLMHelper 与 llama.cpp 双架构运行库（arm64+x86_64；Metal 仅 arm64），新增 `scripts/bootstrap-llm.sh` / `scripts/build-llm-helper.sh`。
 
-### English (`[macOS only]` · AI Assistant with local LLM & online API)
+### English (`[Dual-Platform]` · AI Assistant with local LLM & online API)
 - **Real LLM-powered AI assistant (macOS + Windows parity)**: added a local GGUF runtime (llama.cpp b13068 helper process with Metal/CPU, auto-exit on idle) feeding the whole PDF text (text layer or vision OCR for scans) into the model to produce a structured summary (one-line summary / key points / section overview / conclusion) and grounded Q&A with clickable page citations; long documents are summarized chunk-by-chunk then merged.
 - **First-run onboarding** (shown once): one-click download of the recommended local model (Qwen3.5-4B, ~3 GB, fully offline), configure an online API, or skip — local model installation is never forced.
 - **Local / Online API switch** in the AI assistant header, with an AI Settings panel: local model catalog download (plus import any GGUF; stored under `~/Library/Application Support/GerbeePDF/LLMModels`), inference parameters, memory controls, and multi-provider OpenAI-compatible API configs with presets (OpenAI, DeepSeek, Qwen/DashScope, SiliconFlow, Zhipu GLM, Kimi, OpenRouter, MiniMax, local Ollama), model listing, connection test, default selection, Keychain-only API keys, and first-use upload confirmation.
