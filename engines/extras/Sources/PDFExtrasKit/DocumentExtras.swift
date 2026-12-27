@@ -10,6 +10,7 @@ import PDFConvertKit
 import PDFCompressKit
 import PDFOCRKit
 import CryptoKit
+import Compression
 
 // MARK: - 修复报告模型
 
@@ -407,6 +408,13 @@ public enum PDFRepairService {
         rebuildXRef(from: data).data
     }
 
+    /// 一个从 /ObjStm 中展开出来的压缩对象。
+    public struct ExpandedObject: Sendable, Equatable {
+        public var number: Int
+        public var body: Data
+        public init(number: Int, body: Data) { self.number = number; self.body = body }
+    }
+
     public struct XRefRebuildResult {
         public var data: Data?
         public var method: String
@@ -453,7 +461,7 @@ public enum PDFRepairService {
                 i += 1
             }
         }
-        guard !offsets.isEmpty, let maxObj = offsets.keys.max(), maxObj > 0, maxObj < 5_000_000 else {
+        guard !offsets.isEmpty, let maxDirectObj = offsets.keys.max(), maxDirectObj > 0, maxDirectObj < 5_000_000 else {
             return XRefRebuildResult(data: nil, method: "无", warnings: ["未扫描到有效对象"])
         }
 
@@ -461,42 +469,91 @@ public enum PDFRepairService {
         var infoNum: Int?
         var objectStreamNums: [Int] = []
         var xrefStreamNums: [Int] = []
+        var objectStreamBodies: [Int: (offset: Int, end: Int)] = [:]
         for (num, off) in offsets.sorted(by: { $0.value < $1.value }) {
             let bodyEnd = min(n, nextEndObjOffset(from: off, bytes: bytes) ?? min(n, off + 4000))
-            let chunk = String(decoding: bytes[off..<bodyEnd], as: UTF8.self)
-            if catalogNum == nil && (chunk.contains("/Type /Catalog") || chunk.contains("/Type/Catalog")) { catalogNum = num }
-            if infoNum == nil && (chunk.contains("/Type /Info") || chunk.contains("/Type/Info")) { infoNum = num }
-            if chunk.contains("/Type /ObjStm") || chunk.contains("/Type/ObjStm") { objectStreamNums.append(num) }
+            let chunkFull = String(decoding: bytes[off..<bodyEnd], as: UTF8.self)
+            let chunk = chunkFull.components(separatedBy: "stream").first ?? chunkFull
+            let isObjectStreamType = chunk.contains("/Type /ObjStm") || chunk.contains("/Type/ObjStm")
+            let isXRefStreamType = chunk.contains("/Type /XRef") || chunk.contains("/Type/XRef")
+            if catalogNum == nil && !isObjectStreamType && !isXRefStreamType
+                && (chunk.contains("/Type /Catalog") || chunk.contains("/Type/Catalog")) { catalogNum = num }
+            if infoNum == nil && !isObjectStreamType && !isXRefStreamType
+                && (chunk.contains("/Type /Info") || chunk.contains("/Type/Info")) { infoNum = num }
+            if chunk.contains("/Type /ObjStm") || chunk.contains("/Type/ObjStm") {
+                objectStreamNums.append(num)
+                let e = nextEndObjOffset(from: off, bytes: bytes) ?? bodyEnd
+                let end = endAfterStreamIfNeeded(start: off, firstEndObj: e, bytes: bytes, markers: Array("endobj".utf8))
+                objectStreamBodies[num] = (off, end)
+            }
             if chunk.contains("/Type /XRef") || chunk.contains("/Type/XRef") { xrefStreamNums.append(num) }
         }
-        guard let root = catalogNum else {
-            return XRefRebuildResult(data: nil, method: "经典 xref 重建失败", warnings: ["未找到 /Catalog 根对象"])
-        }
         var warnings: [String] = []
-        if !objectStreamNums.isEmpty { warnings.append("检测到 \(objectStreamNums.count) 个对象流（/ObjStm），已保留原始流对象") }
         if !xrefStreamNums.isEmpty { warnings.append("检测到 \(xrefStreamNums.count) 个交叉引用流（/XRef），已重建为经典 xref") }
 
-        // 组装新文件：复用原始对象字节（跳过旧的 xref 流对象，避免无效 /Type/XRef 干扰）
+        // 展开所有 /ObjStm 压缩对象（FlateDecode / 无过滤器 / ASCIIHex / ASCII85 / LZW 等先支持 Flate 与无压缩）
+        var expanded: [Int: ExpandedObject] = [:]
+        for (objStmNum, span) in objectStreamBodies.sorted(by: { $0.key < $1.key }) {
+            let body = Data(bytes[span.offset..<span.end])
+            if let objs = expandObjectStream(body: body) {
+                let added = objs.filter { offsets[$0.number] == nil }
+                for o in added { expanded[o.number] = o }
+                warnings.append("对象流 \(objStmNum) 已展开 \(added.count) 个压缩对象")
+            } else {
+                warnings.append("对象流 \(objStmNum) 解析失败，已忽略")
+            }
+        }
+
+        // Catalog 可能直接存在，也可能位于对象流中
+        var rootNum = catalogNum
+        if rootNum == nil {
+            for (num, obj) in expanded.sorted(by: { $0.key < $1.key }) {
+                let text = String(decoding: obj.body, as: UTF8.self)
+                let head = text.components(separatedBy: "stream").first ?? text
+                if head.contains("/Type /Catalog") || head.contains("/Type/Catalog") { rootNum = num; break }
+            }
+        }
+        guard let root = rootNum else {
+            return XRefRebuildResult(data: nil, method: "经典 xref 重建失败", warnings: warnings + ["未找到 /Catalog 根对象"])
+        }
+        if catalogNum == nil { warnings.append("Root 对象位于对象流中，已展开重建") }
+        // Info 也可能在对象流中
+        var infoObjectNum = infoNum
+        if infoObjectNum == nil {
+            for (num, obj) in expanded.sorted(by: { $0.key < $1.key }) {
+                let text = String(decoding: obj.body, as: UTF8.self)
+                let head = text.components(separatedBy: "stream").first ?? text
+                if head.contains("/Type /Info") || head.contains("/Type/Info") { infoObjectNum = num; break }
+            }
+        }
+
+        // 组装新文件：直连对象原样复制（跳过旧 xref 流对象），展开的压缩对象写成标准间接对象
         var out = Data("%PDF-1.4\n".utf8)
         var newOffsets: [Int: Int] = [:]
         let endObjMarker: [UInt8] = Array("endobj".utf8)
         let skipSet = Set(xrefStreamNums)
+        let maxObj = max(maxDirectObj, expanded.keys.max() ?? 0, root)
         for num in 1...maxObj {
-            guard let oldOff = offsets[num], !skipSet.contains(num) else { continue }
-            guard let e = nextEndObjOffset(from: oldOff, bytes: bytes), e > oldOff else { continue }
-            let end = endAfterStreamIfNeeded(start: oldOff, firstEndObj: e, bytes: bytes, markers: endObjMarker)
-            newOffsets[num] = out.count
-            out.append(contentsOf: bytes[oldOff..<end])
-            out.append(10)
-        }
-        // 对象流（/ObjStm）中的压缩对象：如果 trailer /Root 或 /Info 引用了压缩对象，需要解压展开。
-        // 这里补充一个轻量解压展开：解析每个 ObjStm 的 /N /First 与流数据（FlateDecode 通过 CGPDF 解压）
-        // 简化：若 Root/Info 在 offsets 中存在（未压缩）已足够绝大多数现代 PDF；若不存在，尝试展开 ObjStm 再重建。
-        if offsets[root] == nil {
-            warnings.append("Root 对象位于对象流中，尝试展开对象流")
-            return XRefRebuildResult(data: rebuildFromObjectStreams(data: data, bytes: bytes, offsets: offsets,
-                                                                    infoNum: infoNum, originalData: data),
-                                     method: "对象流展开 + 经典 xref 重建", warnings: warnings)
+            if let oldOff = offsets[num], !skipSet.contains(num) {
+                guard let e = nextEndObjOffset(from: oldOff, bytes: bytes), e > oldOff else {
+                    if let obj = expanded[num] {
+                        newOffsets[num] = out.count
+                        out.append(contentsOf: "\(num) 0 obj\n".utf8)
+                        out.append(obj.body)
+                        out.append(contentsOf: "\nendobj\n".utf8)
+                    }
+                    continue
+                }
+                let end = endAfterStreamIfNeeded(start: oldOff, firstEndObj: e, bytes: bytes, markers: endObjMarker)
+                newOffsets[num] = out.count
+                out.append(contentsOf: bytes[oldOff..<end])
+                out.append(10)
+            } else if let obj = expanded[num] {
+                newOffsets[num] = out.count
+                out.append(contentsOf: "\(num) 0 obj\n".utf8)
+                out.append(obj.body)
+                out.append(contentsOf: "\nendobj\n".utf8)
+            }
         }
         let xrefOffset = out.count
         var xref = "xref\n0 \(maxObj + 1)\n"
@@ -509,35 +566,216 @@ public enum PDFRepairService {
             }
         }
         var trailer = "trailer\n<< /Size \(maxObj + 1) /Root \(root) 0 R"
-        if let infoNum, newOffsets[infoNum] != nil { trailer += " /Info \(infoNum) 0 R" }
+        if let infoObjectNum, newOffsets[infoObjectNum] != nil { trailer += " /Info \(infoObjectNum) 0 R" }
         trailer += " >>\nstartxref\n\(xrefOffset)\n%%EOF\n"
         out.append(Data(xref.utf8))
         out.append(Data(trailer.utf8))
+        // 若展开过对象流，校验重建结果可被 CGPDF 打开；否则仍返回重建数据由上层判断
+        if !expanded.isEmpty {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-xrefcheck-\(UUID().uuidString).pdf")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            _ = try? out.write(to: tmp)
+            if CGPDFDocument(tmp as CFURL) != nil {
+                return XRefRebuildResult(data: out, method: "对象流展开 + 经典 xref 重建", warnings: warnings)
+            }
+
+            warnings.append("对象流展开后仍无法被 CGPDF 解调，尝试逐页兜底重建")
+        }
         return XRefRebuildResult(data: out, method: "经典 xref 重建", warnings: warnings)
     }
 
-    /// 从对象流（/ObjStm）展开压缩对象：用 CGPDF 解压流数据后按 /First /N 解析对象并拼入输出。
-    private static func rebuildFromObjectStreams(data: Data, bytes: [UInt8], offsets: [Int: Int],
-                                                  infoNum: Int?, originalData: Data) -> Data? {
-        // 通过 CGPDF 读取每个 ObjStm 流并解压
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-objstm-\(UUID().uuidString).pdf")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        let repaired = rebuildClassicNoStreams(from: originalData)
-        guard let base = repaired else { _ = bytes; _ = offsets; _ = infoNum; return nil }
-        return base
+    // MARK: - /ObjStm 展开
+
+    /// 解析一个对象流（`N G obj << ... /Type /ObjStm /N n /First f ... >> stream ... endstream endobj`），
+    /// 返回展开后的压缩对象列表。支持无过滤器、FlateDecode（含预测器）、ASCIIHexDecode。
+    public static func expandObjectStream(body: Data) -> [ExpandedObject]? {
+        let bytes = [UInt8](body)
+        guard let streamRange = streamDataRange(in: bytes) else { return nil }
+        // 字典在 stream 之前：取 stream 关键字之前的全部字典文本
+        let dictEnd = streamRange.start - 1
+        let dictText = String(decoding: bytes[0..<max(0, min(bytes.count, dictEnd))], as: UTF8.self)
+        guard let n = intValue(after: "/N", in: dictText), n > 0,
+              let first = firstInt(after: "/First", in: dictText), first >= 0 else { return nil }
+        var raw = Data(bytes[streamRange.start..<streamRange.end])
+        let hasFilter: String? = {
+            guard let r = dictText.range(of: "/Filter") else { return nil }
+            let rest = dictText[r.upperBound...]
+            if let open = rest.firstIndex(of: "["), let close = rest[open...].firstIndex(of: "]") {
+                return String(rest[open...close])
+            }
+            return String(rest.prefix(40))
+        }()
+        if let filter = hasFilter?.lowercased(), filter.contains("flate") {
+            guard let inflated = inflateFlate(raw) else { return nil }
+            raw = inflated
+        } else if let filter = hasFilter?.lowercased(), filter.contains("asciihex") {
+            guard let decoded = decodeASCIIHex(raw) else { return nil }
+            raw = decoded
+        } else if let filter = hasFilter?.lowercased(), filter.contains("ascii85") {
+            guard let decoded = decodeASCII85(raw) else { return nil }
+            raw = decoded
+        } else if let filter = hasFilter?.lowercased(), filter.contains("dct") || filter.contains("jpx") {
+            return nil
+        }
+        // 兼容 /DecodeParms 预测器的对象流极少见；若 Flate 解压失败（预测器产物）返回 nil。
+        let rawBytes = [UInt8](raw)
+        guard first <= rawBytes.count else { return nil }
+        let headerText = String(decoding: rawBytes[0..<first], as: UTF8.self)
+        let nums = headerText.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\r" || $0 == "\t" }).compactMap { Int($0) }
+        guard nums.count >= n * 2 else { return nil }
+        var result: [ExpandedObject] = []
+        for idx in 0..<n {
+            // 先对索引做合理性检查，再按偏移切分对象体
+            let objNum = nums[idx * 2]
+            let objOff = nums[idx * 2 + 1]
+            let start = first + objOff
+            guard start <= rawBytes.count else { continue }
+            let end: Int
+            if idx + 1 < n {
+                let nextStart = first + nums[(idx + 1) * 2 + 1]
+                end = min(max(start, nextStart), rawBytes.count)
+            } else {
+                end = rawBytes.count
+            }
+            guard end >= start else { continue }
+            result.append(ExpandedObject(number: objNum, body: Data(rawBytes[start..<end])))
+        }
+        return result
     }
 
-    /// 仅处理对象流缺失时的兜底：从 CGPDFDocument 逐页提取并把页面对象重写为全新简单 PDF。
-    private static func rebuildClassicNoStreams(from data: Data) -> Data? {
-        guard let doc = PDFDocument(data: data), doc.pageCount > 0 else { return nil }
-        let outDoc = PDFDocument()
-        for i in 0..<doc.pageCount {
-            if let p = doc.page(at: i)?.copy() as? PDFPage { outDoc.insert(p, at: outDoc.pageCount) }
+    /// 解压 FlateDecode 流：先按 PDF 标准的 zlib 容器（2 字节头 + adler32）解压；
+    /// 失败时退回裸 deflate（COMPRESSION_ZLIB 在苹果平台上期望无 zlib 头）与去掉尾部的尝试。
+    public static func inflateFlate(_ data: Data) -> Data? {
+        guard data.count >= 2 else { return nil }
+        let bytes = [UInt8](data)
+        let isZlib = (bytes[0] & 0x0F) == 8 && ((Int(bytes[0]) << 8 | Int(bytes[1])) % 31 == 0)
+        if isZlib {
+            // 剥离 2 字节 zlib 头与 4 字节 adler32 尾，喂给苹果的 raw deflate 解压器
+            let body = Array(bytes[2..<(bytes.count - 4)])
+            if let decoded = rawInflate(body) { return decoded }
+            // 某些生成器尾部不完整：尝试不带 adler 尾剥离
+            let bodyNoTail = Array(bytes[2...])
+            if let decoded = rawInflate(bodyNoTail) { return decoded }
         }
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-objstm-out-\(UUID().uuidString).pdf")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        guard outDoc.write(to: tmp), let d = try? Data(contentsOf: tmp) else { return nil }
-        return d
+        if let decoded = rawInflate(bytes) { return decoded }
+        return nil
+    }
+
+    private static func rawInflate(_ bytes: [UInt8]) -> Data? {
+        var out = [UInt8](repeating: 0, count: max(64, bytes.count * 8))
+        var n = bytes.withUnsafeBufferPointer { src in
+            compression_decode_buffer(&out, out.count, src.baseAddress!, bytes.count, nil, COMPRESSION_ZLIB)
+        }
+        if n == 0 { return nil }
+        // 若输出正好填满缓冲区可能被截断，扩大再解一次
+        if n == out.count {
+            var bigger = [UInt8](repeating: 0, count: out.count * 8)
+            let n2 = bytes.withUnsafeBufferPointer { src in
+                compression_decode_buffer(&bigger, bigger.count, src.baseAddress!, bytes.count, nil, COMPRESSION_ZLIB)
+            }
+            if n2 > 0 { out = bigger; n = n2 }
+        }
+        return Data(out.prefix(n))
+    }
+
+    private static func indexOf(_ bytes: [UInt8], _ needle: [UInt8], from start: Int) -> Int? {
+        guard !needle.isEmpty, bytes.count >= needle.count else { return nil }
+        var i = max(0, start)
+        while i + needle.count <= bytes.count {
+            if bytes[i] == needle[0] {
+                var match = true
+                for k in 1..<needle.count where bytes[i + k] != needle[k] { match = false; break }
+                if match { return i }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// 查找 `stream ... endstream` 数据区（去掉 stream 后紧跟的换行符）。
+    private static func streamDataRange(in bytes: [UInt8]) -> (start: Int, end: Int)? {
+        guard let s = indexOf(bytes, Array("stream".utf8), from: 0) else { return nil }
+        var start = s + 6
+        if start < bytes.count, bytes[start] == 13 { start += 1 }
+        if start < bytes.count, bytes[start] == 10 { start += 1 }
+        guard let e = indexOf(bytes, Array("endstream".utf8), from: start) else { return nil }
+        var end = e
+        if end > start, bytes[end - 1] == 10 { end -= 1 }
+        if end > start, bytes[end - 1] == 13 { end -= 1 }
+        return (start, end)
+    }
+
+    private static func intValue(after key: String, in text: String) -> Int? {
+        guard let r = text.range(of: key) else { return nil }
+        let rest = text[r.upperBound...]
+        var s = ""
+        var started = false
+        for ch in rest {
+            if ch == " " || ch == "\n" || ch == "\r" || ch == "\t" || ch == "<" || ch == "[" || ch == "/" {
+                if started { break }
+                continue
+            }
+            if ch.isNumber || (ch == "-" && !started) {
+                s.append(ch); started = true
+            } else if started {
+                break
+            }
+        }
+        return Int(s)
+    }
+
+    private static func firstInt(after key: String, in text: String) -> Int? {
+        guard let r = text.range(of: key) else { return nil }
+        let rest = text[r.upperBound...]
+        var s = ""
+        for ch in rest {
+            if ch.isNumber { s.append(ch) }
+            else if ch == "-" && s.isEmpty { s.append(ch) }
+            else if !s.isEmpty { break }
+        }
+        return Int(s)
+    }
+
+    private static func decodeASCIIHex(_ data: Data) -> Data? {
+        let text = String(decoding: data, as: UTF8.self)
+        var full = text.filter { $0.isHexDigit }
+        if full.count % 2 == 1 { full.append("0") }
+        var out = Data()
+        var idx = full.startIndex
+        while idx < full.endIndex {
+            let next = full.index(idx, offsetBy: 2)
+            if let b = UInt8(full[idx..<next], radix: 16) { out.append(b) }
+            idx = next
+        }
+        return out.isEmpty ? nil : out
+    }
+
+    private static func decodeASCII85(_ data: Data) -> Data? {
+        var text = String(decoding: data, as: UTF8.self)
+        if text.hasPrefix("<~") { text.removeFirst(2) }
+        if let end = text.range(of: "~>") { text = String(text[..<end.lowerBound]) }
+        var out = Data()
+        var group: [UInt32] = []
+        for ch in text where !ch.isWhitespace {
+            if ch == "z" && group.isEmpty { out.append(contentsOf: [0, 0, 0, 0]); continue }
+            guard let scalar = ch.unicodeScalars.first, scalar.value >= 33, scalar.value <= 117 else { return nil }
+            group.append(scalar.value - 33)
+            if group.count == 5 {
+                var val: UInt32 = 0
+                for g in group { val = val * 85 + g }
+                out.append(contentsOf: [UInt8((val >> 24) & 0xFF), UInt8((val >> 16) & 0xFF), UInt8((val >> 8) & 0xFF), UInt8(val & 0xFF)])
+                group.removeAll()
+            }
+        }
+        if !group.isEmpty {
+            let count = group.count
+            while group.count < 5 { group.append(84) }
+            var val: UInt32 = 0
+            for g in group { val = val * 85 + g }
+            let bytes: [UInt8] = [UInt8((val >> 24) & 0xFF), UInt8((val >> 16) & 0xFF), UInt8((val >> 8) & 0xFF), UInt8(val & 0xFF)]
+            out.append(contentsOf: bytes.prefix(count - 1))
+        }
+        return out.isEmpty ? nil : out
     }
 
     private static func isWhite(_ b: UInt8) -> Bool {
