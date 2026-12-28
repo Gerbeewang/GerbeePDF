@@ -198,6 +198,7 @@ final class ShortcutCenter: ObservableObject {
     private let defaults: UserDefaults
 
     private var keyMonitor: Any?
+    private var didStart = false
     private var lastChangeAt: TimeInterval = 0
 
     private init(defaults: UserDefaults = .standard) {
@@ -215,6 +216,8 @@ final class ShortcutCenter: ObservableObject {
     func start() {
         installLocalMonitorIfNeeded()
         reapplyBossKey()
+        guard !didStart else { return }
+        didStart = true
         // 保存后立即生效
         NotificationCenter.default.addObserver(forName: .gerbeeShortcutsChanged, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
@@ -342,6 +345,7 @@ final class ShortcutCenter: ObservableObject {
 
     private func installLocalMonitorIfNeeded() {
         guard keyMonitor == nil else { return }
+        // 与 ContentView 中的 local monitor 保持相同写法（Swift 5 模式；事件回调在主线程）
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             return MainActor.assumeIsolated {
@@ -421,14 +425,14 @@ final class ShortcutCenter: ObservableObject {
             }
         } else if mods == [.command, .shift] {
             switch key {
-            case "Z": selector = Selector(("redo:"))
-            case "V": selector = Selector(("pasteAsPlainText:"))
+            case "Z": selector = NSSelectorFromString("redo:")
+            case "V": selector = NSSelectorFromString("pasteAsPlainText:")
             default: selector = nil
             }
         } else {
             selector = nil
         }
-        guard let selector, (responder as? NSResponder)?.responds(to: selector) == true else { return }
+        guard let selector, responder.responds(to: selector) else { return }
         NSApp.sendAction(selector, to: responder, from: self)
     }
 
