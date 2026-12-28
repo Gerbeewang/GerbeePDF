@@ -63,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
             AppState.shared.cleanupTemporaryHistory()
+            PrintService.cleanupPendingBatchTemporaries()
         }
     }
 
@@ -141,6 +142,8 @@ struct GerbeePDFApp: App {
                 Button("打印…") { PrintService.Console.shared.printCurrentDocument(nil) }
                     .keyboardShortcut("p", modifiers: .command)
                     .disabled(state.document == nil)
+                Button("批量打印…") { state.showBatchPrintSheet = true }
+                    .keyboardShortcut("p", modifiers: [.command, .shift])
             }
             CommandGroup(after: .pasteboard) {
                 Divider()
@@ -349,6 +352,7 @@ struct ContentView: View {
         .sheet(isPresented: $state.showImportSheet) { ImportSheet() }
         .sheet(isPresented: $state.showWorkflowSheet) { WorkflowSheet() }
         .sheet(isPresented: $state.showPrintSheet) { PrintSheet() }
+        .sheet(isPresented: $state.showBatchPrintSheet) { BatchPrintSheet() }
         .sheet(isPresented: $state.showPrepressChainSheet) { PrepressChainSheet() }
         .sheet(isPresented: $state.showRenameSheet) { RenameSheet() }
         .sheet(isPresented: $state.showInterleaveSheet) { InterleaveSheet() }
@@ -405,6 +409,8 @@ struct ContentView: View {
                 .disabled(state.document == nil).help("压缩 PDF 体积")
             Button { state.showPrintSheet = true } label: { Label("打印", systemImage: "printer") }
                 .disabled(state.document == nil).help("打印当前 PDF（⌘P）")
+            Button { state.showBatchPrintSheet = true } label: { Label("批量打印", systemImage: "printer.filled.and.paper") }
+                .help("批量打印多个 PDF / 图片（⇧⌘P，不占当前文档）")
             Button { state.showFinderGuide = true } label: { Label("右键菜单", systemImage: "contextualmenu.and.cursorarrow") }
                 .help("Finder 右键菜单与系统扩展")
             Spacer()
@@ -431,6 +437,7 @@ struct EmptyStateView: View {
                     .buttonStyle(.borderedProminent)
                 Button("合并多个文件…") { state.showMergeSheet = true }
                 Button("批量重命名…") { state.showRenameSheet = true }
+                Button("批量打印…") { state.showBatchPrintSheet = true }
             }
             Text("也支持把 PDF / JPG / PNG 拖到这里，或从访达右键菜单选择 GerbeePDF")
                 .font(.footnote).foregroundStyle(.tertiary)

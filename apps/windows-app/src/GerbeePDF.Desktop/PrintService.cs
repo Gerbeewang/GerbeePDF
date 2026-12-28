@@ -70,6 +70,24 @@ public static class PrintService
         }
     }
 
+    /// <summary>
+    /// 批量打印（#31）：打印已静默合并到系统临时目录的临时 PDF。
+    /// `<see cref="PrintPdf"/>` 在 `PrintDocument` 之前已把整个文件读成内存字节（分页器持有字节，不再依赖磁盘文件），
+    /// 因此调用返回（打印完成、取消或失败）后在 `finally` 中立即删除临时文件是安全的——与 `PrintNUp` 相同模式。
+    /// 临时文件在用户点击系统打印对话框之前必须保持存在，所以不能提前删除。
+    /// </summary>
+    public static bool PrintBatchTemporaryPdf(string tempPdfPath, string jobTitle)
+    {
+        try
+        {
+            return PrintPdf(tempPdfPath, jobTitle);
+        }
+        finally
+        {
+            BatchPrintPlan.TryDeleteTemporaryFile(tempPdfPath);
+        }
+    }
+
     private sealed class PdfDocumentPaginator : DocumentPaginator
     {
         private readonly byte[] _pdfBytes;
