@@ -3,6 +3,7 @@
 using System.IO;
 using System.Runtime.InteropServices.WindowsRuntime;
 using GerbeePDF.Core;
+using GerbeePDF.Core.TextSelection;
 using PdfSharp.Drawing;
 using PdfSharp.Pdf;
 using Windows.Globalization;
@@ -210,6 +211,84 @@ public static class WindowsOcrService
         string? password = null,
         Action<double>? progress = null) =>
         MakeSearchablePdfAsync(pdfPath, outputPath, pageIndices, options, password, progress).GetAwaiter().GetResult();
+
+    // MARK: - 透明文本选择层专用：单页 OCR 词框（归一化显示坐标，默认不做 4 向纠偏）
+
+    /// <summary>
+    /// 为透明文本选择层识别单页：把页面按运行时 MaxImageDimension 限制渲染为显示方向位图，
+    /// 单次 OCR（默认不做 4 向纠偏，避免耗时翻倍与词框错位），返回归一化词框。
+    /// 语言包缺失/引擎创建失败时抛出 PdfEngineException，由调用方优雅降级。
+    /// </summary>
+    public static async Task<OcrOverlayPageResult> RecognizePageForOverlayAsync(
+        byte[] pdfBytes,
+        int pageIndex,
+        string? password = null,
+        IReadOnlyList<string>? preferredLanguages = null,
+        double dpi = 200,
+        OcrEngine? reuseEngine = null,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var engine = reuseEngine ?? CreateEngine(preferredLanguages);
+        var maxDim = 0u;
+        try { maxDim = OcrEngine.MaxImageDimension; } catch { maxDim = 0; }
+        int? maxPixel = maxDim > 0 ? (int)Math.Min(int.MaxValue, maxDim) : null;
+
+        var rendered = await Task.Run(() => PdfRenderService.RenderPageToBgra(
+            pdfBytes,
+            pageIndex,
+            dpi: Math.Clamp(dpi, 150, 250),
+            transparentBackground: false,
+            grayscale: false,
+            maxPixelDimension: maxPixel,
+            password: password), cancellationToken).ConfigureAwait(false);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var result = await Task.Run(async () =>
+        {
+            var task = RunOcrOnceAsync(engine, rendered);
+            // 取消令牌只能中断排队；已在执行的 WinRT OCR 让其自然完成，避免留下未观察异常
+            var completed = await Task.WhenAny(task, Task.Delay(Timeout.Infinite, cancellationToken)).ConfigureAwait(false);
+            if (completed != task)
+            {
+                _ = task.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            return await task.ConfigureAwait(false);
+        }, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var texts = new List<(string Text, double X, double Y, double Width, double Height)>();
+        var lineIndexes = new List<int>();
+        var wordIndexes = new List<int>();
+        var lineNo = 0;
+        foreach (var line in result.Lines)
+        {
+            var wordNo = 0;
+            foreach (var w in line.Words)
+            {
+                var r = w.BoundingRect;
+                texts.Add((w.Text, r.X, r.Y, r.Width, r.Height));
+                lineIndexes.Add(lineNo);
+                wordIndexes.Add(wordNo++);
+            }
+            lineNo++;
+        }
+
+        var textAngle = 0.0;
+        try { textAngle = result.TextAngle ?? 0.0; } catch { textAngle = 0.0; }
+
+        return OcrOverlayBuilder.FromPixelWords(
+            pageIndex,
+            texts,
+            lineIndexes,
+            wordIndexes,
+            rendered.Width,
+            rendered.Height,
+            rotationAppliedDegrees: 0,
+            textAngleDegrees: textAngle,
+            usedLanguage: engine.RecognizerLanguage?.LanguageTag ?? string.Empty);
+    }
 
     private static async Task<(OcrPageResult Result, RenderedBitmapData UsedBitmap)> RecognizeBitmapAsync(
         OcrEngine engine,

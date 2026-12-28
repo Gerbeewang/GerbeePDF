@@ -22,6 +22,8 @@ public partial class App : Application
         base.OnStartup(e);
         WindowsCjkFontResolver.EnsureRegistered();
         PdfRenderService.EnsureInitialized();
+        // #31 批量打印：清理上次异常退出遗留的超过 24 小时的系统临时目录批量打印临时 PDF
+        try { BatchPrintPlan.CleanupStaleTemporaryFiles(TimeSpan.FromHours(24)); } catch { }
 
         // 全局异常兜底：AI 助手等面板大量使用 async void 事件处理器，异常不会回到调用方；
         // 未注册时任何一次 IO 失败（导出到只读目录、磁盘满）都会直接杀掉整个应用。
@@ -118,16 +120,17 @@ public partial class App : Application
                     using var reader = new StreamReader(server, Encoding.UTF8);
                     var payload = await reader.ReadToEndAsync(token);
                     var forwarded = JsonSerializer.Deserialize<string[]>(payload);
-                    if (forwarded is { Length: > 0 } && _mainWindow is not null)
+                    var targetWindow = WorkspaceWindowRegistry.Shared.ActiveWindow ?? _mainWindow;
+                    if (forwarded is { Length: > 0 } && targetWindow is not null)
                     {
-                        _ = _mainWindow.Dispatcher.BeginInvoke(() =>
+                        _ = targetWindow.Dispatcher.BeginInvoke(() =>
                         {
-                            if (_mainWindow.WindowState == WindowState.Minimized)
-                                _mainWindow.WindowState = WindowState.Normal;
-                            _mainWindow.Topmost = true;
-                            _mainWindow.Activate();
-                            _mainWindow.Topmost = false;
-                            _mainWindow.HandleExternalArgs(forwarded);
+                            if (targetWindow.WindowState == WindowState.Minimized)
+                                targetWindow.WindowState = WindowState.Normal;
+                            targetWindow.Topmost = true;
+                            targetWindow.Activate();
+                            targetWindow.Topmost = false;
+                            targetWindow.HandleExternalArgs(forwarded);
                         });
                     }
                 }

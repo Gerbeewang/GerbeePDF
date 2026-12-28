@@ -846,61 +846,16 @@ struct MetadataSheet: View {
             Divider()
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: 14) {
-                    sectionHeader("页面版面")
-                    LazyVGrid(columns: gridColumns, spacing: 10) {
-                        toolButton("裁剪页面", "crop", .brown) { st in st.showCropSheet = true }
-                        toolButton("修改页面尺寸", "rectangle.portrait.and.arrow.right", .mint) { st in st.showPageSizeSheet = true }
-                        toolButton("N 合 1", "square.grid.2x2.fill", .indigo) { st in st.showNUpSheet = true }
-                        toolButton("小册子", "book.fill", .orange) { st in st.showBookletSheet = true }
-                        toolButton("海报分块", "square.grid.3x3", .red) { st in st.showPosterSheet = true }
-                        toolButton("一页拆两半", "rectangle.split.2x1", .green) { st in st.showHalveSheet = true }
-                        toolButton("颜色与色域", "paintpalette", .purple) { st in st.showColorSheet = true }
-                        toolButton("打印", "printer", .gray) { st in st.showPrintSheet = true }
-                        toolButton("印前处理链", "wand.and.stars", .cyan) { st in st.showPrepressChainSheet = true }
-                    }
-
-                    sectionHeader("批注、表单与印章")
-                    LazyVGrid(columns: gridColumns, spacing: 10) {
-                        toolButton("编辑 PDF 文字", "character.textbox", .blue) { st in
-                            st.isSelectionMode = false
-                            st.isTextEditMode = true
+                    ForEach(CommandRegistry.morePanelGroupOrder, id: \.self) { group in
+                        let items = CommandRegistry.morePanelCommands(inGroup: group)
+                        if !items.isEmpty {
+                            sectionHeader(group)
+                            LazyVGrid(columns: gridColumns, spacing: 10) {
+                                ForEach(items) { def in
+                                    registryToolButton(def)
+                                }
+                            }
                         }
-                        toolButton("填表与签章", "signature", .purple) { st in st.showFormSheet = true }
-                        toolButton("水印", "drop", .cyan) { st in st.showWatermarkSheet = true }
-                        toolButton("页眉页脚", "textformat.size", .gray) { st in st.showHeaderFooterSheet = true }
-                        toolButton("书签", "bookmark", .indigo) { st in st.showBookmarkSheet = true }
-                        toolButton("拍平批注表单", "square.on.square", .gray) { st in st.showFlattenSheet = true }
-                    }
-
-                    sectionHeader("安全与隐私")
-                    LazyVGrid(columns: gridColumns, spacing: 10) {
-                        toolButton("加密 / 解密", "lock", .blue) { st in st.showEncryptSheet = true }
-                        toolButton("真涂黑脱敏", "rectangle.fill", .primary) { st in st.showRedactSheet = true }
-                        toolButton("清理元数据", "eraser", .orange) { st in runClearMetadata(st) }
-                        toolButton("编辑文档属性", "tag", .cyan) { st in st.showEditMetadataSheet = true }
-                        toolButton("离线 OCR", "text.viewfinder", .green) { st in st.showOCRCSheet = true }
-                    }
-
-                    sectionHeader("转换、提取与批量")
-                    LazyVGrid(columns: gridColumns, spacing: 10) {
-                        toolButton("导出 Word", "doc.text", .blue) { st in st.showWordExportSheet = true }
-                        toolButton("导入转 PDF", "square.and.arrow.down", .pink) { st in st.showImportSheet = true }
-                        toolButton("提取内嵌图片", "photo.on.rectangle.angled", .teal) { st in st.showExtractImagesSheet = true }
-                        toolButton("对比 PDF", "arrow.left.arrow.right", .blue) { st in st.showCompareSheet = true }
-                        toolButton("修复 PDF", "wrench.and.screwdriver", .yellow) { st in st.showRepairSheet = true }
-                        toolButton("元素体积分析", "chart.pie", .pink) { st in st.showVolumeSheet = true }
-                        toolButton("批量工作流", "gearshape.2", .indigo) { st in st.showWorkflowBatchSheet = true }
-                        toolButton("批量重命名", "pencil.and.outline", .mint) { st in st.showRenameSheet = true }
-                        toolButton("奇偶交错合并", "arrow.left.arrow.right.square", .indigo) { st in st.showInterleaveSheet = true }
-                        toolButton("导出 Markdown", "doc.richtext", .teal) { st in st.showMarkdownExportSheet = true }
-                        toolButton("出血与裁切线", "square.dashed", .orange) { st in st.showBleedSheet = true }
-                        toolButton("骑缝章", "seal", .red) { st in st.showStraddleSealSheet = true }
-                        toolButton("批量盖章", "seal.fill", .pink) { st in st.showBatchStampSheet = true }
-                        toolButton("表格/键值导出", "tablecells", .teal) { st in st.showStructuredDataSheet = true }
-                        toolButton("AI 助手", "sparkles", .purple) { st in st.showAIAssistantSheet = true }
-                        toolButton("发票识别拼版", "doc.text.image", .green) { st in st.showInvoicePackSheet = true }
-                        toolButton("按清单改名", "list.bullet.rectangle", .brown) { st in st.showRenameFromListSheet = true }
-                        toolButton("文字转曲", "a.square", .indigo) { st in st.showOutlineSheet = true }
                     }
                 }
                 .padding(.trailing, 8)
@@ -935,6 +890,53 @@ struct MetadataSheet: View {
                 Text(title).font(.callout).lineLimit(1)
             }.frame(maxWidth: .infinity, minHeight: 56)
         }.buttonStyle(.bordered)
+    }
+
+    private func registryToolButton(_ def: CommandDefinition) -> some View {
+        let color = accentColor(def.accent)
+        let symbol = def.icon ?? "wrench.and.screwdriver"
+        let title = def.morePanelTitle ?? def.title
+        let hint = ShortcutCenter.shared.keyHint(for: def.id)
+        return Button {
+            openTool(def)
+        } label: {
+            VStack(spacing: 5) {
+                Image(systemName: symbol).font(.title3).foregroundStyle(color)
+                Text(title).font(.callout).lineLimit(1)
+            }.frame(maxWidth: .infinity, minHeight: 56)
+        }
+        .buttonStyle(.bordered)
+        .help(hint.isEmpty ? title : title + hint)
+    }
+
+    private func accentColor(_ name: String?) -> Color {
+        switch name {
+        case "brown": return .brown
+        case "mint": return .mint
+        case "indigo": return .indigo
+        case "orange": return .orange
+        case "red": return .red
+        case "green": return .green
+        case "purple": return .purple
+        case "gray": return .gray
+        case "cyan": return .cyan
+        case "blue": return .blue
+        case "pink": return .pink
+        case "teal": return .teal
+        case "yellow": return .yellow
+        case "primary": return .primary
+        default: return .accentColor
+        }
+    }
+
+    /// 快捷键 / 「更多」面板统一走「先关面板 + 延迟 0.35s 再执行」约定；需文档的动作检查上下文。
+    private func openTool(_ def: CommandDefinition) {
+        let st = state
+        st.showMetadataSheet = false
+        dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            _ = ShortcutCenter.shared.perform(def.id)
+        }
     }
 
     /// 先关闭当前「更多」弹窗，再打开目标面板，避免同级 .sheet 状态冲突导致面板弹不出来。

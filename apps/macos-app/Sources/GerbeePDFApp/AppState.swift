@@ -3,6 +3,7 @@
 import Foundation
 import PDFKit
 import PDFCoreKit
+import PDFConvertKit
 import AppKit
 import UniformTypeIdentifiers
 import SwiftUI
@@ -10,7 +11,19 @@ import SwiftUI
 /// 主 App 全局状态（@MainActor）。
 @MainActor
 final class AppState: ObservableObject {
-    static let shared = AppState()
+    /// 文档级通知中心：跳页/缩放/书签变更等只在本标签内传播，多标签/多窗口互不串扰。
+    let notifications = NotificationCenter()
+    /// 所属窗口模型（弱引用；未挂到任何标签时为 nil，用于无文档入口判断）。
+    weak var windowModel: WorkspaceWindowModel?
+    /// 当前标签的阅读区 PDFView（打印时保留批注外观）；切换标签/离开阅读态时由 PDFViewWrapper 注册/清除。
+    weak var pdfView: GerbeePDFView?
+    /// 文字编辑草稿（按页保存），切标签/重建视图时保留未应用的修改。
+    @Published var textEditBlocksByPage: [Int: [PDFConvertKit.EditableTextBlock]] = [:]
+    @Published var textEditSelectedBlockID: UUID?
+    @Published var textEditEditorZoom: CGFloat = 1.25
+    @Published var textEditRemoveUnderlyingText: Bool = false
+    /// 临时转换文档（图片/Word/Markdown/HTML）在标签上显示的原始文件名。
+    var originalDisplayName: String?
 
     /// 文档撤销/重做快照：指向会话历史目录中的不可变 PDF 文件，避免 ⌘S 写回原文件后污染撤销记录。
     struct DocumentHistoryEntry {
@@ -81,17 +94,6 @@ final class AppState: ObservableObject {
     @Published var pendingMergeFiles: [URL] = []
     @Published var pendingMergeSourceURL: URL?
 
-    // 外观与页面显示模式（#14）
-    @Published var appearance: AppAppearance = AppAppearance.load() {
-        didSet { appearance.save(); appearance.apply() }
-    }
-    @Published var pdfDisplayMode: GerbeePDFDisplayMode = GerbeePDFDisplayMode.load() {
-        didSet {
-            pdfDisplayMode.save()
-            NotificationCenter.default.post(name: .gerbeeDisplayModeChanged, object: pdfDisplayMode)
-        }
-    }
-
     // 搜索
     @Published var searchQuery = ""
     @Published var searchHits: [SearchHit] = []
@@ -127,9 +129,6 @@ final class AppState: ObservableObject {
     @Published var showOCRCSheet = false
     @Published var showWordExportSheet = false
     @Published var showAnnotationPanel = false
-    @Published var showAbout = false
-    @Published var showSettings = false
-    @Published var showFinderGuide = false
     // 新增能力面板
     @Published var showExtractImagesSheet = false
     @Published var showCropSheet = false
@@ -146,6 +145,7 @@ final class AppState: ObservableObject {
     @Published var showImportSheet = false
     @Published var showWorkflowSheet = false
     @Published var showPrintSheet = false
+    @Published var showBatchPrintSheet = false
     @Published var showPrepressChainSheet = false
     @Published var showRenameSheet = false
     /// Finder / 外部入口传入的待重命名文件列表
@@ -171,10 +171,6 @@ final class AppState: ObservableObject {
     }
     private var taskQueue: [QueuedTask] = []
 
-    // 扩展状态
-    @Published var extensionEnabled: Bool = FinderExtensionManager.isExtensionEnabled()
-    @Published var extensionNote: String?
-
     // MARK: - 计算属性
 
     /// 工具默认输出目录与命名的锚点 URL（优先使用用户原始文档路径，避免编辑暂存文件落入系统临时目录）。
@@ -184,7 +180,8 @@ final class AppState: ObservableObject {
 
     /// 标题栏与弹窗中展示的友好文件名。
     var displayFileName: String {
-        outputAnchorURL?.lastPathComponent ?? "未命名"
+        if let originalDisplayName { return originalDisplayName }
+        return outputAnchorURL?.lastPathComponent ?? "未命名"
     }
 
     /// 当前正在阅读页的精确页面尺寸（含 CropBox 与旋转角）。
@@ -210,27 +207,27 @@ final class AppState: ObservableObject {
     }
 
     func zoomIn() {
-        NotificationCenter.default.post(name: .gerbeeZoomCommand, object: ZoomCommand.zoomIn)
+        notifications.post(name: .gerbeeZoomCommand, object: ZoomCommand.zoomIn)
     }
 
     func zoomOut() {
-        NotificationCenter.default.post(name: .gerbeeZoomCommand, object: ZoomCommand.zoomOut)
+        notifications.post(name: .gerbeeZoomCommand, object: ZoomCommand.zoomOut)
     }
 
     func zoomActualSize() {
-        NotificationCenter.default.post(name: .gerbeeZoomCommand, object: ZoomCommand.actualSize)
+        notifications.post(name: .gerbeeZoomCommand, object: ZoomCommand.actualSize)
     }
 
     func zoomFitPage() {
-        NotificationCenter.default.post(name: .gerbeeZoomCommand, object: ZoomCommand.fitPage)
+        notifications.post(name: .gerbeeZoomCommand, object: ZoomCommand.fitPage)
     }
 
     func zoomFitWidth() {
-        NotificationCenter.default.post(name: .gerbeeZoomCommand, object: ZoomCommand.fitWidth)
+        notifications.post(name: .gerbeeZoomCommand, object: ZoomCommand.fitWidth)
     }
 
     func zoomToScale(_ scale: CGFloat) {
-        NotificationCenter.default.post(name: .gerbeeZoomCommand, object: ZoomCommand.setScale(scale))
+        notifications.post(name: .gerbeeZoomCommand, object: ZoomCommand.setScale(scale))
     }
 
     var canUndo: Bool { !undoStack.isEmpty }
@@ -261,6 +258,12 @@ final class AppState: ObservableObject {
 
     // MARK: - 打开与历史管理
 
+    /// 在所属窗口（或当前 key window）以新标签打开文件（合并/拆分/修复/转换等工具结果默认走此入口，不覆盖当前标签）。
+    func openInNewTab(url: URL, password: String? = nil, displayName: String? = nil) {
+        let window = windowModel ?? WorkspaceCoordinator.shared.keyWindowModel
+        WorkspaceCoordinator.shared.openFile(url, in: window, activate: true, password: password, displayName: displayName)
+    }
+
     /// 请求打开全新文件（从 Finder 拖入 / 打开方式 / ⌘O），重置撤销历史会话。
     func open(url: URL, password: String? = nil) {
         do {
@@ -270,6 +273,7 @@ final class AppState: ObservableObject {
             isTextEditMode = false
             isHandPanTool = false
             let isTemp = isTemporaryURL(url)
+            if !isTemp { originalDisplayName = nil }
             applyLoadedDocument(
                 doc: doc,
                 summary: sum,
@@ -341,6 +345,7 @@ final class AppState: ObservableObject {
             let doc = try PDFDocumentService.open(url: url, password: password)
             let sum = try PDFDocumentService.summary(url: url, password: password)
             let isTemp = isTemporaryURL(url)
+            if !isTemp && !keepSaveTarget { originalDisplayName = nil }
             let nextSaveTarget: URL? = keepSaveTarget ? saveTargetURL : (isTemp ? nil : url)
             let nextEncrypted: Bool = keepSaveTarget ? (sourceWasEncrypted || doc.isEncrypted) : doc.isEncrypted
             let rawPage = keepingPage ?? currentPageIndex
@@ -359,7 +364,7 @@ final class AppState: ObservableObject {
                 hasUnsavedChanges: markUnsaved,
                 noteRecent: !isTemp && !keepSaveTarget
             )
-            NotificationCenter.default.post(name: .gerbeeJumpToPage, object: clampedPage)
+            notifications.post(name: .gerbeeJumpToPage, object: clampedPage)
         } catch {
             // 若新文件加载失败，回滚刚压入的撤销点
             if !undoStack.isEmpty { undoStack.removeLast() }
@@ -453,7 +458,7 @@ final class AppState: ObservableObject {
                 hasUnsavedChanges: entry.hasUnsavedChanges,
                 noteRecent: false
             )
-            NotificationCenter.default.post(name: .gerbeeJumpToPage, object: clampedPage)
+            notifications.post(name: .gerbeeJumpToPage, object: clampedPage)
             return true
         } catch {
             errorMessage = "恢复历史状态失败：\(error.localizedDescription)"
@@ -477,8 +482,6 @@ final class AppState: ObservableObject {
         saveTargetURL = target
         sourceWasEncrypted = encrypted
         hasUnsavedChanges = unsaved
-        PrintService.Console.shared.currentDocument = doc
-        PrintService.Console.shared.currentDocumentURL = fileURL
         currentPassword = password
         pendingOpenURL = nil
         selectedPages = selection
@@ -525,6 +528,16 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 关闭标签时释放该标签的后台任务与临时目录（撤销历史、拖出提取临时目录）。
+    func dispose() {
+        searchTask?.cancel()
+        searchTask = nil
+        pageSizeFlashTask?.cancel()
+        pageSizeFlashTask = nil
+        activeTaskToken.cancel()
+        cleanupTemporaryHistory()
+    }
+
     /// 应用退出时清理会话历史临时目录与拖出提取的临时目录。
     func cleanupTemporaryHistory() {
         resetHistorySession()
@@ -538,9 +551,13 @@ final class AppState: ObservableObject {
         temporaryDragDirectories.append(dir)
     }
 
+    /// 未保存确认的可注入钩子（测试用；为 nil 时弹系统三选一对话框）。
+    var confirmSaveDiscardHandler: ((String) -> Bool)?
+
     /// 当存在未保存修改时，弹出三选一确认框：保存 / 放弃修改 / 取消。返回 true 表示可以继续后续操作。
     func confirmSaveOrDiscardIfNeeded(promptTitle: String = "当前文档有未保存的修改") -> Bool {
         guard hasUnsavedChanges, document != nil else { return true }
+        if let handler = confirmSaveDiscardHandler { return handler(promptTitle) }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = promptTitle
@@ -590,8 +607,6 @@ final class AppState: ObservableObject {
         saveTargetURL = nil
         sourceWasEncrypted = false
         hasUnsavedChanges = false
-        PrintService.Console.shared.currentDocument = nil
-        PrintService.Console.shared.currentDocumentURL = nil
         currentPassword = nil
         pendingOpenURL = nil
         needsPassword = false
@@ -640,7 +655,7 @@ final class AppState: ObservableObject {
             selectionAnchor = anchor
             currentPageIndex = index
             if !isSelectionMode {
-                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: index)
+                notifications.post(name: .gerbeeJumpToPage, object: index)
             }
             return
         }
@@ -656,7 +671,7 @@ final class AppState: ObservableObject {
             selectionAnchor = anchor
             currentPageIndex = index
             if !isSelectionMode {
-                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: index)
+                notifications.post(name: .gerbeeJumpToPage, object: index)
             }
             return
         }
@@ -666,7 +681,7 @@ final class AppState: ObservableObject {
             selectionAnchor = index
             selectedPages = []
             currentPageIndex = index
-            NotificationCenter.default.post(name: .gerbeeJumpToPage, object: index)
+            notifications.post(name: .gerbeeJumpToPage, object: index)
         }
     }
 
@@ -825,7 +840,7 @@ final class AppState: ObservableObject {
                 try FileManager.default.moveItem(at: tmp, to: target)
             }
             documentURL = target
-            PrintService.Console.shared.currentDocumentURL = target
+            originalDisplayName = nil
             hasUnsavedChanges = false
             summary = try? PDFDocumentService.summary(url: target)
             showToast("已保存：\(target.lastPathComponent)")
@@ -863,9 +878,9 @@ final class AppState: ObservableObject {
             }
             saveTargetURL = out
             documentURL = out
+            originalDisplayName = nil
             sourceWasEncrypted = false
             hasUnsavedChanges = false
-            PrintService.Console.shared.currentDocumentURL = out
             summary = try? PDFDocumentService.summary(url: out)
             NSDocumentController.shared.noteNewRecentDocumentURL(out)
             showToast("已另存为：\(out.lastPathComponent)")

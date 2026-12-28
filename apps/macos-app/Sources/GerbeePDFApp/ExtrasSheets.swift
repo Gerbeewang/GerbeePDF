@@ -1279,7 +1279,7 @@ struct RepairSheet: View {
             let onlyDiagnose = diagnoseOnly
             state.runTask("正在处理…", onSuccess: { _ in
                 if !onlyDiagnose {
-                    Task { @MainActor in state.open(url: out, password: password) }
+                    Task { @MainActor in state.openInNewTab(url: out, password: password) }
                 }
             }) { progress in
                 let r = try PDFRepairService.repair(url: url, outputURL: out, options: options, progress: progress)
@@ -2208,7 +2208,7 @@ struct ImportSheet: View {
                 .appendingPathComponent("gerbee-import-\(UUID().uuidString)-\(input.deletingPathExtension().lastPathComponent).pdf")
             dismiss()
             state.runTask("正在转换文档为 PDF…", onSuccess: { _ in
-                Task { @MainActor in state.open(url: out) }
+                Task { @MainActor in state.openInNewTab(url: out) }
             }) { progress in
                 let pages = try PDFImportService.importToPDF(inputURL: input, outputURL: out, options: opts, progress: progress)
                 return "已转换 \(pages) 页（预览满意后按 ⌘S 另存为）"
@@ -2560,7 +2560,7 @@ struct PrintSheet: View {
         dismiss()
         if cfg.isDefaultForDirectPrint {
             Task { @MainActor in
-                PrintService.Console.shared.printCurrentDocument(nil)
+                PrintService.Console.shared.printCurrentDocument(nil, state: state)
             }
         } else {
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-print-\(UUID().uuidString).pdf")

@@ -80,7 +80,20 @@ public static class PdfDocumentOperations
         string? password = null,
         Action<double>? progress = null)
     {
-        if (inputPaths.Count == 0)
+        var inputs = inputPaths.Select(p => (InputPath: p, Password: password)).ToList();
+        Merge(inputs, outputPath, progress);
+    }
+
+    /// <summary>
+    /// 按文件密码合并多个 PDF / 图片（#31 批量打印用）：每个 PDF 可携带各自的打开密码，
+    /// 支持同一批次混合加密与未加密文档；图片忽略密码。图片按页嵌入规则与旧版 Merge 一致。
+    /// </summary>
+    public static void Merge(
+        IReadOnlyList<(string InputPath, string? Password)> inputs,
+        string outputPath,
+        Action<double>? progress = null)
+    {
+        if (inputs.Count == 0)
         {
             throw new PdfEngineException("至少需要提供一个输入文件。");
         }
@@ -91,9 +104,10 @@ public static class PdfDocumentOperations
 
         try
         {
-            for (var i = 0; i < inputPaths.Count; i++)
+            for (var i = 0; i < inputs.Count; i++)
             {
-                var path = inputPaths[i];
+                var path = inputs[i].InputPath;
+                var password = inputs[i].Password;
                 if (!File.Exists(path))
                 {
                     throw new FileNotFoundException($"找不到输入文件：{path}", path);
@@ -112,7 +126,7 @@ public static class PdfDocumentOperations
                     }
                 }
 
-                progress?.Invoke((double)(i + 1) / inputPaths.Count);
+                progress?.Invoke((double)(i + 1) / inputs.Count);
             }
 
             if (output.PageCount == 0)

@@ -1,0 +1,874 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+import Foundation
+import Combine
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+import PDFKit
+import PDFCoreKit
+import PDFExtrasKit
+
+// MARK: - #30 多文档标签页：应用级环境（跨窗口/标签共享）
+
+/// 应用级共享状态：外观、页面显示模式、访达扩展状态、全局面板开关。
+/// 与 `AppState`（文档级状态）拆分，多个标签/窗口共用同一个实例。
+@MainActor
+final class AppEnvironment: ObservableObject {
+    static let shared = AppEnvironment()
+
+    // 外观与页面显示模式（#14）
+    @Published var appearance: AppAppearance = AppAppearance.load() {
+        didSet { appearance.save(); appearance.apply() }
+    }
+    @Published var pdfDisplayMode: GerbeePDFDisplayMode = GerbeePDFDisplayMode.load() {
+        didSet {
+            pdfDisplayMode.save()
+            NotificationCenter.default.post(name: .gerbeeDisplayModeChanged, object: pdfDisplayMode)
+        }
+    }
+
+    // 访达扩展状态
+    @Published var extensionEnabled: Bool = FinderExtensionManager.isExtensionEnabled()
+    @Published var extensionNote: String?
+
+    // 全局面板（由壳层呈现，与具体标签无关）
+    @Published var showAbout = false
+    @Published var showSettings = false
+    @Published var showFinderGuide = false
+    /// 无活动标签时由菜单触发的「导入文档」面板请求
+    @Published var showImportSheet = false
+    /// 无活动标签时由菜单/空态触发的「批量打印」面板请求（#31）
+    @Published var showBatchPrintSheet = false
+
+    private init() {}
+}
+
+// MARK: - #30 多文档标签页：标签模型
+
+/// 一个打开的文档标签：拥有独立 `AppState`，切换标签/拖出窗口时整个对象原样迁移，不重建文档状态。
+@MainActor
+final class DocumentTab: ObservableObject, Identifiable {
+    let id = UUID()
+    let state: AppState
+    /// 标签所在窗口模型（弱引用，窗口模型强持有 tabs）
+    weak var windowModel: WorkspaceWindowModel?
+
+    private var stateCancellable: AnyCancellable?
+
+    init(state: AppState) {
+        self.state = state
+        // 转发文档状态变化，让标签标题/脏标记/锁图标实时刷新
+        stateCancellable = state.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+    }
+
+    convenience init() {
+        self.init(state: AppState())
+    }
+
+    /// 标签显示标题：使用原始文件名（临时转换文档显示原文件名，而非随机临时名）。
+    var title: String {
+        state.displayFileName
+    }
+
+    var isDirty: Bool {
+        state.hasUnsavedChanges
+    }
+
+    var hasDocument: Bool {
+        state.document != nil || state.needsPassword
+    }
+}
+
+// MARK: - #30 多文档标签页：窗口级标签集合
+
+/// 一个窗口（主窗口或拖出的独立窗口）的标签集合与活动标签。
+@MainActor
+final class WorkspaceWindowModel: ObservableObject, Identifiable {
+    let id = UUID()
+    @Published var tabs: [DocumentTab] = []
+    @Published var activeTabID: UUID?
+    weak var nsWindow: NSWindow?
+    /// 主窗口标记（SwiftUI 单 `Window` 场景创建的那个窗口）
+    let isMain: Bool
+
+    nonisolated init(isMain: Bool = false) {
+        self.isMain = isMain
+    }
+
+    var activeTab: DocumentTab? {
+        if let id = activeTabID, let tab = tabs.first(where: { $0.id == id }) { return tab }
+        return tabs.first
+    }
+
+    var activeState: AppState? { activeTab?.state }
+
+    var activeIndex: Int? {
+        guard let id = activeTabID ?? tabs.first?.id else { return nil }
+        return tabs.firstIndex(where: { $0.id == id })
+    }
+
+    func tab(withID id: UUID) -> DocumentTab? {
+        tabs.first(where: { $0.id == id })
+    }
+
+    /// 追加标签并激活。
+    @discardableResult
+    func append(_ tab: DocumentTab, activate: Bool = true) -> DocumentTab {
+        tab.windowModel = self
+        tab.state.windowModel = self
+        tabs.append(tab)
+        if activate { activeTabID = tab.id }
+        return tab
+    }
+
+    func remove(_ tab: DocumentTab) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+        let wasActive = (activeTabID == tab.id) || activeTabID == nil
+        tabs.remove(at: idx)
+        tab.windowModel = nil
+        tab.state.windowModel = nil
+        if wasActive {
+            if tabs.isEmpty {
+                activeTabID = nil
+            } else {
+                activeTabID = tabs[min(idx, tabs.count - 1)].id
+            }
+        }
+    }
+}
+
+// MARK: - #30 多文档标签页：协调器
+
+/// 应用级标签协调器：管理所有窗口的标签生命周期、多文件打开、拖出/合并、关闭/退出确认。
+@MainActor
+final class WorkspaceCoordinator: ObservableObject {
+    static let shared = WorkspaceCoordinator()
+
+    /// 所有窗口模型（主窗口排在首位）。
+    @Published var windows: [WorkspaceWindowModel] = []
+    /// 独立窗口的 NSWindow 强引用（关闭时移除）
+    private var detachedWindows: [UUID: NSWindow] = [:]
+    private var windowDelegates: [UUID: DetachedWindowDelegate] = [:]
+
+    private init() {}
+
+    // MARK: 窗口注册
+
+    /// 主窗口模型（不存在则创建）。
+    var mainWindow: WorkspaceWindowModel {
+        if let existing = windows.first(where: { $0.isMain }) { return existing }
+        let model = WorkspaceWindowModel(isMain: true)
+        windows.insert(model, at: 0)
+        return model
+    }
+
+    func register(mainWindow window: NSWindow) {
+        let model = mainWindow
+        if model.nsWindow !== window {
+            model.nsWindow = window
+            window.tabbingMode = .disallowed
+            window.isReleasedWhenClosed = false
+            installMainCloseIntercept(on: window, model: model)
+        }
+    }
+
+    func windowModel(for window: NSWindow) -> WorkspaceWindowModel? {
+        windows.first(where: { $0.nsWindow === window })
+    }
+
+    /// 当前 key window 对应的窗口模型；没有时回退主窗口。
+    var keyWindowModel: WorkspaceWindowModel {
+        if let key = NSApp.keyWindow, let model = windowModel(for: key) { return model }
+        if let main = NSApp.mainWindow, let model = windowModel(for: main) { return model }
+        return mainWindow
+    }
+
+    var activeState: AppState? {
+        keyWindowModel.activeState
+    }
+
+    var activeTab: DocumentTab? {
+        keyWindowModel.activeTab
+    }
+
+    // MARK: 打开文档为标签
+
+    /// 把一个已准备好的文件打开为新标签（PDF / 图片 / 可转换文档统一入口）。
+    @discardableResult
+    func openFile(_ url: URL, in window: WorkspaceWindowModel? = nil,
+                  activate: Bool = true, password: String? = nil,
+                  displayName: String? = nil) -> DocumentTab? {
+        let target = window ?? keyWindowModel
+        let state = AppState()
+        if let displayName { state.originalDisplayName = displayName }
+        let tab = DocumentTab(state: state)
+        target.append(tab, activate: false)
+        state.open(url: url, password: password)
+        if state.document == nil && !state.needsPassword {
+            // 打开失败（非密码态）：移除空标签并保留错误提示
+            let err = state.openError
+            target.remove(tab)
+            if let err {
+                if activate { WorkStatusPresenter.showError(err, in: target) }
+            }
+            return nil
+        }
+        if state.needsPassword && state.originalDisplayName == nil {
+            state.originalDisplayName = url.lastPathComponent
+        }
+        if activate { target.activeTabID = tab.id }
+        return tab
+    }
+
+    /// 打开多个文件：每个可打开文件创建一个标签（不再自动合并）。
+    /// 依次处理图片/文档转换，不支持的文件跳过并在活动标签上提示。
+    func openDocuments(_ urls: [URL], in window: WorkspaceWindowModel? = nil) {
+        guard !urls.isEmpty else { return }
+        let target = window ?? keyWindowModel
+        let batch = urls
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            var skipped: [String] = []
+            var firstOpened: DocumentTab?
+            for url in batch {
+                guard FileManager.default.fileExists(atPath: url.path) else {
+                    skipped.append(url.lastPathComponent); continue
+                }
+                if ImageSupport.isSupportedImage(url) {
+                    let tmp = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("gerbee-\(UUID().uuidString)-\(url.deletingPathExtension().lastPathComponent).pdf")
+                    do {
+                        try PDFPageBuilder.writeImagePDF(images: [url], outputURL: tmp)
+                        let tab = self.openFile(tmp, in: target, activate: false, displayName: url.lastPathComponent)
+                        if let tab { firstOpened = firstOpened ?? tab }
+                    } catch {
+                        skipped.append(url.lastPathComponent)
+                    }
+                } else if url.pathExtension.lowercased() == "pdf" {
+                    let tab = self.openFile(url, in: target, activate: false)
+                    if let tab { firstOpened = firstOpened ?? tab } else { skipped.append(url.lastPathComponent) }
+                } else if PDFImportService.isSupported(url) {
+                    let tmp = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("gerbee-\(UUID().uuidString)-\(url.deletingPathExtension().lastPathComponent)-转换.pdf")
+                    do {
+                        _ = try PDFImportService.importToPDF(inputURL: url, outputURL: tmp)
+                        let tab = self.openFile(tmp, in: target, activate: false, displayName: url.lastPathComponent)
+                        if let tab { firstOpened = firstOpened ?? tab }
+                    } catch {
+                        skipped.append(url.lastPathComponent)
+                    }
+                } else {
+                    skipped.append(url.lastPathComponent)
+                }
+            }
+            if let first = firstOpened {
+                target.activeTabID = first.id
+            }
+            if !skipped.isEmpty {
+                let msg = "已跳过无法打开的文件：\(skipped.joined(separator: "、"))"
+                if let active = target.activeTab {
+                    active.state.toast = msg
+                }
+            }
+        }
+    }
+
+    // MARK: 标签切换 / 重排
+
+    func activate(_ tab: DocumentTab, in window: WorkspaceWindowModel? = nil) {
+        guard let model = tab.windowModel ?? window else { return }
+        if model.tabs.contains(where: { $0.id == tab.id }) {
+            model.activeTabID = tab.id
+        }
+    }
+
+    func moveTab(_ tabID: UUID, toIndex: Int, in window: WorkspaceWindowModel) {
+        guard let from = window.tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let to = min(max(0, toIndex), window.tabs.count - 1)
+        guard from != to else { return }
+        let tab = window.tabs.remove(at: from)
+        window.tabs.insert(tab, at: to)
+        window.activeTabID = tab.id
+    }
+
+    func selectNextTab(in window: WorkspaceWindowModel? = nil) {
+        let model = window ?? keyWindowModel
+        guard model.tabs.count > 1, let idx = model.activeIndex else { return }
+        model.activeTabID = model.tabs[(idx + 1) % model.tabs.count].id
+    }
+
+    func selectPreviousTab(in window: WorkspaceWindowModel? = nil) {
+        let model = window ?? keyWindowModel
+        guard model.tabs.count > 1, let idx = model.activeIndex else { return }
+        model.activeTabID = model.tabs[(idx - 1 + model.tabs.count) % model.tabs.count].id
+    }
+
+    // MARK: 关闭标签
+
+    /// 关闭标签：未保存先确认（保存/放弃/取消），取消时保留标签返回 false。
+    @discardableResult
+    func closeTab(_ tab: DocumentTab, in window: WorkspaceWindowModel? = nil) -> Bool {
+        let model = tab.windowModel ?? window
+        guard let model else { return false }
+        // 先退出文字编辑态，避免切换/关闭后残留未应用草稿
+        if tab.state.isTextEditMode { tab.state.isTextEditMode = false }
+        let ok = tab.state.confirmSaveOrDiscardIfNeeded(promptTitle: "关闭标签「\(tab.title)」前是否保存修改？")
+        guard ok else { return false }
+        tab.state.dispose()
+        model.remove(tab)
+        if model.tabs.isEmpty && !model.isMain {
+            closeDetachedWindow(for: model)
+        }
+        return true
+    }
+
+    /// 关闭窗口内所有标签（窗口关闭前逐个确认，取消任一即中止）。
+    func closeAllTabs(in window: WorkspaceWindowModel) -> Bool {
+        let ordered = window.tabs
+        for tab in ordered {
+            if tab.state.isTextEditMode { tab.state.isTextEditMode = false }
+            let ok = tab.state.confirmSaveOrDiscardIfNeeded(promptTitle: "关闭「\(tab.title)」前是否保存修改？")
+            if !ok { return false }
+        }
+        for tab in ordered {
+            tab.state.dispose()
+            window.remove(tab)
+        }
+        return true
+    }
+
+    // MARK: 拖出为独立窗口
+
+    /// 把标签从当前窗口迁移到新建的独立 NSWindow（保留同一个 DocumentTab / AppState，不重建状态）。
+    @discardableResult
+    func detach(tab: DocumentTab, from sourceWindow: WorkspaceWindowModel, at screenPoint: NSPoint? = nil) -> NSWindow? {
+        guard sourceWindow.tabs.contains(where: { $0.id == tab.id }) else { return nil }
+        // 独立窗口只剩这一个标签时不拆（否则立刻又建一个同样的窗口）；主窗口允许拖出后留下空态
+        if sourceWindow.tabs.count <= 1 && !sourceWindow.isMain { return nil }
+        sourceWindow.remove(tab)
+        let newModel = WorkspaceWindowModel(isMain: false)
+        newModel.append(tab, activate: true)
+        return presentDetachedWindow(model: newModel, near: screenPoint, size: sourceWindow.nsWindow?.frame.size)
+    }
+
+    /// 创建一个只含该标签的独立窗口（右键菜单「在新窗口中打开」）。
+    @discardableResult
+    func openInNewWindow(tab: DocumentTab, from sourceWindow: WorkspaceWindowModel) -> NSWindow? {
+        detach(tab: tab, from: sourceWindow, at: nil)
+    }
+
+    /// 在独立窗口中呈现。
+    @discardableResult
+    private func presentDetachedWindow(model: WorkspaceWindowModel, near point: NSPoint?, size: CGSize? = nil) -> NSWindow {
+        let w = min(max(size?.width ?? 1100, 900), 1800)
+        let h = min(max(size?.height ?? 760, 620), 1400)
+        let screen = point.flatMap { p in NSScreen.screens.first(where: { $0.visibleFrame.contains(p) }) }
+            ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let origin: NSPoint
+        if let point {
+            origin = NSPoint(
+                x: min(max(visible.minX + 8, point.x - 60), max(visible.minX + 8, visible.maxX - w - 8)),
+                y: min(max(visible.minY + 8, point.y - 20), max(visible.minY + 8, visible.maxY - h - 8))
+            )
+        } else {
+            origin = NSPoint(x: visible.midX - w / 2, y: visible.midY - h / 2)
+        }
+        let window = NSWindow(contentRect: NSRect(origin: origin, size: NSSize(width: w, height: h)),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.title = model.activeTab?.title ?? "GerbeePDF"
+        window.tabbingMode = .disallowed
+        window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 900, height: 620)
+        window.configureForGerbeeMainWindow()
+
+        let hosting = NSHostingView(rootView: WorkspaceShellView(windowModel: model)
+            .environmentObject(self)
+            .environmentObject(AppEnvironment.shared)
+            .environmentObject(UpdateChecker.shared))
+        window.contentView = hosting
+        let delegate = DetachedWindowDelegate(model: model)
+        window.delegate = delegate
+        windowDelegates[model.id] = delegate
+        detachedWindows[model.id] = window
+        windows.append(model)
+        window.centerIfOffscreen()
+        window.makeKeyAndOrderFront(nil)
+        return window
+    }
+
+    private func closeDetachedWindow(for model: WorkspaceWindowModel) {
+        if let window = detachedWindows[model.id] ?? model.nsWindow {
+            window.delegate = nil
+            window.close()
+        }
+        detachedWindows.removeValue(forKey: model.id)
+        windowDelegates.removeValue(forKey: model.id)
+        windows.removeAll { $0.id == model.id }
+    }
+
+    /// 独立窗口系统关闭（红叉/⌘W）确认：取消返回 false；通过则清理标签并移出注册表（由 AppKit 完成关窗）。
+    func handleDetachedWindowShouldClose(_ model: WorkspaceWindowModel) -> Bool {
+        guard closeAllTabs(in: model) else { return false }
+        detachedWindows.removeValue(forKey: model.id)
+        windowDelegates.removeValue(forKey: model.id)
+        windows.removeAll { $0.id == model.id }
+        return true
+    }
+
+    /// 关闭独立窗口（含未保存确认）。
+    func requestCloseDetachedWindow(_ model: WorkspaceWindowModel) -> Bool {
+        guard closeAllTabs(in: model) else { return false }
+        closeDetachedWindow(for: model)
+        return true
+    }
+
+    // MARK: 拖入/合并回窗口
+
+    /// 把标签从源窗口迁移到目标窗口（拖回或跨窗口合并）。
+    @discardableResult
+    func attach(tab: DocumentTab, to targetWindow: WorkspaceWindowModel, at index: Int? = nil) -> Bool {
+        guard let source = tab.windowModel else {
+            if index != nil { moveTab(tab.id, toIndex: index!, in: targetWindow) }
+            return true
+        }
+        if source.id == targetWindow.id {
+            if let index { moveTab(tab.id, toIndex: index, in: targetWindow) }
+            else { targetWindow.activeTabID = tab.id }
+            return true
+        }
+        guard let idx = source.tabs.firstIndex(where: { $0.id == tab.id }) else { return false }
+        source.tabs.remove(at: idx)
+        if source.activeTabID == tab.id {
+            source.activeTabID = source.tabs.isEmpty ? nil : source.tabs[min(idx, source.tabs.count - 1)].id
+        }
+        tab.windowModel = targetWindow
+        tab.state.windowModel = targetWindow
+        if let index, index >= 0, index <= targetWindow.tabs.count {
+            targetWindow.tabs.insert(tab, at: index)
+        } else {
+            targetWindow.tabs.append(tab)
+        }
+        targetWindow.activeTabID = tab.id
+        tab.state.windowModel = targetWindow
+        if source.tabs.isEmpty && !source.isMain {
+            closeDetachedWindow(for: source)
+        }
+        return true
+    }
+
+    // MARK: 退出确认与清理
+
+    /// 已通过主窗口关闭按钮完成所有未保存确认（随后立刻 terminate，避免二次弹窗）。
+    private var terminateAlreadyConfirmed = false
+
+    func markTerminateConfirmed() { terminateAlreadyConfirmed = true }
+    func consumeTerminateConfirmed() -> Bool {
+        let v = terminateAlreadyConfirmed
+        terminateAlreadyConfirmed = false
+        return v
+    }
+
+    /// ⌘Q / 退出应用：遍历所有窗口所有标签逐个确认；任一取消即中止。
+    func confirmAllBeforeTerminate() -> Bool {
+        if consumeTerminateConfirmed() { return true }
+        for model in windows {
+            for tab in model.tabs {
+                if tab.state.isTextEditMode { tab.state.isTextEditMode = false }
+                let ok = tab.state.confirmSaveOrDiscardIfNeeded(promptTitle: "退出前是否保存「\(tab.title)」的修改？")
+                if !ok { return false }
+            }
+        }
+        return true
+    }
+
+    func cleanupAll() {
+        for model in windows {
+            for tab in model.tabs {
+                tab.state.dispose()
+            }
+        }
+        for (_, window) in detachedWindows {
+            window.delegate = nil
+            window.close()
+        }
+        detachedWindows.removeAll()
+        windowDelegates.removeAll()
+    }
+
+    /// `applicationShouldHandleReopen`：只恢复主窗口，不把所有独立窗口一起弹到前台。
+    func restoreMainWindowIfNeeded() {
+        if let main = mainWindow.nsWindow ?? NSApp.windows.first(where: { $0.canBecomeKey && $0.isVisible }) {
+            if main.isMiniaturized { main.deminiaturize(nil) }
+            main.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: 主窗口关闭拦截（红叉）
+
+    private func installMainCloseIntercept(on window: NSWindow, model: WorkspaceWindowModel) {
+        guard let closeButton = window.standardWindowButton(.closeButton) else { return }
+        let proxy = MainWindowCloseProxy(model: model)
+        objc_setAssociatedObject(window, &MainWindowCloseProxy.associationKey, proxy, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        closeButton.target = proxy
+        closeButton.action = #selector(MainWindowCloseProxy.handleCloseClick(_:))
+    }
+}
+
+/// 主窗口红叉点击：逐个确认所有标签的未保存修改；取消则中止关闭；确认后关闭窗口（应用不退出，可从 Dock 重新打开）。
+final class MainWindowCloseProxy: NSObject {
+    static var associationKey: UInt8 = 0
+    weak var model: WorkspaceWindowModel?
+    init(model: WorkspaceWindowModel) { self.model = model }
+
+    @MainActor @objc func handleCloseClick(_ sender: Any?) {
+        guard let model else { return }
+        // 如果还有独立窗口，只关闭主窗口
+        guard let window = model.nsWindow else { return }
+        let hasDetached = WorkspaceCoordinator.shared.windows.contains { !$0.isMain && !$0.tabs.isEmpty }
+        if hasDetached {
+            if WorkspaceCoordinator.shared.closeAllTabs(in: model) {
+                window.close()
+            }
+        } else {
+            if WorkspaceCoordinator.shared.confirmAllBeforeTerminate() {
+                WorkspaceCoordinator.shared.markTerminateConfirmed()
+                NSApp.terminate(nil)
+            }
+        }
+    }
+}
+
+/// 工具：在目标窗口当前标签上显示错误（没有标签时用独立 alert）。
+enum WorkStatusPresenter {
+    @MainActor
+    static func showError(_ message: String, in window: WorkspaceWindowModel) {
+        if let state = window.activeState {
+            state.errorMessage = message
+        } else {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "无法打开文档"
+            alert.informativeText = message
+            alert.runModal()
+        }
+    }
+}
+
+// MARK: - 独立窗口 NSWindowDelegate
+
+final class DetachedWindowDelegate: NSObject, NSWindowDelegate {
+    let model: WorkspaceWindowModel
+    init(model: WorkspaceWindowModel) { self.model = model }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        MainActor.assumeIsolated {
+            WorkspaceCoordinator.shared.handleDetachedWindowShouldClose(model)
+        }
+    }
+}
+
+// MARK: - 标签栏与窗口壳层
+
+/// 窗口根视图：顶部自建标签栏 + 当前标签内容（注入该标签独立的 AppState）。
+struct WorkspaceShellView: View {
+    @ObservedObject var windowModel: WorkspaceWindowModel
+    @EnvironmentObject var coordinator: WorkspaceCoordinator
+    @EnvironmentObject var env: AppEnvironment
+    @EnvironmentObject var updater: UpdateChecker
+
+    private var importSheetState: AppState {
+        windowModel.activeState ?? AppState()
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DocumentTabBar(windowModel: windowModel)
+            Divider()
+            if let tab = windowModel.activeTab {
+                ContentView()
+                    .environmentObject(tab.state)
+                    .environmentObject(env)
+                    .environmentObject(updater)
+                    .id(tab.id)   // 按标签重建视图子树，避免 Coordinator / PDFViewWrapper 持有旧 state
+            } else {
+                ShellEmptyStateView()
+                    .environmentObject(env)
+                    .environmentObject(updater)
+            }
+        }
+        .frame(minWidth: 900, minHeight: 620)
+        .modifier(EnableFullScreenModifier())
+        .onAppear {
+            FinderRequestBridge.start()
+            env.appearance.apply()
+            ShortcutCenter.shared.start()
+            AppDelegate.refreshMenuShortcuts()
+            NSWindow.allowsAutomaticWindowTabbing = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .gerbeeShortcutsChanged)) { _ in
+            // 菜单为 SwiftUI 生成，绑定变化触发菜单重建后（下一个 RunLoop）再同步 AppKit keyEquivalent
+            DispatchQueue.main.async { AppDelegate.refreshMenuShortcuts() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { AppDelegate.refreshMenuShortcuts() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .gerbeeCheckUpdate)) { _ in
+            updater.check()
+        }
+        .onChange(of: windowModel.activeTabID) { _, _ in
+            if let win = windowModel.nsWindow, !windowModel.isMain {
+                win.title = windowModel.activeTab?.title ?? "GerbeePDF"
+            }
+        }
+        .onChange(of: windowModel.activeTab?.title ?? "") { _, newTitle in
+            if let win = windowModel.nsWindow, !windowModel.isMain {
+                win.title = newTitle
+            }
+        }
+        .sheet(isPresented: $env.showAbout) { AboutView().environmentObject(updater) }
+        .sheet(isPresented: $env.showSettings) { SettingsView().environmentObject(env).environmentObject(updater) }
+        .sheet(isPresented: $env.showFinderGuide) { FinderGuideSheet().environmentObject(env) }
+        .sheet(isPresented: $env.showImportSheet) {
+            ImportSheet()
+                .environmentObject(importSheetState)
+                .environmentObject(env)
+                .environmentObject(updater)
+        }
+        .sheet(isPresented: $env.showBatchPrintSheet) { BatchPrintSheet() }
+        .background(WindowAccessor { window in
+            window.configureForGerbeeMainWindow()
+            if windowModel.isMain {
+                coordinator.register(mainWindow: window)
+            } else if windowModel.nsWindow !== window {
+                windowModel.nsWindow = window
+                window.tabbingMode = .disallowed
+                window.isReleasedWhenClosed = false
+            }
+        })
+    }
+}
+
+/// 无标签时的窗口空态。
+struct ShellEmptyStateView: View {
+    @EnvironmentObject var coordinator: WorkspaceCoordinator
+    @EnvironmentObject var env: AppEnvironment
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "doc.on.doc").font(.system(size: 64, weight: .light)).foregroundStyle(.tint)
+            Text("GerbeePDF").font(.largeTitle.bold())
+            Text("打开多个 PDF 会以标签页并排显示，可随时切换，也可以把标签拖出为独立窗口。")
+                .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                Button("打开 PDF 或图片…") { OpenPanel.openDocuments(for: nil) }
+                    .buttonStyle(.borderedProminent)
+                Button("批量打印…") { env.showBatchPrintSheet = true }
+            }
+            Text("也可以把 PDF / JPG / PNG 拖到这里").font(.footnote).foregroundStyle(.tertiary)
+        }
+        .padding(40)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
+            DropLoader.loadURLs(providers) { urls in
+                coordinator.openDocuments(urls, in: nil)
+            }
+            return true
+        }
+    }
+}
+
+// MARK: - 自定义标签栏
+
+/// 标签拖动载荷（自定义 pasteboard type，与页面拖拽 `.gerbeePageDrag`、文件拖入完全隔离）。
+extension NSPasteboard.PasteboardType {
+    static let gerbeeTabDrag = NSPasteboard.PasteboardType("com.gerbee.gerbeepdf.tab-drag")
+}
+
+/// 窗口顶部标签栏：标签切换 / 关闭 / 新建 + 拖动重排 / 拖出独立窗口 / 拖入合并。
+struct DocumentTabBar: View {
+    @ObservedObject var windowModel: WorkspaceWindowModel
+    @EnvironmentObject var coordinator: WorkspaceCoordinator
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(windowModel.tabs) { tab in
+                        DocumentTabItem(tab: tab, windowModel: windowModel)
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+            }
+            Button {
+                OpenPanel.openDocuments(for: windowModel)
+            } label: {
+                Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
+                    .frame(width: 28, height: 26)
+            }
+            .buttonStyle(.borderless)
+            .help("打开新文件为新标签（⌘T）")
+            Spacer(minLength: 8)
+            if let active = windowModel.activeTab {
+                Button {
+                    coordinator.openInNewWindow(tab: active, from: windowModel)
+                } label: {
+                    Image(systemName: "rectangle.on.rectangle").font(.system(size: 11, weight: .semibold))
+                        .frame(width: 28, height: 26)
+                }
+                .buttonStyle(.borderless)
+                .help("将当前标签在新窗口中打开（也可直接把标签拖到窗口外）")
+                .padding(.trailing, 6)
+            }
+        }
+        .frame(height: 40)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+struct DocumentTabItem: View {
+    @ObservedObject var tab: DocumentTab
+    @ObservedObject var windowModel: WorkspaceWindowModel
+    @EnvironmentObject var coordinator: WorkspaceCoordinator
+    @State private var dragPreview: TabDragPreviewWindow?
+
+    private var isActive: Bool {
+        windowModel.activeTabID == tab.id || (windowModel.activeTabID == nil && windowModel.tabs.first?.id == tab.id)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: tab.state.needsPassword ? "lock.doc" : "doc.text")
+                .font(.system(size: 11))
+                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+            Text(tab.title)
+                .font(.system(size: 12.5, weight: isActive ? .semibold : .regular))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 180, alignment: .leading)
+            if tab.isDirty {
+                Circle().fill(Color.orange).frame(width: 6, height: 6)
+                    .help("有未保存的修改")
+            }
+            Button {
+                coordinator.closeTab(tab, in: windowModel)
+            } label: {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                    .frame(width: 16, height: 16)
+            }
+            .buttonStyle(.borderless)
+            .help("关闭标签（⌘W）")
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isActive ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(isActive ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { coordinator.activate(tab, in: windowModel) }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 8, coordinateSpace: .global)
+                .onChanged { value in
+                    if dragPreview == nil {
+                        dragPreview = TabDragPreviewWindow(title: tab.title)
+                    }
+                    dragPreview?.move(to: NSEvent.mouseLocation)
+                }
+                .onEnded { _ in
+                    dragPreview?.close()
+                    dragPreview = nil
+                    handleTabDragEnded()
+                }
+        )
+        .contextMenu {
+            Button("关闭标签") { coordinator.closeTab(tab, in: windowModel) }
+            Button("关闭其他标签") {
+                for other in windowModel.tabs where other.id != tab.id {
+                    if !coordinator.closeTab(other, in: windowModel) { break }
+                }
+            }
+            Button("关闭右侧标签") {
+                guard let idx = windowModel.tabs.firstIndex(where: { $0.id == tab.id }) else { return }
+                for other in windowModel.tabs[(idx + 1)...] {
+                    if !coordinator.closeTab(other, in: windowModel) { break }
+                }
+            }
+            Divider()
+            Button("在新窗口中打开") {
+                coordinator.openInNewWindow(tab: tab, from: windowModel)
+            }
+            .disabled(windowModel.tabs.count <= 1 && !windowModel.isMain)
+        }
+    }
+
+    /// 拖拽结束：落在任意窗口标签栏内 → 同窗口重排 / 跨窗口合并；落在标签栏之外 → 拖出为独立窗口。
+    private func handleTabDragEnded() {
+        let screenPoint = NSEvent.mouseLocation
+        for model in coordinator.windows {
+            guard let win = model.nsWindow else { continue }
+            let inWin = win.convertPoint(fromScreen: screenPoint)
+            let contentH = win.contentView?.bounds.height ?? win.frame.height
+            let inTabBar = inWin.y >= contentH - 52 && inWin.y <= contentH && inWin.x >= 0 && inWin.x <= win.frame.width
+            guard inTabBar else { continue }
+            if model.id == windowModel.id {
+                // 同窗口重排：按横向位置估算插入索引
+                let count = max(1, model.tabs.count)
+                let frac = max(0, min(1, inWin.x / max(1, win.frame.width)))
+                let idx = min(model.tabs.count - 1, max(0, Int(frac * CGFloat(count))))
+                coordinator.moveTab(tab.id, toIndex: idx, in: model)
+            } else {
+                coordinator.attach(tab: tab, to: model, at: nil)
+                win.makeKeyAndOrderFront(nil)
+            }
+            return
+        }
+        coordinator.detach(tab: tab, from: windowModel, at: screenPoint)
+    }
+}
+
+/// 拖拽时跟随鼠标的半透明标签指示浮窗。
+final class TabDragPreviewWindow {
+    private var window: NSWindow?
+
+    init(title: String) {
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 150, height: 28),
+                         styleMask: [.borderless], backing: .buffered, defer: false)
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.ignoresMouseEvents = true
+        w.level = .floating
+        w.hasShadow = true
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 150, height: 28))
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.92).cgColor
+        container.layer?.cornerRadius = 6
+        container.layer?.borderWidth = 1
+        container.layer?.borderColor = NSColor.separatorColor.cgColor
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 12, weight: .semibold)
+        label.lineBreakMode = .byTruncatingMiddle
+        label.frame = NSRect(x: 10, y: 5, width: 130, height: 18)
+        container.addSubview(label)
+        w.contentView = container
+        w.orderFront(nil)
+        self.window = w
+    }
+
+    func move(to screenPoint: NSPoint) {
+        window?.setFrameOrigin(NSPoint(x: screenPoint.x - 60, y: screenPoint.y - 14))
+    }
+
+    func close() {
+        window?.orderOut(nil)
+        window = nil
+    }
+}

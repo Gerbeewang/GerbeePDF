@@ -163,7 +163,7 @@ struct InterleaveSheet: View {
             let pw = effectivePassword(singlePWD)
             dismiss()
             state.runTask("正在拆分奇偶并交错…", onSuccess: { _ in
-                Task { @MainActor in state.open(url: out) }
+                Task { @MainActor in state.openInNewTab(url: out) }
             }) { progress in
                 let r = try InterleaveService.interleaveSingle(source: s, outputURL: out, options: opts, password: pw, progress: progress)
                 var msg = "单文件交错合并完成：共 \(r.pageCount) 页" + (r.paddedBlankCount > 0 ? "（补白 \(r.paddedBlankCount) 页）" : "")
@@ -178,7 +178,7 @@ struct InterleaveSheet: View {
         let epw = effectivePassword(evenPWD)
         dismiss()
         state.runTask("正在奇偶页交错合并…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: out) }
+            Task { @MainActor in state.openInNewTab(url: out) }
         }) { progress in
             let r = try InterleaveService.interleave(odd: o, even: e, outputURL: out, options: opts,
                                                      password: opw, evenPassword: epw, progress: progress)

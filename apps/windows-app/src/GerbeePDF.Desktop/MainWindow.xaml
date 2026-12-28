@@ -57,6 +57,7 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
@@ -75,17 +76,18 @@
                 Padding="10,6">
             <DockPanel LastChildFill="False">
                 <WrapPanel DockPanel.Dock="Left" VerticalAlignment="Center">
-                    <Button Style="{StaticResource PrimaryToolbarBtn}" Content="打开" ToolTip="打开 PDF / 图片 / 文档 (Ctrl+O)" Click="OnOpenClick" />
+                    <Button Style="{StaticResource PrimaryToolbarBtn}" Content="打开" ToolTip="打开 PDF / 图片 / 文档（快捷键可在 设置 → 快捷键 自定义）" Click="OnOpenClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="合并" ToolTip="合并多个 PDF / 图片" Click="OnMergeClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="重命名" ToolTip="按 AI 或多行业预设批量重命名 PDF" Click="OnRenameClick" />
                     <Button x:Name="BtnSplit" Style="{StaticResource ToolbarBtn}" Content="拆分" IsEnabled="False" Click="OnSplitClick" />
                     <Button x:Name="BtnExportImages" Style="{StaticResource ToolbarBtn}" Content="导出图片" IsEnabled="False" Click="OnExportImagesClick" />
                     <Button x:Name="BtnCompress" Style="{StaticResource ToolbarBtn}" Content="压缩" IsEnabled="False" Click="OnCompressClick" />
                     <Button x:Name="BtnAnnotate" Style="{StaticResource ToolbarBtn}" Content="批注" IsEnabled="False" Click="OnAnnotateClick" />
-                    <Button x:Name="BtnEditText" Style="{StaticResource ToolbarBtn}" Content="编辑文字" ToolTip="交互式编辑 PDF 已有文字与字体 (Ctrl+Shift+E)" IsEnabled="False" Click="OnEditTextClick" />
-                    <Button x:Name="BtnPrint" Style="{StaticResource ToolbarBtn}" Content="打印" ToolTip="打印或 N 合 1 拼版打印 (Ctrl+P)" IsEnabled="False" Click="OnPrintClick" />
-                    <Button Style="{StaticResource ToolbarBtn}" Content="更多 ▾" ToolTip="查看全部 26 项 PDF 离线工具" Click="OnMoreToolsClick" />
-                    <Button Style="{StaticResource ToolbarBtn}" Content="AI 助手" ToolTip="AI 助手（Ctrl+Shift+A）：本地模型 / 在线 API 总结与问答" Click="OnAiAssistantClick" />
+                    <Button x:Name="BtnEditText" Style="{StaticResource ToolbarBtn}" Content="编辑文字" ToolTip="交互式编辑 PDF 已有文字与字体（快捷键可自定义）" IsEnabled="False" Click="OnEditTextClick" />
+                    <Button x:Name="BtnPrint" Style="{StaticResource ToolbarBtn}" Content="打印" ToolTip="打印或 N 合 1 拼版打印（快捷键可自定义）" IsEnabled="False" Click="OnPrintClick" />
+                    <Button Style="{StaticResource ToolbarBtn}" Content="批量打印" ToolTip="批量打印多个 PDF / 图片或整个文件夹（Ctrl+Shift+P，不影响当前文档）" Click="OnBatchPrintClick" />
+                    <Button Style="{StaticResource ToolbarBtn}" Content="更多 ▾" ToolTip="查看全部 41 项 PDF 离线工具" Click="OnMoreToolsClick" />
+                    <Button Style="{StaticResource ToolbarBtn}" Content="AI 助手" ToolTip="AI 助手：本地模型 / 在线 API 总结与问答（快捷键可自定义）" Click="OnAiAssistantClick" />
 
                     <Border Width="1" Height="18" Background="#DCE1E9" Margin="6,0" />
 
@@ -100,10 +102,10 @@
                     <Border Width="1" Height="18" Background="#DCE1E9" Margin="6,0" />
 
                     <!-- 会话撤销/重做/保存 -->
-                    <Button x:Name="BtnUndo" Style="{StaticResource ToolbarBtn}" Content="撤销" ToolTip="撤销上一步编辑 (Ctrl+Z)" IsEnabled="False" Click="OnUndoClick" />
-                    <Button x:Name="BtnRedo" Style="{StaticResource ToolbarBtn}" Content="重做" ToolTip="重做编辑 (Ctrl+Shift+Z)" IsEnabled="False" Click="OnRedoClick" />
-                    <Button x:Name="BtnSave" Style="{StaticResource ToolbarBtn}" Content="保存" ToolTip="保存修改 (Ctrl+S)" IsEnabled="False" Click="OnSaveClick" />
-                    <Button x:Name="BtnSaveAs" Style="{StaticResource ToolbarBtn}" Content="另存为" ToolTip="另存为新 PDF (Ctrl+Shift+S)" IsEnabled="False" Click="OnSaveAsClick" />
+                    <Button x:Name="BtnUndo" Style="{StaticResource ToolbarBtn}" Content="撤销" ToolTip="撤销上一步编辑（快捷键可自定义）" IsEnabled="False" Click="OnUndoClick" />
+                    <Button x:Name="BtnRedo" Style="{StaticResource ToolbarBtn}" Content="重做" ToolTip="重做编辑（快捷键可自定义）" IsEnabled="False" Click="OnRedoClick" />
+                    <Button x:Name="BtnSave" Style="{StaticResource ToolbarBtn}" Content="保存" ToolTip="保存修改（快捷键可自定义）" IsEnabled="False" Click="OnSaveClick" />
+                    <Button x:Name="BtnSaveAs" Style="{StaticResource ToolbarBtn}" Content="另存为" ToolTip="另存为新 PDF（快捷键可自定义）" IsEnabled="False" Click="OnSaveAsClick" />
                 </WrapPanel>
 
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
@@ -115,9 +117,38 @@
             </DockPanel>
         </Border>
 
+        <!-- #30 多文档标签栏：切换 / 关闭 / 新建 / 新窗口（可拖拽重排与拖出） -->
+        <Border x:Name="TabBarBorder"
+                Grid.Row="2"
+                Background="#F2F4F8"
+                BorderBrush="#E2E6EC"
+                BorderThickness="0,0,0,1"
+                Visibility="Collapsed">
+            <DockPanel LastChildFill="True" Margin="8,4">
+                <Button DockPanel.Dock="Right"
+                        Style="{StaticResource ToolbarBtn}"
+                        Content="＋ 新标签"
+                        ToolTip="打开新文件为新标签 (Ctrl+T)"
+                        Click="OnNewTabClick" />
+                <Button x:Name="BtnDetachTab"
+                        DockPanel.Dock="Right"
+                        Style="{StaticResource ToolbarBtn}"
+                        Content="在新窗口打开"
+                        ToolTip="将当前标签拖出/在新窗口打开"
+                        Click="OnDetachActiveTabClick" />
+                <ScrollViewer HorizontalScrollBarVisibility="Hidden"
+                              VerticalScrollBarVisibility="Disabled"
+                              CanContentScroll="False">
+                    <StackPanel x:Name="TabItemsPanel"
+                                Orientation="Horizontal"
+                                VerticalAlignment="Center" />
+                </ScrollViewer>
+            </DockPanel>
+        </Border>
+
         <!-- 文档次级控制栏：翻页 / 缩放 / 尺寸摘要 / 全文搜索 -->
         <Border x:Name="DocSubBar"
-                Grid.Row="2"
+                Grid.Row="3"
                 Background="#F9FAFC"
                 BorderBrush="#E4E8EE"
                 BorderThickness="0,0,0,1"
@@ -143,10 +174,10 @@
 
                     <Border Width="1" Height="16" Background="#DCE1E9" Margin="8,0" />
                     <Button x:Name="BtnHandTool" Style="{StaticResource ToolbarBtn}" Content="抓手" ToolTip="抓手拖动平移画布（按住空格键或鼠标中键也可临时拖动）" Click="OnToggleHandToolClick" />
-                    <Button Style="{StaticResource ToolbarBtn}" Content="−" ToolTip="缩小 (Ctrl+-)" Click="OnZoomOutClick" />
+                    <Button Style="{StaticResource ToolbarBtn}" Content="−" ToolTip="缩小（快捷键可自定义）" Click="OnZoomOutClick" />
                     <Button x:Name="BtnZoomMenu" Style="{StaticResource ToolbarBtn}" Content="100% ▾" MinWidth="68" ToolTip="选择缩放比例 (5% - 6400%)" Click="OnZoomMenuClick" />
-                    <Button Style="{StaticResource ToolbarBtn}" Content="+" ToolTip="放大 (Ctrl++)" Click="OnZoomInClick" />
-                    <Button Style="{StaticResource ToolbarBtn}" Content="适合页面" ToolTip="缩放至完整显示一页 (Ctrl+9)" Click="OnZoomFitPageClick" />
+                    <Button Style="{StaticResource ToolbarBtn}" Content="+" ToolTip="放大（快捷键可自定义）" Click="OnZoomInClick" />
+                    <Button Style="{StaticResource ToolbarBtn}" Content="适合页面" ToolTip="缩放至完整显示一页（快捷键可自定义）" Click="OnZoomFitPageClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="适合宽度" Click="OnZoomFitWidthClick" />
 
                     <Border Width="1" Height="16" Background="#DCE1E9" Margin="8,0" />
@@ -165,7 +196,7 @@
                              Padding="8,2"
                              VerticalContentAlignment="Center"
                              FontSize="12.5"
-                             ToolTip="全文搜索 (Ctrl+F，回车或 F3 跳转下一处)"
+                             ToolTip="全文搜索（回车或 F3 跳转下一处）"
                              TextChanged="OnSearchTextChanged"
                              KeyDown="OnSearchBoxKeyDown" />
                     <TextBlock x:Name="SearchHitText"
@@ -182,7 +213,7 @@
         </Border>
 
         <!-- 主工作区 -->
-        <Grid Grid.Row="3">
+        <Grid Grid.Row="4">
             <!-- 欢迎空态 -->
             <Grid x:Name="WelcomeView" Background="#F5F6F8">
                 <Border MaxWidth="680"
@@ -212,7 +243,7 @@
                                            FontWeight="SemiBold"
                                            Foreground="#184C82"
                                            HorizontalAlignment="Center" />
-                                <TextBlock Text="单文件直接打开 · 多文件自动进入合并 · 100% 本地离线无上传"
+                                <TextBlock Text="打开多份文件各自成标签 · 合并请点「合并」 · 100% 本地离线无上传"
                                            FontSize="12.5"
                                            Foreground="#5A6C82"
                                            HorizontalAlignment="Center"
@@ -223,6 +254,7 @@
                             <Button Style="{StaticResource PrimaryToolbarBtn}" Content="打开 PDF / 图片…" Padding="18,9" Margin="6" Click="OnOpenClick" />
                             <Button Style="{StaticResource ToolbarBtn}" BorderBrush="#CFD6E0" Background="White" Content="合并多个文件…" Padding="14,9" Margin="6" Click="OnMergeClick" />
                             <Button Style="{StaticResource ToolbarBtn}" BorderBrush="#CFD6E0" Background="White" Content="批量重命名…" Padding="14,9" Margin="6" Click="OnRenameClick" />
+                            <Button Style="{StaticResource ToolbarBtn}" BorderBrush="#CFD6E0" Background="White" Content="批量打印…" Padding="14,9" Margin="6" Click="OnBatchPrintClick" />
                             <Button Style="{StaticResource ToolbarBtn}" BorderBrush="#CFD6E0" Background="White" Content="导入文档转 PDF…" Padding="14,9" Margin="6" Click="OnImportDocumentClick" />
                             <Button Style="{StaticResource ToolbarBtn}" BorderBrush="#CFD6E0" Background="White" Content="修复损坏 PDF…" Padding="14,9" Margin="6" Click="OnRepairClick" />
                         </WrapPanel>
@@ -299,6 +331,8 @@
                                   PreviewMouseMove="OnReaderPreviewMouseMove"
                                   PreviewMouseLeftButtonUp="OnReaderPreviewMouseLeftButtonUp"
                                   PreviewMouseUp="OnReaderPreviewMouseUp"
+                                  PreviewMouseRightButtonUp="OnReaderPreviewMouseRightButtonUp"
+                                  ContextMenuOpening="OnReaderContextMenuOpening"
                                   Background="#E5E8EE">
                         <StackPanel x:Name="ReaderPagesPanel"
                                     HorizontalAlignment="Center"
@@ -410,7 +444,7 @@
         </Grid>
 
         <!-- 底部状态栏 -->
-        <Border Grid.Row="4"
+        <Border Grid.Row="5"
                 Background="#FFFFFF"
                 BorderBrush="#E2E6EC"
                 BorderThickness="0,1,0,0"
