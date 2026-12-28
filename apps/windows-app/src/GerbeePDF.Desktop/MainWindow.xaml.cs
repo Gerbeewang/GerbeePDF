@@ -12,6 +12,8 @@ using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using GerbeePDF.Core;
+using GerbeePDF.Core.TextSelection;
+using GerbeePDF.Desktop.Controls;
 using GerbeePDF.Desktop.Dialogs;
 using GerbeePDF.Ocr;
 using Microsoft.Win32;
@@ -73,6 +75,24 @@ public partial class MainWindow : FluentWindow
     private readonly List<Image> _readerPageImages = new();
     private IReadOnlyList<SearchHit> _searchHits = Array.Empty<SearchHit>();
     private int _currentHitIndex = -1;
+
+    // Issue #29：透明文本选择层（只读覆盖层，不改 PDF 内容/字体/排版）
+    private readonly List<SelectionVisual> _readerSelectionVisuals = new();
+    private readonly List<PageTextHitLayer> _readerHitLayers = new();
+    private PageTextLayerManager? _textLayerManager;
+    private readonly TextSelectionModel _textSelection = new();
+    private bool _selectionPressActive;
+    private int _selectionPressPage = -1;
+    private bool _selectionPressHadSelection;
+    private DispatcherTimer? _autoScrollTimer;
+    private Point _autoScrollLastPoint;
+    private bool _autoScrollActive;
+    private readonly Dictionary<int, SelectionVisual> _selectionVisualByPage = new();
+    private readonly Dictionary<int, PageTextHitLayer> _hitLayerByPage = new();
+    private PageTextLayerState? _lastTextLayerState;
+    private int _lastHoverPageIndex = -1;
+    private readonly HashSet<int> _lastSelectionPages = new();
+    private bool _selectAllRequested;
 
     // 拖拽调序 / 拖出提取临时目录
     private Point _dragStartPoint;
@@ -234,6 +254,9 @@ public partial class MainWindow : FluentWindow
         }
         _renderCts?.Cancel();
         _thumbCts?.Cancel();
+        StopAutoScroll();
+        _textLayerManager?.Dispose();
+        _textLayerManager = null;
         TextEditorControl.ResetState();
         CleanupDragTempDirs();
         _session.Dispose();
@@ -383,6 +406,7 @@ public partial class MainWindow : FluentWindow
         {
             _pageCount = 0;
             _pageDims = Array.Empty<PageDimensionInfo>();
+            ResetTextSelectionForDocument(null);
             UpdateChromeState();
             return;
         }
@@ -403,6 +427,7 @@ public partial class MainWindow : FluentWindow
             _selectionAnchor = _currentPageIndex;
         }
 
+        ResetTextSelectionForDocument(active);
         BuildThumbnails();
         BuildReaderPages();
         if (_isOrganizerMode) BuildOrganizerGrid();
@@ -611,6 +636,7 @@ public partial class MainWindow : FluentWindow
 
     private void BuildReaderPages()
     {
+        CancelSelectionDrag();
         _renderCts?.Cancel();
         _renderCts = new CancellationTokenSource();
         var ct = _renderCts.Token;
@@ -619,6 +645,13 @@ public partial class MainWindow : FluentWindow
         _readerPageContainers.Clear();
         _readerHighlightLayers.Clear();
         _readerPageImages.Clear();
+        _readerSelectionVisuals.Clear();
+        _readerHitLayers.Clear();
+        _selectionVisualByPage.Clear();
+        _hitLayerByPage.Clear();
+        _lastSelectionPages.Clear();
+        _selectionPressActive = false;
+        _textSelection.EndDrag();
 
         var activePath = _session.ActiveWorkingPath;
         var pw = _session.CurrentPassword;
@@ -642,10 +675,23 @@ public partial class MainWindow : FluentWindow
                 Height = displayH,
                 IsHitTestVisible = false
             };
+            var selectionVisual = new SelectionVisual
+            {
+                Width = displayW,
+                Height = displayH,
+                IsHitTestVisible = false
+            };
+            var hitLayer = new PageTextHitLayer(i)
+            {
+                Width = displayW,
+                Height = displayH
+            };
 
             var stack = new Grid { Width = displayW, Height = displayH, Background = Brushes.White };
             stack.Children.Add(img);
             stack.Children.Add(overlay);
+            stack.Children.Add(selectionVisual);
+            stack.Children.Add(hitLayer);
 
             var card = new Border
             {
@@ -672,9 +718,14 @@ public partial class MainWindow : FluentWindow
             _readerPageContainers.Add(card);
             _readerHighlightLayers.Add(overlay);
             _readerPageImages.Add(img);
+            _readerSelectionVisuals.Add(selectionVisual);
+            _readerHitLayers.Add(hitLayer);
+            _selectionVisualByPage[i] = selectionVisual;
+            _hitLayerByPage[i] = hitLayer;
         }
 
         DrawSearchHighlights();
+        RedrawSelectionVisuals();
 
         // 后台逐页异步渲染（高倍率时仅对当前及相邻页使用高 DPI，防止内存飙升）
         var focusPage = _currentPageIndex;
@@ -715,6 +766,491 @@ public partial class MainWindow : FluentWindow
             }
         }, ct);
     }
+
+    // MARK: - Issue #29：透明文本选择层（文本型 PDF 用 PDFium 字符框，扫描页自动后台 OCR；绝不改 PDF 内容/字体/排版）
+
+    private void ResetTextSelectionForDocument(string? activePath)
+    {
+        StopAutoScroll();
+        _textSelection.Clear();
+        _selectionPressActive = false;
+        _selectionPressPage = -1;
+        _selectionPressHadSelection = false;
+        _selectAllRequested = false;
+        _ocrUnavailableTipShown = false;
+
+        if (_textLayerManager is null)
+        {
+            _textLayerManager = new PageTextLayerManager(preferredLanguages: ["zh-Hans", "zh-CN", "en-US"]);
+            _textLayerManager.StateChanged += OnTextLayerStateChanged;
+            _textLayerManager.LayoutReady += OnTextLayerLayoutReady;
+        }
+
+        if (activePath is null || _pageCount <= 0 || !File.Exists(activePath))
+        {
+            _textLayerManager.CloseDocument();
+            UpdateTextLayerStatus();
+            RedrawSelectionVisuals();
+            return;
+        }
+
+        _textLayerManager.ResetDocument(
+            activePath,
+            _session.CurrentPassword,
+            _pageCount,
+            _currentPageIndex,
+            autoOcr: _prefs.AutoOcrForSelection);
+        UpdateTextLayerStatus();
+        RedrawSelectionVisuals();
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (_textLayerManager is not null) _textLayerManager.RequestAll();
+        }, DispatcherPriority.ApplicationIdle);
+    }
+
+    private void OnTextLayerStateChanged(PageTextLayerState state)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(() => OnTextLayerStateChanged(state));
+            return;
+        }
+        _lastTextLayerState = state;
+        UpdateTextLayerStatus();
+        UpdateOcrStatusBadge(state);
+        if (_selectAllRequested && _textLayerManager is not null && _pageCount > 0)
+        {
+            // 全选后后续页面布局陆续到达：持续扩展全选范围（直到用户清空/重新选择）
+            var snapshot = _textLayerManager.SnapshotLayouts();
+            if (snapshot.Count > 0 && _textSelection.SelectAll(snapshot))
+            {
+                RedrawSelectionVisuals();
+                UpdateSelectionStatus();
+                return;
+            }
+        }
+        // 某页布局到达后，若当前选区覆盖该页，重画高亮
+        RedrawSelectionVisuals();
+    }
+
+    private void OnTextLayerLayoutReady(int pageIndex, PageTextLayout layout)
+    {
+        if (!Dispatcher.CheckAccess())
+        {
+            Dispatcher.BeginInvoke(() => OnTextLayerLayoutReady(pageIndex, layout));
+            return;
+        }
+        RedrawSelectionVisuals();
+        UpdateTextLayerStatus();
+    }
+
+    private void UpdateTextLayerStatus()
+    {
+        var state = _lastTextLayerState ?? _textLayerManager?.GetState();
+        if (state is null || !_session.HasDocument) return;
+        if (state.OcrUnavailable && state.TotalPages > 0)
+        {
+            // 只提示一次，不打断阅读
+            if (!_ocrUnavailableTipShown)
+            {
+                _ocrUnavailableTipShown = true;
+                SetStatus("未安装 Windows OCR 语言包：文字型页面仍可划词复制，扫描页需在「Windows 设置 → 时间和语言 → 语言和区域」安装语言包后才能识别");
+            }
+            return;
+        }
+
+        if (state.IsComplete)
+        {
+            if (state.OcrDonePages > 0)
+            {
+                SetStatus($"扫描页离线文字识别完成（共 {state.OcrDonePages} 页），可在阅读区拖动/双击选中文字并复制");
+            }
+            return;
+        }
+
+        if (state.ReadyPages > state.OcrDonePages && state.ReadyPages > 0 && state.OcrDonePages == 0)
+        {
+            // 文本型页面立即可用，不打扰
+            return;
+        }
+        if (state.OcrDonePages > 0 || state.ReadyPages > 0)
+        {
+            SetStatus($"正在后台识别扫描页文字 {state.ReadyPages}/{state.TotalPages}…（可继续阅读和划词复制）");
+        }
+    }
+
+    private bool _ocrUnavailableTipShown;
+
+    private void UpdateOcrStatusBadge(PageTextLayerState state)
+    {
+        var mode = GerbeeAppInfo.IsPortableMode() ? "便携版 (Portable)" : "安装版 (Installed)";
+        var baseText = $"v{GerbeeAppInfo.Version} · {mode}";
+        if (!state.HasDocument || state.TotalPages <= 0)
+        {
+            StatusRightText.Text = baseText;
+            return;
+        }
+        if (state.OcrUnavailable)
+        {
+            StatusRightText.Text = $"{baseText} · OCR 语言包未安装";
+        }
+        else if (!state.IsComplete && state.OcrDonePages > 0)
+        {
+            StatusRightText.Text = $"{baseText} · OCR {state.ReadyPages}/{state.TotalPages}";
+        }
+        else
+        {
+            StatusRightText.Text = baseText;
+        }
+    }
+
+    private PageTextLayout? GetTextLayout(int pageIndex)
+    {
+        if (_textLayerManager is null) return null;
+        var layout = _textLayerManager.TryGetLayout(pageIndex);
+        // 仅按需提取 PDF 文本层；OCR 由自动队列/显式操作触发，避免 hover 时绕过「自动 OCR」开关
+        if (layout is null) _textLayerManager.RequestPage(pageIndex, allowOcr: false);
+        return layout;
+    }
+
+    private void EnsureLayoutRequested(int pageIndex)
+    {
+        if (_textLayerManager is null) return;
+        if (pageIndex < 0 || pageIndex >= _pageCount) return;
+        _textLayerManager.RequestPage(pageIndex, allowOcr: _prefs.AutoOcrForSelection);
+    }
+
+    private PageTextLayout? LookupLayout(int pageIndex)
+    {
+        return _textLayerManager?.TryGetLayout(pageIndex);
+    }
+
+    /// <summary>阅读区是否允许文本选择（组织/文字编辑/抓手/空格/中键平移时让位）。</summary>
+    private bool CanSelectTextInReader()
+    {
+        return _session.HasDocument
+               && !_isOrganizerMode
+               && !_isTextEditMode
+               && !_isHandPanMode
+               && !_isSpaceHeld
+               && !_isPanningReader;
+    }
+
+    /// <summary>把窗口坐标转换为某页的归一化 (u,v)；点在页面外时 clamp 到 0..1。</summary>
+    private (int PageIndex, double U, double V) ResolvePagePoint(Point hostPoint)
+    {
+        for (var i = 0; i < _readerPageContainers.Count; i++)
+        {
+            var card = _readerPageContainers[i];
+            if (card.Visibility != Visibility.Visible) continue;
+            var topLeft = card.TranslatePoint(new Point(0, 0), ReaderScrollViewer);
+            // card 含 1px 边框；内容区（Grid）为 card 内部
+            var contentW = Math.Max(1.0, card.ActualWidth - 2);
+            var contentH = Math.Max(1.0, card.ActualHeight - 2);
+            var x = hostPoint.X - topLeft.X - 1;
+            var y = hostPoint.Y - topLeft.Y - 1;
+            if (x >= -2 && x <= contentW + 2 && y >= -2 && y <= contentH + 2)
+            {
+                return (i, Math.Clamp(x / contentW, 0, 1), Math.Clamp(y / contentH, 0, 1));
+            }
+        }
+        return (-1, 0, 0);
+    }
+
+    /// <summary>把某页的归一化 (u,v) 转成 ReaderScrollViewer 坐标（用于自动滚动时保持焦点）。</summary>
+    private bool TryResolvePageAtViewportPoint(Point viewportPoint, out int pageIndex, out double u, out double v, bool clampToNearest = false)
+    {
+        pageIndex = -1; u = 0; v = 0;
+        var bestDist = double.MaxValue;
+        for (var i = 0; i < _readerPageContainers.Count; i++)
+        {
+            var card = _readerPageContainers[i];
+            if (card.Visibility != Visibility.Visible) continue;
+            var topLeft = card.TranslatePoint(new Point(0, 0), ReaderScrollViewer);
+            var contentW = Math.Max(1.0, card.ActualWidth - 2);
+            var contentH = Math.Max(1.0, card.ActualHeight - 2);
+            var x = viewportPoint.X - topLeft.X - 1;
+            var y = viewportPoint.Y - topLeft.Y - 1;
+            if (x >= 0 && x <= contentW && y >= 0 && y <= contentH)
+            {
+                pageIndex = i;
+                u = x / contentW;
+                v = y / contentH;
+                return true;
+            }
+            if (clampToNearest)
+            {
+                var dx = x < 0 ? -x : (x > contentW ? x - contentW : 0);
+                var dy = y < 0 ? -y : (y > contentH ? y - contentH : 0);
+                var d = dx * dx + dy * dy;
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    pageIndex = i;
+                    u = Math.Clamp(x / contentW, 0, 1);
+                    v = Math.Clamp(y / contentH, 0, 1);
+                }
+            }
+        }
+        return pageIndex >= 0;
+    }
+
+    private (double TolU, double TolV) GetHitTolerance(int pageIndex)
+    {
+        // 命中容差按屏幕像素固定（约 6px），随缩放自适应，避免超高倍率下容差过大
+        if (pageIndex >= 0 && pageIndex < _readerPageContainers.Count)
+        {
+            var card = _readerPageContainers[pageIndex];
+            var w = Math.Max(24.0, card.ActualWidth - 2);
+            var h = Math.Max(24.0, card.ActualHeight - 2);
+            return (Math.Clamp(6.0 / w, 0.0005, 0.02), Math.Clamp(6.0 / h, 0.0005, 0.02));
+        }
+        return (0.012, 0.012);
+    }
+
+    private bool ApplySelectionHit(int pageIndex, double u, double v, SelectionHitKind kind, bool extend)
+    {
+        _selectAllRequested = false;
+        var layout = GetTextLayout(pageIndex);
+        var (tolU, tolV) = GetHitTolerance(pageIndex);
+        var ok = false;
+        switch (kind)
+        {
+            case SelectionHitKind.Begin:
+                ok = _textSelection.BeginDrag(layout, pageIndex, u, v, extend, tolU, tolV);
+                if (!ok && layout is null)
+                {
+                    // 该页尚未加载（例如扫描页 OCR 中）：先记录锚点，布局到达后再命中
+                    if (extend && _textSelection.Anchor is not null)
+                    {
+                        ok = _textSelection.ExtendToEdge(pageIndex, atEnd: false);
+                    }
+                    else
+                    {
+                        _textSelection.SetSelection(new TextCaretPosition(pageIndex, 0, false), new TextCaretPosition(pageIndex, 0, false), dragging: true);
+                        ok = true;
+                    }
+                }
+                break;
+            case SelectionHitKind.Move:
+                ok = _textSelection.DragTo(layout, pageIndex, u, v, tolU, tolV);
+                if (!ok && layout is null) ok = _textSelection.DragToEdge(pageIndex, atEnd: false);
+                break;
+            case SelectionHitKind.Extend:
+                ok = _textSelection.ExtendTo(layout, pageIndex, u, v, tolU, tolV);
+                if (!ok && layout is null) ok = _textSelection.ExtendToEdge(pageIndex, atEnd: false);
+                break;
+            case SelectionHitKind.Word:
+                ok = _textSelection.SelectWord(layout, pageIndex, u, v, tolU, tolV);
+                break;
+            case SelectionHitKind.Line:
+                ok = _textSelection.SelectLine(layout, pageIndex, u, v, tolU, tolV);
+                break;
+        }
+        if (ok)
+        {
+            RedrawSelectionVisuals();
+            UpdateSelectionStatus();
+        }
+        return ok;
+    }
+
+    private enum SelectionHitKind { Begin, Move, Extend, Word, Line }
+
+    private void UpdateSelectionStatus()
+    {
+        if (!_textSelection.HasSelection) return;
+        var ranges = _textSelection.GetRanges(LookupLayout);
+        var count = ranges.Sum(r => r.Length);
+        if (count > 0) SetStatus($"已选中 {count} 个字符（Ctrl+C 或右键复制）");
+    }
+
+    private void RedrawSelectionVisuals()
+    {
+        if (_selectionVisualByPage.Count == 0) return;
+        var highlights = _textSelection.GetHighlights(LookupLayout);
+        var byPage = new Dictionary<int, IReadOnlyList<(double X, double Y, double W, double H)>>();
+        foreach (var (page, rects) in highlights) byPage[page] = rects;
+
+        var previous = new HashSet<int>(_lastSelectionPages);
+        _lastSelectionPages.Clear();
+        foreach (var kv in _selectionVisualByPage)
+        {
+            var hasNow = byPage.TryGetValue(kv.Key, out var list) && list.Count > 0;
+            if (!hasNow && !previous.Contains(kv.Key))
+            {
+                // 之前没有选区、现在也没有：跳过 SetRects 触发的重绘
+                continue;
+            }
+            kv.Value.SetRects(hasNow ? list! : Array.Empty<(double, double, double, double)>());
+            if (hasNow) _lastSelectionPages.Add(kv.Key);
+        }
+    }
+
+    private void ClearTextSelection()
+    {
+        _selectAllRequested = false;
+        _textSelection.Clear();
+        _selectionPressActive = false;
+        RedrawSelectionVisuals();
+    }
+
+    private string GetSelectedText()
+    {
+        if (!_textSelection.HasSelection) return string.Empty;
+        return _textSelection.GetSelectedText(LookupLayout);
+    }
+
+    private void CopyCurrentSelection()
+    {
+        var text = GetSelectedText();
+        if (string.IsNullOrEmpty(text))
+        {
+            return;
+        }
+        try
+        {
+            Clipboard.SetText(text);
+            SetStatus($"已复制 {text.Length} 个字符");
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"复制失败：{ex.Message}");
+        }
+    }
+
+    private void OnReaderPreviewMouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_session.HasDocument || _isOrganizerMode || _isTextEditMode) return;
+        var ok = TryResolvePageAtViewportPoint(e.GetPosition(ReaderScrollViewer), out var pageIndex, out var u, out var v);
+        if (!ok) return;
+
+        // 右键落点不在选区范围内时，若命中文字则先选中该词；落在空白则清除选区（菜单打开期间保留）
+        var layout = GetTextLayout(pageIndex);
+        var inExistingSelection = IsPointInSelectionRects(pageIndex, u, v);
+        var caret = TextSelectionModel.HitTest(layout, pageIndex, u, v);
+        if (!inExistingSelection)
+        {
+            if (caret is not null && layout is not null)
+            {
+                var (tolU, tolV) = GetHitTolerance(pageIndex);
+                _textSelection.SelectWord(layout, pageIndex, u, v, tolU, tolV);
+                RedrawSelectionVisuals();
+            }
+            else if (_textSelection.HasSelection)
+            {
+                ClearTextSelection();
+            }
+        }
+
+        BuildReaderSelectionMenu(pageIndex, layout?.HasSelectableText == true);
+        e.Handled = true;
+    }
+
+    private bool IsPointInSelectionRects(int pageIndex, double u, double v)
+    {
+        var highlights = _textSelection.GetHighlights(LookupLayout, [pageIndex]);
+        foreach (var (_, rects) in highlights)
+        {
+            foreach (var r in rects)
+            {
+                if (u >= r.X - 0.004 && u <= r.X + r.W + 0.004 && v >= r.Y - 0.004 && v <= r.Y + r.H + 0.004)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private void OnReaderContextMenuOpening(object sender, ContextMenuEventArgs e)
+    {
+        // 选区菜单由 PreviewMouseRightButtonUp 显式打开；禁止默认/旧菜单覆盖
+        if (_session.HasDocument && !_isOrganizerMode && !_isTextEditMode)
+        {
+            e.Handled = true;
+        }
+    }
+
+    private void BuildReaderSelectionMenu(int pageIndex, bool pageHasText)
+    {
+        var menu = new ContextMenu { PlacementTarget = ReaderScrollViewer, Placement = PlacementMode.MousePoint };
+        var hasSelection = _textSelection.HasSelection && !string.IsNullOrEmpty(GetSelectedText());
+
+        var copyItem = new MenuItem { Header = "复制 (Ctrl+C)", IsEnabled = hasSelection };
+        copyItem.Click += (_, _) => CopyCurrentSelection();
+        menu.Items.Add(copyItem);
+
+        var copyPageItem = new MenuItem { Header = "复制本页全部文字", IsEnabled = pageHasText };
+        copyPageItem.Click += (_, _) => CopyPageText(pageIndex);
+        menu.Items.Add(copyPageItem);
+
+        var selectAllItem = new MenuItem { Header = "全选 (Ctrl+A)", IsEnabled = _pageCount > 0 };
+        selectAllItem.Click += (_, _) => SelectAllReaderText();
+        menu.Items.Add(selectAllItem);
+
+        menu.Items.Add(new Separator());
+        var clearItem = new MenuItem { Header = "取消选择 (Esc)", IsEnabled = _textSelection.HasSelection };
+        clearItem.Click += (_, _) => ClearTextSelection();
+        menu.Items.Add(clearItem);
+
+        menu.IsOpen = true;
+    }
+
+    private void CopyPageText(int pageIndex)
+    {
+        var layout = GetTextLayout(pageIndex);
+        if (layout is null)
+        {
+            EnsureLayoutRequested(pageIndex);
+            SetStatus("该页文字尚未识别完成，请稍候再试");
+            return;
+        }
+        if (layout.Source == PageTextSource.None && !layout.HasSelectableText && _textLayerManager is not null)
+        {
+            // 用户显式要求本页文字：无语言包时重新探测引擎，否则补排队一次 OCR（若此前因「自动 OCR 关闭」未识别）
+            _ocrUnavailableTipShown = false;
+            _textLayerManager.ForceRetryOcr(pageIndex);
+            SetStatus("正在识别本页文字，请稍候再试");
+            return;
+        }
+        var text = TextSelectionModel.NormalizeSelectedText(layout.RawText);
+        if (string.IsNullOrEmpty(text))
+        {
+            SetStatus("该页没有可复制的文字");
+            return;
+        }
+        try
+        {
+            Clipboard.SetText(text);
+            SetStatus($"已复制本页 {text.Length} 个字符");
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"复制失败：{ex.Message}");
+        }
+    }
+
+    private void SelectAllReaderText()
+    {
+        if (_textLayerManager is null || _pageCount <= 0) return;
+        var layouts = _textLayerManager.SnapshotLayouts();
+        // 若有页面尚未加载，先请求全部页面（后台队列异步补齐），已有布局立即全选
+        _textLayerManager.RequestAll();
+        if (layouts.Count == 0)
+        {
+            SetStatus("正在加载文字层，请稍候再按 Ctrl+A");
+            return;
+        }
+        if (_textSelection.SelectAll(layouts))
+        {
+            RedrawSelectionVisuals();
+            UpdateSelectionStatus();
+        }
+        _selectAllRequested = true;
+    }
+
+    // MARK: - 画布 / 选区拖动事件
 
     private void ScrollToPage(int pageIndex)
     {
@@ -758,6 +1294,12 @@ public partial class MainWindow : FluentWindow
         {
             _currentPageIndex = found;
             UpdateCurrentPageDisplays(flashHud: true);
+        }
+        // 当前页优先加载文本布局/触发 OCR（已入队或已就绪则忽略）
+        if (_textLayerManager is not null)
+        {
+            _textLayerManager.SetCurrentPage(_currentPageIndex);
+            EnsureLayoutRequested(_currentPageIndex);
         }
     }
 
@@ -881,6 +1423,8 @@ public partial class MainWindow : FluentWindow
     private void OnToggleHandToolClick(object sender, RoutedEventArgs e)
     {
         _isHandPanMode = !_isHandPanMode;
+        if (_isHandPanMode) CancelSelectionDrag();
+        UpdateReaderCursor();
         UpdateChromeState();
     }
 
@@ -894,6 +1438,10 @@ public partial class MainWindow : FluentWindow
         {
             ReaderScrollViewer.Cursor = Cursors.Hand;
         }
+        else if (_session.HasDocument && !_isOrganizerMode && !_isTextEditMode)
+        {
+            ReaderScrollViewer.Cursor = Cursors.IBeam;
+        }
         else
         {
             ReaderScrollViewer.Cursor = Cursors.Arrow;
@@ -902,6 +1450,7 @@ public partial class MainWindow : FluentWindow
 
     private void BeginReaderPan(MouseButtonEventArgs e)
     {
+        CancelSelectionDrag();
         _isPanningReader = true;
         _panStartPoint = e.GetPosition(ReaderScrollViewer);
         _panStartHOffset = ReaderScrollViewer.HorizontalOffset;
@@ -913,10 +1462,15 @@ public partial class MainWindow : FluentWindow
 
     private void OnReaderPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if ((_isHandPanMode || _isSpaceHeld) && !_isOrganizerMode && !_isTextEditMode)
+        if (_isOrganizerMode || _isTextEditMode) return;
+        if (_isHandPanMode || _isSpaceHeld)
         {
+            // 抓手 / 空格+左键：平移优先，不触发文本选择
             BeginReaderPan(e);
+            return;
         }
+        if (!_session.HasDocument) return;
+        HandleReaderSelectionMouseDown(e);
     }
 
     private void OnReaderPreviewMouseDown(object sender, MouseButtonEventArgs e)
@@ -929,12 +1483,23 @@ public partial class MainWindow : FluentWindow
 
     private void OnReaderPreviewMouseMove(object sender, MouseEventArgs e)
     {
-        if (!_isPanningReader) return;
-        var cur = e.GetPosition(ReaderScrollViewer);
-        var dx = cur.X - _panStartPoint.X;
-        var dy = cur.Y - _panStartPoint.Y;
-        ReaderScrollViewer.ScrollToHorizontalOffset(Math.Max(0, _panStartHOffset - dx));
-        ReaderScrollViewer.ScrollToVerticalOffset(Math.Max(0, _panStartVOffset - dy));
+        if (_isPanningReader)
+        {
+            var cur = e.GetPosition(ReaderScrollViewer);
+            var dx = cur.X - _panStartPoint.X;
+            var dy = cur.Y - _panStartPoint.Y;
+            ReaderScrollViewer.ScrollToHorizontalOffset(Math.Max(0, _panStartHOffset - dx));
+            ReaderScrollViewer.ScrollToVerticalOffset(Math.Max(0, _panStartVOffset - dy));
+            return;
+        }
+
+        if (_selectionPressActive && e.LeftButton == MouseButtonState.Pressed)
+        {
+            HandleReaderSelectionMouseMove(e);
+            return;
+        }
+
+        UpdateReaderHoverCursor(e);
     }
 
     private void EndReaderPan()
@@ -945,11 +1510,260 @@ public partial class MainWindow : FluentWindow
         UpdateReaderCursor();
     }
 
-    private void OnReaderPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e) => EndReaderPan();
+    private void OnReaderPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_isPanningReader)
+        {
+            EndReaderPan();
+            return;
+        }
+        if (_selectionPressActive)
+        {
+            HandleReaderSelectionMouseUp(e);
+        }
+    }
 
     private void OnReaderPreviewMouseUp(object sender, MouseButtonEventArgs e)
     {
         if (e.ChangedButton == MouseButton.Middle) EndReaderPan();
+    }
+
+    // MARK: - 文本选择鼠标事件（左键拖选 / 双击选词 / 三击选行 / Shift 扩展 / 自动滚动）
+
+    private void HandleReaderSelectionMouseDown(MouseButtonEventArgs e)
+    {
+        if (!CanSelectTextInReader()) return;
+        if (e.ChangedButton != MouseButton.Left) return;
+        var viewportPoint = e.GetPosition(ReaderScrollViewer);
+        if (!TryResolvePageAtViewportPoint(viewportPoint, out var pageIndex, out var u, out var v))
+        {
+            // 点击页间空白：清除选区（右键菜单打开期间不处理）
+            if (e.ClickCount == 1) ClearTextSelection();
+            return;
+        }
+
+        var shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
+        var clicks = e.ClickCount;
+
+        _selectionPressActive = true;
+        _selectionPressPage = pageIndex;
+        _selectionPressHadSelection = _textSelection.HasSelection;
+
+        if (clicks >= 3)
+        {
+            _selectAllRequested = false;
+            ApplySelectionHit(pageIndex, u, v, SelectionHitKind.Line, extend: false);
+            _selectionPressActive = false;
+            e.Handled = true;
+            return;
+        }
+        if (clicks == 2)
+        {
+            _selectAllRequested = false;
+            ApplySelectionHit(pageIndex, u, v, SelectionHitKind.Word, extend: false);
+            _selectionPressActive = false;
+            e.Handled = true;
+            return;
+        }
+
+        if (shift)
+        {
+            _selectAllRequested = false;
+            ApplySelectionHit(pageIndex, u, v, SelectionHitKind.Extend, extend: true);
+            _selectionPressActive = false;
+            e.Handled = true;
+            return;
+        }
+
+        ApplySelectionHit(pageIndex, u, v, SelectionHitKind.Begin, extend: false);
+        // 让焦点落在命中层（Focusable=true 且非 TextBoxBase），保证 Ctrl+C/Ctrl+A 走选区逻辑
+        if (pageIndex >= 0 && pageIndex < _readerHitLayers.Count)
+        {
+            _readerHitLayers[pageIndex].Focus();
+        }
+        // 捕获鼠标，拖动出页面/窗口边界时仍能收到移动事件
+        if (!ReaderScrollViewer.IsMouseCaptured)
+        {
+            ReaderScrollViewer.CaptureMouse();
+        }
+        e.Handled = true;
+    }
+
+    private void HandleReaderSelectionMouseMove(MouseEventArgs e)
+    {
+        if (!_selectionPressActive) return;
+        var viewportPoint = e.GetPosition(ReaderScrollViewer);
+        ApplySelectionAtViewportPoint(viewportPoint, dragging: true);
+
+        // 视口上下边缘自动滚动
+        var vh = ReaderScrollViewer.ViewportHeight;
+        const double edge = 36;
+        var dy = 0.0;
+        if (viewportPoint.Y < edge) dy = -(edge - viewportPoint.Y);
+        else if (viewportPoint.Y > vh - edge) dy = viewportPoint.Y - (vh - edge);
+
+        if (Math.Abs(dy) > 0.5)
+        {
+            _autoScrollLastPoint = viewportPoint;
+            StartAutoScroll(dy);
+        }
+        else
+        {
+            StopAutoScroll();
+        }
+    }
+
+    private void ApplySelectionAtViewportPoint(Point viewportPoint, bool dragging)
+    {
+        if (TryResolvePageAtViewportPoint(viewportPoint, out var pageIndex, out var u, out var v))
+        {
+            ApplySelectionHit(pageIndex, u, v, dragging ? SelectionHitKind.Move : SelectionHitKind.Extend, extend: !dragging);
+            return;
+        }
+
+        // 页间空白/页外：按最近页面处理，让跨页拖动可继续到页首/页尾
+        if (!TryResolvePageAtViewportPoint(viewportPoint, out var nearestPage, out var nu, out var nv, clampToNearest: true)) return;
+
+        var card = _readerPageContainers[nearestPage];
+        var topLeft = card.TranslatePoint(new Point(0, 0), ReaderScrollViewer);
+        var contentH = Math.Max(1.0, card.ActualHeight - 2);
+        var atEnd = viewportPoint.Y > topLeft.Y + contentH * 0.5;
+        var layout = GetTextLayout(nearestPage);
+        if (layout is not null)
+        {
+            // 页外上下间隙/已滚动出视口的页：按页顶或页底最近字符定位，避免全页选中
+            var edgeV = atEnd ? 1.0 : 0.0;
+            ApplySelectionHit(nearestPage, Math.Clamp(nu, 0, 1), edgeV,
+                dragging ? SelectionHitKind.Move : SelectionHitKind.Extend, extend: !dragging);
+        }
+        else
+        {
+            if (dragging) _textSelection.DragToEdge(nearestPage, atEnd);
+            else _textSelection.ExtendToEdge(nearestPage, atEnd);
+            RedrawSelectionVisuals();
+        }
+    }
+
+    private void HandleReaderSelectionMouseUp(MouseButtonEventArgs e)
+    {
+        StopAutoScroll();
+        var wasPress = _selectionPressActive;
+        var pressPage = _selectionPressPage;
+        var hadSelectionBefore = _selectionPressHadSelection;
+        var anchorPage = _textSelection.Anchor?.PageIndex;
+        var anchorChar = _textSelection.Anchor?.CharIndex;
+        var anchorAfter = _textSelection.Anchor?.After;
+        var focusPage = _textSelection.Focus?.PageIndex;
+        var focusChar = _textSelection.Focus?.CharIndex;
+        var focusAfter = _textSelection.Focus?.After;
+
+        _selectionPressActive = false;
+        _selectionPressPage = -1;
+        _textSelection.EndDrag();
+        if (ReaderScrollViewer.IsMouseCaptured) ReaderScrollViewer.ReleaseMouseCapture();
+        _ = pressPage;
+
+        if (!wasPress) return;
+
+        // 单击（无拖动、非 Shift 扩展、非双击/三击）：清除旧选区
+        if (e.ClickCount == 1
+            && hadSelectionBefore
+            && anchorPage == focusPage && anchorChar == focusChar && anchorAfter == focusAfter)
+        {
+            ClearTextSelection();
+            e.Handled = true;
+            return;
+        }
+        RedrawSelectionVisuals();
+        UpdateSelectionStatus();
+        e.Handled = true;
+    }
+
+    private void UpdateReaderHoverCursor(MouseEventArgs e)
+    {
+        if (!_session.HasDocument || _isOrganizerMode || _isTextEditMode) return;
+        if (_isHandPanMode || _isSpaceHeld || _isPanningReader)
+        {
+            return;
+        }
+        var pt = e.GetPosition(ReaderScrollViewer);
+        var pageChanged = false;
+        if (TryResolvePageAtViewportPoint(pt, out var pageIndex, out _, out _))
+        {
+            if (pageIndex != _lastHoverPageIndex)
+            {
+                _lastHoverPageIndex = pageIndex;
+                pageChanged = true;
+            }
+            if (pageChanged)
+            {
+                EnsureLayoutRequested(pageIndex);
+            }
+        }
+        ReaderScrollViewer.Cursor = Cursors.IBeam;
+    }
+
+    // MARK: - 拖动选区时视口边缘自动滚动
+
+    private void StartAutoScroll(double dy)
+    {
+        if (_autoScrollTimer is null)
+        {
+            _autoScrollTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
+            _autoScrollTimer.Tick += OnAutoScrollTick;
+        }
+        if (!_autoScrollActive)
+        {
+            _autoScrollActive = true;
+            _autoScrollTimer.Start();
+        }
+    }
+
+    private void StopAutoScroll()
+    {
+        if (_autoScrollTimer is not null)
+        {
+            _autoScrollTimer.Stop();
+        }
+        _autoScrollActive = false;
+    }
+
+    private void OnAutoScrollTick(object? sender, EventArgs e)
+    {
+        if (!_selectionPressActive)
+        {
+            StopAutoScroll();
+            return;
+        }
+        var pt = _autoScrollLastPoint;
+        var vh = ReaderScrollViewer.ViewportHeight;
+        const double edge = 36;
+        var dy = 0.0;
+        if (pt.Y < edge) dy = -(edge - pt.Y);
+        else if (pt.Y > vh - edge) dy = pt.Y - (vh - edge);
+        if (Math.Abs(dy) < 0.5)
+        {
+            StopAutoScroll();
+            return;
+        }
+        var step = Math.Sign(dy) * Math.Min(48, Math.Max(8, Math.Abs(dy) * 0.6));
+        var maxV = Math.Max(0, ReaderScrollViewer.ScrollableHeight);
+        var next = Math.Clamp(ReaderScrollViewer.VerticalOffset + step, 0, maxV);
+        if (Math.Abs(next - ReaderScrollViewer.VerticalOffset) < 0.01)
+        {
+            return;
+        }
+        ReaderScrollViewer.ScrollToVerticalOffset(next);
+        ApplySelectionAtViewportPoint(pt, dragging: true);
+    }
+
+    private void CancelSelectionDrag()
+    {
+        StopAutoScroll();
+        _selectionPressActive = false;
+        _selectionPressPage = -1;
+        _textSelection.EndDrag();
+        if (ReaderScrollViewer.IsMouseCaptured) ReaderScrollViewer.ReleaseMouseCapture();
     }
 
     private void OnPrevPageClick(object sender, RoutedEventArgs e) => ScrollToPage(Math.Max(0, _currentPageIndex - 1));
@@ -1493,6 +2307,8 @@ public partial class MainWindow : FluentWindow
             TextEditorControl.ResetState();
             _isTextEditMode = false;
         }
+        CancelSelectionDrag();
+        ClearTextSelection();
         _isOrganizerMode = true;
         PageDimHud.Visibility = Visibility.Collapsed;
         BuildOrganizerGrid();
@@ -2216,6 +3032,8 @@ public partial class MainWindow : FluentWindow
     private void EnterTextEditMode()
     {
         if (!_session.HasDocument || _session.ActiveWorkingPath is null) return;
+        CancelSelectionDrag();
+        ClearTextSelection();
         _isOrganizerMode = false;
         _isTextEditMode = true;
         PageDimHud.Visibility = Visibility.Collapsed;
@@ -2730,6 +3548,14 @@ public partial class MainWindow : FluentWindow
             e.Handled = true;
             return;
         }
+        // Issue #29：Esc 清除文本选区（保留原有「全屏优先退出」语义：上面已先处理全屏）
+        if (e.Key == Key.Escape && !inTextInput && _textSelection.HasSelection && !_isOrganizerMode && !_isTextEditMode)
+        {
+            CancelSelectionDrag();
+            ClearTextSelection();
+            e.Handled = true;
+            return;
+        }
         if (e.Key == Key.F3 && _session.HasDocument)
         {
             NavigateSearchHit(shift ? -1 : +1);
@@ -2741,6 +3567,7 @@ public partial class MainWindow : FluentWindow
             if (!_isSpaceHeld)
             {
                 _isSpaceHeld = true;
+                CancelSelectionDrag();
                 UpdateReaderCursor();
             }
             e.Handled = true;
@@ -2748,6 +3575,24 @@ public partial class MainWindow : FluentWindow
         }
 
         if (!ctrl) return;
+
+        // Issue #29：Ctrl+C 复制选区 / Ctrl+A 全选（不干扰文本框/对话框/编辑/组织模式）
+        if (e.Key == Key.C && !inTextInput && !_isOrganizerMode && !_isTextEditMode && _session.HasDocument)
+        {
+            if (_textSelection.HasSelection && !string.IsNullOrEmpty(GetSelectedText()))
+            {
+                CopyCurrentSelection();
+                e.Handled = true;
+                return;
+            }
+            // 无选区时不处理，让系统默认行为生效
+        }
+        if (e.Key == Key.A && !shift && !inTextInput && !_isOrganizerMode && !_isTextEditMode && _session.HasDocument)
+        {
+            SelectAllReaderText();
+            e.Handled = true;
+            return;
+        }
 
         switch (e.Key)
         {
@@ -2766,6 +3611,13 @@ public partial class MainWindow : FluentWindow
             case Key.F:
                 if (_session.HasDocument) { SearchBox.Focus(); SearchBox.SelectAll(); }
                 e.Handled = true;
+                break;
+            case Key.C when shift:
+                if (_session.HasDocument && !_isTextEditMode && !_isOrganizerMode)
+                {
+                    CopyPageText(_currentPageIndex);
+                    e.Handled = true;
+                }
                 break;
             case Key.G:
                 if (_session.HasDocument) NavigateSearchHit(shift ? -1 : +1);

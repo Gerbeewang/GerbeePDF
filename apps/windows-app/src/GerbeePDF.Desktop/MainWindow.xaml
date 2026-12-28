@@ -299,6 +299,8 @@
                                   PreviewMouseMove="OnReaderPreviewMouseMove"
                                   PreviewMouseLeftButtonUp="OnReaderPreviewMouseLeftButtonUp"
                                   PreviewMouseUp="OnReaderPreviewMouseUp"
+                                  PreviewMouseRightButtonUp="OnReaderPreviewMouseRightButtonUp"
+                                  ContextMenuOpening="OnReaderContextMenuOpening"
                                   Background="#E5E8EE">
                         <StackPanel x:Name="ReaderPagesPanel"
                                     HorizontalAlignment="Center"
