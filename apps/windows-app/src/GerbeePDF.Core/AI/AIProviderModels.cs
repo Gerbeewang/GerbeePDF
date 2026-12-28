@@ -163,12 +163,19 @@ public sealed class AiProviderStore
                     var loaded = JsonSerializer.Deserialize<StoreState>(File.ReadAllText(_path, Encoding.UTF8));
                     if (loaded is not null)
                     {
+                        loaded.Providers ??= [];
+                        loaded.EncryptedKeys = new Dictionary<string, string>(loaded.EncryptedKeys ?? [], StringComparer.OrdinalIgnoreCase);
                         _state = loaded;
-                        _state.EncryptedKeys = new Dictionary<string, string>(_state.EncryptedKeys ?? [], StringComparer.OrdinalIgnoreCase);
                         return;
                     }
                 }
-                catch { /* 损坏则使用默认空配置 */ }
+                catch (Exception ex)
+                {
+                    // 配置损坏时不能静默清空：所有 API 配置与加密 Key 会永久丢失（Key 无法恢复）。
+                    // 先备份损坏文件供排查，再回退空配置。
+                    try { File.Copy(_path, _path + ".corrupt", overwrite: true); } catch { }
+                    AiPaths.Log($"ai-providers.json 解析失败，已备份为 .corrupt：{ex.Message}");
+                }
             }
             _state = new StoreState();
             // 兼容旧版单配置 ai-config.json（若存在则迁移为第一条 provider）
@@ -197,7 +204,11 @@ public sealed class AiProviderStore
     {
         var dir = Path.GetDirectoryName(_path)!;
         Directory.CreateDirectory(dir);
-        File.WriteAllText(_path, JsonSerializer.Serialize(_state, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+        // 原子写：先写临时文件再替换，避免中途崩溃/断电导致文件截断、
+        // 下次启动静默清空全部 API 配置与加密 Key。
+        var tmp = _path + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(_state, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+        File.Move(tmp, _path, overwrite: true);
     }
 
     public IReadOnlyList<AiApiProvider> Providers => State.Providers;

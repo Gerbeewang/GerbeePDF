@@ -169,7 +169,9 @@ internal static partial class V1FeatureDialogs
 
         // AI 问答
         var qBox = DialogHelpers.MakeTextBox("");
-        var qaOut = new TextBox { Height = 380, IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 6, 0, 0) };
+        var qaOut = new TextBox { Height = 300, IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 6, 0, 0) };
+        // 引用做成可点击按钮：jumpToPage 参数此前传入却从未调用，导致页码引用无法跳转（macOS 支持）。
+        var citePanel = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
         var qaStatus = new TextBlock { Foreground = Brushes.DimGray, Margin = new Thickness(0, 4, 0, 0) };
         Button? askBtn = null;
         askBtn = DialogHelpers.MakePrimaryButton("发送", async (_, _) =>
@@ -193,18 +195,40 @@ internal static partial class V1FeatureDialogs
                 sb.AppendLine($"问：{q}");
                 sb.AppendLine($"[{AiEngineRouter.EngineDisplayName(AiDocumentSummarizer.ToEngineKindWin(ans.Engine))}]");
                 sb.AppendLine(ans.Answer);
-                if (ans.Citations.Count > 0)
-                {
-                    sb.AppendLine();
-                    sb.AppendLine("出处引用：");
-                    foreach (var c in ans.Citations)
-                        sb.AppendLine($"  [第 {c.PageIndex + 1} 页] {c.Snippet}");
-                }
                 var err = string.Join("；", errors.Distinct());
                 if (err.Length > 0) sb.AppendLine("\n提示：" + err);
                 if (qaOut.Text.Length > 0) qaOut.AppendText("\n\n" + new string('─', 40) + "\n\n");
                 qaOut.AppendText(sb.ToString());
                 qaOut.ScrollToEnd();
+
+                // 出处引用：可点击跳转（与 macOS citationList 对齐）
+                citePanel.Children.Clear();
+                if (ans.Citations.Count > 0)
+                {
+                    citePanel.Children.Add(new TextBlock
+                    {
+                        Text = "出处引用（点击跳转）：",
+                        Foreground = Brushes.DimGray,
+                        FontSize = 12,
+                        Margin = new Thickness(0, 0, 0, 2),
+                    });
+                    foreach (var c in ans.Citations)
+                    {
+                        var pageIdx = c.PageIndex;
+                        var btn = new Button
+                        {
+                            Content = $"[第 {pageIdx + 1} 页] {c.Snippet}",
+                            HorizontalContentAlignment = HorizontalAlignment.Left,
+                            Background = Brushes.Transparent,
+                            BorderThickness = new Thickness(0),
+                            Padding = new Thickness(0, 2, 0, 2),
+                            Cursor = System.Windows.Input.Cursors.Hand,
+                            FontSize = 12,
+                        };
+                        btn.Click += (_, _) => jumpToPage?.Invoke(pageIdx);
+                        citePanel.Children.Add(btn);
+                    }
+                }
             }
             finally
             {
@@ -220,6 +244,7 @@ internal static partial class V1FeatureDialogs
         qaPanel.Children.Add(askBtn);
         qaPanel.Children.Add(qaStatus);
         qaPanel.Children.Add(qaOut);
+        qaPanel.Children.Add(citePanel);
 
         // 长文档总结
         var summaryOut = new TextBox { Height = 430, IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 6, 0, 0) };
@@ -259,8 +284,17 @@ internal static partial class V1FeatureDialogs
             if (string.IsNullOrWhiteSpace(lastSummary.SummaryMarkdown)) { MessageBox.Show(win, "请先生成总结。", "提示"); return; }
             var dlg = new SaveFileDialog { Filter = "Markdown (*.md)|*.md", FileName = docState.Title + "-总结.md" };
             if (dlg.ShowDialog(win) != true) return;
-            File.WriteAllText(dlg.FileName, lastSummary.SummaryMarkdown, Encoding.UTF8);
-            MessageBox.Show(win, $"总结已导出：{dlg.FileName}", "已导出");
+            try
+            {
+                File.WriteAllText(dlg.FileName, lastSummary.SummaryMarkdown, Encoding.UTF8);
+                MessageBox.Show(win, $"总结已导出：{dlg.FileName}", "已导出");
+            }
+            catch (Exception ex)
+            {
+                // 写入失败（只读目录、磁盘满、外接盘已拔出）必须如实报错，不能崩溃或假装成功。
+                MessageBox.Show(win, "导出失败：" + ex.Message, "导出失败",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         });
         var sumButtons = new StackPanel { Orientation = Orientation.Horizontal };
         sumButtons.Children.Add(sumBtn);
@@ -272,14 +306,50 @@ internal static partial class V1FeatureDialogs
 
         // 智能目录
         var tocOut = new TextBox { Height = 430, IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 6, 0, 0) };
+        List<BookmarkItem>? pendingToc = null;
+        Button? writeTocBtn = null;
+        writeTocBtn = DialogHelpers.MakeSecondaryButton("写入书签…", (_, _) =>
+        {
+            if (pendingToc is null) return;
+            // 写入书签会真实改写文档（MainWindow 的 StageInPlaceEdit 会 CommitEditSnapshot），
+            // 因此必须先让用户确认，不能点一下「识别目录」就直接改文档。
+            if (MessageBox.Show(win, $"将把 {pendingToc.Count} 项目录写入 PDF 书签（可通过撤销恢复）。继续？",
+                "写入书签", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+            onWriteBookmarks?.Invoke(pendingToc);
+            tocOut.Text = $"已写入 {pendingToc.Count} 项书签（可在主窗口撤销）。\n\n" + PdfBookmarkService.ExportToText(pendingToc, false);
+            pendingToc = null;
+            if (writeTocBtn is not null) writeTocBtn.IsEnabled = false;
+        });
+        writeTocBtn.IsEnabled = false;
+        writeTocBtn.Margin = new Thickness(8, 0, 0, 0);
         var tocBtn = DialogHelpers.MakePrimaryButton("识别目录", (_, _) =>
         {
-            var bms = PdfBookmarkService.GenerateFromHeadings(docState.PdfPath, docState.Password);
-            if (bms.Count == 0) { tocOut.Text = "未检测到明显标题层级，请检查文档或先执行 OCR。"; return; }
-            tocOut.Text = "已生成目录（可写入书签）：\n" + PdfBookmarkService.ExportToText(bms, false);
-            onWriteBookmarks?.Invoke(bms);
+            try
+            {
+                var bms = PdfBookmarkService.GenerateFromHeadings(docState.PdfPath, docState.Password);
+                if (bms.Count == 0)
+                {
+                    pendingToc = null;
+                    if (writeTocBtn is not null) writeTocBtn.IsEnabled = false;
+                    tocOut.Text = "未检测到明显标题层级，请检查文档或先执行 OCR。";
+                    return;
+                }
+                // 只预览，不改文档；写入交给独立的「写入书签…」按钮并需确认。
+                pendingToc = bms;
+                if (writeTocBtn is not null) writeTocBtn.IsEnabled = true;
+                tocOut.Text = $"已识别 {bms.Count} 项目录（预览，尚未写入文档）：\n" + PdfBookmarkService.ExportToText(bms, false);
+            }
+            catch (Exception ex)
+            {
+                pendingToc = null;
+                if (writeTocBtn is not null) writeTocBtn.IsEnabled = false;
+                tocOut.Text = "识别目录失败：" + ex.Message;
+            }
         });
-        tocPanel.Children.Add(tocBtn);
+        var tocBtns = new StackPanel { Orientation = Orientation.Horizontal };
+        tocBtns.Children.Add(tocBtn);
+        if (writeTocBtn is not null) tocBtns.Children.Add(writeTocBtn);
+        tocPanel.Children.Add(tocBtns);
         tocPanel.Children.Add(tocOut);
 
         // 布局

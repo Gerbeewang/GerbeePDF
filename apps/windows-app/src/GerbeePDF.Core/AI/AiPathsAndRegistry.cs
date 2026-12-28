@@ -169,12 +169,20 @@ public sealed class AiLocalModelRegistry
             {
                 loaded = JsonSerializer.Deserialize<State>(File.ReadAllText(_path, Encoding.UTF8)) ?? new State();
             }
-            catch { loaded = new State(); }
+            catch (Exception ex)
+            {
+                // 损坏时备份原文件，避免静默清空已登记模型（模型文件本身仍在磁盘，可重新扫描恢复）。
+                try { File.Copy(_path, _path + ".corrupt", overwrite: true); } catch { }
+                AiPaths.Log($"llm-models.json 解析失败，已备份为 .corrupt：{ex.Message}");
+                loaded = new State();
+            }
         }
         lock (_lock)
         {
             _state = loaded;
-            _state.Models = _state.Models.Where(m => m.Exists()).ToList();
+            // Models 为 null 时会 NRE；这里是 static Shared 的字段初始化路径，
+            // NRE 会变成 TypeInitializationException 导致该类型永久不可用。
+            _state.Models = (_state.Models ?? []).Where(m => m.Exists()).ToList();
         }
         ScanDisk();
     }
@@ -184,7 +192,10 @@ public sealed class AiLocalModelRegistry
         try
         {
             AiPaths.EnsureDirectories();
-            File.WriteAllText(_path, JsonSerializer.Serialize(_state, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+            // 原子写：先写临时文件再替换，避免中途崩溃导致文件截断、已登记模型丢失。
+            var tmp = _path + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(_state, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
+            File.Move(tmp, _path, overwrite: true);
         }
         catch { }
     }
