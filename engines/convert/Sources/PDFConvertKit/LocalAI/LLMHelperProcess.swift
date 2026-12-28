@@ -66,6 +66,8 @@ public final class LLMHelperProcess: @unchecked Sendable {
     private var activeRequests = 0
     private var loadedConfiguration: Data?
     private var shuttingDown = false
+    /// 用户主动点了「立即释放内存」：在途 request 失败时不应把状态覆盖成 .failed。
+    private var terminating = false
     private let queue: DispatchQueue
     private let ioQueue: DispatchQueue
     private var idleTimeout: TimeInterval
@@ -127,7 +129,9 @@ public final class LLMHelperProcess: @unchecked Sendable {
                             throw CancellationError()
                         } catch {
                             self.terminateOnQueue()
-                            self.setState(.failed(error.localizedDescription))
+                            // 主动终止导致在途请求失败时保持 stopped，不显示「失败」。
+                            let intentional = self.lock.withLock { self.terminating }
+                            if !intentional { self.setState(.failed(error.localizedDescription)) }
                             throw error
                         }
                     }
@@ -148,6 +152,7 @@ public final class LLMHelperProcess: @unchecked Sendable {
     /// 立即终止（释放内存按钮用）。
     public func terminateNow() {
         lock.lock()
+        terminating = true
         let p = process
         lock.unlock()
         if let p, p.isRunning {
@@ -156,8 +161,13 @@ public final class LLMHelperProcess: @unchecked Sendable {
             }
             p.terminate()
         }
-        ioQueue.async { self.terminateOnQueue(interrupt: true) }
-        setState(.stopped)
+        ioQueue.async {
+            self.terminateOnQueue(interrupt: true)
+            self.lock.lock()
+            self.terminating = false
+            self.lock.unlock()
+            self.setState(.stopped)
+        }
     }
 
     /// 应用退出回调不能等待长推理，直接终止子进程。

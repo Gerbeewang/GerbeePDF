@@ -390,7 +390,7 @@ public final class LLMModelRegistry: ObservableObject {
         )
     }
 
-    public static func inferQuantization(_ filename: String) -> String {
+    public nonisolated static func inferQuantization(_ filename: String) -> String {
         let upper = filename.uppercased()
         for q in ["IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_M", "IQ3_XXS", "IQ3_XS", "IQ3_M",
                   "IQ4_NL", "IQ4_XS", "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q4_0", "Q4_1",
@@ -401,7 +401,7 @@ public final class LLMModelRegistry: ObservableObject {
         return "未知"
     }
 
-    public static func inferParams(_ name: String) -> String {
+    public nonisolated static func inferParams(_ name: String) -> String {
         let lower = name.lowercased()
         if let range = lower.range(of: #"[0-9]+(?:\.[0-9]+)?b\b"#, options: .regularExpression) {
             return lower[range].uppercased()
@@ -436,6 +436,67 @@ public final class LLMModelRegistry: ObservableObject {
         models.removeAll { $0.id == model.id }
         if selectedModel == nil { selectedModelID = models.first(where: \.exists)?.id ?? "" }
         save()
+    }
+
+    /// 导入 GGUF 文件的异步版本：拷贝与 GGUF 头解析都在后台线程完成。
+    /// 同步版 `importModel` 会冻结 UI 数十秒（3~5.7GB 文件）。
+    public func importModelAsync(from url: URL) async throws -> InstalledLLMModel {
+        let fm = FileManager.default
+        guard url.pathExtension.lowercased() == "gguf" else {
+            throw NSError(domain: "LLMModelRegistry", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "只支持 .gguf 格式的模型文件"
+            ])
+        }
+        let folder = url.deletingLastPathComponent().lastPathComponent
+        let destDir: URL
+        if folder != "LLMModels" && !folder.isEmpty && folder != "Custom" {
+            destDir = GerbeeAIPaths.llmModels.appendingPathComponent(folder, isDirectory: true)
+        } else {
+            destDir = GerbeeAIPaths.llmModels.appendingPathComponent("Custom", isDirectory: true)
+        }
+        let dest = destDir.appendingPathComponent(url.lastPathComponent)
+        // 拷贝 + 头解析整体放到后台线程
+        let inspected: InstalledLLMModel? = try await Task.detached(priority: .userInitiated) {
+            GerbeeAIPaths.ensureDirectories()
+            try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+            if fm.fileExists(atPath: dest.path) {
+                throw NSError(domain: "LLMModelRegistry", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "同名模型文件已存在：\(url.lastPathComponent)"
+                ])
+            }
+            try fm.copyItem(at: url, to: dest)
+            // inspect 是 @MainActor 隔离的静态方法；这里只需要它的非隔离部分
+            // （读文件属性 + 解析 GGUF 头），用 LLMGGUFReader 自行组装。
+            guard let meta = LLMGGUFReader.read(url: dest),
+                  let attrs = try? fm.attributesOfItem(atPath: dest.path),
+                  let size = attrs[.size] as? Int64 else {
+                try? fm.removeItem(at: dest)
+                throw NSError(domain: "LLMModelRegistry", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "无法读取 GGUF 模型信息"
+                ])
+            }
+            let filename = dest.lastPathComponent
+            let name = meta.name ?? filename.replacingOccurrences(of: ".gguf", with: "")
+            return InstalledLLMModel(
+                id: dest.path,
+                name: name,
+                path: dest.path,
+                sizeBytes: size,
+                quantization: meta.quantization ?? Self.inferQuantization(filename),
+                parameterCount: meta.parameterCount ?? Self.inferParams(name),
+                contextLength: meta.contextLength ?? 4096,
+                source: "本地文件",
+                installedAt: (attrs[.creationDate] as? Date) ?? Date(),
+                sha256: ""
+            )
+        }.value
+        guard let m = inspected else {
+            throw NSError(domain: "LLMModelRegistry", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "无法读取 GGUF 模型信息"
+            ])
+        }
+        register(m)
+        return m
     }
 
     /// 导入 GGUF 文件（复制到 LLMModels/Custom 或同名目录）。

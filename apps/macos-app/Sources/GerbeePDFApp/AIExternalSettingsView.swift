@@ -19,6 +19,8 @@ struct AIExternalSettingsView: View {
     @State private var enginePreference: AIEnginePreference = AIEnginePreference.loadPreference()
     @State private var showImporter = false
     @State private var errorMessage: String?
+    /// 正在导入 GGUF（拷贝数 GB 文件，主线程不可阻塞）
+    @State private var importingModel = false
     @State private var showError = false
     @State private var pendingDeletion: InstalledLLMModel?
     @State private var editingProvider: AIAPIProvider?
@@ -473,13 +475,24 @@ struct AIExternalSettingsView: View {
 
     private func importModel(_ url: URL) {
         let needsScope = url.startAccessingSecurityScopedResource()
-        defer { if needsScope { url.stopAccessingSecurityScopedResource() } }
-        do {
-            let m = try registry.importModel(from: url)
-            GerbeeAIPaths.log("imported GGUF: \(m.name)")
-        } catch {
-            errorMessage = error.localizedDescription
-            showError = true
+        importingModel = true
+        // 拷贝 3~5.7GB 模型必须离开主线程：registry 是 @MainActor，
+        // 同步 copyItem 会冻结 UI 数十秒且无进度、无取消。
+        Task.detached(priority: .userInitiated) {
+            defer { if needsScope { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let m = try await LLMModelRegistry.shared.importModelAsync(from: url)
+                await MainActor.run {
+                    GerbeeAIPaths.log("imported GGUF: \(m.name)")
+                    importingModel = false
+                }
+            } catch {
+                await MainActor.run {
+                    importingModel = false
+                    errorMessage = error.localizedDescription
+                    showError = true
+                }
+            }
         }
     }
 
