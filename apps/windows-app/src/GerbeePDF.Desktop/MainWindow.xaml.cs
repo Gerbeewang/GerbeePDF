@@ -654,7 +654,7 @@ public partial class MainWindow : FluentWindow
             {
                 action = args[++i].ToLowerInvariant();
             }
-            else if (File.Exists(args[i]))
+            else if (File.Exists(args[i]) || Directory.Exists(args[i]))
             {
                 files.Add(args[i]);
             }
@@ -672,6 +672,9 @@ public partial class MainWindow : FluentWindow
                 break;
             case "merge":
                 ShowMergeWithInitialFiles(files);
+                break;
+            case "batchprint":
+                ShowBatchPrintDialog(files);
                 break;
             default:
                 // #30：外部多文件打开 → 每个文件各开一个标签（合并仅走显式 --action merge 或合并按钮）
@@ -2903,6 +2906,38 @@ public partial class MainWindow : FluentWindow
         }
     }
 
+    // MARK: - #31 批量打印（新通道，不占当前文档、不影响 Ctrl+P）
+
+    private void OnBatchPrintClick(object sender, RoutedEventArgs e) => ShowBatchPrintDialog(null);
+
+    private void ShowBatchPrintDialog(IEnumerable<string>? initialFiles)
+    {
+        if (_isBusy)
+        {
+            SetStatus("当前有任务正在进行，请稍候再使用批量打印。");
+            return;
+        }
+        var plan = BatchPrintDialog.Show(this, initialFiles);
+        if (plan is null) return;
+        var jobTitle = plan.JobTitle;
+        _ = RunBusyTaskAsync($"正在静默合并 {plan.ValidFileCount} 个文件（共 {plan.TotalPages} 页）…", async progress =>
+        {
+            return await Task.Run(() => BatchPrintPlan.MergeToTemporaryPdf(plan, progress));
+        }, tempPath =>
+        {
+            try
+            {
+                var ok = PrintService.PrintBatchTemporaryPdf(tempPath, jobTitle);
+                if (ok) SetStatus($"已发送批量打印任务：{plan.ValidFileCount} 个文件，共 {plan.TotalPages} 页。");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"打印失败：{ex.Message}", "批量打印", MessageBoxButton.OK, MessageBoxImage.Error);
+                SetStatus($"批量打印失败：{ex.Message}");
+            }
+        });
+    }
+
     private void OnAiAssistantClick(object sender, RoutedEventArgs e)
     {
         try
@@ -2926,7 +2961,7 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    // MARK: - 「更多」25 项工具统一分发
+    // MARK: - 「更多」41 项工具统一分发
 
     private void OnMoreToolsClick(object sender, RoutedEventArgs e)
     {
@@ -2942,6 +2977,10 @@ public partial class MainWindow : FluentWindow
 
         switch (action)
         {
+            case MoreToolAction.BatchPrint:
+                OnBatchPrintClick(this, new RoutedEventArgs());
+                break;
+
             case MoreToolAction.EditText:
                 EnterTextEditMode();
                 break;
@@ -3401,7 +3440,15 @@ public partial class MainWindow : FluentWindow
                 e.Handled = true;
                 break;
             case Key.P:
-                if (_session.HasDocument) OnPrintClick(this, new RoutedEventArgs());
+                if (shift)
+                {
+                    // Ctrl+Shift+P：批量打印（独立新通道，无文档也可用；不影响 Ctrl+P 打印当前文档）
+                    OnBatchPrintClick(this, new RoutedEventArgs());
+                }
+                else if (_session.HasDocument)
+                {
+                    OnPrintClick(this, new RoutedEventArgs());
+                }
                 e.Handled = true;
                 break;
             case Key.F:

@@ -22,6 +22,8 @@ public partial class App : Application
         base.OnStartup(e);
         WindowsCjkFontResolver.EnsureRegistered();
         PdfRenderService.EnsureInitialized();
+        // #31 批量打印：清理上次异常退出遗留的超过 24 小时的系统临时目录批量打印临时 PDF
+        try { BatchPrintPlan.CleanupStaleTemporaryFiles(TimeSpan.FromHours(24)); } catch { }
 
         // 全局异常兜底：AI 助手等面板大量使用 async void 事件处理器，异常不会回到调用方；
         // 未注册时任何一次 IO 失败（导出到只读目录、磁盘满）都会直接杀掉整个应用。

@@ -145,6 +145,7 @@ final class AppState: ObservableObject {
     @Published var showImportSheet = false
     @Published var showWorkflowSheet = false
     @Published var showPrintSheet = false
+    @Published var showBatchPrintSheet = false
     @Published var showPrepressChainSheet = false
     @Published var showRenameSheet = false
     /// Finder / 外部入口传入的待重命名文件列表

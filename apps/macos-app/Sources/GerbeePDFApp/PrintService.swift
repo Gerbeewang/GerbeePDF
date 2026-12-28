@@ -16,6 +16,9 @@ public enum PrintService {
 
     public typealias ScalingMode = PrintConfig.Scaling
 
+    /// 已交给系统打印面板、等待延迟清理的批量打印临时 PDF（仅系统临时目录）。
+    private static var pendingBatchTemporaries: [URL] = []
+
     /// 打印控制台：集中处理打印命令，方便 Cmd+P / 菜单 / 按钮共用。
     /// #30 多标签：所有打印方法都接收显式的标签 `AppState`（或当前 key window 的活动标签），
     /// 不再依赖单例 currentPDFView / currentDocumentURL 的“最后一次写入者获胜”。
@@ -246,6 +249,29 @@ public enum PrintService {
         guard let doc = PDFDocument(url: url) else { return }
         print(document: doc, jobTitle: url.deletingPathExtension().lastPathComponent, scalingMode: scalingMode,
               config: config, applyLayout: applyLayout)
+    }
+
+    /// 批量打印（#31）：把已静默合并好的临时 PDF 直接交给系统打印面板。
+    /// - 不走 `Console` / `currentPDFView` / `currentDocument`，与现有 ⌘P、`PrintSheet` 完全隔离；
+    /// - 打印面板关闭（`op.run()` 返回）后才开始 180 秒延迟清理，避免用户在面板停留时间过长导致临时文件被提前删除；
+    /// - 临时文件同时登记到退出兜底清单，由 `applicationWillTerminate` 调用 `cleanupPendingBatchTemporaries()` 清理。
+    public static func printBatchTemporaryPDF(at url: URL, jobTitle: String) {
+        pendingBatchTemporaries.append(url)
+        if let doc = PDFDocument(url: url) {
+            print(document: doc, jobTitle: jobTitle)
+        }
+        scheduleTemporaryCleanup(url)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 180) {
+            pendingBatchTemporaries.removeAll { $0 == url }
+        }
+    }
+
+    /// 退出兜底：删除尚未到 180 秒清理时间的批量打印临时 PDF。
+    public static func cleanupPendingBatchTemporaries() {
+        for url in pendingBatchTemporaries {
+            try? FileManager.default.removeItem(at: url)
+        }
+        pendingBatchTemporaries.removeAll()
     }
 
     /// 打印完成后的临时 PDF 延迟清理（180 秒后删除，避免系统打印面板尚未完成时提前删文件）。

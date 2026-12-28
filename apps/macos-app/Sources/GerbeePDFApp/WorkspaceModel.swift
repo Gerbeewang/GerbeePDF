@@ -38,6 +38,8 @@ final class AppEnvironment: ObservableObject {
     @Published var showFinderGuide = false
     /// 无活动标签时由菜单触发的「导入文档」面板请求
     @Published var showImportSheet = false
+    /// 无活动标签时由菜单/空态触发的「批量打印」面板请求（#31）
+    @Published var showBatchPrintSheet = false
 
     private init() {}
 }
@@ -626,6 +628,7 @@ struct WorkspaceShellView: View {
                 .environmentObject(env)
                 .environmentObject(updater)
         }
+        .sheet(isPresented: $env.showBatchPrintSheet) { BatchPrintSheet() }
         .background(WindowAccessor { window in
             window.configureForGerbeeMainWindow()
             if windowModel.isMain {
@@ -642,6 +645,7 @@ struct WorkspaceShellView: View {
 /// 无标签时的窗口空态。
 struct ShellEmptyStateView: View {
     @EnvironmentObject var coordinator: WorkspaceCoordinator
+    @EnvironmentObject var env: AppEnvironment
 
     var body: some View {
         VStack(spacing: 18) {
@@ -652,6 +656,7 @@ struct ShellEmptyStateView: View {
             HStack(spacing: 12) {
                 Button("打开 PDF 或图片…") { OpenPanel.openDocuments(for: nil) }
                     .buttonStyle(.borderedProminent)
+                Button("批量打印…") { env.showBatchPrintSheet = true }
             }
             Text("也可以把 PDF / JPG / PNG 拖到这里").font(.footnote).foregroundStyle(.tertiary)
         }

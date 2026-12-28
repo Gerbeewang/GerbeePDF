@@ -52,11 +52,12 @@ public enum MoreToolAction
     AiAssistant,
     Appearance,
     BatchWorkflowV1,
-    RepairV1
+    RepairV1,
+    BatchPrint
 }
 
 /// <summary>
-/// 「更多」25 项分类可滚动面板 + 文档增强与安全隐私工具弹窗（水印、页眉页脚、书签、表单签章、加密解密、真涂黑、元数据、离线 OCR）。
+/// 「更多」分类可滚动面板（41 项）+ 文档增强与安全隐私工具弹窗（水印、页眉页脚、书签、表单签章、加密解密、真涂黑、元数据、离线 OCR）。
 /// </summary>
 internal static class MoreAndEnhancementDialogs
 {
@@ -139,6 +140,7 @@ internal static class MoreAndEnhancementDialogs
 
         AddCategory("页面版面与拼版",
         [
+            ("批量打印", "多文件/整个文件夹按顺序合并打印，不保存输出文件", MoreToolAction.BatchPrint, false),
             ("裁剪页面", "自定义显示区裁剪，保留矢量", MoreToolAction.Crop, true),
             ("修改页面尺寸", "A4 / A3 / A5 / Letter / 自定义", MoreToolAction.PageSize, true),
             ("N 合 1 拼版", "每张纸排多页，省纸打印", MoreToolAction.NUp, true),
@@ -185,7 +187,7 @@ internal static class MoreAndEnhancementDialogs
 
         var closeBtn = DialogHelpers.MakePrimaryButton("关闭", (_, _) => win.Close());
         win.Content = DialogHelpers.CreatePinnedDialogLayout(
-            "全部 PDF 工具（26 项）",
+            "全部 PDF 工具（41 项）",
             "所有功能 100% 本地离线执行；编辑类操作均先暂存于会话并支持 Ctrl+Z 撤销。",
             body,
             [closeBtn],
