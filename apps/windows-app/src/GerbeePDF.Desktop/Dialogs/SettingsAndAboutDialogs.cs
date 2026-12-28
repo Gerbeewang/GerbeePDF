@@ -17,6 +17,9 @@ public sealed class AppUserPreferences
 {
     public double DefaultExportDpi { get; set; } = 150;
     public double DefaultZoom { get; set; } = 1.0;
+
+    /// <summary>Issue #29：打开文档后自动在后台对扫描页 OCR，便于划词复制（只生成透明选择层，不改 PDF）。</summary>
+    public bool AutoOcrForSelection { get; set; } = true;
 }
 
 /// <summary>
@@ -36,6 +39,14 @@ internal static class SettingsAndAboutDialogs
         var genPanel = new StackPanel { Margin = new Thickness(16) };
         genPanel.Children.Add(DialogHelpers.MakeLabeledRow("默认导出 DPI", dpiBox, 130));
         genPanel.Children.Add(DialogHelpers.MakeLabeledRow("默认缩放 (%)", zoomBox, 130));
+        var autoOcrCheck = new CheckBox
+        {
+            Content = "打开文档时自动识别扫描页文字（仅叠加透明文字选择层，便于划词复制，绝不修改原 PDF 字体与排版）",
+            IsChecked = prefs.AutoOcrForSelection,
+            Margin = new Thickness(0, 10, 0, 0),
+            VerticalContentAlignment = VerticalAlignment.Center
+        };
+        genPanel.Children.Add(autoOcrCheck);
         genPanel.Children.Add(new TextBlock
         {
             Text = $"运行形态：{(GerbeeAppInfo.IsPortableMode() ? "便携版 (Portable)" : "安装版 (Installed)")}\n" +
@@ -195,6 +206,7 @@ internal static class SettingsAndAboutDialogs
         {
             if (double.TryParse(dpiBox.Text, out var d)) prefs.DefaultExportDpi = Math.Clamp(d, 72, 600);
             if (double.TryParse(zoomBox.Text, out var z)) prefs.DefaultZoom = Math.Clamp(z / 100.0, 0.25, 4.0);
+            prefs.AutoOcrForSelection = autoOcrCheck.IsChecked == true;
             win.Close();
         });
 

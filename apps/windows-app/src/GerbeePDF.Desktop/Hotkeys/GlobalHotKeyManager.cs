@@ -117,8 +117,6 @@ public sealed class WindowVisibilityController : IDisposable
     private WindowState _savedState = WindowState.Normal;
     private bool _savedFullScreen;
     private Rect _savedBounds;
-    private Action? _beforeHideFullScreenRestore;
-    private Action? _afterShowFullScreenRestore;
 
     public bool IsHiddenByBossKey => _hiddenByBossKey;
 
