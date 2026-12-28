@@ -200,7 +200,11 @@ public enum AIEngineRouter {
             }
         }
         if errors.count == order.count {
-            throw AIEngineError.localModelFailed(errors.joined(separator: "；"))
+            // 按实际尝试的引擎归类：preference == .api 时报「本地模型调用失败」自相矛盾。
+            switch order.first {
+            case .externalAPI: throw AIEngineError.apiFailed(errors.joined(separator: "；"))
+            default: throw AIEngineError.localModelFailed(errors.joined(separator: "；"))
+            }
         }
         throw AIEngineError.emptyResponse
     }

@@ -46,8 +46,21 @@ if [ ! -s "$ROOT/Vendor/llm-lib/include/llama.h" ] || [ ! -d "$ROOT/Vendor/llm-l
     echo "==> 缺少 llama.cpp 依赖，自动执行 scripts/bootstrap-llm.sh"
     bash "$ROOT/scripts/bootstrap-llm.sh"
 fi
-if [ ! -x "$ROOT/build/helpers/LLMHelper" ] || [ -n "$(find "$ROOT/Helpers/LLMHelper/main.cpp" -newer "$ROOT/build/helpers/LLMHelper" 2>/dev/null)" ]; then
+# 重建条件必须包含 Vendor/llm-lib 变更：bootstrap 重新拉取后 main.cpp 未变，
+# 若不重建 Helper 就会链接旧版头文件 ABI，运行时加载新版 dylib 会 Symbol not found 或崩溃。
+LLM_STAMP="$ROOT/build/helpers/.llm-lib.stamp"
+VENDOR_HASH="$(find "$ROOT/Vendor/llm-lib/include" "$ROOT/Vendor/llm-lib/lib-arm64" "$ROOT/Vendor/llm-lib/lib-x64" \
+    \( -name '*.h' -o -name '*.dylib' \) -type f 2>/dev/null | sort | xargs shasum -a 256 2>/dev/null | shasum -a 256 | awk '{print $1}')"
+NEED_HELPER_BUILD=0
+[ ! -x "$ROOT/build/helpers/LLMHelper" ] && NEED_HELPER_BUILD=1
+[ -n "$(find "$ROOT/Helpers/LLMHelper/main.cpp" -newer "$ROOT/build/helpers/LLMHelper" 2>/dev/null)" ] && NEED_HELPER_BUILD=1
+if [ -f "$LLM_STAMP" ] && [ "$(cat "$LLM_STAMP" 2>/dev/null)" != "$VENDOR_HASH" ]; then
+    echo "==> Vendor/llm-lib 已变更，重建 LLMHelper"
+    NEED_HELPER_BUILD=1
+fi
+if [ "$NEED_HELPER_BUILD" = "1" ]; then
     bash "$ROOT/scripts/build-llm-helper.sh"
+    printf '%s' "$VENDOR_HASH" > "$LLM_STAMP"
 fi
 LLM_HELPER="$ROOT/build/helpers/LLMHelper"
 LLM_VENDOR="$ROOT/Vendor/llm-lib"
@@ -175,16 +188,32 @@ if [ -n "$SIGN_IDENTITY" ]; then
 else
     echo "==> ad-hoc 签名（开发测试）"
     # 内嵌 CLI、Helper 与 dylib 需单独签名（--deep 不适用于带 entitlements 的扩展）
+    # 子组件签名失败只警告并计数；但主 bundle 失败必须中止——否则会产出未签名的 DMG，
+    # 表现为「本地模型加载失败」等难以定位的运行时错误。
+    SIGN_FAILURES=0
+    sign_adhoc() {
+        if ! codesign --force --sign - --timestamp=none "$@" 2>&1; then
+            echo "WARN: ad-hoc 签名失败: $*" >&2
+            SIGN_FAILURES=$((SIGN_FAILURES + 1))
+        fi
+    }
     for dylib in "$APP/Contents/Frameworks"/lib*.dylib; do
         [ -L "$dylib" ] && continue
-        codesign --force --sign - --timestamp=none "$dylib" 2>&1 || true
+        sign_adhoc "$dylib"
     done
-    codesign --force --sign - --timestamp=none "$APP/Contents/Helpers/LLMHelper" 2>&1 || true
-    codesign --force --sign - --timestamp=none "$APP/Contents/MacOS/gerbeepdf-cli" 2>&1 || true
-    codesign --force --sign - --timestamp=none \
-        --entitlements "$ENT_EXT" "$APP/Contents/PlugIns/$APP_NAME-finder.appex" 2>&1 || true
-    codesign --force --sign - --timestamp=none \
-        --entitlements "$ENT_APP" "$APP" 2>&1 || true
+    sign_adhoc "$APP/Contents/Helpers/LLMHelper"
+    sign_adhoc "$APP/Contents/MacOS/gerbeepdf-cli"
+    sign_adhoc --entitlements "$ENT_EXT" "$APP/Contents/PlugIns/$APP_NAME-finder.appex"
+    if ! codesign --force --sign - --timestamp=none --entitlements "$ENT_APP" "$APP" 2>&1; then
+        echo "ERROR: 主 App ad-hoc 签名失败" >&2
+        exit 1
+    fi
+    echo "    ad-hoc 签名完成（子组件失败 $SIGN_FAILURES 处）"
+    # 自检：确认签名结构完整（Helper 与 dylib 未签名时 dyld 会拒绝加载）
+    if ! codesign --verify --deep --strict "$APP" 2>&1; then
+        echo "ERROR: 签名校验失败（codesign --verify）" >&2
+        exit 1
+    fi
 fi
 
 # ---- 5. 公证钩子（预留）：设置 NOTARIZE=1 且提供凭证时执行 ----

@@ -148,6 +148,9 @@ public final class AIProviderStore: ObservableObject {
 
     @Published public private(set) var configs: [AIAPIProvider] = []
     @Published public private(set) var defaultID: UUID?
+    /// 各配置是否已保存 API Key 的缓存。
+    /// SwiftUI body 重算时直接读它，避免每次都同步调用 SecItemCopyMatching 阻塞主线程。
+    @Published public private(set) var keyPresence: [UUID: Bool] = [:]
 
     private let defaults: UserDefaults
     private let keychainService: String
@@ -182,6 +185,19 @@ public final class AIProviderStore: ObservableObject {
         } else {
             defaultID = configs.first?.id
         }
+        refreshKeyPresence()
+    }
+
+    /// 重新查询钥匙串并刷新缓存（只在配置或 Key 变化时调用，不在 body 重算时调用）。
+    private func refreshKeyPresence() {
+        var map: [UUID: Bool] = [:]
+        for c in configs { map[c.id] = store(for: c).exists() }
+        keyPresence = map
+    }
+
+    /// 缓存版本的 hasAPIKey（供 UI 使用，不触发钥匙串 IPC）。
+    public func hasAPIKeyCached(for provider: AIAPIProvider) -> Bool {
+        keyPresence[provider.id] ?? false
     }
 
     private func save(_ updated: [AIAPIProvider]) {
@@ -199,6 +215,7 @@ public final class AIProviderStore: ObservableObject {
                 defaults.removeObject(forKey: Self.defaultIDKey)
             }
         }
+        refreshKeyPresence()
     }
 
     // MARK: Keychain 管理
@@ -218,6 +235,7 @@ public final class AIProviderStore: ObservableObject {
                 NSLocalizedDescriptionKey: "无法将 API Key 保存到系统钥匙串，请检查钥匙串访问权限。"
             ])
         }
+        refreshKeyPresence()
     }
 
     public func apiKey(for provider: AIAPIProvider) -> String? {
@@ -231,7 +249,9 @@ public final class AIProviderStore: ObservableObject {
 
     @discardableResult
     public func deleteAPIKey(for provider: AIAPIProvider) -> Bool {
-        store(for: provider).delete()
+        let ok = store(for: provider).delete()
+        refreshKeyPresence()
+        return ok
     }
 
     // MARK: CRUD

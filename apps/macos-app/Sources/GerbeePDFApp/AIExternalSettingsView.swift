@@ -332,7 +332,8 @@ struct AIExternalSettingsView: View {
 
     private func providerRow(_ provider: AIAPIProvider) -> some View {
         let isDefault = providerStore.defaultConfig?.id == provider.id
-        let hasKey = providerStore.hasAPIKey(for: provider)
+        // 读缓存而非同步查钥匙串：body 重算时每次 SecItemCopyMatching 会阻塞主线程。
+        let hasKey = providerStore.hasAPIKeyCached(for: provider)
         let keyOptional = AIProviderStore.keyOptional(provider)
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
