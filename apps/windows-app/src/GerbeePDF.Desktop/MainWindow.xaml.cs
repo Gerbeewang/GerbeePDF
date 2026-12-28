@@ -747,6 +747,7 @@ public partial class MainWindow : FluentWindow
             case CommandId.FileSave: return PerformSave(saveAs: false);
             case CommandId.FileSaveAs: return PerformSave(saveAs: true);
             case CommandId.FilePrint: OnPrintClick(this, routed); return true;
+            case CommandId.FileBatchPrint: OnBatchPrintClick(this, routed); return true;
             case CommandId.FileImportDocument: OnImportDocumentClick(this, routed); return true;
             case CommandId.FileRepair: OnRepairClick(this, routed); return true;
 

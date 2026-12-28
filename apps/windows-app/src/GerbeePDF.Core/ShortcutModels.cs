@@ -186,7 +186,7 @@ public static class ReservedKeys
 public enum CommandId
 {
     FileOpen, FileMerge, FileRename, FileSplit, FileExportImages, FileCompress,
-    FileSave, FileSaveAs, FilePrint, FileImportDocument, FileRepair,
+    FileSave, FileSaveAs, FilePrint, FileBatchPrint, FileImportDocument, FileRepair,
     EditUndo, EditRedo, EditTextToggle,
     PageOrganizerMode, ViewReaderMode, PageSelectAll, PageClearSelection, PageRotate90,
     PageExtract, PageDelete, PagePrev, PageNext,
@@ -243,6 +243,7 @@ public static class CommandRegistry
             new(CommandId.FileSave, "file.save", "保存", "文件", "保存当前修改到原文件", true),
             new(CommandId.FileSaveAs, "file.saveAs", "另存为", "文件", "将当前文档另存为新 PDF", true),
             new(CommandId.FilePrint, "file.print", "打印", "文件", "打开打印对话框", true, "页面版面", "打印", 7),
+            new(CommandId.FileBatchPrint, "file.batchPrint", "批量打印", "文件", "多文件 / 整个文件夹按顺序合并打印（不保存输出文件）", false),
             new(CommandId.FileImportDocument, "file.importDocument", "导入转 PDF", "文件", "导入 Word / TXT / Markdown 等并转为 PDF", false, "转换、提取与批量", "导入转 PDF", 21),
             new(CommandId.FileRepair, "file.repair", "修复 PDF", "文件", "修复损坏 PDF 并重建结构", false, "转换、提取与批量", "修复 PDF", 24),
 

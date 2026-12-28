@@ -532,6 +532,8 @@ enum ShortcutExecutor {
         case .filePrint:
             guard state.document != nil else { return false }
             state.showPrintSheet = true
+        case .fileBatchPrint:
+            state.showBatchPrintSheet = true
         case .fileImportDocument:
             if state.document != nil { state.showImportSheet = true }
             else { AppEnvironment.shared.showImportSheet = true }
@@ -795,6 +797,7 @@ extension AppDelegate {
         ("检查更新…", .appCheckUpdate, false),
         ("设置…", .appSettings, false),
         ("打印…", .filePrint, false),
+        ("批量打印…", .fileBatchPrint, false),
         ("导入文档并转为 PDF…", .fileImportDocument, false),
         ("AI 助手…", .appAiAssistant, false),
         ("批量工作流…", .appBatchWorkflow, false),

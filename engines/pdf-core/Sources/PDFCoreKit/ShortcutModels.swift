@@ -300,6 +300,7 @@ public enum CommandID: String, CaseIterable, Codable, Hashable, Identifiable, Se
     case fileSave = "file.save"
     case fileSaveAs = "file.saveAs"
     case filePrint = "file.print"
+    case fileBatchPrint = "file.batchPrint"
     case fileImportDocument = "file.importDocument"
     case fileRepair = "file.repair"
     // 编辑
@@ -431,6 +432,7 @@ public enum CommandRegistry {
         .init(id: .fileSaveAs, title: "另存为", category: "文件", detail: "将当前文档另存为新 PDF", sheetFlag: nil),
         .init(id: .filePrint, title: "打印", category: "文件", detail: "打开打印面板", sheetFlag: "showPrintSheet",
               morePanelGroup: "页面版面", morePanelTitle: "打印", morePanelOrder: 7, icon: "printer", accent: "gray"),
+        .init(id: .fileBatchPrint, title: "批量打印", category: "文件", detail: "多文件 / 整个文件夹按顺序合并打印（不保存输出文件）", requiresDocument: false),
         .init(id: .fileImportDocument, title: "导入转 PDF", category: "文件", detail: "导入 Word / TXT / Markdown 等并转为 PDF", requiresDocument: false,
               sheetFlag: "showImportSheet", morePanelGroup: "转换、提取与批量", morePanelTitle: "导入转 PDF", morePanelOrder: 21, icon: "square.and.arrow.down", accent: "pink"),
         .init(id: .fileRepair, title: "修复 PDF", category: "文件", detail: "修复损坏 PDF 并重建结构", requiresDocument: false,
