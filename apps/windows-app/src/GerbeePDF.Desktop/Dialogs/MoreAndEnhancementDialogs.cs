@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using GerbeePDF.Core;
+using GerbeePDF.Desktop.Hotkeys;
 using GerbeePDF.Ocr;
 using Microsoft.Win32;
 
@@ -60,6 +61,34 @@ public enum MoreToolAction
 /// </summary>
 internal static class MoreAndEnhancementDialogs
 {
+    /// <summary>「更多」面板卡片（统一外观：标题 + 说明 + 可用性）。</summary>
+    private static Button MakeToolCard(string label, string desc, MoreToolAction action, bool needsDoc, bool hasDocument, Action<MoreToolAction> onClick)
+    {
+        var enabled = !needsDoc || hasDocument;
+        var card = new Button
+        {
+            Margin = new Thickness(0, 0, 8, 7),
+            Padding = new Thickness(9, 7, 9, 7),
+            HorizontalContentAlignment = HorizontalAlignment.Left,
+            VerticalContentAlignment = VerticalAlignment.Top,
+            Background = enabled ? Brushes.White : new SolidColorBrush(Color.FromRgb(242, 244, 247)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(215, 220, 228)),
+            BorderThickness = new Thickness(1),
+            IsEnabled = enabled,
+            Cursor = System.Windows.Input.Cursors.Hand,
+            Content = new StackPanel
+            {
+                Children =
+                {
+                    new TextBlock { Text = label, FontWeight = FontWeights.SemiBold, FontSize = 13, TextWrapping = TextWrapping.Wrap },
+                    new TextBlock { Text = desc, FontSize = 11, Foreground = new SolidColorBrush(Color.FromRgb(110, 116, 128)), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 0) }
+                }
+            }
+        };
+        card.Click += (_, _) => onClick(action);
+        return card;
+    }
+
     public static MoreToolAction? ShowMoreToolsDialog(Window owner, bool hasDocument)
     {
         MoreToolAction? picked = null;
@@ -67,7 +96,61 @@ internal static class MoreAndEnhancementDialogs
 
         var body = new StackPanel();
 
-        void AddCategory(string title, (string Label, string Desc, MoreToolAction Action, bool NeedsDoc)[] items)
+        // #28：从集中注册表渲染「更多」面板（38 项）；Windows 独有入口（外观/诊断修复/批量工作流高级/按内文重命名/右键菜单管理）补充在综合分类。
+        var descByAction = new Dictionary<MoreToolAction, string>
+        {
+            [MoreToolAction.EditText] = "识别字体、就地改字加字",
+            [MoreToolAction.Watermark] = "居中斜向 / 平铺 / 四角",
+            [MoreToolAction.HeaderFooter] = "支持 {page}/{pages}/{title}",
+            [MoreToolAction.Bookmarks] = "读取与编辑 PDF 大纲",
+            [MoreToolAction.FormsAndStamp] = "填写表单域 + 盖本地签章",
+            [MoreToolAction.Flatten] = "烘焙外观并保留可搜索",
+            [MoreToolAction.Crop] = "自定义显示区裁剪，保留矢量",
+            [MoreToolAction.PageSize] = "A4 / A3 / A5 / Letter / 自定义",
+            [MoreToolAction.NUp] = "每张纸排多页，省纸打印",
+            [MoreToolAction.Booklet] = "骑马钉双面对折装订顺序",
+            [MoreToolAction.Poster] = "放大并切分多张拼接打印",
+            [MoreToolAction.Halve] = "左右竖切或上下横切",
+            [MoreToolAction.EncryptDecrypt] = "设置打开/权限密码或移除密码",
+            [MoreToolAction.Redact] = "栅格覆盖黑块，底层不可提取",
+            [MoreToolAction.ClearMetadata] = "一键清空标题/作者/属性",
+            [MoreToolAction.EditMetadata] = "修改标题/作者/关键词/生成器",
+            [MoreToolAction.Ocr] = "Windows 原生识别 / 双层可搜索",
+            [MoreToolAction.ExtractEmbeddedImages] = "解码导出 PDF 内原始插图",
+            [MoreToolAction.ExportWord] = "可编辑 RTF / 可选 LibreOffice",
+            [MoreToolAction.ImportDocument] = "HTML/Word/RTF/TXT/Markdown",
+            [MoreToolAction.Compare] = "逐页像素 + 文本差异报告",
+            [MoreToolAction.Repair] = "重写结构 / 重建 xref 表",
+            [MoreToolAction.ColorConvert] = "灰度 / 反色 / 调色 / CMYK",
+            [MoreToolAction.AnalyzeElements] = "定位最大图片/字体/内容流",
+            [MoreToolAction.Workflow] = "串行组合压缩/水印/OCR 等步骤",
+            [MoreToolAction.BatchWorkflowV1] = "模板、多文件并发与失败重试",
+            [MoreToolAction.Interleave] = "单面打印奇偶正面背面合并",
+            [MoreToolAction.Bleed] = "扩出血、TrimBox/BleedBox 与印前标记",
+            [MoreToolAction.Outline] = "转为矢量轮廓，避免印刷缺字",
+            [MoreToolAction.StraddleSeal] = "跨页切分透明章图盖装订边",
+            [MoreToolAction.BatchStamp] = "多文件九宫格/关键词批量盖章",
+            [MoreToolAction.InvoicePack] = "识别号码/金额，裁白边拼版汇总",
+            [MoreToolAction.MarkdownExport] = "标题/段落/列表/表格结构化导出",
+            [MoreToolAction.StructuredData] = "导出 CSV / Excel XML / JSON",
+            [MoreToolAction.RenameByContent] = "提取发票号/日期/标题批量改名",
+            [MoreToolAction.RenameFromList] = "导入 CSV/TSV 或粘贴表格改名",
+            [MoreToolAction.AiAssistant] = "本地大模型/在线 API · 问答/总结/智能目录",
+            [MoreToolAction.Appearance] = "浅色/深色主题与夜间反色/纸灰滤镜",
+            [MoreToolAction.RepairV1] = "检测结构问题并支持导出诊断 JSON",
+            [MoreToolAction.ExplorerMenu] = "一键启用 Windows 资源管理器菜单",
+        };
+
+        var windowsOnly = new[]
+        {
+            (Label: "批量重命名", Action: MoreToolAction.RenameByContent, NeedsDoc: false),
+            (Label: "外观与暗黑模式", Action: MoreToolAction.Appearance, NeedsDoc: false),
+            (Label: "批量工作流（高级）", Action: MoreToolAction.BatchWorkflowV1, NeedsDoc: false),
+            (Label: "诊断与修复 PDF", Action: MoreToolAction.RepairV1, NeedsDoc: false),
+            (Label: "右键菜单管理", Action: MoreToolAction.ExplorerMenu, NeedsDoc: false),
+        };
+
+        void AddRegistryCategory(string title, IReadOnlyList<CommandDefinition> items)
         {
             body.Children.Add(new TextBlock
             {
@@ -77,115 +160,56 @@ internal static class MoreAndEnhancementDialogs
                 Foreground = new SolidColorBrush(Color.FromRgb(0, 103, 192)),
                 Margin = new Thickness(0, 10, 0, 8)
             });
-
             var grid = new System.Windows.Controls.Primitives.UniformGrid { Columns = 4 };
-            foreach (var item in items)
+            foreach (var def in items)
             {
-                var enabled = !item.NeedsDoc || hasDocument;
-                var card = new Button
+                if (!MoreToolShortcutMap.TryMap(def.Id, out var act)) continue;
+                var label = def.MorePanelTitle ?? def.Title;
+                var desc = descByAction.TryGetValue(act, out var d) ? d : def.Detail;
+                var hint = CommandShortcutService.Local.DisplayString(def.Id);
+                if (!string.IsNullOrEmpty(hint)) desc = $"{desc} ({hint})";
+                grid.Children.Add(MakeToolCard(label, desc, act, def.RequiresDocument, hasDocument, a =>
                 {
-                    Margin = new Thickness(0, 0, 8, 7),
-                    Padding = new Thickness(9, 7, 9, 7),
-                    HorizontalContentAlignment = HorizontalAlignment.Left,
-                    VerticalContentAlignment = VerticalAlignment.Top,
-                    Background = enabled ? Brushes.White : new SolidColorBrush(Color.FromRgb(242, 244, 247)),
-                    BorderBrush = new SolidColorBrush(Color.FromRgb(215, 220, 228)),
-                    BorderThickness = new Thickness(1),
-                    IsEnabled = enabled,
-                    Cursor = System.Windows.Input.Cursors.Hand,
-                    Content = new StackPanel
-                    {
-                        Children =
-                        {
-                            new TextBlock
-                            {
-                                Text = item.Label,
-                                FontWeight = FontWeights.SemiBold,
-                                FontSize = 13,
-                                TextWrapping = TextWrapping.Wrap
-                            },
-                            new TextBlock
-                            {
-                                Text = item.Desc,
-                                FontSize = 11,
-                                Foreground = new SolidColorBrush(Color.FromRgb(110, 116, 128)),
-                                TextWrapping = TextWrapping.Wrap,
-                                Margin = new Thickness(0, 3, 0, 0)
-                            }
-                        }
-                    }
-                };
-                var act = item.Action;
-                card.Click += (_, _) =>
-                {
-                    picked = act;
+                    picked = a;
                     win.DialogResult = true;
                     win.Close();
-                };
-                grid.Children.Add(card);
+                }));
             }
             body.Children.Add(grid);
         }
 
-        AddCategory("批注、文字编辑、水印、表单与书签",
-        [
-            ("编辑 PDF 文字", "识别字体、就地改字加字 (Ctrl+Shift+E)", MoreToolAction.EditText, true),
-            ("水印", "居中斜向 / 平铺 / 四角", MoreToolAction.Watermark, true),
-            ("页眉页脚", "支持 {page}/{pages}/{title}", MoreToolAction.HeaderFooter, true),
-            ("书签目录", "读取与编辑 PDF 大纲", MoreToolAction.Bookmarks, true),
-            ("填表与签章", "填写表单域 + 盖本地签章", MoreToolAction.FormsAndStamp, true),
-            ("拍平批注表单", "烘焙外观并保留可搜索", MoreToolAction.Flatten, true),
-        ]);
+        foreach (var group in CommandRegistry.MorePanelGroupOrder)
+        {
+            var items = CommandRegistry.MorePanelCommandsFor(group);
+            if (items.Count > 0) AddRegistryCategory(group, items);
+        }
 
-        AddCategory("页面版面与拼版",
-        [
-            ("裁剪页面", "自定义显示区裁剪，保留矢量", MoreToolAction.Crop, true),
-            ("修改页面尺寸", "A4 / A3 / A5 / Letter / 自定义", MoreToolAction.PageSize, true),
-            ("N 合 1 拼版", "每张纸排多页，省纸打印", MoreToolAction.NUp, true),
-            ("小册子", "骑马钉双面对折装订顺序", MoreToolAction.Booklet, true),
-            ("海报分块", "放大并切分多张拼接打印", MoreToolAction.Poster, true),
-            ("一页拆两半", "左右竖切或上下横切", MoreToolAction.Halve, true),
-        ]);
-
-        AddCategory("安全、脱敏与离线 OCR",
-        [
-            ("加密 / 解密", "设置打开/权限密码或移除密码", MoreToolAction.EncryptDecrypt, true),
-            ("真涂黑脱敏", "栅格覆盖黑块，底层不可提取", MoreToolAction.Redact, true),
-            ("清理元数据", "一键清空标题/作者/属性", MoreToolAction.ClearMetadata, true),
-            ("编辑文档属性", "修改标题/作者/关键词/生成器", MoreToolAction.EditMetadata, true),
-            ("离线 OCR", "Windows 原生识别 / 双层可搜索", MoreToolAction.Ocr, true),
-        ]);
-
-        AddCategory("转换、提取、对比、修复与自动化",
-        [
-            ("提取内嵌图片", "解码导出 PDF 内原始插图", MoreToolAction.ExtractEmbeddedImages, true),
-            ("导出 Word", "可编辑 RTF / 可选 LibreOffice", MoreToolAction.ExportWord, true),
-            ("导入转 PDF", "HTML/Word/RTF/TXT/Markdown", MoreToolAction.ImportDocument, false),
-            ("对比两个 PDF", "逐页像素 + 文本差异报告", MoreToolAction.Compare, true),
-            ("修复 PDF", "重写结构 / 重建 xref 表", MoreToolAction.Repair, false),
-            ("颜色与色域", "灰度 / 反色 / 调色 / CMYK", MoreToolAction.ColorConvert, true),
-            ("元素体积分析", "定位最大图片/字体/内容流", MoreToolAction.AnalyzeElements, true),
-            ("批量工作流", "串行组合压缩/水印/OCR 等步骤", MoreToolAction.Workflow, true),
-            ("批量工作流（高级）", "模板、多文件并发与失败重试", MoreToolAction.BatchWorkflowV1, false),
-            ("奇偶交错合并", "单面打印奇偶正面背面合并", MoreToolAction.Interleave, false),
-            ("出血与裁切线", "扩出血、TrimBox/BleedBox 与印前标记", MoreToolAction.Bleed, true),
-            ("文字转曲", "转为矢量轮廓，避免印刷缺字", MoreToolAction.Outline, true),
-            ("骑缝章", "跨页切分透明章图盖装订边", MoreToolAction.StraddleSeal, true),
-            ("批量盖章", "多文件九宫格/关键词批量盖章", MoreToolAction.BatchStamp, false),
-            ("发票识别拼版", "识别号码/金额，裁白边拼版汇总", MoreToolAction.InvoicePack, false),
-            ("导出 Markdown", "标题/段落/列表/表格结构化导出", MoreToolAction.MarkdownExport, true),
-            ("表格/键值导出", "导出 CSV / Excel XML / JSON", MoreToolAction.StructuredData, true),
-            ("按内文重命名", "提取发票号/日期/标题批量改名", MoreToolAction.RenameByContent, false),
-            ("按清单改名", "导入 CSV/TSV 或粘贴表格改名", MoreToolAction.RenameFromList, false),
-            ("AI 助手", "本地大模型/在线 API · 问答/总结/智能目录", MoreToolAction.AiAssistant, true),
-            ("外观与暗黑模式", "浅色/深色主题与夜间反色/纸灰滤镜", MoreToolAction.Appearance, false),
-            ("诊断与修复 PDF", "检测结构问题并支持导出诊断 JSON", MoreToolAction.RepairV1, false),
-            ("右键菜单管理", "一键启用 Windows 资源管理器菜单", MoreToolAction.ExplorerMenu, false),
-        ]);
+        // 综合分类（Windows 独有：按内文重命名 / 外观 / 批量工作流高级 / 诊断修复 / 右键菜单管理）
+        body.Children.Add(new TextBlock
+        {
+            Text = "Windows 综合与设置",
+            FontSize = 13.5,
+            FontWeight = FontWeights.Bold,
+            Foreground = new SolidColorBrush(Color.FromRgb(0, 103, 192)),
+            Margin = new Thickness(0, 10, 0, 8)
+        });
+        var extraGrid = new System.Windows.Controls.Primitives.UniformGrid { Columns = 4 };
+        foreach (var item in windowsOnly)
+        {
+            var hint = MoreToolShortcutMap.ShortcutHint(item.Action);
+            var desc = descByAction[item.Action] + (string.IsNullOrEmpty(hint) ? "" : $" ({hint})");
+            extraGrid.Children.Add(MakeToolCard(item.Label, desc, item.Action, item.NeedsDoc, hasDocument, a =>
+            {
+                picked = a;
+                win.DialogResult = true;
+                win.Close();
+            }));
+        }
+        body.Children.Add(extraGrid);
 
         var closeBtn = DialogHelpers.MakePrimaryButton("关闭", (_, _) => win.Close());
         win.Content = DialogHelpers.CreatePinnedDialogLayout(
-            "全部 PDF 工具（26 项）",
+            "全部 PDF 工具（40 项）",
             "所有功能 100% 本地离线执行；编辑类操作均先暂存于会话并支持 Ctrl+Z 撤销。",
             body,
             [closeBtn],

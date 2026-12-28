@@ -66,9 +66,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationDidUnhide(_ notification: Notification) {
+        WindowVisibilityController.shared.noteExternallyShown()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // Dock 点击 / 重新激活时：把最小化或隐藏的窗口恢复出来；
         // 没有任何窗口时交给 SwiftUI 的 Window 重新创建窗口。
+        WindowVisibilityController.shared.noteExternallyShown()
         sender.activate(ignoringOtherApps: true)
         guard !sender.windows.isEmpty else { return true }
         for window in sender.windows where window.canBecomeKey {
@@ -94,6 +99,7 @@ private struct EnableFullScreenModifier: ViewModifier {
 struct GerbeePDFApp: App {
     @StateObject private var state = AppState.shared
     @StateObject private var updater = UpdateChecker()
+    @StateObject private var shortcutCenter = ShortcutCenter.shared
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
@@ -113,76 +119,83 @@ struct GerbeePDFApp: App {
                 .onAppear {
                     FinderRequestBridge.start()
                     state.appearance.apply()
+                    ShortcutCenter.shared.start(state: state)
+                    AppDelegate.refreshMenuShortcuts()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .gerbeeShortcutsChanged)) { _ in
+                    // 菜单为 SwiftUI 生成，绑定变化触发菜单重建后（下一个 RunLoop）再同步 AppKit keyEquivalent
+                    DispatchQueue.main.async { AppDelegate.refreshMenuShortcuts() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { AppDelegate.refreshMenuShortcuts() }
                 }
         }
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("打开…") { OpenPanel.openDocument(state: state) }
-                    .keyboardShortcut("o", modifiers: .command)
+                Button("打开…") { ShortcutCenter.shared.perform(.fileOpen) }
+                Button("合并…") { ShortcutCenter.shared.perform(.fileMerge) }
+                Button("拆分…") { ShortcutCenter.shared.perform(.fileSplit) }
+                    .disabled(state.document == nil)
             }
             CommandGroup(replacing: .saveItem) {
-                Button("保存") { state.saveDocument() }
-                    .keyboardShortcut("s", modifiers: .command)
+                Button("保存") { ShortcutCenter.shared.perform(.fileSave) }
                     .disabled(state.document == nil || state.needsPassword)
-                Button("另存为…") { state.saveDocumentAs() }
-                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                Button("另存为…") { ShortcutCenter.shared.perform(.fileSaveAs) }
                     .disabled(state.document == nil || state.needsPassword)
             }
             CommandGroup(replacing: .undoRedo) {
-                Button(state.undoMenuTitle) { state.performUndoCommand() }
-                    .keyboardShortcut("z", modifiers: .command)
-                Button(state.redoMenuTitle) { state.performRedoCommand() }
-                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                Button(state.undoMenuTitle) { ShortcutCenter.shared.perform(.editUndo) }
+                Button(state.redoMenuTitle) { ShortcutCenter.shared.perform(.editRedo) }
             }
             CommandGroup(after: .appInfo) {
-                Button("检查更新…") { updater.check() }
+                Button("检查更新…") { ShortcutCenter.shared.perform(.appCheckUpdate) }
+                Button("设置…") { ShortcutCenter.shared.perform(.appSettings) }
             }
             CommandGroup(replacing: .printItem) {
-                Button("打印…") { PrintService.Console.shared.printCurrentDocument(nil) }
-                    .keyboardShortcut("p", modifiers: .command)
+                Button("打印…") { ShortcutCenter.shared.perform(.filePrint) }
                     .disabled(state.document == nil)
             }
             CommandGroup(after: .pasteboard) {
                 Divider()
-                Button("导入文档并转为 PDF…") {
-                    if state.document != nil { state.showImportSheet = true }
-                    else { NotificationCenter.default.post(name: .gerbeeOpenImportSheet, object: nil) }
-                }
-                Button("AI 助手…") { state.showAIAssistantSheet = true }
-                    .keyboardShortcut("a", modifiers: [.command, .shift])
+                Button("导入文档并转为 PDF…") { ShortcutCenter.shared.perform(.fileImportDocument) }
+                Button("AI 助手…") { ShortcutCenter.shared.perform(.appAiAssistant) }
                     .disabled(state.document == nil)
-                Button("批量工作流…") { state.showWorkflowBatchSheet = true }
-                Button("对比两个 PDF…") { state.showCompareSheet = true }
+                Button("批量工作流…") { ShortcutCenter.shared.perform(.appBatchWorkflow) }
+                Button("对比两个 PDF…") { ShortcutCenter.shared.perform(.appCompare) }
                     .disabled(state.document == nil)
-                Button("修复 PDF…") { state.showRepairSheet = true }
+                Button("修复 PDF…") { ShortcutCenter.shared.perform(.fileRepair) }
                 // 全文搜索：与标题栏「上/下一个匹配」按钮同一动作。本组排在系统「查找」子菜单之前，
-                // 同一快捷键以菜单顺序靠前者为准，因此 ⌘G / ⇧⌘G 由这里接管（不再落到 PDFKit 自带查找）。
-                Button("下一个匹配") { state.stepSearchHit(1) }
-                    .keyboardShortcut("g", modifiers: .command)
+                // 同一快捷键以菜单顺序靠前者为准，因此由这里接管（不再落到 PDFKit 自带查找）。
+                Button("下一个匹配") { ShortcutCenter.shared.perform(.viewSearchNext) }
                     .disabled(state.searchHits.isEmpty)
-                Button("上一个匹配") { state.stepSearchHit(-1) }
-                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                Button("上一个匹配") { ShortcutCenter.shared.perform(.viewSearchPrev) }
                     .disabled(state.searchHits.isEmpty)
+                Divider()
+                Button("批注…") { ShortcutCenter.shared.perform(.moreAnnotation) }
+                    .disabled(state.document == nil)
+                Button("更多工具…") { ShortcutCenter.shared.perform(.appMoreTools) }
+                    .disabled(state.document == nil)
             }
             CommandGroup(after: .toolbar) {
-                Button("放大") { state.zoomIn() }
-                    .keyboardShortcut("=", modifiers: .command)
+                Button("放大") { ShortcutCenter.shared.perform(.viewZoomIn) }
                     .disabled(state.document == nil)
-                Button("缩小") { state.zoomOut() }
-                    .keyboardShortcut("-", modifiers: .command)
+                Button("缩小") { ShortcutCenter.shared.perform(.viewZoomOut) }
                     .disabled(state.document == nil)
-                Button("实际大小（100%）") { state.zoomActualSize() }
-                    .keyboardShortcut("0", modifiers: .command)
+                Button("实际大小（100%）") { ShortcutCenter.shared.perform(.viewZoomActual) }
                     .disabled(state.document == nil)
-                Button("适合窗口") { state.zoomFitPage() }
-                    .keyboardShortcut("9", modifiers: .command)
+                Button("适合窗口") { ShortcutCenter.shared.perform(.viewZoomFitPage) }
+                    .disabled(state.document == nil)
+                Button("适合宽度") { ShortcutCenter.shared.perform(.viewZoomFitWidth) }
+                    .disabled(state.document == nil)
+                Divider()
+                Button("上一页") { ShortcutCenter.shared.perform(.pagePrev) }
+                    .disabled(state.document == nil)
+                Button("下一页") { ShortcutCenter.shared.perform(.pageNext) }
+                    .disabled(state.document == nil)
+                Button("组织页面") { ShortcutCenter.shared.perform(.pageOrganizerMode) }
                     .disabled(state.document == nil)
                 Divider()
                 Button(state.isTextEditMode ? "退出文字编辑" : "编辑 PDF 文字") {
-                    state.isSelectionMode = false
-                    state.isTextEditMode.toggle()
+                    ShortcutCenter.shared.perform(.editTextToggle)
                 }
-                .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(state.document == nil)
             }
         }
@@ -190,7 +203,7 @@ struct GerbeePDFApp: App {
             SettingsView()
                 .environmentObject(state)
                 .environmentObject(updater)
-                .frame(width: 560, height: 460)
+                .frame(width: 700, height: 620)
         }
     }
 }
@@ -311,12 +324,18 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .gerbeeOpenImportSheet)) { _ in
             state.showImportSheet = true
         }
+        .onReceive(NotificationCenter.default.publisher(for: .gerbeeCheckUpdate)) { _ in
+            updater.check()
+        }
         .sheet(isPresented: $state.showAbout) { AboutView().environmentObject(updater) }
         .sheet(isPresented: $updater.showUpdateSheet) {
             UpdatePromptSheet()
                 .environmentObject(updater)
         }
-        .sheet(isPresented: $state.showSettings) { SettingsView().environmentObject(state).environmentObject(updater) }
+        .sheet(isPresented: $state.showSettings) {
+            SettingsView().environmentObject(state).environmentObject(updater)
+                .frame(width: 700, height: 620)
+        }
         .sheet(isPresented: $state.showMetadataSheet) { MetadataSheet() }
         .sheet(isPresented: $state.showMergeSheet) { MergeSheet() }
         .sheet(isPresented: $state.showSplitSheet) { SplitSheet() }
@@ -380,35 +399,35 @@ struct ContentView: View {
     @ToolbarContentBuilder
     var toolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .navigation) {
-            Button { OpenPanel.openDocument(state: state) } label: { Label("打开", systemImage: "folder") }
-                .help("打开 PDF / 图片（⌘O）")
-            Button { state.undo() } label: { Label("撤销", systemImage: "arrow.uturn.backward") }
+            Button { ShortcutCenter.shared.perform(.fileOpen) } label: { Label("打开", systemImage: "folder") }
+                .help("打开 PDF / 图片" + ShortcutCenter.shared.keyHint(for: .fileOpen))
+            Button { ShortcutCenter.shared.perform(.editUndo) } label: { Label("撤销", systemImage: "arrow.uturn.backward") }
                 .disabled(!state.canUndo)
-                .help("\(state.undoMenuTitle)（⌘Z）")
-            Button { state.redo() } label: { Label("重做", systemImage: "arrow.uturn.forward") }
+                .help(state.undoMenuTitle + ShortcutCenter.shared.keyHint(for: .editUndo))
+            Button { ShortcutCenter.shared.perform(.editRedo) } label: { Label("重做", systemImage: "arrow.uturn.forward") }
                 .disabled(!state.canRedo)
-                .help("\(state.redoMenuTitle)（⇧⌘Z）")
-            Button { state.saveDocument() } label: { Label("保存", systemImage: "square.and.arrow.down") }
+                .help(state.redoMenuTitle + ShortcutCenter.shared.keyHint(for: .editRedo))
+            Button { ShortcutCenter.shared.perform(.fileSave) } label: { Label("保存", systemImage: "square.and.arrow.down") }
                 .disabled(state.document == nil || state.needsPassword)
-                .help(state.hasUnsavedChanges ? "保存未保存的修改（⌘S）" : "保存当前文档（⌘S）")
+                .help((state.hasUnsavedChanges ? "保存未保存的修改" : "保存当前文档") + ShortcutCenter.shared.keyHint(for: .fileSave))
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            Button { state.showMergeSheet = true } label: { Label("合并", systemImage: "square.stack.3d.up") }
-                .help("合并多个 PDF/图片")
-            Button { state.showRenameSheet = true } label: { Label("重命名", systemImage: "character.cursor.ibeam") }
-                .help("按 AI 或多行业预设批量重命名 PDF")
-            Button { state.showSplitSheet = true } label: { Label("拆分", systemImage: "scissors") }
-                .disabled(state.document == nil).help("拆分 PDF")
-            Button { state.showExportImagesSheet = true } label: { Label("导出图片", systemImage: "photo.on.rectangle") }
-                .disabled(state.document == nil).help("导出页面为 PNG/JPG")
-            Button { state.showCompressSheet = true } label: { Label("压缩", systemImage: "arrow.down.right.and.arrow.up.left") }
-                .disabled(state.document == nil).help("压缩 PDF 体积")
-            Button { state.showPrintSheet = true } label: { Label("打印", systemImage: "printer") }
-                .disabled(state.document == nil).help("打印当前 PDF（⌘P）")
-            Button { state.showFinderGuide = true } label: { Label("右键菜单", systemImage: "contextualmenu.and.cursorarrow") }
-                .help("Finder 右键菜单与系统扩展")
+            Button { ShortcutCenter.shared.perform(.fileMerge) } label: { Label("合并", systemImage: "square.stack.3d.up") }
+                .help("合并多个 PDF/图片" + ShortcutCenter.shared.keyHint(for: .fileMerge))
+            Button { ShortcutCenter.shared.perform(.fileRename) } label: { Label("重命名", systemImage: "character.cursor.ibeam") }
+                .help("按 AI 或多行业预设批量重命名 PDF" + ShortcutCenter.shared.keyHint(for: .fileRename))
+            Button { ShortcutCenter.shared.perform(.fileSplit) } label: { Label("拆分", systemImage: "scissors") }
+                .disabled(state.document == nil).help("拆分 PDF" + ShortcutCenter.shared.keyHint(for: .fileSplit))
+            Button { ShortcutCenter.shared.perform(.fileExportImages) } label: { Label("导出图片", systemImage: "photo.on.rectangle") }
+                .disabled(state.document == nil).help("导出页面为 PNG/JPG" + ShortcutCenter.shared.keyHint(for: .fileExportImages))
+            Button { ShortcutCenter.shared.perform(.fileCompress) } label: { Label("压缩", systemImage: "arrow.down.right.and.arrow.up.left") }
+                .disabled(state.document == nil).help("压缩 PDF 体积" + ShortcutCenter.shared.keyHint(for: .fileCompress))
+            Button { ShortcutCenter.shared.perform(.filePrint) } label: { Label("打印", systemImage: "printer") }
+                .disabled(state.document == nil).help("打印当前 PDF" + ShortcutCenter.shared.keyHint(for: .filePrint))
+            Button { ShortcutCenter.shared.perform(.appFinderMenu) } label: { Label("右键菜单", systemImage: "contextualmenu.and.cursorarrow") }
+                .help("Finder 右键菜单与系统扩展" + ShortcutCenter.shared.keyHint(for: .appFinderMenu))
             Spacer()
-            Button { state.showAbout = true } label: { Label("关于", systemImage: "info.circle") }
+            Button { ShortcutCenter.shared.perform(.appAbout) } label: { Label("关于", systemImage: "info.circle") }
         }
     }
 }
@@ -619,11 +638,11 @@ struct DocumentHeaderBar: View {
                             .padding(.vertical, 1)
                             .background(Color.orange.opacity(0.16), in: Capsule())
                             .foregroundStyle(.orange)
-                            .help("按 ⌘S 保存到原文件，或按 ⌘Z 撤销")
+                            .help("保存到原文件或撤销（快捷键可在 设置 → 快捷键 中自定义）")
                         Button("保存") { state.saveDocument() }
                             .controlSize(.mini)
                             .buttonStyle(.borderedProminent)
-                            .help("保存当前修改（⌘S）")
+                            .help("保存当前修改" + ShortcutCenter.shared.keyHint(for: .fileSave))
                     }
                 }
                 if let s = state.summary {
@@ -638,10 +657,10 @@ struct DocumentHeaderBar: View {
                     Text(searchPositionText).font(.caption).foregroundStyle(.secondary)
                     Button { state.stepSearchHit(-1) } label: { Image(systemName: "chevron.up") }
                         .buttonStyle(.borderless).disabled(state.searchHits.isEmpty)
-                        .help("上一个匹配（⇧⌘G）")
+                        .help("上一个匹配" + ShortcutCenter.shared.keyHint(for: .viewSearchPrev))
                     Button { state.stepSearchHit(1) } label: { Image(systemName: "chevron.down") }
                         .buttonStyle(.borderless).disabled(state.searchHits.isEmpty)
-                        .help("下一个匹配（⌘G）")
+                        .help("下一个匹配" + ShortcutCenter.shared.keyHint(for: .viewSearchNext))
                 }
             }
             if !state.isSelectionMode && !state.isTextEditMode {
@@ -657,12 +676,12 @@ struct DocumentHeaderBar: View {
                         Image(systemName: "minus.magnifyingglass")
                     }
                     .buttonStyle(.borderless)
-                    .help("缩小（⌘- 或 ⌘+滚轮）")
+                    .help("缩小（支持 ⌘+滚轮）" + ShortcutCenter.shared.keyHint(for: .viewZoomOut))
 
                     Menu {
-                        Button("适合页面（⌘9）") { state.zoomFitPage() }
+                        Button("适合页面" + ShortcutCenter.shared.keyHint(for: .viewZoomFitPage)) { ShortcutCenter.shared.perform(.viewZoomFitPage) }
                         Button("适合宽度") { state.zoomFitWidth() }
-                        Button("实际大小 100%（⌘0）") { state.zoomActualSize() }
+                        Button("实际大小 100%" + ShortcutCenter.shared.keyHint(for: .viewZoomActual)) { ShortcutCenter.shared.perform(.viewZoomActual) }
                         Divider()
                         ForEach([50, 75, 100, 125, 150, 200, 400, 800, 1600, 3200, 6400], id: \.self) { pct in
                             Button("\(pct)%") { state.zoomToScale(CGFloat(pct) / 100.0) }
@@ -696,7 +715,7 @@ struct DocumentHeaderBar: View {
                         Image(systemName: "plus.magnifyingglass")
                     }
                     .buttonStyle(.borderless)
-                    .help("放大（⌘+ 或 ⌘+滚轮，最高 6400%）")
+                    .help("放大（支持 ⌘+滚轮，最高 6400%）" + ShortcutCenter.shared.keyHint(for: .viewZoomIn))
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
@@ -705,24 +724,23 @@ struct DocumentHeaderBar: View {
             Picker("视图", selection: Binding(
                 get: { state.isSelectionMode },
                 set: { newVal in
-                    state.isSelectionMode = newVal
-                    if newVal { state.isTextEditMode = false }
+                    if newVal { ShortcutCenter.shared.perform(.pageOrganizerMode) }
+                    else { ShortcutCenter.shared.perform(.viewReaderMode) }
                 }
             )) {
                 Label("阅读", systemImage: "doc.text").tag(false)
                 Label("组织", systemImage: "square.grid.2x2").tag(true)
             }.pickerStyle(.segmented).frame(width: 160)
             Button {
-                state.isSelectionMode = false
-                state.isTextEditMode.toggle()
+                ShortcutCenter.shared.perform(.editTextToggle)
             } label: {
                 Label("编辑文字", systemImage: "character.textbox")
             }
             .buttonStyle(.bordered)
             .tint(state.isTextEditMode ? .accentColor : nil)
-            .help("编辑 PDF 已有文字并智能匹配字体（⇧⌘E）")
-            Button { state.showAnnotationPanel = true } label: { Label("批注", systemImage: "highlighter") }
-            Button { state.showMetadataSheet = true } label: { Label("更多", systemImage: "ellipsis.circle") }
+            .help("编辑 PDF 已有文字并智能匹配字体" + ShortcutCenter.shared.keyHint(for: .editTextToggle))
+            Button { ShortcutCenter.shared.perform(.moreAnnotation) } label: { Label("批注", systemImage: "highlighter") }
+            Button { ShortcutCenter.shared.perform(.appMoreTools) } label: { Label("更多", systemImage: "ellipsis.circle") }
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
     }
@@ -913,22 +931,22 @@ struct PageOrganizerGridView: View {
         VStack(spacing: 0) {
             // 组织快捷栏
             HStack(spacing: 10) {
-                Button("全选") { state.selectAllPages() }
-                Button("清空") { state.clearSelection() }
+                Button("全选") { ShortcutCenter.shared.perform(.pageSelectAll) }
+                Button("清空") { ShortcutCenter.shared.perform(.pageClearSelection) }
                     .disabled(state.selectedPages.isEmpty)
                 Divider().frame(height: 16)
                 Button {
-                    PageOrganizer.rotate(pages: state.effectiveSelection, degrees: 90, state: state)
+                    ShortcutCenter.shared.perform(.pageRotate90)
                 } label: {
                     Label("旋转 90°", systemImage: "rotate.right")
                 }
                 Button {
-                    PageOrganizer.extract(pages: state.effectiveSelection, state: state)
+                    ShortcutCenter.shared.perform(.pageExtract)
                 } label: {
                     Label("提取选中", systemImage: "doc.on.doc")
                 }
                 Button(role: .destructive) {
-                    PageOrganizer.delete(pages: state.effectiveSelection, state: state)
+                    ShortcutCenter.shared.perform(.pageDelete)
                 } label: {
                     Label("删除选中", systemImage: "trash")
                 }

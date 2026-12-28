@@ -3,6 +3,16 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 仅用于老板键隐藏后的托盘兜底 NotifyIcon；避免 WinForms 命名空间与 WPF 控件冲突 -->
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+
+  <PropertyGroup>
     <AssemblyName>GerbeePDF</AssemblyName>
     <RootNamespace>GerbeePDF.Desktop</RootNamespace>
     <ApplicationIcon>$(RepoRoot)/packaging/windows/AppIcon.ico</ApplicationIcon>
