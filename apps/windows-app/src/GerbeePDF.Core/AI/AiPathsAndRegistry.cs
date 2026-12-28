@@ -26,14 +26,26 @@ public static class AiPaths
 
     private static readonly object LogLock = new();
 
+    private static bool _dirsReady;
+
     public static void Log(string message)
     {
         try
         {
-            EnsureDirectories();
+            // 目录只建一次（此前每条日志都做 3 次 CreateDirectory 系统调用）
+            if (!_dirsReady) { EnsureDirectories(); _dirsReady = true; }
             lock (LogLock)
             {
-                File.AppendAllText(Path.Combine(Logs, "ai.log"),
+                var path = Path.Combine(Logs, "ai.log");
+                // 超过 2MB 轮转：此前无上限，长期运行日志会无限增长。
+                var fi = new FileInfo(path);
+                if (fi.Exists && fi.Length > 2 * 1024 * 1024)
+                {
+                    var bak = Path.Combine(Logs, "ai.log.1");
+                    if (File.Exists(bak)) File.Delete(bak);
+                    File.Move(path, bak);
+                }
+                File.AppendAllText(path,
                     $"[{DateTimeOffset.Now:O}] {message}{Environment.NewLine}", Encoding.UTF8);
             }
         }

@@ -75,11 +75,15 @@ internal static partial class V1FeatureDialogs
 
         var modelCombo = new ComboBox { Padding = new Thickness(8, 5, 8, 5), Width = 260, Margin = new Thickness(8, 0, 0, 0) };
         var apiCombo = new ComboBox { Padding = new Thickness(8, 5, 8, 5), Width = 260, Margin = new Thickness(8, 0, 0, 0), Visibility = Visibility.Collapsed };
-        var downloadLocalBtn = DialogHelpers.MakeSecondaryButton("下载本地模型…", (_, _) => ShowOnboardingOrSettings(win, owner, 0));
+        var downloadLocalBtn = DialogHelpers.MakeSecondaryButton("下载本地模型…", (_, _) => ShowOnboardingOrSettings(win, 0));
         downloadLocalBtn.Margin = new Thickness(8, 0, 0, 0);
-        var apiSettingsBtn = DialogHelpers.MakeSecondaryButton("配置在线 API…", (_, _) => ShowOnboardingOrSettings(win, owner, 1));
+        var apiSettingsBtn = DialogHelpers.MakeSecondaryButton("配置在线 API…", (_, _) => ShowOnboardingOrSettings(win, 1));
         apiSettingsBtn.Margin = new Thickness(8, 0, 0, 0);
         var aiSettingsBtn = DialogHelpers.MakeSecondaryButton("AI 设置", (_, _) => ShowAiSettingsDialog(win));
+
+        // RefreshEngineUi 的程序化赋值（Items.Clear + SelectedIndex）会触发 SelectionChanged，
+        // 若不屏蔽则每次窗口激活都误调用 service.Restart() 杀掉已加载的模型（数 GB 需重新加载）。
+        bool suppressComboEvents = false;
 
         void RefreshEngineUi()
         {
@@ -89,9 +93,11 @@ internal static partial class V1FeatureDialogs
             downloadLocalBtn.Visibility = pref == AiPreference.Local ? Visibility.Visible : Visibility.Collapsed;
             apiSettingsBtn.Visibility = pref == AiPreference.Api ? Visibility.Visible : Visibility.Collapsed;
 
+            suppressComboEvents = true;
+            try
+            {
             modelCombo.Items.Clear();
             var models = registry.Models.Where(m => m.Exists()).ToList();
-            var selected = registry.SelectedModel;
             foreach (var m in models) modelCombo.Items.Add(m.Name + " · " + m.Quantization);
             if (models.Count > 0)
             {
@@ -108,10 +114,13 @@ internal static partial class V1FeatureDialogs
                 var idx = def is null ? 0 : provs.ToList().FindIndex(p => p.Id == def.Id);
                 apiCombo.SelectedIndex = Math.Max(0, idx);
             }
+            }
+            finally { suppressComboEvents = false; }
         }
         engineCombo.SelectionChanged += (_, _) => { RefreshEngineUi(); };
         modelCombo.SelectionChanged += (_, _) =>
         {
+            if (suppressComboEvents) return;
             var models = registry.Models.Where(m => m.Exists()).ToList();
             if (modelCombo.SelectedIndex >= 0 && modelCombo.SelectedIndex < models.Count)
             {
@@ -121,6 +130,7 @@ internal static partial class V1FeatureDialogs
         };
         apiCombo.SelectionChanged += (_, _) =>
         {
+            if (suppressComboEvents) return;
             var provs = store.Providers;
             if (apiCombo.SelectedIndex >= 0 && apiCombo.SelectedIndex < provs.Count)
                 store.SetDefaultProvider(provs[apiCombo.SelectedIndex].Id);
@@ -408,7 +418,7 @@ internal static partial class V1FeatureDialogs
         var hasEngine = registry.SelectedModel is not null || (store.DefaultProvider is not null && store.IsReady(store.DefaultProvider));
         if (!store.OnboardingDone && !hasEngine)
         {
-            win.Loaded += (_, _) => ShowOnboardingOrSettings(win, owner, 0, onboardingOnly: true);
+            win.Loaded += (_, _) => ShowOnboardingOrSettings(win, 0, onboardingOnly: true);
         }
         else
         {
@@ -453,13 +463,16 @@ internal static partial class V1FeatureDialogs
     }
 
     /// <summary>首次使用引导：方案一安装本地模型（推荐）/ 方案二使用在线 API / 方案三暂不设置。</summary>
-    private static void ShowOnboardingOrSettings(Window owner, Window mainWindow, int initialTab, bool onboardingOnly = false)
+    /// <param name="dialogOwner">引导框的父窗口（应为 AI 助手对话框本身）。
+    /// 此前形参名与调用顺序相反，导致 Owner 传成主窗口：AI 助手是模态窗，
+    /// 引导框与它没有父子关系，会被压在下面，用户以为「点了没反应」。</param>
+    private static void ShowOnboardingOrSettings(Window dialogOwner, int initialTab, bool onboardingOnly = false)
     {
         var store = AiProviderStore.Shared;
         var registry = AiLocalModelRegistry.Shared;
         var model = AiLlmCatalog.Recommended;
 
-        var win = DialogHelpers.CreateDialog(mainWindow, "首次使用 AI 助手", 680, 560, resizable: true);
+        var win = DialogHelpers.CreateDialog(dialogOwner, "首次使用 AI 助手", 680, 560, resizable: true);
         var status = new TextBlock { Foreground = Brushes.DimGray, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0) };
         Button? dlBtn = null;
         dlBtn = DialogHelpers.MakePrimaryButton("下载此模型", async (_, _) =>
@@ -526,7 +539,7 @@ internal static partial class V1FeatureDialogs
         {
             store.OnboardingDone = true;
             win.Close();
-            ShowAiSettingsDialog(owner, initialTab: 1);
+            ShowAiSettingsDialog(dialogOwner, initialTab: 1);
         });
         apiPanel.Children.Add(apiBtn);
         apiBox.Child = apiPanel;
@@ -765,7 +778,8 @@ internal static partial class V1FeatureDialogs
                 p.ModelId = modelBox.Text.Trim();
                 if (p.Name.Length == 0 || p.Endpoint().Length == 0 || p.ModelId.Length == 0) { MessageBox.Show(ew, "请填写 API 名称、有效 Base URL 和 Model ID。", "提示"); return; }
                 store.UpsertProvider(p, keyBox.Password);
-                store.EnginePreference = "api";
+                // 不再强改引擎偏好：用户可能只是加一个备用配置，
+                // 无条件切到 API 会把本地模型引擎悄悄换掉。
                 providerList.SelectedIndex = store.Providers.ToList().FindIndex(x => x.Id == p.Id);
                 RefreshProviders();
                 ew.Close();
