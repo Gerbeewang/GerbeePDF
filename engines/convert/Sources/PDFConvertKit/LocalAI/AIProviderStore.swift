@@ -229,7 +229,8 @@ public final class AIProviderStore: ObservableObject {
         store(for: provider).exists()
     }
 
-    public func deleteAPIKey(for provider: AIAPIProvider) {
+    @discardableResult
+    public func deleteAPIKey(for provider: AIAPIProvider) -> Bool {
         store(for: provider).delete()
     }
 
@@ -260,11 +261,18 @@ public final class AIProviderStore: ObservableObject {
         try setAPIKey(trimmed, for: provider)
     }
 
-    public func delete(_ provider: AIAPIProvider) {
+    /// 删除配置。返回 false 表示钥匙串里的 API Key 未能删除；
+    /// 此时必须保留配置条目，否则该密钥会永久滞留在钥匙串且 UI 再无入口清理。
+    @discardableResult
+    public func delete(_ provider: AIAPIProvider) -> Bool {
+        guard deleteAPIKey(for: provider) else {
+            GerbeeAIPaths.log("keychain delete failed for provider \(provider.id)")
+            return false
+        }
         let updated = configs.filter { $0.id != provider.id }
         if defaultID == provider.id { defaultID = updated.first?.id }
         save(updated)
-        deleteAPIKey(for: provider)
+        return true
     }
 
     public func setDefault(_ provider: AIAPIProvider) {

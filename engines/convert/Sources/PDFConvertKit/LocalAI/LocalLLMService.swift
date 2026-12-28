@@ -123,6 +123,12 @@ public final class LocalLLMService: ObservableObject {
         guard !trimmed.isEmpty else {
             throw NSError(domain: "LocalLLM", code: 2, userInfo: [NSLocalizedDescriptionKey: "本地模型返回了空内容"])
         }
+        // 上下文用尽会让 Helper 在句子中间腰斩输出；此前静默返回，被当作完整结果展示。
+        if resp["truncated"] as? Bool == true {
+            throw NSError(domain: "LocalLLM", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "输出因上下文长度不足被截断（已生成 \(lastGenTokens) tokens）。请在「AI 设置 → 推理参数」中调大上下文长度后重试。"
+            ])
+        }
         return trimmed
     }
 

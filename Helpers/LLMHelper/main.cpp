@@ -262,7 +262,8 @@ public:
 
     // 执行一次完整生成（prompt → 输出文本）
     bool generate(const GenParams& gp, std::string& out, std::string& err,
-                  int* prompt_tokens, int* gen_tokens, double* ttft_ms, double* total_ms) {
+                  int* prompt_tokens, int* gen_tokens, double* ttft_ms, double* total_ms,
+                  bool* truncated_out = nullptr) {
         if (!loaded_) { err = "模型未加载"; return false; }
 
         // 1) 用模型自带 chat template 拼接对话
@@ -372,6 +373,7 @@ public:
 
         // 6) 逐 token 生成
         out.clear();
+        bool truncated = false; // 上下文用尽导致输出被腰斩（主程序据此提示用户）
         int n_gen = 0;
         int cur_pos = (int)toks.size();
         std::vector<char> piece(256);
@@ -384,10 +386,17 @@ public:
             llama_sampler_accept(chain, id);
 
             int len = llama_token_to_piece(vocab_, id, piece.data(), (int)piece.size(), 0, false);
+            if (len < 0) {
+                // 返回负数表示缓冲区不足（绝对值 = 需要的字节数）。
+                // 此前直接丢弃该 token 会导致输出缺字/乱码且无任何提示。
+                piece.resize((size_t)(-len) + 1);
+                len = llama_token_to_piece(vocab_, id, piece.data(), (int)piece.size(), 0, false);
+                if (len < 0) fprintf(stderr, "[warn] token %d detokenize failed\n", id);
+            }
             if (len > 0) out.append(piece.data(), len);
             ++n_gen;
 
-            if (cur_pos >= n_ctx_ - 1) break; // 上下文用尽
+            if (cur_pos >= n_ctx_ - 1) { truncated = true; break; } // 上下文用尽
 
             // 单 token 解码
             llama_batch_ext* b1 = llama_batch_ext_init(ctx_);
@@ -406,6 +415,7 @@ public:
 
         if (gen_tokens) *gen_tokens = n_gen;
         if (total_ms) *total_ms = now_ms() - t_start;
+        if (truncated_out) *truncated_out = truncated;
         (void)t_gen0;
         return true;
     }
@@ -495,15 +505,14 @@ int main(int argc, char** argv) {
                 emit("{\"error\":\"" + json_escape(err) + "\"}");
                 continue;
             }
-            char buf[512];
-            snprintf(buf, sizeof(buf), "{\"ok\":true,\"backend\":\"%s\",\"load_ms\":%lld,\"n_ctx\":%d}",
-                     json_escape(g_engine.backend()).c_str(), (long long)g_engine.load_ms(), g_engine.n_ctx());
-            emit(buf);
+            // 用 std::string 拼接：固定缓冲在多 GPU / eGPU 场景下 backend 字符串会超长，
+            // snprintf 截断后输出不是合法 JSON，主程序会解析失败并杀掉进程。
+            emit("{\"ok\":true,\"backend\":\"" + json_escape(g_engine.backend()) + "\",\"load_ms\":"
+                 + std::to_string((long long)g_engine.load_ms()) + ",\"n_ctx\":"
+                 + std::to_string(g_engine.n_ctx()) + "}");
         } else if (cmd == "status") {
-            char buf[512];
-            snprintf(buf, sizeof(buf), "{\"ok\":true,\"loaded\":%s,\"backend\":\"%s\"}",
-                     g_engine.loaded() ? "true" : "false", json_escape(g_engine.backend()).c_str());
-            emit(buf);
+            emit(std::string("{\"ok\":true,\"loaded\":") + (g_engine.loaded() ? "true" : "false")
+                 + ",\"backend\":\"" + json_escape(g_engine.backend()) + "\"}");
         } else if (cmd == "generate") {
             if (!g_engine.loaded()) { emit("{\"error\":\"模型未加载\"}"); continue; }
             GenParams gp;
@@ -519,13 +528,14 @@ int main(int argc, char** argv) {
             std::string out, err;
             int pt = 0, gt = 0;
             double ttft = 0, total = 0;
-            if (!g_engine.generate(gp, out, err, &pt, &gt, &ttft, &total)) {
+            bool truncated = false;
+            if (!g_engine.generate(gp, out, err, &pt, &gt, &ttft, &total, &truncated)) {
                 emit("{\"error\":\"" + json_escape(err) + "\"}");
                 continue;
             }
-            char buf[256];
-            snprintf(buf, sizeof(buf), ",\"prompt_tokens\":%d,\"gen_tokens\":%d,\"ttft_ms\":%lld,\"total_ms\":%lld}",
-                     pt, gt, (long long)ttft, (long long)total);
+            char buf[320];
+            snprintf(buf, sizeof(buf), ",\"prompt_tokens\":%d,\"gen_tokens\":%d,\"ttft_ms\":%lld,\"total_ms\":%lld,\"truncated\":%s}",
+                     pt, gt, (long long)ttft, (long long)total, truncated ? "true" : "false");
             emit("{\"ok\":true,\"text\":\"" + json_escape(out) + "\"" + buf);
         } else if (cmd == "quit") {
             emit("{\"ok\":true}");

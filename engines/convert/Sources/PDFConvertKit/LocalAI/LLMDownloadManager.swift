@@ -107,7 +107,12 @@ public final class LLMDownloadTask: ObservableObject, Identifiable {
         guard isActive else { return }
         state = .cancelled
         verifier?.cancel()
-        request?.cancel(byProducingResumeData: { _ in })
+        // resume data 由闭包交付（不在 error.userInfo 里）；此前用 `{ _ in }` 丢弃，
+        // 导致用户点「取消」后下次下载必须从头开始，文件头声明的断点续传形同虚设。
+        request?.cancel(byProducingResumeData: { [weak self] data in
+            guard let self, let data else { return }
+            try? data.write(to: self.resumeURL, options: .atomic)
+        })
     }
 
     private func checkCancellation() throws {

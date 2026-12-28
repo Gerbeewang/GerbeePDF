@@ -347,7 +347,14 @@ struct AIExternalSettingsView: View {
                 Button("测试连接") { testProvider(provider) }
                     .controlSize(.small).disabled(testingID == provider.id || (!hasKey && !keyOptional))
                 Button("编辑") { editingProvider = provider }.controlSize(.small)
-                Button(role: .destructive) { providerStore.delete(provider) } label: { Image(systemName: "trash") }
+                Button(role: .destructive) {
+                    // 钥匙串删除失败时保留配置条目，让用户能重试；
+                    // 否则该 API Key 会永久滞留在钥匙串且 UI 再无入口清理。
+                    if !providerStore.delete(provider) {
+                        errorMessage = "无法从系统钥匙串删除该配置的 API Key，请检查钥匙串访问权限后重试。"
+                        showError = true
+                    }
+                } label: { Image(systemName: "trash") }
                     .controlSize(.small).buttonStyle(.borderless)
             }
             Text("\(provider.baseURL) · \(provider.modelID)").font(.caption2.monospaced()).foregroundStyle(.secondary)
