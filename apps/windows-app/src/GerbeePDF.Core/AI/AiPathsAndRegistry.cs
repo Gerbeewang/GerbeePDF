@@ -60,7 +60,21 @@ public static class AiPaths
             }
         }
         catch { }
-        return candidates.FirstOrDefault(File.Exists);
+        // 只接受依赖齐全的副本：LLMHelper.exe 是 apphost，缺少 LLMHelper.dll / GerbeePDF.Core.dll
+        // 时启动即报错（"推理组件意外退出"），宁可继续找下一个候选也不能命中残缺副本。
+        return candidates.FirstOrDefault(c => File.Exists(c) && HasHelperDependencies(c));
+    }
+
+    private static bool HasHelperDependencies(string helperExe)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(helperExe);
+            if (dir is null) return false;
+            return File.Exists(Path.Combine(dir, "LLMHelper.dll"))
+                && File.Exists(Path.Combine(dir, "GerbeePDF.Core.dll"));
+        }
+        catch { return false; }
     }
 
     /// <summary>LLMHelper 同目录的 llama.cpp 运行库目录（DLL 需在 Helper 旁或工作目录）。</summary>
