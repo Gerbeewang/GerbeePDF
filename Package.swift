@@ -76,7 +76,7 @@ let package = Package(
         ),
         .testTarget(
             name: "GerbeePDFTests",
-            dependencies: ["PDFCoreKit", "PDFCompressKit", "PDFConvertKit", "PDFOCRKit", "PDFExtrasKit"],
+            dependencies: ["PDFCoreKit", "PDFCompressKit", "PDFConvertKit", "PDFOCRKit", "PDFExtrasKit", "GerbeePDFApp"],
             path: "tests/GerbeePDFTests"
         ),
     ]

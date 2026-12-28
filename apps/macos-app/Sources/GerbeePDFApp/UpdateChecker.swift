@@ -13,6 +13,8 @@ import PDFCoreKit
 /// - 若运行在开发目录或只读卷无法自动替换，则平滑回退为「在访达中显示」。
 @MainActor
 final class UpdateChecker: ObservableObject {
+    static let shared = UpdateChecker()
+
     enum State: Equatable {
         case idle
         case checking

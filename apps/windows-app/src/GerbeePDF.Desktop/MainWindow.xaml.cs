@@ -30,29 +30,76 @@ namespace GerbeePDF.Desktop;
 
 public partial class MainWindow : FluentWindow
 {
-    private readonly DocumentSessionManager _session = new();
+    /// <summary>#30 多文档标签页：本窗口的标签集合与活动标签。</summary>
+    public WorkspaceViewModel Workspace { get; } = new();
     private readonly AppUserPreferences _prefs = new();
 
-    private IReadOnlyList<PageDimensionInfo> _pageDims = Array.Empty<PageDimensionInfo>();
-    private int _pageCount;
-    private int _currentPageIndex;
-    private double _zoom = 1.0;
-    private bool _isOrganizerMode;
-    private bool _isTextEditMode;
-    private bool _sidebarVisible = true;
+    /// <summary>当前活动标签的文档会话（无标签时为回退空会话）。</summary>
+    private DocumentSessionManager _session => Workspace.ActiveTab?.Session ?? _fallbackSession;
+    private readonly DocumentSessionManager _fallbackSession = new();
+
+    /// <summary>当前活动标签（无标签时为 null）。</summary>
+    private DocumentTab? ActiveTab => Workspace.ActiveTab;
+
+    // 以下字段均转发到活动标签的视图状态，保证 141 处 _session. 与现有 UI 逻辑无需逐处改写，
+    // 而每个标签各自保留页码/缩放/模式/选择/搜索状态。
+    private IReadOnlyList<PageDimensionInfo> _pageDims
+    {
+        get => ActiveTab?.PageDims ?? Array.Empty<PageDimensionInfo>();
+        set { if (ActiveTab is not null) ActiveTab.PageDims = value; }
+    }
+    private int _pageCount
+    {
+        get => ActiveTab?.PageCount ?? 0;
+        set { if (ActiveTab is not null) ActiveTab.PageCount = value; }
+    }
+    private int _currentPageIndex
+    {
+        get => ActiveTab?.CurrentPageIndex ?? 0;
+        set { if (ActiveTab is not null) ActiveTab.CurrentPageIndex = value; }
+    }
+    private double _zoom
+    {
+        get => ActiveTab?.Zoom ?? 1.0;
+        set { if (ActiveTab is not null) ActiveTab.Zoom = value; }
+    }
+    private bool _isOrganizerMode
+    {
+        get => ActiveTab?.IsOrganizerMode ?? false;
+        set { if (ActiveTab is not null) ActiveTab.IsOrganizerMode = value; }
+    }
+    private bool _isTextEditMode
+    {
+        get => ActiveTab?.IsTextEditMode ?? false;
+        set { if (ActiveTab is not null) ActiveTab.IsTextEditMode = value; }
+    }
+    private bool _sidebarVisible
+    {
+        get => ActiveTab?.SidebarVisible ?? true;
+        set { if (ActiveTab is not null) ActiveTab.SidebarVisible = value; }
+    }
     private bool _isBusy;
 
     // 抓手平移画布状态
-    private bool _isHandPanMode;
+    private bool _isHandPanMode
+    {
+        get => ActiveTab?.IsHandPanMode ?? false;
+        set { if (ActiveTab is not null) ActiveTab.IsHandPanMode = value; }
+    }
     private bool _isSpaceHeld;
     private bool _isPanningReader;
     private Point _panStartPoint;
     private double _panStartHOffset;
     private double _panStartVOffset;
 
-    // 多选页（侧栏 & 组织视图共用）
-    private readonly HashSet<int> _selectedPages = new();
-    private int? _selectionAnchor;
+    // 多选页（侧栏 & 组织视图共用，按标签隔离）
+    private HashSet<int> _selectedPages => ActiveTab?.SelectedPages ?? _fallbackSelection;
+    private readonly HashSet<int> _fallbackSelection = new();
+    private int? _selectionAnchor
+    {
+        get => ActiveTab?.SelectionAnchor;
+        set { if (ActiveTab is not null) ActiveTab.SelectionAnchor = value; }
+    }
 
     // 侧栏缩略图与页间插入指示条（0.._pageCount）
     private readonly List<Border> _thumbCards = new();
@@ -71,8 +118,16 @@ public partial class MainWindow : FluentWindow
     private readonly List<Border> _readerPageContainers = new();
     private readonly List<Canvas> _readerHighlightLayers = new();
     private readonly List<Image> _readerPageImages = new();
-    private IReadOnlyList<SearchHit> _searchHits = Array.Empty<SearchHit>();
-    private int _currentHitIndex = -1;
+    private IReadOnlyList<SearchHit> _searchHits
+    {
+        get => ActiveTab?.SearchHits ?? Array.Empty<SearchHit>();
+        set { if (ActiveTab is not null) ActiveTab.SearchHits = value; }
+    }
+    private int _currentHitIndex
+    {
+        get => ActiveTab?.CurrentHitIndex ?? -1;
+        set { if (ActiveTab is not null) ActiveTab.CurrentHitIndex = value; }
+    }
 
     // 拖拽调序 / 拖出提取临时目录
     private Point _dragStartPoint;
@@ -118,7 +173,471 @@ public partial class MainWindow : FluentWindow
             UpdateCurrentPageDisplays(flashHud: false);
         };
 
+        Workspace.Tabs.CollectionChanged += (_, _) =>
+        {
+            RebuildTabStrip();
+            UpdateChromeState();
+        };
+        Workspace.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(WorkspaceViewModel.ActiveTab)) OnActiveTabChanged();
+        };
+        WorkspaceWindowRegistry.Shared.Register(this);
+        Activated += (_, _) => WorkspaceWindowRegistry.Shared.LastActive = this;
+        TabBarBorder.AllowDrop = true;
+        TabBarBorder.DragOver += OnTabStripDragOver;
+        TabBarBorder.Drop += OnTabStripDrop;
+        TabItemsPanel.AllowDrop = true;
+        TabItemsPanel.DragOver += OnTabStripDragOver;
+        TabItemsPanel.Drop += OnTabStripDrop;
+        RebuildTabStrip();
         UpdateChromeState();
+    }
+
+    // MARK: - #30 多标签栏与标签切换
+
+    private void RebuildTabStrip()
+    {
+        if (TabItemsPanel is null) return;
+        TabItemsPanel.Children.Clear();
+        TabBarBorder.Visibility = Workspace.Tabs.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var tab in Workspace.Tabs)
+        {
+            var isActive = ReferenceEquals(tab, Workspace.ActiveTab);
+            var title = tab.Title;
+            var dirty = tab.IsDirty;
+
+            var titleText = new TextBlock
+            {
+                Text = (dirty ? "● " : "") + title,
+                FontSize = 12.5,
+                FontWeight = isActive ? FontWeights.SemiBold : FontWeights.Normal,
+                Foreground = new SolidColorBrush(Color.FromRgb(30, 35, 43)),
+                VerticalAlignment = VerticalAlignment.Center,
+                MaxWidth = 190,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+
+            var closeBtn = new Button
+            {
+                Content = "✕",
+                FontSize = 10,
+                Width = 20,
+                Height = 20,
+                Padding = new Thickness(0),
+                Margin = new Thickness(6, 0, 0, 0),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = new SolidColorBrush(Color.FromRgb(90, 98, 110)),
+                Cursor = Cursors.Hand,
+                ToolTip = "关闭标签 (Ctrl+W)",
+                Focusable = false,
+                Tag = tab
+            };
+            closeBtn.Click += (_, ev) =>
+            {
+                ev.Handled = true;
+                CloseTabWithConfirm(tab);
+            };
+
+            var header = new DockPanel();
+            DockPanel.SetDock(closeBtn, Dock.Right);
+            header.Children.Add(closeBtn);
+            header.Children.Add(titleText);
+
+            var border = new Border
+            {
+                Child = header,
+                Padding = new Thickness(10, 5, 8, 5),
+                Margin = new Thickness(0, 0, 4, 0),
+                CornerRadius = new CornerRadius(6),
+                Cursor = Cursors.Hand,
+                Background = isActive ? Brushes.White : Brushes.Transparent,
+                BorderBrush = isActive ? new SolidColorBrush(Color.FromRgb(0, 103, 192)) : Brushes.Transparent,
+                BorderThickness = new Thickness(1),
+                Tag = tab,
+                ToolTip = "拖动可重排或拖出为独立窗口；右键可关闭"
+            };
+
+            border.MouseLeftButtonDown += (_, ev) =>
+            {
+                if (ev.ClickCount == 2)
+                {
+                    DetachTabToNewWindow(tab);
+                    ev.Handled = true;
+                }
+            };
+            border.PreviewMouseLeftButtonDown += (_, ev) =>
+            {
+                _tabDragStart = ev.GetPosition(null);
+                _tabDragCandidate = tab;
+            };
+            border.PreviewMouseMove += (_, ev) =>
+            {
+                if (ev.LeftButton != MouseButtonState.Pressed || _tabDragCandidate is null || _isDraggingPagesSession) return;
+                var cur = ev.GetPosition(null);
+                if (Math.Abs(cur.X - _tabDragStart.X) > 8 || Math.Abs(cur.Y - _tabDragStart.Y) > 8)
+                {
+                    var dragTab = _tabDragCandidate;
+                    _tabDragCandidate = null;
+                    StartTabDragSession(border, dragTab);
+                }
+            };
+            border.PreviewMouseLeftButtonUp += (_, ev) =>
+            {
+                if (ReferenceEquals(_tabDragCandidate, tab))
+                {
+                    _tabDragCandidate = null;
+                    Workspace.ActiveTab = tab;
+                }
+            };
+
+            border.ContextMenu = BuildTabContextMenu(tab);
+            TabItemsPanel.Children.Add(border);
+        }
+        BtnDetachTab.Content = "在新窗口打开";
+    }
+
+    private Point _tabDragStart;
+    private DocumentTab? _tabDragCandidate;
+
+    private ContextMenu BuildTabContextMenu(DocumentTab tab)
+    {
+        var menu = new ContextMenu();
+        var close = new MenuItem { Header = "关闭标签" };
+        close.Click += (_, _) => CloseTabWithConfirm(tab);
+        menu.Items.Add(close);
+        var closeOthers = new MenuItem { Header = "关闭其他标签" };
+        closeOthers.Click += (_, _) =>
+        {
+            foreach (var other in Workspace.Tabs.Where(t => !ReferenceEquals(t, tab)).ToList())
+            {
+                if (!CloseTabWithConfirm(other)) break;
+            }
+        };
+        menu.Items.Add(closeOthers);
+        menu.Items.Add(new Separator());
+        var detach = new MenuItem { Header = "在新窗口中打开" };
+        detach.Click += (_, _) => DetachTabToNewWindow(tab);
+        menu.Items.Add(detach);
+        return menu;
+    }
+
+    private void OnNewTabClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFileDialog
+        {
+            Title = "打开新标签：PDF、图片或可导入文档",
+            Filter = "所有支持文件 (*.pdf;*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff;*.webp;*.md;*.txt;*.html;*.htm;*.rtf;*.docx;*.doc;*.odt)|*.pdf;*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff;*.webp;*.md;*.txt;*.html;*.htm;*.rtf;*.docx;*.doc;*.odt|PDF 文件 (*.pdf)|*.pdf|图片文件 (*.jpg;*.jpeg;*.png;*.bmp;*.webp)|*.jpg;*.jpeg;*.png;*.bmp;*.webp|所有文件 (*.*)|*.*",
+            Multiselect = true
+        };
+        if (dlg.ShowDialog(this) != true) return;
+        HandleDroppedOrPickedFiles(dlg.FileNames);
+    }
+
+    private void OnDetachActiveTabClick(object sender, RoutedEventArgs e)
+    {
+        if (ActiveTab is not null) DetachTabToNewWindow(ActiveTab);
+    }
+
+    /// <summary>关闭标签：未保存确认；取消保留；关闭后清理会话/临时目录。</summary>
+    private bool CloseTabWithConfirm(DocumentTab tab)
+    {
+        if (!ConfirmDiscardTab(tab)) return false;
+        // 若正在文字编辑该标签，先退出编辑态
+        if (tab.IsTextEditMode)
+        {
+            TextEditorControl.ResetState();
+            tab.IsTextEditMode = false;
+        }
+        var wasActive = ReferenceEquals(tab, ActiveTab);
+        Workspace.Remove(tab);
+        tab.Dispose();
+        if (wasActive) SwitchActiveTabView();
+        return true;
+    }
+
+    private void SwitchToTab(DocumentTab tab)
+    {
+        if (ReferenceEquals(tab, ActiveTab)) return;
+        CaptureActiveTabViewState();
+        Workspace.ActiveTab = tab;
+    }
+
+    private void OnActiveTabChanged()
+    {
+        RestoreTabView();
+    }
+
+    /// <summary>切换到活动标签前：保存当前标签的视图状态与文字编辑草稿。</summary>
+    private void CaptureActiveTabViewState()
+    {
+        var old = ActiveTab;
+        if (old is null) return;
+        if (old.IsTextEditMode && TextEditorControl.IsLoaded)
+        {
+            old.TextEditDraft = TextEditorControl.SnapshotDraftBlocks()
+                .ToDictionary(kv => kv.Key, kv => (IReadOnlyList<EditableTextBlock>)kv.Value);
+            old.TextEditorZoom = TextEditorControl.EditorZoom;
+            old.RemoveUnderlyingTextDraft = TextEditorControl.RemoveUnderlyingText;
+        }
+        old.ReaderVerticalOffset = ReaderScrollViewer.VerticalOffset;
+        old.ReaderHorizontalOffset = ReaderScrollViewer.HorizontalOffset;
+        if (old.HasDocument)
+        {
+            old.SearchText = SearchBox.Text;
+        }
+    }
+
+    /// <summary>切换到活动标签后：恢复该标签的页码/缩放/模式/搜索/侧栏/文字编辑草稿并重建视图。</summary>
+    private void RestoreTabView()
+    {
+        // 先停止旧标签的后台渲染，避免切走后回调写入错误标签/控件
+        _renderCts?.Cancel();
+        _thumbCts?.Cancel();
+
+        var tab = ActiveTab;
+        if (tab is null || !tab.HasDocument)
+        {
+            WelcomeView.Visibility = Visibility.Visible;
+            WorkspaceView.Visibility = Visibility.Collapsed;
+            DocSubBar.Visibility = Visibility.Collapsed;
+            TabBarBorder.Visibility = Workspace.Tabs.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            Title = "GerbeePDF";
+            AppTitleBar.Title = "GerbeePDF";
+            SidebarColumn.Width = new GridLength(0);
+            SidebarPanel.Visibility = Visibility.Collapsed;
+            SidebarSplitter.Visibility = Visibility.Collapsed;
+            TextEditorControl.ResetState();
+            UpdateChromeState();
+            return;
+        }
+
+        // 恢复侧栏显示
+        SidebarColumn.Width = tab.SidebarVisible ? new GridLength(196) : new GridLength(0);
+        SidebarPanel.Visibility = tab.SidebarVisible ? Visibility.Visible : Visibility.Collapsed;
+        SidebarSplitter.Visibility = tab.SidebarVisible ? Visibility.Visible : Visibility.Collapsed;
+
+        // 恢复搜索框（避免 TextChanged 触发重新搜索两次）
+        _suppressSearchTextChanged = true;
+        SearchBox.Text = tab.SearchText;
+        _suppressSearchTextChanged = false;
+        _currentHitIndex = tab.CurrentHitIndex;
+        SearchHitText.Text = tab.SearchHits.Count > 0
+            ? $"{(tab.CurrentHitIndex >= 0 ? tab.CurrentHitIndex + 1 : 1)} / {tab.SearchHits.Count}"
+            : "";
+        BtnSearchClear.Visibility = string.IsNullOrEmpty(tab.SearchText) ? Visibility.Collapsed : Visibility.Visible;
+        BtnSearchPrev.IsEnabled = tab.SearchHits.Count > 0;
+        BtnSearchNext.IsEnabled = tab.SearchHits.Count > 0;
+
+        // 刷新页尺寸（若尚未加载过）
+        if (tab.PageCount == 0 && tab.Session.ActiveWorkingPath is string path && File.Exists(path))
+        {
+            tab.PageDims = PdfRenderService.GetAllPageDimensions(path, tab.Session.CurrentPassword);
+            tab.PageCount = tab.PageDims.Count;
+            if (tab.SelectedPages.Count == 0 && tab.PageCount > 0)
+            {
+                tab.SelectedPages.Add(tab.CurrentPageIndex);
+                tab.SelectionAnchor = tab.CurrentPageIndex;
+            }
+        }
+
+        BuildThumbnails();
+        if (tab.IsOrganizerMode)
+        {
+            BuildOrganizerGrid();
+            BuildReaderPages();
+        }
+        else
+        {
+            BuildReaderPages();
+        }
+        if (tab.IsTextEditMode)
+        {
+            TextEditorControl.LoadDocument(
+                tab.Session.ActiveWorkingPath!,
+                tab.Session.CurrentPassword,
+                tab.PageCount,
+                tab.PageDims,
+                tab.CurrentPageIndex,
+                tab.TextEditDraft.ToDictionary(kv => kv.Key, kv => kv.Value.ToList()),
+                tab.TextEditorZoom,
+                tab.RemoveUnderlyingTextDraft);
+        }
+        else
+        {
+            TextEditorControl.ResetState();
+        }
+
+        UpdateChromeState();
+        UpdateCurrentPageDisplays(flashHud: false);
+        RebuildTabStrip();
+        Dispatcher.BeginInvoke(() =>
+        {
+            if (ActiveTab is null) return;
+            ReaderScrollViewer.ScrollToVerticalOffset(Math.Max(0, tab.ReaderVerticalOffset));
+            ReaderScrollViewer.ScrollToHorizontalOffset(Math.Max(0, tab.ReaderHorizontalOffset));
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void SwitchActiveTabView() => RestoreTabView();
+
+    private bool _suppressSearchTextChanged;
+
+    private void ClearSearchBoxSilently()
+    {
+        if (SearchBox is null) return;
+        _suppressSearchTextChanged = true;
+        SearchBox.Text = "";
+        _suppressSearchTextChanged = false;
+    }
+
+    // MARK: - 标签拖拽：重排 / 拖出独立窗口
+
+    private const string TabDragFormat = "GerbeeTabDragId";
+
+    private void StartTabDragSession(DependencyObject source, DocumentTab tab)
+    {
+        var data = new DataObject();
+        data.SetData(TabDragFormat, tab.Id.ToString());
+        _tabDragOrigin = tab;
+        var effect = DragDropEffects.None;
+        try
+        {
+            effect = DragDrop.DoDragDrop(source, data, DragDropEffects.Move);
+        }
+        finally
+        {
+            _tabDragOrigin = null;
+        }
+        // 未落在任何窗口 Drop 目标：判断鼠标是否在源窗口标签栏之外（拖出为独立窗口）
+        if (effect == DragDropEffects.None && Workspace.Tabs.Contains(tab))
+        {
+            var pt = PointToScreen(Mouse.GetPosition(this));
+            var inOwnTabBar = pt.Y >= PointToScreen(new Point(0, 0)).Y - 4
+                              && pt.Y <= PointToScreen(new Point(0, TabBarBorder.ActualHeight)).Y + 4;
+            if (!inOwnTabBar)
+            {
+                DetachTabToNewWindow(tab);
+            }
+        }
+    }
+
+    private DocumentTab? _tabDragOrigin;
+
+    private void OnTabStripDragOver(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetDataPresent(TabDragFormat))
+        {
+            e.Effects = DragDropEffects.Move;
+            e.Handled = true;
+        }
+    }
+
+    private void OnTabStripDrop(object sender, DragEventArgs e)
+    {
+        if (e.Data.GetData(TabDragFormat) is not string idText || !Guid.TryParse(idText, out var tabId)) return;
+        e.Handled = true;
+        var sourceWindow = WorkspaceWindowRegistry.Shared.FindWindowWithTab(tabId);
+        if (sourceWindow is null) return;
+        var tab = sourceWindow.Workspace.Find(tabId);
+        if (tab is null) return;
+
+        var pos = e.GetPosition(TabItemsPanel);
+        var targetIndex = ComputeTabDropIndex(pos.X);
+
+        if (ReferenceEquals(sourceWindow, this))
+        {
+            Workspace.MoveTab(tabId, targetIndex);
+        }
+        else
+        {
+            if (tab.IsTextEditMode && sourceWindow.ActiveTab == tab)
+            {
+                sourceWindow.CaptureActiveTabViewState();
+                sourceWindow.TextEditorControl.ResetState();
+                tab.IsTextEditMode = false;
+            }
+            sourceWindow.Workspace.Remove(tab);
+            Workspace.AttachTab(tab, targetIndex);
+            if (sourceWindow.Workspace.Tabs.Count == 0)
+            {
+                sourceWindow.Close();
+            }
+            else
+            {
+                sourceWindow.SwitchActiveTabView();
+            }
+            SwitchActiveTabView();
+            Activate();
+        }
+    }
+
+    private int ComputeTabDropIndex(double x)
+    {
+        var idx = 0;
+        foreach (var child in TabItemsPanel.Children)
+        {
+            if (child is FrameworkElement fe)
+            {
+                var left = fe.TranslatePoint(new Point(0, 0), TabItemsPanel).X;
+                var mid = left + fe.ActualWidth / 2;
+                if (x > mid) idx++;
+            }
+        }
+        return Math.Clamp(idx, 0, Workspace.Tabs.Count);
+    }
+
+    /// <summary>把标签从本窗口迁移到新的独立窗口（保留同一个 Session/撤销栈/未保存状态）。</summary>
+    private bool DetachTabToNewWindow(DocumentTab tab)
+    {
+        if (!Workspace.Tabs.Contains(tab)) return false;
+        if (Workspace.Tabs.Count <= 1 && WorkspaceWindowRegistry.Shared.Windows.Count > 1) return false;
+
+        // 离开文字编辑前保存草稿，随后在新窗口恢复
+        if (tab.IsTextEditMode)
+        {
+            if (ReferenceEquals(tab, ActiveTab))
+            {
+                tab.TextEditDraft = TextEditorControl.SnapshotDraftBlocks()
+                    .ToDictionary(kv => kv.Key, kv => (IReadOnlyList<EditableTextBlock>)kv.Value);
+                tab.TextEditorZoom = TextEditorControl.EditorZoom;
+                tab.RemoveUnderlyingTextDraft = TextEditorControl.RemoveUnderlyingText;
+            }
+            if (ReferenceEquals(tab, ActiveTab)) TextEditorControl.ResetState();
+            tab.IsTextEditMode = false;
+        }
+        if (ReferenceEquals(tab, ActiveTab))
+        {
+            CaptureActiveTabViewState();
+        }
+        Workspace.Remove(tab);
+
+        var newWin = new MainWindow();
+        newWin.WindowStartupLocation = WindowStartupLocation.Manual;
+        var curPos = Mouse.GetPosition(this);
+        var screenPos = PointToScreen(curPos);
+        var work = SystemParameters.WorkArea;
+        newWin.Left = Math.Clamp(screenPos.X - 80, work.Left + 8, Math.Max(work.Left + 8, work.Right - 1100));
+        newWin.Top = Math.Clamp(screenPos.Y - 30, work.Top + 8, Math.Max(work.Top + 8, work.Bottom - 760));
+        newWin.Width = Math.Max(920, Math.Min(Width, 1400));
+        newWin.Height = Math.Max(620, Math.Min(Height, 980));
+        newWin.Show();
+        newWin.Workspace.AttachTab(tab);
+        newWin.SwitchActiveTabView();
+        newWin.Activate();
+
+        if (Workspace.Tabs.Count > 0)
+        {
+            SwitchActiveTabView();
+        }
+        else
+        {
+            // 主窗口标签全部拖出后保留空态（可继续打开/合并）；关闭本窗口前确认没有已迁移标签被 Dispose
+            SwitchActiveTabView();
+            Hide();
+        }
+        return true;
     }
 
     // MARK: - 外部命令行 / 资源管理器右键菜单入口
@@ -155,14 +674,8 @@ public partial class MainWindow : FluentWindow
                 ShowMergeWithInitialFiles(files);
                 break;
             default:
-                if (files.Count > 1)
-                {
-                    ShowMergeWithInitialFiles(files);
-                }
-                else
-                {
-                    OpenPathAsync(files[0]);
-                }
+                // #30：外部多文件打开 → 每个文件各开一个标签（合并仅走显式 --action merge 或合并按钮）
+                HandleDroppedOrPickedFiles(files.ToArray());
                 break;
         }
     }
@@ -204,44 +717,66 @@ public partial class MainWindow : FluentWindow
 
     // MARK: - 打开 / 保存 / 撤销 / 重做
 
-    private bool ConfirmDiscardIfDirty()
+    /// <summary>确认单个标签是否有未保存修改（文字编辑草稿 + 会话脏状态）；支持保存/放弃/取消。</summary>
+    private bool ConfirmDiscardTab(DocumentTab tab)
     {
-        if (_isTextEditMode)
+        if (tab.IsTextEditMode)
         {
-            if (!TextEditorControl.ConfirmDiscardIfDirty()) return false;
-            TextEditorControl.ResetState();
-            _isTextEditMode = false;
+            if (ReferenceEquals(tab, ActiveTab) && !TextEditorControl.ConfirmDiscardIfDirty()) return false;
+            if (ReferenceEquals(tab, ActiveTab)) TextEditorControl.ResetState();
+            tab.IsTextEditMode = false;
         }
-        if (!_session.HasUnsavedChanges) return true;
+        if (!tab.Session.HasUnsavedChanges) return true;
         var ans = MessageBox.Show(
             this,
-            $"「{_session.DisplayFileName}」有尚未保存的修改，是否先保存？",
+            $"「{tab.Session.DisplayFileName}」有尚未保存的修改，是否先保存？",
             "未保存的修改",
             MessageBoxButton.YesNoCancel,
             MessageBoxImage.Warning);
 
         if (ans == MessageBoxResult.Cancel) return false;
-        if (ans == MessageBoxResult.Yes) return PerformSave(saveAs: false);
+        if (ans == MessageBoxResult.Yes)
+        {
+            // 保存必须针对该标签自己的会话，而不是当前活动标签
+            return PerformSaveTab(tab, saveAs: false);
+        }
         return true;
     }
 
+    private bool ConfirmDiscardIfDirty() => ActiveTab is null || ConfirmDiscardTab(ActiveTab);
+
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
-        if (!ConfirmDiscardIfDirty())
+        // 关闭窗口：逐个标签确认（取消任一则中止关闭）
+        foreach (var tab in Workspace.Tabs.ToList())
         {
-            e.Cancel = true;
-            return;
+            if (!ConfirmDiscardTab(tab))
+            {
+                e.Cancel = true;
+                return;
+            }
         }
         _renderCts?.Cancel();
         _thumbCts?.Cancel();
         TextEditorControl.ResetState();
-        CleanupDragTempDirs();
-        _session.Dispose();
+        foreach (var tab in Workspace.Tabs.ToList())
+        {
+            foreach (var dir in tab.DragExtractTempDirs)
+            {
+                try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
+            }
+            tab.DragExtractTempDirs.Clear();
+            tab.Dispose();
+        }
+        Workspace.Tabs.Clear();
+        Workspace.ActiveTab = null;
+        WorkspaceWindowRegistry.Shared.Unregister(this);
     }
 
     private void CleanupDragTempDirs()
     {
-        foreach (var dir in _dragExtractTempDirs)
+        if (ActiveTab is null) return;
+        foreach (var dir in ActiveTab.DragExtractTempDirs)
         {
             try
             {
@@ -249,7 +784,7 @@ public partial class MainWindow : FluentWindow
             }
             catch { }
         }
-        _dragExtractTempDirs.Clear();
+        ActiveTab.DragExtractTempDirs.Clear();
     }
 
     private void OnOpenClick(object sender, RoutedEventArgs e)
@@ -264,91 +799,125 @@ public partial class MainWindow : FluentWindow
         HandleDroppedOrPickedFiles(dlg.FileNames);
     }
 
+    /// <summary>#30：多文件打开 → 每个文件各开一个标签（不再自动进入合并面板）。</summary>
     private void HandleDroppedOrPickedFiles(string[] paths)
     {
-        var valid = paths.Where(File.Exists).ToList();
+        var valid = paths.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p)).ToList();
         if (valid.Count == 0) return;
-
-        if (valid.Count > 1)
+        if (valid.Count == 1)
         {
-            var mergeables = valid.Where(p => OutputNaming.IsPdf(p) || OutputNaming.IsSupportedImage(p)).ToList();
-            if (mergeables.Count >= 2)
-            {
-                ShowMergeWithInitialFiles(mergeables);
-                return;
-            }
+            OpenPathAsync(valid[0]);
+            return;
         }
-
-        OpenPathAsync(valid[0]);
+        _ = OpenPathsAsTabsAsync(valid);
     }
 
-    private void OpenPathAsync(string filePath)
+    /// <summary>依次把多个文件打开为标签；不支持/打开失败的文件跳过并提示。</summary>
+    private async Task OpenPathsAsTabsAsync(IReadOnlyList<string> paths)
     {
-        if (!File.Exists(filePath)) return;
-        if (!ConfirmDiscardIfDirty()) return;
-
-        if (OutputNaming.IsSupportedImage(filePath))
+        var skipped = new List<string>();
+        foreach (var path in paths)
         {
-            var tmpPdf = Path.Combine(Path.GetTempPath(), $"gerbee-img-{Guid.NewGuid():N}.pdf");
-            _ = RunBusyTaskAsync($"正在将图片转换为 PDF…", async _ =>
+            if (!await OpenPathAsNewTabAsync(path))
             {
-                await Task.Run(() => PdfDocumentOperations.ConvertImageToPdf(filePath, tmpPdf));
-                return tmpPdf;
-            }, pdf =>
-            {
-                LoadPdfIntoSession(pdf, null, false, Path.GetFileNameWithoutExtension(filePath) + ".pdf", filePath, allowDirectSave: false);
-                try { File.Delete(pdf); } catch { }
-            });
-            return;
-        }
-
-        if (!OutputNaming.IsPdf(filePath) && PdfExtrasService.IsSupportedImportDocument(filePath))
-        {
-            var tmpPdf = Path.Combine(Path.GetTempPath(), $"gerbee-import-{Guid.NewGuid():N}.pdf");
-            _ = RunBusyTaskAsync($"正在导入并转换 {Path.GetFileName(filePath)}…", async progress =>
-            {
-                await Task.Run(() => PdfExtrasService.ImportToPdf(filePath, tmpPdf, new ImportDocumentOptions(), progress));
-                return tmpPdf;
-            }, pdf =>
-            {
-                LoadPdfIntoSession(pdf, null, false, Path.GetFileNameWithoutExtension(filePath) + ".pdf", filePath, allowDirectSave: false);
-                try { File.Delete(pdf); } catch { }
-            });
-            return;
-        }
-
-        // PDF 文件：检测是否需要打开密码
-        var (encrypted, needsPw) = PdfRenderService.CheckEncryptionStatus(filePath);
-        string? password = null;
-        if (needsPw)
-        {
-            var wrong = false;
-            while (true)
-            {
-                var input = CoreToolDialogs.ShowPasswordDialog(this, Path.GetFileName(filePath), retryWrong: wrong);
-                if (input is null) return;
-                try
-                {
-                    _ = PdfRenderService.GetPageCount(filePath, input);
-                    password = input;
-                    break;
-                }
-                catch (PdfWrongPasswordException)
-                {
-                    wrong = true;
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(this, $"无法打开文档：{ex.Message}", "打开失败", MessageBoxButton.OK, MessageBoxImage.Error);
-                    return;
-                }
+                skipped.Add(Path.GetFileName(path));
             }
         }
-
-        LoadPdfIntoSession(filePath, password, encrypted, Path.GetFileName(filePath), filePath, allowDirectSave: !encrypted);
+        if (skipped.Count > 0)
+        {
+            SetStatus($"已跳过无法打开的文件：{string.Join("、", skipped)}");
+        }
     }
 
-    private void LoadPdfIntoSession(
+    /// <summary>以新标签打开单个文件（图片/导入文档先转临时 PDF）；失败返回 false。</summary>
+    private async Task<bool> OpenPathAsNewTabAsync(string filePath)
+    {
+        if (!File.Exists(filePath)) return false;
+        try
+        {
+            string? workingPath = filePath;
+            string? password = null;
+            var sourceWasEncrypted = false;
+            var displayName = Path.GetFileName(filePath);
+            var anchor = filePath;
+            var allowDirectSave = true;
+
+            if (OutputNaming.IsSupportedImage(filePath))
+            {
+                var tmpPdf = Path.Combine(Path.GetTempPath(), $"gerbee-img-{Guid.NewGuid():N}.pdf");
+                var t = await RunBusyTaskAsync<bool?>($"正在将图片转换为 PDF…", async _ =>
+                {
+                    await Task.Run(() => PdfDocumentOperations.ConvertImageToPdf(filePath, tmpPdf));
+                    return true;
+                });
+                if (t != true) return false;
+                workingPath = tmpPdf;
+                displayName = Path.GetFileNameWithoutExtension(filePath) + ".pdf";
+                allowDirectSave = false;
+            }
+            else if (!OutputNaming.IsPdf(filePath) && PdfExtrasService.IsSupportedImportDocument(filePath))
+            {
+                var tmpPdf = Path.Combine(Path.GetTempPath(), $"gerbee-import-{Guid.NewGuid():N}.pdf");
+                var t = await RunBusyTaskAsync<bool?>($"正在导入并转换 {Path.GetFileName(filePath)}…", async progress =>
+                {
+                    await Task.Run(() => PdfExtrasService.ImportToPdf(filePath, tmpPdf, new ImportDocumentOptions(), progress));
+                    return true;
+                });
+                if (t != true) return false;
+                workingPath = tmpPdf;
+                displayName = Path.GetFileNameWithoutExtension(filePath) + ".pdf";
+                allowDirectSave = false;
+            }
+            else if (OutputNaming.IsPdf(filePath))
+            {
+                // PDF 文件：检测是否需要打开密码（独立于当前标签，不影响已有标签）
+                var (encrypted, needsPw) = PdfRenderService.CheckEncryptionStatus(filePath);
+                sourceWasEncrypted = encrypted;
+                allowDirectSave = !encrypted;
+                if (needsPw)
+                {
+                    var wrong = false;
+                    while (true)
+                    {
+                        var input = CoreToolDialogs.ShowPasswordDialog(this, Path.GetFileName(filePath), retryWrong: wrong);
+                        if (input is null) return false;
+                        try
+                        {
+                            _ = PdfRenderService.GetPageCount(filePath, input);
+                            password = input;
+                            break;
+                        }
+                        catch (PdfWrongPasswordException)
+                        {
+                            wrong = true;
+                        }
+                        catch (Exception ex)
+                        {
+                            MessageBox.Show(this, $"无法打开文档：{ex.Message}", "打开失败", MessageBoxButton.OK, MessageBoxImage.Error);
+                            return false;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                return false;
+            }
+
+            LoadPdfIntoNewTab(workingPath!, password, sourceWasEncrypted, displayName, anchor, allowDirectSave);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"打开失败：{ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            return false;
+        }
+    }
+
+    /// <summary>以新标签打开（兼容单文件入口）。保留工作区已有标签，不再替换当前文档。</summary>
+    private void OpenPathAsync(string filePath) => _ = OpenPathAsNewTabAsync(filePath);
+
+    private void LoadPdfIntoNewTab(
         string workingPath,
         string? password,
         bool sourceWasEncrypted,
@@ -356,25 +925,37 @@ public partial class MainWindow : FluentWindow
         string outputAnchorPath,
         bool allowDirectSave)
     {
+        var tab = new DocumentTab();
         try
         {
-            _session.OpenDocument(workingPath, password, sourceWasEncrypted, displayName, outputAnchorPath, allowDirectSave);
-            _zoom = Math.Clamp(_prefs.DefaultZoom, 0.05, 64.0);
-            _currentPageIndex = 0;
-            _isTextEditMode = false;
-            TextEditorControl.ResetState();
-            _selectedPages.Clear();
-            _selectedPages.Add(0);
-            _selectionAnchor = 0;
-            ClearSearchState();
-            ReloadActiveSnapshot(preservePageIndex: false);
-            SetStatus($"已打开「{_session.DisplayFileName}」（共 {_pageCount} 页）");
+            tab.Session.OpenDocument(workingPath, password, sourceWasEncrypted, displayName, outputAnchorPath, allowDirectSave);
+            tab.Zoom = Math.Clamp(_prefs.DefaultZoom, 0.05, 64.0);
+            tab.CurrentPageIndex = 0;
+            tab.SelectedPages.Add(0);
+            tab.SelectionAnchor = 0;
+            Workspace.Add(tab, activate: true);
+            _ = tab.Session.ActiveWorkingPath;
         }
         catch (Exception ex)
         {
+            tab.Dispose();
             MessageBox.Show(this, $"打开失败：{ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
         }
+        ClearSearchBoxSilently();
+        SwitchActiveTabView();
+        SetStatus($"已打开「{tab.Session.DisplayFileName}」（共 {tab.PageCount} 页）");
     }
+
+    /// <summary>兼容旧调用：加载到新的独立标签。</summary>
+    private void LoadPdfIntoSession(
+        string workingPath,
+        string? password,
+        bool sourceWasEncrypted,
+        string displayName,
+        string outputAnchorPath,
+        bool allowDirectSave)
+        => LoadPdfIntoNewTab(workingPath, password, sourceWasEncrypted, displayName, outputAnchorPath, allowDirectSave);
 
     private void ReloadActiveSnapshot(bool preservePageIndex = true)
     {
@@ -426,7 +1007,9 @@ public partial class MainWindow : FluentWindow
         var label = _session.NextUndoLabel;
         if (_session.Undo() is not null)
         {
+            ActiveTab?.NotifyStateChanged();
             ReloadActiveSnapshot(preservePageIndex: true);
+            RebuildTabStrip();
             SetStatus($"已撤销：{label}（还可撤销 {_session.UndoStepsAvailable} 步）");
         }
     }
@@ -441,7 +1024,9 @@ public partial class MainWindow : FluentWindow
         var label = _session.NextRedoLabel;
         if (_session.Redo() is not null)
         {
+            ActiveTab?.NotifyStateChanged();
             ReloadActiveSnapshot(preservePageIndex: true);
+            RebuildTabStrip();
             SetStatus($"已重做：{label}");
         }
     }
@@ -449,24 +1034,28 @@ public partial class MainWindow : FluentWindow
     private void OnSaveClick(object sender, RoutedEventArgs e) => PerformSave(saveAs: false);
     private void OnSaveAsClick(object sender, RoutedEventArgs e) => PerformSave(saveAs: true);
 
-    private bool PerformSave(bool saveAs)
-    {
-        if (!_session.HasDocument) return false;
+    private bool PerformSave(bool saveAs) => ActiveTab is not null && PerformSaveTab(ActiveTab, saveAs);
 
-        string? target = (!saveAs && _session.SaveTargetPath is not null)
-            ? _session.SaveTargetPath
+    private bool PerformSaveTab(DocumentTab tab, bool saveAs)
+    {
+        if (!tab.Session.HasDocument) return false;
+
+        string? target = (!saveAs && tab.Session.SaveTargetPath is not null)
+            ? tab.Session.SaveTargetPath
             : DialogHelpers.PickSavePdf(
                 this,
                 saveAs ? "另存为 PDF" : "保存 PDF",
-                string.IsNullOrWhiteSpace(_session.DisplayFileName) ? "未命名.pdf" : _session.DisplayFileName,
-                Path.GetDirectoryName(_session.OutputAnchorPath));
+                string.IsNullOrWhiteSpace(tab.Session.DisplayFileName) ? "未命名.pdf" : tab.Session.DisplayFileName,
+                Path.GetDirectoryName(tab.Session.OutputAnchorPath));
 
         if (string.IsNullOrEmpty(target)) return false;
 
         try
         {
-            _session.SaveToPath(target);
-            UpdateChromeState();
+            tab.Session.SaveToPath(target);
+            tab.NotifyStateChanged();
+            if (ReferenceEquals(tab, ActiveTab)) UpdateChromeState();
+            RebuildTabStrip();
             SetStatus($"已保存到：{target}");
             return true;
         }
@@ -534,7 +1123,9 @@ public partial class MainWindow : FluentWindow
             PageDimHud.Visibility = Visibility.Collapsed;
         }
 
-        var titleDoc = has
+        TabBarBorder.Visibility = Workspace.Tabs.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        var activeTab = ActiveTab;
+        var titleDoc = has && activeTab is not null
             ? $"{(_session.HasUnsavedChanges ? "● " : "")}{_session.DisplayFileName} — GerbeePDF"
             : "GerbeePDF";
         Title = titleDoc;
@@ -1945,12 +2536,14 @@ public partial class MainWindow : FluentWindow
         string actionLabel,
         Action<string, string, string?, Action<double>> worker,
         Action? afterCommitBeforeReload = null,
-        string? customDoneMessage = null)
+        string? customDoneMessage = null,
+        DocumentTab? targetTab = null)
     {
-        if (!_session.HasDocument) return;
-        var src = _session.ActiveWorkingPath!;
-        var pw = _session.CurrentPassword;
-        var dst = _session.AllocateTempOutputPath("edit");
+        var tab = targetTab ?? ActiveTab;
+        if (tab is null || !tab.Session.HasDocument) return;
+        var src = tab.Session.ActiveWorkingPath!;
+        var pw = tab.Session.CurrentPassword;
+        var dst = tab.Session.AllocateTempOutputPath("edit");
 
         _ = RunBusyTaskAsync($"正在执行：{actionLabel}…", async progress =>
         {
@@ -1958,10 +2551,21 @@ public partial class MainWindow : FluentWindow
             return dst;
         }, produced =>
         {
-            _session.CommitEditSnapshot(produced, actionLabel, newPassword: null);
-            afterCommitBeforeReload?.Invoke();
-            ReloadActiveSnapshot(preservePageIndex: true);
-            SetStatus(customDoneMessage ?? $"已完成：{actionLabel}（已暂存，按 Ctrl+Z 撤销、Ctrl+S 保存）");
+            // 结果始终提交回发起任务的标签；仅当它仍是当前活动标签时刷新 UI，避免切标签后串档
+            if (!Workspace.Tabs.Contains(tab)) return;
+            tab.Session.CommitEditSnapshot(produced, actionLabel, newPassword: null);
+            tab.NotifyStateChanged();
+            if (ReferenceEquals(tab, ActiveTab))
+            {
+                afterCommitBeforeReload?.Invoke();
+                ReloadActiveSnapshot(preservePageIndex: true);
+                SetStatus(customDoneMessage ?? $"已完成：{actionLabel}（已暂存，按 Ctrl+Z 撤销、Ctrl+S 保存）");
+            }
+            else
+            {
+                SetStatus($"标签「{tab.Title}」已完成：{actionLabel}");
+            }
+            RebuildTabStrip();
         });
     }
 
@@ -1969,6 +2573,8 @@ public partial class MainWindow : FluentWindow
 
     private void OnSearchTextChanged(object sender, TextChangedEventArgs e)
     {
+        if (_suppressSearchTextChanged) return;
+        if (ActiveTab is not null) ActiveTab.SearchText = SearchBox.Text;
         BtnSearchClear.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Collapsed : Visibility.Visible;
         if (string.IsNullOrWhiteSpace(SearchBox.Text))
         {
@@ -2000,6 +2606,7 @@ public partial class MainWindow : FluentWindow
     {
         _searchHits = Array.Empty<SearchHit>();
         _currentHitIndex = -1;
+        if (ActiveTab is not null && !_suppressSearchTextChanged) ActiveTab.SearchText = string.Empty;
         SearchHitText.Text = "";
         BtnSearchPrev.IsEnabled = false;
         BtnSearchNext.IsEnabled = false;
@@ -2137,15 +2744,16 @@ public partial class MainWindow : FluentWindow
 
     private void OnCompressClick(object sender, RoutedEventArgs e)
     {
-        if (!_session.HasDocument) return;
-        var size = new FileInfo(_session.ActiveWorkingPath!).Length;
+        var tab = ActiveTab;
+        if (tab is null || !tab.Session.HasDocument) return;
+        var size = new FileInfo(tab.Session.ActiveWorkingPath!).Length;
         var choice = CoreToolDialogs.ShowCompressDialog(this, size);
         if (choice is null) return;
 
         CompressionResult? res = null;
-        var src = _session.ActiveWorkingPath!;
-        var pw = _session.CurrentPassword;
-        var dst = _session.AllocateTempOutputPath("compress");
+        var src = tab.Session.ActiveWorkingPath!;
+        var pw = tab.Session.CurrentPassword;
+        var dst = tab.Session.AllocateTempOutputPath("compress");
 
         if (choice.ExactTarget && choice.TargetBytes.HasValue)
         {
@@ -2156,9 +2764,12 @@ public partial class MainWindow : FluentWindow
                     progress)),
             sr =>
             {
-                _session.CommitEditSnapshot(dst, $"精确压缩（目标 {ByteSizeFormatter.Format(sr.TargetBytes)}）", null);
-                ReloadActiveSnapshot(preservePageIndex: true);
+                if (!Workspace.Tabs.Contains(tab)) return;
+                tab.Session.CommitEditSnapshot(dst, $"精确压缩（目标 {ByteSizeFormatter.Format(sr.TargetBytes)}）", null);
+                tab.NotifyStateChanged();
+                if (ReferenceEquals(tab, ActiveTab)) ReloadActiveSnapshot(preservePageIndex: true);
                 SetStatus($"精确压缩：{ByteSizeFormatter.Format(sr.OriginalBytes)} → {ByteSizeFormatter.Format(sr.FinalBytes)}（误差 {sr.ErrorPercent:+0.0;-0.0;0}%）· {sr.Message}");
+                RebuildTabStrip();
             });
             return;
         }
@@ -2171,11 +2782,14 @@ public partial class MainWindow : FluentWindow
             return res;
         }, r =>
         {
-            _session.CommitEditSnapshot(dst, $"压缩（{r.UsedPreset.DisplayName()}）", null);
-            ReloadActiveSnapshot(preservePageIndex: true);
+            if (!Workspace.Tabs.Contains(tab)) return;
+            tab.Session.CommitEditSnapshot(dst, $"压缩（{r.UsedPreset.DisplayName()}）", null);
+            tab.NotifyStateChanged();
+            if (ReferenceEquals(tab, ActiveTab)) ReloadActiveSnapshot(preservePageIndex: true);
             var msg = $"压缩：{ByteSizeFormatter.Format(r.OriginalBytes)} → {ByteSizeFormatter.Format(r.CompressedBytes)}（节省 {r.SavedPercent:F1}%）";
             if (!string.IsNullOrEmpty(r.Note)) msg += " · " + r.Note;
             SetStatus(msg);
+            RebuildTabStrip();
         });
     }
 
@@ -2220,12 +2834,16 @@ public partial class MainWindow : FluentWindow
         _isTextEditMode = true;
         PageDimHud.Visibility = Visibility.Collapsed;
         UpdateChromeState();
+        var tab = ActiveTab;
         TextEditorControl.LoadDocument(
-            _session.ActiveWorkingPath,
-            _session.CurrentPassword,
+            tab?.Session.ActiveWorkingPath ?? _session.ActiveWorkingPath,
+            tab?.Session.CurrentPassword ?? _session.CurrentPassword,
             _pageCount,
             _pageDims,
-            _currentPageIndex);
+            _currentPageIndex,
+            tab?.TextEditDraft.ToDictionary(kv => kv.Key, kv => kv.Value.ToList()),
+            tab?.TextEditorZoom ?? 1.25,
+            tab?.RemoveUnderlyingTextDraft ?? false);
         SetStatus("已进入文字编辑模式：点击页面虚线框可就地修改文字、识别字体与字色");
     }
 
@@ -2239,7 +2857,8 @@ public partial class MainWindow : FluentWindow
 
     private void OnTextEditorApplyRequested(Dictionary<int, IReadOnlyList<EditableTextBlock>> editsByPage, bool removeUnderlyingText)
     {
-        if (!_session.HasDocument) return;
+        var tab = ActiveTab;
+        if (tab is null || !tab.Session.HasDocument) return;
         var editCount = editsByPage.Values.Sum(list => list.Count(b => b.IsModified));
         StageInPlaceEdit($"编辑 PDF 文字（{editCount} 处）", (src, dst, pw, progress) =>
         {
@@ -2247,8 +2866,9 @@ public partial class MainWindow : FluentWindow
         }, () =>
         {
             TextEditorControl.ResetState();
-            _isTextEditMode = false;
-        }, $"已应用 {editCount} 处文字修改（已暂存，按 Ctrl+Z 撤销、Ctrl+S 保存）");
+            tab.IsTextEditMode = false;
+            tab.TextEditDraft.Clear();
+        }, $"已应用 {editCount} 处文字修改（已暂存，按 Ctrl+Z 撤销、Ctrl+S 保存）", targetTab: tab);
     }
 
     private void OnPrintClick(object sender, RoutedEventArgs e)
@@ -2749,6 +3369,27 @@ public partial class MainWindow : FluentWindow
 
         if (!ctrl) return;
 
+        // #30 标签页快捷键
+        if (e.Key == Key.Tab)
+        {
+            if (shift) Workspace.SelectPrevious();
+            else Workspace.SelectNext();
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.T && !shift)
+        {
+            OnNewTabClick(this, new RoutedEventArgs());
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == Key.W && !shift)
+        {
+            if (ActiveTab is not null) CloseTabWithConfirm(ActiveTab);
+            e.Handled = true;
+            return;
+        }
+
         switch (e.Key)
         {
             case Key.O:
@@ -2832,6 +3473,13 @@ public partial class MainWindow : FluentWindow
             e.Handled = true;
             return;
         }
+        if (e.Data.GetDataPresent(TabDragFormat))
+        {
+            // 落在窗口标签栏区域 → 允许合并/重排；其余位置在 DoDragDrop 返回后按“窗口外拖出”处理
+            e.Effects = DragDropEffects.Move;
+            e.Handled = true;
+            return;
+        }
         if (e.Data.GetDataPresent(DataFormats.FileDrop))
         {
             e.Effects = DragDropEffects.Copy;
@@ -2846,6 +3494,34 @@ public partial class MainWindow : FluentWindow
             e.Handled = true;
             return;
         }
+        if (e.Data.GetData(TabDragFormat) is string tabIdText && Guid.TryParse(tabIdText, out var tabId))
+        {
+            e.Handled = true;
+            var pos = e.GetPosition(TabItemsPanel);
+            var inTabBar = pos.Y >= -8 && pos.Y <= TabBarBorder.ActualHeight + 12;
+            var sourceWindow = WorkspaceWindowRegistry.Shared.FindWindowWithTab(tabId);
+            var tab = sourceWindow?.Workspace.Find(tabId);
+            if (tab is null) return;
+            if (inTabBar)
+            {
+                var idx = ComputeTabDropIndex(pos.X);
+                if (ReferenceEquals(sourceWindow, this)) Workspace.MoveTab(tabId, idx);
+                else
+                {
+                    sourceWindow!.Workspace.Remove(tab);
+                    Workspace.AttachTab(tab, idx);
+                    if (sourceWindow.Workspace.Tabs.Count == 0) sourceWindow.Close();
+                    else sourceWindow.SwitchActiveTabView();
+                    SwitchActiveTabView();
+                }
+            }
+            else
+            {
+                // 松开在标签栏之外：拖出为独立窗口
+                DetachTabToNewWindow(tab);
+            }
+            return;
+        }
         if (e.Data.GetData(DataFormats.FileDrop) is string[] files && files.Length > 0)
         {
             e.Handled = true;
@@ -2855,7 +3531,18 @@ public partial class MainWindow : FluentWindow
 
     // MARK: - 通用异步忙碌进度条
 
-    private async Task RunBusyTaskAsync<T>(string title, Func<Action<double>, Task<T>> work, Action<T> onSuccess)
+    private async Task<T?> RunBusyTaskAsync<T>(string title, Func<Action<double>, Task<T>> work)
+    {
+        T? result = default;
+        var ok = false;
+        await RunBusyTaskCoreAsync(title, work, v => { result = v; ok = true; });
+        return ok ? result : default;
+    }
+
+    private Task RunBusyTaskAsync<T>(string title, Func<Action<double>, Task<T>> work, Action<T> onSuccess)
+        => RunBusyTaskCoreAsync(title, work, onSuccess);
+
+    private async Task RunBusyTaskCoreAsync<T>(string title, Func<Action<double>, Task<T>> work, Action<T> onSuccess)
     {
         if (_isBusy) return;
         _isBusy = true;

@@ -44,7 +44,7 @@ struct BookmarkTreeView: View {
         }
         .onAppear { reload() }
         .onChange(of: state.documentURL) { _, _ in reload() }
-        .onReceive(NotificationCenter.default.publisher(for: .gerbeeBookmarksChanged)) { _ in reload() }
+        .onReceive(state.notifications.publisher(for: .gerbeeBookmarksChanged)) { _ in reload() }
     }
 
     private func reload() {
@@ -94,7 +94,7 @@ struct BookmarkTreeView: View {
             .onTapGesture(count: 1) {
                 state.isSelectionMode = false
                 state.currentPageIndex = item.pageIndex
-                NotificationCenter.default.post(name: .gerbeeJumpToPage, object: item.pageIndex)
+                state.notifications.post(name: .gerbeeJumpToPage, object: item.pageIndex)
             }
             .contextMenu {
                 Button("重命名/改页") { editingID = item.id; editingTitle = item.title; editingPage = "\(item.pageIndex + 1)" }
@@ -175,7 +175,7 @@ struct BookmarkTreeView: View {
                 state.openEditedResult(url: out, password: pw, actionName: "侧边栏书签写入",
                                        keepingPage: state.currentPageIndex, keepSaveTarget: true, markUnsaved: true)
                 savedMessage = "已写入书签（可撤销保存）"
-                NotificationCenter.default.post(name: .gerbeeBookmarksChanged, object: nil)
+                state.notifications.post(name: .gerbeeBookmarksChanged, object: nil)
             }
         }) { progress in
             let r = try BookmarkService.writeLossless(bms, to: url, outputURL: out, password: pw)

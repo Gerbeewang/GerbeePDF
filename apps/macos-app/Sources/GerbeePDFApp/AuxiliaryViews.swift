@@ -385,7 +385,7 @@ struct ChangelogView: View {
 // MARK: - 设置
 
 struct SettingsView: View {
-    @EnvironmentObject var state: AppState
+    @EnvironmentObject var env: AppEnvironment
     @EnvironmentObject var updater: UpdateChecker
     @Environment(\.dismiss) private var dismiss
 
@@ -417,14 +417,14 @@ struct SettingsView: View {
     private var appearanceTab: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("外观模式").font(.headline)
-            Picker("", selection: Binding(get: { state.appearance }, set: { state.appearance = $0 })) {
+            Picker("", selection: Binding(get: { env.appearance }, set: { env.appearance = $0 })) {
                 ForEach(AppAppearance.allCases, id: \.self) { Text($0.displayName).tag($0) }
             }.pickerStyle(.segmented).labelsHidden().frame(width: 300)
             Text("界面控件/侧边栏/工具栏使用系统语义色，随外观自动适配；文档内容色（水印、页眉页脚、签章等）不随外观变化。")
                 .font(.caption).foregroundStyle(.secondary)
             Divider()
             Text("PDF 页面显示").font(.headline)
-            Picker("", selection: Binding(get: { state.pdfDisplayMode }, set: { state.pdfDisplayMode = $0 })) {
+            Picker("", selection: Binding(get: { env.pdfDisplayMode }, set: { env.pdfDisplayMode = $0 })) {
                 ForEach(GerbeePDFDisplayMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
             }.pickerStyle(.menu).labelsHidden().frame(width: 220)
             Text("页面滤镜仅作用于显示层（非破坏性），缩略图、导出图片、打印始终按原文档颜色输出。")
@@ -440,22 +440,22 @@ struct SettingsView: View {
     private var finderTab: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Image(systemName: state.extensionEnabled ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .foregroundStyle(state.extensionEnabled ? .green : .orange)
-                Text(state.extensionEnabled ? "访达扩展已启用" : "访达扩展未启用").font(.headline)
+                Image(systemName: env.extensionEnabled ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(env.extensionEnabled ? .green : .orange)
+                Text(env.extensionEnabled ? "访达扩展已启用" : "访达扩展未启用").font(.headline)
                 Spacer()
-                Button("刷新状态") { state.extensionEnabled = FinderExtensionManager.isExtensionEnabled() }
+                Button("刷新状态") { env.extensionEnabled = FinderExtensionManager.isExtensionEnabled() }
             }
             Text("在系统设置 → 通用 → 登录项与扩展 → 文件扩展 中勾选 GerbeePDF，即可在访达右键菜单看到 GerbeePDF 快捷菜单。")
                 .font(.callout).foregroundStyle(.secondary)
             HStack {
                 Button("打开系统设置引导") { FinderExtensionManager.openExtensionSettings() }
                 Button("重新注册扩展") {
-                    state.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: false)
+                    env.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: false)
                 }
-                Button("重启访达") { state.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: true) }
+                Button("重启访达") { env.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: true) }
             }
-            if let note = state.extensionNote {
+            if let note = env.extensionNote {
                 ScrollView { Text(note).font(.caption).monospaced() }.frame(maxHeight: 90)
             }
             Spacer()
@@ -480,29 +480,29 @@ struct SettingsView: View {
 // MARK: - 访达扩展引导（主工具栏入口）
 
 struct FinderGuideSheet: View {
-    @EnvironmentObject var state: AppState
+    @EnvironmentObject var env: AppEnvironment
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Finder 右键菜单").font(.title2.bold())
             HStack {
-                Image(systemName: state.extensionEnabled ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .foregroundStyle(state.extensionEnabled ? .green : .orange)
-                Text(state.extensionEnabled ? "扩展已启用：选中 PDF / JPG / PNG 后可右键使用 GerbeePDF 菜单"
+                Image(systemName: env.extensionEnabled ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(env.extensionEnabled ? .green : .orange)
+                Text(env.extensionEnabled ? "扩展已启用：选中 PDF / JPG / PNG 后可右键使用 GerbeePDF 菜单"
                                            : "扩展未启用：请在系统设置中勾选 GerbeePDF，或使用下方兜底方案")
                     .font(.callout)
             }
             HStack {
                 Button("打开系统设置引导") { FinderExtensionManager.openExtensionSettings() }
-                Button("重新注册扩展") { state.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: false) }
-                Button("重启访达") { state.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: true) }
-                Button("刷新状态") { state.extensionEnabled = FinderExtensionManager.isExtensionEnabled() }
+                Button("重新注册扩展") { env.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: false) }
+                Button("重启访达") { env.extensionNote = FinderExtensionManager.reregisterExtension(restartFinder: true) }
+                Button("刷新状态") { env.extensionEnabled = FinderExtensionManager.isExtensionEnabled() }
             }
             Button("安装快速操作兜底（Finder 右键 → 快速操作）") {
-                state.extensionNote = FinderExtensionManager.installQuickAction()
+                env.extensionNote = FinderExtensionManager.installQuickAction()
             }
-            if let note = state.extensionNote {
+            if let note = env.extensionNote {
                 ScrollView { Text(note).font(.caption).monospaced() }.frame(maxHeight: 70)
             }
             Divider()
@@ -523,7 +523,7 @@ struct FinderGuideSheet: View {
         }
         .padding(22)
         .frame(width: 620, height: 520)
-        .onAppear { state.extensionEnabled = FinderExtensionManager.isExtensionEnabled() }
+        .onAppear { env.extensionEnabled = FinderExtensionManager.isExtensionEnabled() }
     }
 }
 

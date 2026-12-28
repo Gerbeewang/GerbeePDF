@@ -12,11 +12,24 @@ struct PDFTextEditorWorkspaceView: View {
     let doc: PDFDocument
     @EnvironmentObject var state: AppState
 
-    @State private var blocksByPage: [Int: [EditableTextBlock]] = [:]
-    @State private var selectedBlockID: UUID?
+    // 草稿与缩放状态上移到 AppState（按标签独立），切换标签/视图重建不丢未应用修改
+    private var blocksByPage: [Int: [EditableTextBlock]] {
+        get { state.textEditBlocksByPage }
+        nonmutating set { state.textEditBlocksByPage = newValue }
+    }
+    private var selectedBlockID: UUID? {
+        get { state.textEditSelectedBlockID }
+        nonmutating set { state.textEditSelectedBlockID = newValue }
+    }
     @State private var hoveredBlockID: UUID?
-    @State private var editorZoom: CGFloat = 1.25
-    @State private var removeUnderlyingText: Bool = false
+    private var editorZoom: CGFloat {
+        get { state.textEditEditorZoom }
+        nonmutating set { state.textEditEditorZoom = newValue }
+    }
+    private var removeUnderlyingText: Bool {
+        get { state.textEditRemoveUnderlyingText }
+        nonmutating set { state.textEditRemoveUnderlyingText = newValue }
+    }
     @State private var isLoadingPage: Bool = false
     @State private var dragStartOrigin: CGPoint?
     @State private var resizeStartWidth: CGFloat?
@@ -73,7 +86,7 @@ struct PDFTextEditorWorkspaceView: View {
             blocksByPage.removeAll()
             selectedBlockID = nil
         }
-        .onReceive(NotificationCenter.default.publisher(for: .gerbeeZoomCommand)) { note in
+        .onReceive(state.notifications.publisher(for: .gerbeeZoomCommand)) { note in
             guard state.isTextEditMode, let cmd = note.object as? AppState.ZoomCommand else { return }
             switch cmd {
             case .zoomIn: editorZoom = min(16.0, editorZoom * 1.25)
@@ -154,7 +167,7 @@ struct PDFTextEditorWorkspaceView: View {
 
             Spacer()
 
-            Toggle("清除旧字底稿", isOn: $removeUnderlyingText)
+            Toggle("清除旧字底稿", isOn: Binding(get: { state.textEditRemoveUnderlyingText }, set: { state.textEditRemoveUnderlyingText = $0 }))
                 .toggleStyle(.checkbox)
                 .font(.caption)
                 .help("开启后将本页底稿转为 300 DPI 图像并抹除被修改处原文字，防止搜索命中旧文字；关闭则保留整页矢量清晰度。")
