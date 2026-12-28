@@ -221,6 +221,47 @@ final class AIAssistantConfigTests: XCTestCase {
         XCTAssertTrue(s.title == "报告")
     }
 
+    /// 回归：分章概述的页码必须从标题里解析出来；解析不到时导出不得谎报「第 1 页」。
+    /// 修复前所有章节 pageIndex 硬编码为 0，导出的 Markdown 把每章都标成第 1 页。
+    func testSectionPageNumbersParsedAndNotFabricated() {
+        let raw = """
+        ## 分章概述
+        ### 第一章 公司概况（第 3 页）
+        介绍公司成立时间。
+        ### 第二章 财务数据 [p12]
+        给出全年营收数据。
+        ### 第三章 附录
+        未标注页码的章节。
+        """
+        let baseline = AISummary(title: "报告", abstract: "", sections: [], engine: .extractive)
+        let s = AIAssistantService.parseModelSummary(raw, title: "报告", pageCount: 20,
+                                                     engine: .localLLM, fallback: baseline)
+        let byHeading = Dictionary(uniqueKeysWithValues: s.sections.map { ($0.heading, $0) })
+
+        // 页码被正确解析（0 基索引）
+        XCTAssertEqual(byHeading["第一章 公司概况"]?.pageIndex, 2, "（第 3 页）应解析为索引 2")
+        XCTAssertEqual(byHeading["第二章 财务数据"]?.pageIndex, 11, "[p12] 应解析为索引 11")
+        // 标题里的页码标记必须被剥离
+        XCTAssertFalse(byHeading.keys.contains { $0.contains("第 3 页") }, "页码标记应从标题剥离")
+        XCTAssertFalse(byHeading.keys.contains { $0.contains("p12") }, "页码标记应从标题剥离")
+        // 未标注页码的章节保持 0，导出时不显示虚假页码
+        XCTAssertEqual(byHeading["第三章 附录"]?.pageIndex, 0)
+
+        let md = AIAssistantService.markdown(s)
+        XCTAssertTrue(md.contains("第一章 公司概况（第 3 页）"), "有页码时应显示：\(md)")
+        XCTAssertTrue(md.contains("第二章 财务数据（第 12 页）"))
+        XCTAssertFalse(md.contains("第三章 附录（第 1 页）"),
+                       "未标注页码的章节不得谎报第 1 页：\(md)")
+    }
+
+    /// 回归：模型幻觉的越界页码不得生成引用（否则 currentPageIndex 会被写成非法值）。
+    func testOutOfRangeCitationsAreDropped() {
+        let text = "【第 1 页】\n第一章内容。\n【第 2 页】\n第二章营收 1234 万元。"
+        // 第 99 页不存在
+        let cites = AIAssistantService.extractPageCitations(from: "见 [第1页] 与 [第99页]。", text: text)
+        XCTAssertEqual(cites.map(\.pageIndex), [0], "越界页码应被丢弃，只保留第 1 页")
+    }
+
     func testSplitIntoChunksAndCitations() {
         let long = (0..<40).map { "第\($0)段。" + String(repeating: "内容", count: 30) }.joined(separator: "\n")
         let chunks = AIAssistantService.splitIntoChunks(long, maxChars: 300)

@@ -385,7 +385,10 @@ public enum AIAssistantService {
         var out = "# \(summary.title) 摘要\n\n"
         out += "## 全文摘要\n\n\(summary.abstract)\n\n"
         for s in summary.sections {
-            out += "## \(s.heading)（第 \(s.pageIndex + 1) 页）\n\n\(s.summary)\n\n"
+            // pageIndex 为 0 且标题里没有页码时，说明模型未标注页码；
+            // 此时不显示「（第 1 页）」，避免把未知页码谎报成第 1 页。
+            let pageNote = s.pageIndex > 0 ? "（第 \(s.pageIndex + 1) 页）" : ""
+            out += "## \(s.heading)\(pageNote)\n\n\(s.summary)\n\n"
             for p in s.keyPoints { out += "- \(p)\n" }
             out += "\n"
         }
@@ -779,8 +782,8 @@ public extension AIAssistantService {
             - （3~6 条要点，每条一句话，保留关键数据）
             
             ## 分章概述
-            ### 章节标题
-            （该章节 1~2 句话概述；按文档原有逻辑分 3~6 个章节）
+            ### 章节标题（第N页）
+            （该章节 1~2 句话概述；按文档原有逻辑分 3~6 个章节；标题末尾必须用（第N页）标注该章起始页码，页码取自原文的【第 N 页】标记）
             
             ## 结论 / 建议
             （若有明确的结论、风险或建议则列出；没有则写「文档未提供明确结论」）
@@ -798,8 +801,8 @@ public extension AIAssistantService {
             - （3~6 条要点，保留关键数据）
             
             ## 分章概述
-            ### 章节标题
-            （1~2 句话概述）
+            ### 章节标题（第N页）
+            （1~2 句话概述；标题末尾必须用（第N页）标注该章起始页码，页码取自原文的【第 N 页】标记）
             
             ## 结论 / 建议
             （没有则写「文档未提供明确结论」）
@@ -945,16 +948,40 @@ public extension AIAssistantService {
         var mode = 0 // 0 前言 1 一句话总结 2 核心要点 3 分章概述 4 结论
         var currentHeading = ""
         var currentBody = ""
+        var currentPage = 0
         var conclusion = ""
+
+        /// 从「### 标题（第N页）」「### 标题 [pN]」「### 标题 第 N 页」里抽出页码，
+        /// 并把页码从标题中剥离。解析不到时返回 nil（调用方保持 0，导出时不再谎报「第 1 页」）。
+        func parseHeadingPage(_ raw: String) -> (heading: String, page: Int?) {
+            let pattern = try? NSRegularExpression(
+                pattern: #"[（(]\s*(?:第\s*(\d+)\s*页|p(\d+))\s*[）)]|\[\s*(?:第\s*(\d+)\s*页|p(\d+))\s*\]|第\s*(\d+)\s*页"#)
+            let ns = raw as NSString
+            guard let m = pattern?.firstMatch(in: raw, range: NSRange(location: 0, length: ns.length)) else {
+                return (raw, nil)
+            }
+            var page: Int?
+            for g in 1...5 {
+                let r = m.range(at: g)
+                if r.location != NSNotFound, let n = Int(ns.substring(with: r)), n > 0 {
+                    page = n
+                    break
+                }
+            }
+            let cleaned = raw.replacingOccurrences(of: ns.substring(with: m.range), with: "")
+                .trimmingCharacters(in: .whitespaces)
+            return (cleaned.isEmpty ? raw : cleaned, page)
+        }
 
         func flushSection() {
             let body = currentBody.trimmingCharacters(in: .whitespacesAndNewlines)
             if !currentHeading.isEmpty || !body.isEmpty {
                 sections.append(.init(heading: currentHeading.isEmpty ? "概述" : currentHeading,
-                                      pageIndex: 0, summary: body, keyPoints: []))
+                                      pageIndex: currentPage, summary: body, keyPoints: []))
             }
             currentHeading = ""
             currentBody = ""
+            currentPage = 0
         }
 
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -971,13 +998,17 @@ public extension AIAssistantService {
                     mode = 4; conclusion = ""
                 } else {
                     mode = 3
-                    currentHeading = h
+                    let parsed = parseHeadingPage(h)
+                    currentHeading = parsed.heading
+                    currentPage = max(0, (parsed.page ?? 1) - 1)
                 }
                 continue
             }
             if line.hasPrefix("### ") {
                 if mode == 3 { flushSection() }
-                currentHeading = String(line.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                let parsed = parseHeadingPage(String(line.dropFirst(4)).trimmingCharacters(in: .whitespaces))
+                currentHeading = parsed.heading
+                currentPage = max(0, (parsed.page ?? 1) - 1)
                 currentBody = ""
                 mode = 3
                 continue
@@ -1080,8 +1111,10 @@ public extension AIAssistantService {
         }
         var citations: [AIAnswer.Citation] = []
         let pageBlocks = parsePageBlocks(text)
-        for n in pageNumbers.prefix(5) {
-            let block = (n - 1 >= 0 && n - 1 < pageBlocks.count) ? pageBlocks[n - 1] : ""
+        // 模型可能幻觉出超出文档范围的页码；越界引用直接丢弃，
+        // 否则 pageIndex 会被写成非法值（缩略图高亮丢失、页码 HUD 显示不存在的页）。
+        for n in pageNumbers.prefix(5) where n >= 1 && n <= pageBlocks.count {
+            let block = pageBlocks[n - 1]
             let snippet = String(block.prefix(160))
             citations.append(.init(pageIndex: n - 1, snippet: snippet.isEmpty ? "第 \(n) 页" : snippet))
         }

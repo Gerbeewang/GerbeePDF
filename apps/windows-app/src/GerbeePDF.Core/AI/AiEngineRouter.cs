@@ -81,7 +81,15 @@ public static class AiEngineRouter
                     return new AiGenerateResult(text, AiEngineKindWin.ExternalApi);
                 }
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (OperationCanceledException oce)
+            {
+                // HttpClient 超时抛的 TaskCanceledException 也继承 OperationCanceledException，
+                // 但此时令牌并未被取消；必须报「超时」而不是当成用户取消（否则用户看到「已取消」却不知是网络问题）。
+                var msg = $"{EngineDisplayName(engine)}：请求超时（{oce.Message}）";
+                errors.Add(msg);
+                onError?.Invoke(msg);
+            }
             catch (Exception ex)
             {
                 var msg = $"{EngineDisplayName(engine)}：{ex.Message}";

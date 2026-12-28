@@ -41,6 +41,8 @@ struct AIAssistantSheet: View {
     /// 在途的问答 / 总结任务句柄，供「停止」按钮真正取消（否则停止后答案仍会被追加）。
     @State private var askTask: Task<Void, Never>?
     @State private var summaryTask: Task<Void, Never>?
+    /// 在途的文档文字提取任务；切换文档时必须取消，避免旧文档结果覆盖新文档。
+    @State private var extractTask: Task<Void, Never>?
 
     private let onboardingDoneKey = "GerbeePDF.ai.onboardingDone"
 
@@ -317,8 +319,12 @@ struct AIAssistantSheet: View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(Array(citations.enumerated()), id: \.offset) { _, c in
                 Button {
-                    state.currentPageIndex = c.pageIndex
-                    NotificationCenter.default.post(name: .gerbeeJumpToPage, object: c.pageIndex)
+                    // 钳制到文档实际页数内：模型幻觉的越界页码不得写入 currentPageIndex
+                    // （否则缩略图高亮丢失、页码 HUD 显示不存在的页）。
+                    let pageCount = state.document?.pageCount ?? 1
+                    let safe = min(max(0, c.pageIndex), max(0, pageCount - 1))
+                    state.currentPageIndex = safe
+                    NotificationCenter.default.post(name: .gerbeeJumpToPage, object: safe)
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "doc.text.magnifyingglass").font(.caption2)
@@ -520,19 +526,25 @@ struct AIAssistantSheet: View {
         loadingText = true
         loadingProgress = 0
         let password = state.currentPassword
-        Task.detached(priority: .userInitiated) {
+        // 取消上一次提取：否则切换文档时旧文档的提取结果可能后完成并覆盖 text，
+        // 导致随后提问把「旧文档全文」发送给在线 API（隐私风险）。
+        extractTask?.cancel()
+        extractTask = Task.detached(priority: .userInitiated) {
             do {
                 let result = try AIDocumentTextExtractor.extract(url: url, password: password,
                                                                   progress: { p in
                     Task { @MainActor in loadingProgress = p }
                 })
                 await MainActor.run {
+                    // 复核文档未切换且任务未被取消，才允许写回。
+                    guard state.documentURL == url, !Task.isCancelled else { return }
                     text = result
                     textSourceURL = url
                     loadingText = false
                 }
             } catch {
                 await MainActor.run {
+                    guard state.documentURL == url, !Task.isCancelled else { return }
                     loadingText = false
                     lastAIError = error.localizedDescription
                 }
@@ -656,9 +668,15 @@ struct AIAssistantSheet: View {
             }
             md += "\n<!-- 引擎：\(s.engine.displayName) -->\n"
         }
-        try? md.write(to: out, atomically: true, encoding: .utf8)
-        exportMessage = "总结已导出：\(out.lastPathComponent)"
-        state.showToast(exportMessage)
+        do {
+            try md.write(to: out, atomically: true, encoding: .utf8)
+            exportMessage = "总结已导出：\(out.lastPathComponent)"
+            state.showToast(exportMessage)
+        } catch {
+            // 写入失败（磁盘满、目录无写权限、外接盘已拔出）必须如实报错，不能仍提示成功。
+            exportMessage = "导出失败：\(error.localizedDescription)"
+            state.errorMessage = error.localizedDescription
+        }
     }
 
     private func writeBookmarks() {

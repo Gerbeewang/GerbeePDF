@@ -236,9 +236,16 @@ public static class AiDocumentSummarizer
             var citations = ExtractPageCitations(result.Text, normalized);
             return new AiAnswerResult(q, result.Text, citations, grounded, ToEngineKind(result.Engine));
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             return new AiAnswerResult(q, "已取消", [], false, AiEngineKind.Extractive);
+        }
+        catch (OperationCanceledException oce)
+        {
+            // 令牌未取消说明是超时而非用户取消：必须报出真实原因，不能静默显示「已取消」。
+            onError?.Invoke($"请求超时：{oce.Message}");
+            var fallbackPages = ParsePageBlocks(normalized);
+            return PdfAIAssistantService.AnswerLocal(fallbackPages, q, 4);
         }
         catch (Exception ex)
         {

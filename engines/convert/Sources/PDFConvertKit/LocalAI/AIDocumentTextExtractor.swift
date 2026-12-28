@@ -93,9 +93,10 @@ public enum AIDocumentTextExtractor {
         progress?(1.0)
 
         let orderedIndices = indices.filter { pages[$0] != nil }
-        // 没有可识别文字时返回空结果（不抛错），由 UI 提示"无可用文字"
-        let pageList = orderedIndices.map { pages[$0] ?? "" }
-        let full = orderedIndices.enumerated().map { offset, idx -> String in
+        // 契约：pages 下标 = 页索引。空页用 "" 占位，不能压缩，
+        // 否则调用方按 pages[pageIndex] 取页会拿到错页。
+        let pageList = (0..<total).map { pages[$0] ?? "" }
+        let full = orderedIndices.map { idx -> String in
             let text = pages[idx] ?? ""
             return "【第 \(idx + 1) 页】\n\(text)"
         }.joined(separator: "\n\n")
