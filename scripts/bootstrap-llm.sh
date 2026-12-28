@@ -35,8 +35,14 @@ fetch() {
     local name="$1" url="$2" digest="$3"
     if [ -f "$CACHE_DIR/$name" ]; then
         echo "==> 校验缓存 $name"
-        verify_sha256 "$CACHE_DIR/$name" "$digest"
-    else
+        # 缓存损坏时必须删除后重新下载；否则坏文件留在原地，
+        # 之后每次运行都在 `set -e` 下校验失败退出，用户只能手动清缓存才能恢复。
+        if ! verify_sha256 "$CACHE_DIR/$name" "$digest"; then
+            echo "==> 缓存损坏，删除后重新下载: $name" >&2
+            rm -f "$CACHE_DIR/$name"
+        fi
+    fi
+    if [ ! -f "$CACHE_DIR/$name" ]; then
         echo "==> 下载 $name"
         curl --fail --location --retry 3 --connect-timeout 20 --max-time 900 \
             --proto '=https' --proto-redir '=https' \
@@ -91,13 +97,16 @@ copy_arch arm64 "$ARM"
 copy_arch x64 "$X64"
 
 # 架构与关键头文件校验
+# 注意：lipo 的语法是 `lipo <input_file> -verify_arch <arch_type>`。旧写法
+# `lipo -verify_arch arm64 "$lib"` 在新版 macOS 上被容忍，但 Xcode 16 的 lipo
+# 会报 "unknown architecture specification flag" 并直接失败（GitHub Actions 上必然触发）。
 for lib in "$VENDOR_DIR/lib-arm64/"*.dylib; do
     if [ -L "$lib" ]; then continue; fi
-    lipo -verify_arch arm64 "$lib"
+    lipo "$lib" -verify_arch arm64
 done
 for lib in "$VENDOR_DIR/lib-x64/"*.dylib; do
     if [ -L "$lib" ]; then continue; fi
-    lipo -verify_arch x86_64 "$lib"
+    lipo "$lib" -verify_arch x86_64
 done
 test -s "$VENDOR_DIR/include/llama.h"
 test -s "$VENDOR_DIR/include/ggml/ggml-backend.h"
