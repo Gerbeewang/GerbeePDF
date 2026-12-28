@@ -138,6 +138,39 @@ final class AIAssistantConfigTests: XCTestCase {
         XCTAssertFalse(store.uploadConfirmed)
     }
 
+    /// 回归：上传确认必须按服务商隔离。
+    /// 修复前是全局单一标记——为 OpenAI 确认过一次后，新增任何服务商都不再弹确认，
+    /// 文档全文会在未经确认的情况下发往新的第三方。
+    @MainActor
+    func testUploadConfirmationIsPerProvider() throws {
+        let suite = "GerbeePDF.tests.perProvider.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = "com.gerbeepdf.tests.perProvider.\(UUID().uuidString)"
+        let store = AIProviderStore(defaults: defaults, keychainService: service)
+        defer { for p in store.configs { store.deleteAPIKey(for: p) } }
+
+        let p1 = AIAPIProvider(name: "OpenAI", baseURL: "https://api.openai.com/v1", modelID: "gpt-4o-mini")
+        let p2 = AIAPIProvider(name: "DeepSeek", baseURL: "https://api.deepseek.com/v1", modelID: "deepseek-chat")
+        try store.store(p1, apiKey: "sk-1")
+        try store.store(p2, apiKey: "sk-2")
+
+        XCTAssertFalse(store.uploadConfirmed(for: p1), "默认未确认")
+        XCTAssertFalse(store.uploadConfirmed(for: p2), "默认未确认")
+
+        store.confirmUpload(for: p1)
+        XCTAssertTrue(store.uploadConfirmed(for: p1), "p1 已确认")
+        XCTAssertFalse(store.uploadConfirmed(for: p2), "p2 必须仍需确认——新增服务商不得沿用旧确认")
+
+        // 旧版全局确认对所有 provider 生效（兼容升级用户）
+        store.confirmUpload()
+        XCTAssertTrue(store.uploadConfirmed(for: p2), "全局确认后 p2 也视为已确认")
+
+        store.resetUploadConfirmation()
+        XCTAssertFalse(store.uploadConfirmed(for: p2), "重置全局标记后 p2 回到未确认")
+        XCTAssertTrue(store.uploadConfirmed(for: p1), "p1 的按 provider 确认不受影响")
+    }
+
     func testProviderEndpointAndModelsURL() {
         let p = AIAPIProvider(name: "x", baseURL: "https://api.example.com/v1/", modelID: "m")
         XCTAssertEqual(p.endpoint?.absoluteString, "https://api.example.com/v1/chat/completions")

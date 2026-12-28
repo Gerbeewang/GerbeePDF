@@ -133,7 +133,7 @@ public enum AIEngineRouter {
             localModelInstalled: registry.selectedModel != nil,
             apiProviderName: provider?.name,
             apiReady: provider.map { store.isReady($0) } ?? false,
-            uploadConfirmed: store.uploadConfirmed
+            uploadConfirmed: provider.map { store.uploadConfirmed(for: $0) } ?? false
         )
     }
 
@@ -144,7 +144,9 @@ public enum AIEngineRouter {
         let registry = LLMModelRegistry.shared
         let store = AIProviderStore.shared
         let provider = providerID.flatMap { store.config(id: $0) } ?? store.defaultConfig
-        let apiReady = store.uploadConfirmed && (provider.map { store.isReady($0) } ?? false)
+        // 按 provider 判断确认状态：新增服务商必须重新确认上传，不能沿用旧服务商的确认。
+        let apiReady = (provider.map { store.uploadConfirmed(for: $0) } ?? false)
+            && (provider.map { store.isReady($0) } ?? false)
         let localReady = registry.selectedModel != nil
 
         switch preference {
@@ -221,7 +223,8 @@ public enum AIEngineRouter {
             let store = AIProviderStore.shared
             let provider = providerID.flatMap { store.config(id: $0) } ?? store.defaultConfig
             let key = provider.flatMap { store.apiKey(for: $0) }
-            return (provider, key, store.uploadConfirmed, store)
+            let confirmed = provider.map { store.uploadConfirmed(for: $0) } ?? false
+            return (provider, key, confirmed, store)
         }
         guard let provider = snapshot.provider else { throw AIEngineError.apiNotConfigured }
         guard snapshot.confirmed else { throw AIEngineError.apiNeedsUploadConfirmation }

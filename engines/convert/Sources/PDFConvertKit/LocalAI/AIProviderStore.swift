@@ -283,13 +283,33 @@ public final class AIProviderStore: ObservableObject {
 
     // MARK: 上传确认门禁
 
+    /// 旧版全局单一标记（保留读写以兼容升级用户）。
+    /// 新逻辑按 provider 记录：用户为 OpenAI 确认过一次后，新增任何服务商都必须重新确认，
+    /// 否则文档全文会在未经确认的情况下发往新的第三方。
     public var uploadConfirmed: Bool {
         get { defaults.bool(forKey: Self.confirmKey) }
         set { defaults.set(newValue, forKey: Self.confirmKey) }
     }
 
+    private static func confirmKey(for id: UUID) -> String {
+        "\(confirmKey).\(id.uuidString)"
+    }
+
+    /// 该服务商是否已确认上传（旧版全局确认视为已确认，兼容升级用户）。
+    public func uploadConfirmed(for provider: AIAPIProvider) -> Bool {
+        defaults.bool(forKey: Self.confirmKey(for: provider.id)) || uploadConfirmed
+    }
+
+    public func confirmUpload(for provider: AIAPIProvider) {
+        defaults.set(true, forKey: Self.confirmKey(for: provider.id))
+    }
+
     public func confirmUpload() { uploadConfirmed = true }
     public func resetUploadConfirmation() { uploadConfirmed = false }
+
+    public func resetUploadConfirmation(for provider: AIAPIProvider) {
+        defaults.removeObject(forKey: Self.confirmKey(for: provider.id))
+    }
 
     /// 配置齐全 + 已保存 Key 才算就绪（本地 Ollama 等免 Key 服务除外）
     public func isReady(_ provider: AIAPIProvider) -> Bool {

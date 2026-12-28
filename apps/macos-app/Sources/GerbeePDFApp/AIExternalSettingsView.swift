@@ -83,7 +83,11 @@ struct AIExternalSettingsView: View {
         .alert("确认启用在线 API？", isPresented: $showUploadConfirm) {
             Button("取消", role: .cancel) {}
             Button("同意并启用") {
-                providerStore.confirmUpload()
+                if let cur = providerStore.defaultConfig {
+                    providerStore.confirmUpload(for: cur)
+                } else {
+                    providerStore.confirmUpload()
+                }
                 enginePreference = .api
                 enginePreference.savePreference()
             }
@@ -105,7 +109,8 @@ struct AIExternalSettingsView: View {
                 Picker("默认 AI 引擎", selection: Binding(
                     get: { enginePreference },
                     set: { newValue in
-                        if newValue == .api && !providerStore.uploadConfirmed {
+                        let cur = providerStore.defaultConfig
+                        if newValue == .api && !(cur.map { providerStore.uploadConfirmed(for: $0) } ?? false) {
                             showUploadConfirm = true
                             return
                         }

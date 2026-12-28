@@ -101,7 +101,12 @@ struct AIAssistantSheet: View {
                 pendingSwitchToAPI = false
             }
             Button("同意并启用") {
-                providerStore.confirmUpload()
+                // 只确认当前选中的服务商；新增其他服务商仍需重新确认。
+                if let cur = providerID.flatMap({ providerStore.config(id: $0) }) ?? providerStore.defaultConfig {
+                    providerStore.confirmUpload(for: cur)
+                } else {
+                    providerStore.confirmUpload()
+                }
                 pendingSwitchToAPI = false
                 applyEngineSwitch(to: .api)
             }
@@ -217,7 +222,9 @@ struct AIAssistantSheet: View {
     }
 
     private func switchEngine(to newValue: AIEnginePreference) {
-        if newValue == .api && !providerStore.uploadConfirmed {
+        // 按当前选中的服务商判断是否已确认上传（新增服务商必须重新确认）。
+        let currentProvider = providerID.flatMap { providerStore.config(id: $0) } ?? providerStore.defaultConfig
+        if newValue == .api && !(currentProvider.map { providerStore.uploadConfirmed(for: $0) } ?? false) {
             if providerStore.defaultConfig == nil {
                 lastAIError = "还没有 API 配置，请先在「AI 设置」中添加并填写 API Key。"
                 return
