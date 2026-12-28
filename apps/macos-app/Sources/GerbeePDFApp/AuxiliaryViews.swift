@@ -389,15 +389,22 @@ struct SettingsView: View {
     @EnvironmentObject var updater: UpdateChecker
     @Environment(\.dismiss) private var dismiss
 
+    private enum Tab: Hashable { case general, appearance, shortcuts, ai, finder, update }
+    @State private var selectedTab: Tab = .general
+
     var body: some View {
-        TabView {
-            generalTab.tabItem { Label("通用", systemImage: "gearshape") }
-            appearanceTab.tabItem { Label("外观", systemImage: "circle.lefthalf.filled") }
-            aiTab.tabItem { Label("AI 助手", systemImage: "sparkles") }
-            finderTab.tabItem { Label("访达扩展", systemImage: "contextualmenu.and.cursorarrow") }
-            updateTab.tabItem { Label("更新", systemImage: "arrow.triangle.2.circlepath") }
+        TabView(selection: $selectedTab) {
+            generalTab.tabItem { Label("通用", systemImage: "gearshape") }.tag(Tab.general)
+            appearanceTab.tabItem { Label("外观", systemImage: "circle.lefthalf.filled") }.tag(Tab.appearance)
+            shortcutsTab.tabItem { Label("快捷键", systemImage: "keyboard") }.tag(Tab.shortcuts)
+            aiTab.tabItem { Label("AI 助手", systemImage: "sparkles") }.tag(Tab.ai)
+            finderTab.tabItem { Label("访达扩展", systemImage: "contextualmenu.and.cursorarrow") }.tag(Tab.finder)
+            updateTab.tabItem { Label("更新", systemImage: "arrow.triangle.2.circlepath") }.tag(Tab.update)
         }
         .padding(18)
+        .onReceive(NotificationCenter.default.publisher(for: .gerbeeOpenSettings)) { note in
+            if let tab = note.object as? String, tab == "shortcuts" { selectedTab = .shortcuts }
+        }
     }
 
     private var generalTab: some View {
@@ -431,6 +438,10 @@ struct SettingsView: View {
                 .font(.caption).foregroundStyle(.secondary)
             Spacer()
         }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var shortcutsTab: some View {
+        ShortcutSettingsView()
     }
 
     private var aiTab: some View {

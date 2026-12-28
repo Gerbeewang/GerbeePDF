@@ -7,6 +7,8 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using GerbeePDF.Core;
+using GerbeePDF.Desktop.Controls;
+using GerbeePDF.Desktop.Hotkeys;
 using GerbeePDF.Ocr;
 
 namespace GerbeePDF.Desktop.Dialogs;
@@ -24,7 +26,7 @@ internal static class SettingsAndAboutDialogs
 {
     public static void ShowSettingsWindow(Window owner, AppUserPreferences prefs, int initialTabIndex = 0)
     {
-        var win = DialogHelpers.CreateDialog(owner, "GerbeePDF 设置", 580, 470);
+        var win = DialogHelpers.CreateDialog(owner, "GerbeePDF 设置", 720, 600, resizable: true);
         var tabs = new TabControl { Margin = new Thickness(0, 4, 0, 0) };
 
         // Tab 1: 通用
@@ -182,7 +184,12 @@ internal static class SettingsAndAboutDialogs
         updPanel.Children.Add(updBtnRow);
         tabs.Items.Add(new TabItem { Header = "检查更新", Content = updPanel });
 
-        tabs.SelectedIndex = Math.Clamp(initialTabIndex, 0, 2);
+        // Tab 4: 快捷键（老板键 + 全功能自定义快捷键，默认全部为空）
+        var shortcutsTab = BuildShortcutsTab(win);
+
+        tabs.Items.Add(new TabItem { Header = "快捷键", Content = shortcutsTab });
+
+        tabs.SelectedIndex = Math.Clamp(initialTabIndex, 0, 3);
 
         var close = DialogHelpers.MakePrimaryButton("保存并关闭", (_, _) =>
         {
@@ -198,6 +205,234 @@ internal static class SettingsAndAboutDialogs
             [close],
             scrollableBody: false);
         win.ShowDialog();
+    }
+
+    // MARK: - #28 自定义快捷键 + 老板键 Tab
+
+    private static Action? _activeShortcutsRefresh;
+
+    /// <summary>快捷键配置变更时（含老板键注册结果）刷新当前打开的设置窗口快捷键页。</summary>
+    public static void NotifyShortcutsChanged()
+    {
+        _activeShortcutsRefresh?.Invoke();
+    }
+
+    private static UIElement BuildShortcutsTab(Window owner)
+    {
+        var root = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
+
+        // 顶部：老板键区（单独区域）
+        var top = new StackPanel();
+        var bossHeader = new TextBlock
+        {
+            Text = "隐藏/显示窗口（老板键）",
+            FontWeight = FontWeights.Bold,
+            FontSize = 14,
+            Margin = new Thickness(0, 0, 0, 4)
+        };
+        var bossHint = new TextBlock
+        {
+            Text = "全局热键 · 任意应用中按一下隐藏窗口，再按一下恢复显示；也可点击系统托盘图标恢复。默认不预设，由你自行录制。",
+            Foreground = Brushes.DimGray,
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 11.5,
+            Margin = new Thickness(0, 0, 0, 6)
+        };
+        var bossStatus = new TextBlock
+        {
+            Foreground = new SolidColorBrush(Color.FromRgb(200, 40, 40)),
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 2, 0, 0)
+        };
+        ShortcutRecorderControl? bossRecorder = null;
+        bossRecorder = new ShortcutRecorderControl
+        {
+            Placeholder = "未设置（推荐 Ctrl+Alt+H）",
+            Chord = CommandShortcutService.Local.BossKey,
+            OnCommit = chord =>
+            {
+                var result = CommandShortcutService.Local.SetBossKey(chord);
+                if (result.Status == ShortcutMutationStatus.Conflict)
+                {
+                    var answer = MessageBox.Show(owner,
+                        $"「{chord!.DisplayString}」已分配给『{result.ConflictingTitle}』。\n是否取消对方的绑定并替换为老板键？",
+                        "快捷键冲突", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                    if (answer == MessageBoxResult.Yes)
+                        result = CommandShortcutService.Local.SetBossKey(chord, replaceConflicts: true);
+                    else
+                        return ShortcutMutationResult.Ok();
+                }
+                if (result.Status == ShortcutMutationStatus.Success)
+                {
+                    if (bossRecorder is not null) bossRecorder.Chord = CommandShortcutService.Local.BossKey;
+                    RefreshBossStatus();
+                }
+                return result;
+            }
+        };
+        void RefreshBossStatus()
+        {
+            if (bossRecorder is not null) bossRecorder.Chord = CommandShortcutService.Local.BossKey;
+            // 通过主窗口查看注册状态（失败原因）
+            var status = (owner as MainWindow)?.BossKeyStatusMessage
+                         ?? (System.Windows.Application.Current?.MainWindow as MainWindow)?.BossKeyStatusMessage;
+            bossStatus.Text = status ?? "";
+        }
+        RefreshBossStatus();
+        top.Children.Add(bossHeader);
+        top.Children.Add(bossHint);
+        top.Children.Add(bossRecorder);
+        top.Children.Add(bossStatus);
+
+        var bottomBar = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
+        var searchBox = DialogHelpers.MakeTextBox("", 180);
+        searchBox.ToolTip = "搜索功能名称 / 动作 ID / 当前快捷键";
+        var resetRecBtn = DialogHelpers.MakeSecondaryButton("恢复推荐键位…", (_, _) =>
+        {
+            var choice = MessageBox.Show(owner,
+                "恢复推荐键位只写入常规推荐键位（如 Ctrl+O / Ctrl+S / Ctrl+Z / Ctrl+P 等），不会预设老板键。\n\n是：覆盖当前全部动作绑定；否：仅补充尚未设置的项。",
+                "恢复推荐键位", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+            if (choice == MessageBoxResult.Cancel) return;
+            if (choice == MessageBoxResult.Yes)
+            {
+                CommandShortcutService.Local.ApplyRecommendedBindings();
+            }
+            else
+            {
+                var bossCanon = CommandShortcutService.Local.BossKey?.CanonicalId;
+                foreach (var (id, chord) in CommandShortcutService.Local.RecommendedFillOnly())
+                {
+                    if (chord.CanonicalId == bossCanon) continue;
+                    CommandShortcutService.Local.SetBinding(chord, id);
+                }
+            }
+        });
+        resetRecBtn.Margin = new Thickness(0, 0, 8, 0);
+        var resetAllBtn = DialogHelpers.MakeSecondaryButton("清空全部", (_, _) =>
+        {
+            CommandShortcutService.Local.ResetAll();
+        });
+        bottomBar.Children.Add(new TextBlock { Text = "搜索", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
+        bottomBar.Children.Add(searchBox);
+        bottomBar.Children.Add(new Border { Width = 12 });
+        bottomBar.Children.Add(resetRecBtn);
+        bottomBar.Children.Add(resetAllBtn);
+
+        // 列表区：按分类展示全部动作（滚屏）
+        var listPanel = new StackPanel();
+        var listScroll = new ScrollViewer
+        {
+            Content = listPanel,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Padding = new Thickness(0, 6, 6, 0)
+        };
+        DockPanel.SetDock(top, Dock.Top);
+        DockPanel.SetDock(bottomBar, Dock.Bottom);
+        root.Children.Add(top);
+        root.Children.Add(bottomBar);
+        root.Children.Add(listScroll);
+
+        void RebuildActions()
+        {
+            listPanel.Children.Clear();
+            var query = searchBox.Text.Trim().ToLowerInvariant();
+            foreach (var (category, defs) in CommandRegistry.GroupedByCategory())
+            {
+                var filtered = defs.Where(d =>
+                    query.Length == 0
+                    || d.Title.ToLowerInvariant().Contains(query)
+                    || d.Detail.ToLowerInvariant().Contains(query)
+                    || d.IdString.ToLowerInvariant().Contains(query)
+                    || (CommandShortcutService.Local.DisplayString(d.Id)?.ToLowerInvariant().Contains(query) ?? false)).ToList();
+                if (filtered.Count == 0) continue;
+                listPanel.Children.Add(new TextBlock
+                {
+                    Text = $"{category}（{filtered.Count} 项）",
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(Color.FromRgb(90, 96, 108)),
+                    Margin = new Thickness(0, 10, 0, 4)
+                });
+                foreach (var def in filtered)
+                {
+                    var row = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                    info.Children.Add(new TextBlock
+                    {
+                        Text = def.Title + (def.RequiresDocument ? "  （需打开文档）" : ""),
+                        FontSize = 12.5,
+                        FontWeight = FontWeights.Medium
+                    });
+                    info.Children.Add(new TextBlock { Text = def.Detail, FontSize = 11, Foreground = Brushes.Gray, TextTrimming = TextTrimming.CharacterEllipsis });
+                    ShortcutRecorderControl? recorder = null;
+                    recorder = new ShortcutRecorderControl
+                    {
+                        Chord = CommandShortcutService.Local.Binding(def.Id),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        OnCommit = chord =>
+                        {
+                            var result = chord is null
+                                ? CommitClear(def.Id)
+                                : CommandShortcutService.Local.SetBinding(chord, def.Id);
+                            if (result.Status == ShortcutMutationStatus.Conflict)
+                            {
+                                var answer = MessageBox.Show(owner,
+                                    $"「{chord!.DisplayString}」已分配给『{result.ConflictingTitle}』。\n是否取消对方的绑定并替换为当前动作？",
+                                    "快捷键冲突", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                                if (answer == MessageBoxResult.Yes)
+                                    result = CommandShortcutService.Local.SetBinding(chord, def.Id, replaceConflicts: true);
+                                else
+                                    return ShortcutMutationResult.Ok();
+                            }
+                            if (result.Status == ShortcutMutationStatus.Success && recorder is not null)
+                                recorder.Chord = CommandShortcutService.Local.Binding(def.Id);
+                            return result;
+                        }
+                    };
+                    Grid.SetColumn(info, 0);
+                    Grid.SetColumn(recorder, 1);
+                    row.Children.Add(info);
+                    row.Children.Add(recorder);
+                    listPanel.Children.Add(row);
+                }
+            }
+            if (listPanel.Children.Count == 0)
+            {
+                listPanel.Children.Add(new TextBlock { Text = "没有匹配的功能", Foreground = Brushes.Gray, Margin = new Thickness(0, 20, 0, 0) });
+            }
+        }
+        static ShortcutMutationResult CommitClear(CommandId id)
+        {
+            CommandShortcutService.Local.ClearBinding(id);
+            return ShortcutMutationResult.Ok();
+        }
+
+        searchBox.TextChanged += (_, _) => RebuildActions();
+        CommandShortcutService.Local.Changed += OnServiceChanged;
+        void OnServiceChanged()
+        {
+            // 等录制控件结束当前按键处理后再重建列表，避免在事件回调中销毁正在使用的控件
+            owner.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
+            {
+                RebuildActions();
+                RefreshBossStatus();
+            }));
+        }
+        owner.Closed += (_, _) =>
+        {
+            CommandShortcutService.Local.Changed -= OnServiceChanged;
+            _activeShortcutsRefresh = null;
+        };
+        _activeShortcutsRefresh = () =>
+        {
+            RebuildActions();
+            RefreshBossStatus();
+        };
+        RebuildActions();
+        return root;
     }
 
     public static void ShowAboutWindow(Window owner, AppUserPreferences prefs)

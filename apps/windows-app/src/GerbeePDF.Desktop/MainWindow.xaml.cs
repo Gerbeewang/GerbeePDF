@@ -78,6 +78,13 @@ public partial class MainWindow : FluentWindow
         get => ActiveTab?.SidebarVisible ?? true;
         set { if (ActiveTab is not null) ActiveTab.SidebarVisible = value; }
     }
+
+    // #28 自定义快捷键 + 老板键
+    private readonly Hotkeys.ShortcutDispatcher _shortcutDispatcher;
+    private readonly Hotkeys.GlobalHotKeyManager _bossHotKey = new();
+    private readonly Hotkeys.WindowVisibilityController _visibility;
+    private bool _shortcutInitialized;
+    private string? _bossKeyError;
     private bool _isBusy;
 
     // 抓手平移画布状态
@@ -192,6 +199,12 @@ public partial class MainWindow : FluentWindow
         TabItemsPanel.Drop += OnTabStripDrop;
         RebuildTabStrip();
         UpdateChromeState();
+
+        // #28 自定义快捷键 + 老板键（初始化；老板键全局热键在 OnSourceInitialized 挂接）
+        _visibility = new Hotkeys.WindowVisibilityController(this);
+        _shortcutDispatcher = new Hotkeys.ShortcutDispatcher(this);
+        _bossHotKey.Pressed = () => _visibility.Toggle();
+        CommandShortcutService.Local.Changed += OnShortcutConfigChanged;
     }
 
     // MARK: - #30 多标签栏与标签切换
@@ -640,6 +653,170 @@ public partial class MainWindow : FluentWindow
         return true;
     }
 
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        InitializeShortcuts();
+    }
+
+    // MARK: - #28 快捷键 / 老板键接线
+
+    /// <summary>当前是否有可用于快捷键的文档上下文（无文档时需文档的动作不执行）。</summary>
+    internal bool HasDocumentForShortcut => _session.HasDocument;
+
+    /// <summary>窗口加载后初始化：挂接老板键全局热键（读取持久化配置）并绑定全屏状态桥。</summary>
+    public void InitializeShortcuts()
+    {
+        if (_shortcutInitialized) return;
+        _shortcutInitialized = true;
+        _bossHotKey.Attach(this);
+        _visibility.BindFullScreen(
+            () => _isFullScreen,
+            () => { if (_isFullScreen) ToggleFullScreen(); },
+            () => { if (!_isFullScreen) ToggleFullScreen(); });
+        ReapplyBossKey();
+        AttachShortcutOwner();
+    }
+
+    private void AttachShortcutOwner()
+    {
+        // 单实例转发来的新参数 / 重新激活时，清理隐藏标记（确保任务栏/托盘恢复一致）
+        Activated += (_, _) => _visibility.NoteExternallyShown();
+    }
+
+    private void OnShortcutConfigChanged()
+    {
+        Dispatcher.BeginInvoke(() =>
+        {
+            ReapplyBossKey();
+            SettingsAndAboutDialogs.NotifyShortcutsChanged();
+        });
+    }
+
+    private void ReapplyBossKey()
+    {
+        var chord = CommandShortcutService.Local.BossKey;
+        if (chord is null)
+        {
+            _bossHotKey.Unregister();
+            _bossKeyError = null;
+            return;
+        }
+        _bossKeyError = _bossHotKey.Register(chord);
+    }
+
+    /// <summary>老板键状态文本（设置页展示注册失败原因，如被其他程序占用）。</summary>
+    internal string? BossKeyStatusMessage => CommandShortcutService.Local.BossKey is null ? null : _bossKeyError;
+
+    /// <summary>执行动作（快捷键 / 分配器统一入口）；返回是否实际执行。</summary>
+    internal bool DispatchCommand(CommandId id)
+    {
+        var def = CommandRegistry.Definition(id);
+        if (def is { RequiresDocument: true } && !_session.HasDocument) return false;
+        var routed = new RoutedEventArgs();
+        switch (id)
+        {
+            case CommandId.FileOpen: OnOpenClick(this, routed); return true;
+            case CommandId.FileMerge: OnMergeClick(this, routed); return true;
+            case CommandId.FileRename: OnRenameClick(this, routed); return true;
+            case CommandId.FileSplit: OnSplitClick(this, routed); return true;
+            case CommandId.FileExportImages: OnExportImagesClick(this, routed); return true;
+            case CommandId.FileCompress: OnCompressClick(this, routed); return true;
+            case CommandId.FileSave: return PerformSave(saveAs: false);
+            case CommandId.FileSaveAs: return PerformSave(saveAs: true);
+            case CommandId.FilePrint: OnPrintClick(this, routed); return true;
+            case CommandId.FileImportDocument: OnImportDocumentClick(this, routed); return true;
+            case CommandId.FileRepair: OnRepairClick(this, routed); return true;
+
+            case CommandId.EditUndo: OnUndoClick(this, routed); return true;
+            case CommandId.EditRedo: OnRedoClick(this, routed); return true;
+            case CommandId.EditTextToggle: OnEditTextClick(this, routed); return true;
+
+            case CommandId.PageOrganizerMode: OnSwitchOrganizerClick(this, routed); return true;
+            case CommandId.ViewReaderMode: OnSwitchReaderClick(this, routed); return true;
+            case CommandId.PageSelectAll: OnOrgSelectAllClick(this, routed); return true;
+            case CommandId.PageClearSelection: OnOrgClearSelectionClick(this, routed); return true;
+            case CommandId.PageRotate90: OnOrgRotateSelectedClick(this, routed); return true;
+            case CommandId.PageExtract: OnOrgExtractSelectedClick(this, routed); return true;
+            case CommandId.PageDelete: OnOrgDeleteSelectedClick(this, routed); return true;
+            case CommandId.PagePrev: OnPrevPageClick(this, routed); return true;
+            case CommandId.PageNext: OnNextPageClick(this, routed); return true;
+            case CommandId.ViewZoomIn: OnZoomInClick(this, routed); return true;
+            case CommandId.ViewZoomOut: OnZoomOutClick(this, routed); return true;
+            case CommandId.ViewZoomActual:
+                if (_isTextEditMode) TextEditorControl.SetEditorZoom(1.0);
+                else SetZoom(1.0);
+                return true;
+            case CommandId.ViewZoomFitPage: OnZoomFitPageClick(this, routed); return true;
+            case CommandId.ViewZoomFitWidth: OnZoomFitWidthClick(this, routed); return true;
+            case CommandId.ViewToggleHandPan: OnToggleHandToolClick(this, routed); return true;
+            case CommandId.ViewCycleDisplayMode:
+                CycleDisplayFilter();
+                return true;
+            case CommandId.ViewSearchNext: OnSearchNextClick(this, routed); return true;
+            case CommandId.ViewSearchPrev: OnSearchPrevClick(this, routed); return true;
+            case CommandId.ViewSearchClear: OnSearchClearClick(this, routed); return true;
+
+            case CommandId.AppSettings: OnSettingsClick(this, routed); return true;
+            case CommandId.AppAbout: OnAboutClick(this, routed); return true;
+            case CommandId.AppCheckUpdate:
+                SettingsAndAboutDialogs.ShowSettingsWindow(this, _prefs, initialTabIndex: 2);
+                return true;
+            case CommandId.AppExplorerMenu: OnExplorerMenuClick(this, routed); return true;
+            case CommandId.AppAiAssistant: OnAiAssistantClick(this, routed); return true;
+            case CommandId.AppMoreTools: OnMoreToolsClick(this, routed); return true;
+        }
+
+        if (id == CommandId.MoreAnnotation)
+        {
+            OnAnnotateClick(this, routed);
+            return true;
+        }
+        if (id == CommandId.MoreAppearance)
+        {
+            var next = V1FeatureDialogs.ShowAppearanceDialog(this);
+            if (next is not null)
+            {
+                if (_session.ActiveWorkingPath is not null) BuildReaderPages();
+                SetStatus($"外观已更新：{next.Theme} / 页面滤镜：{next.PdfMode}");
+            }
+            return true;
+        }
+        if (id == CommandId.MoreRepairV1)
+        {
+            V1FeatureDialogs.ShowRepairV1Dialog(this, _session.ActiveWorkingPath, _session.CurrentPassword);
+            return true;
+        }
+        if (id == CommandId.AppBatchWorkflowV1)
+        {
+            V1FeatureDialogs.ShowBatchWorkflowV1Dialog(this, _session.ActiveWorkingPath, _session.CurrentPassword);
+            return true;
+        }
+        // 「更多」工具 / 其余动作统一复用现有 DispatchMoreTool（MoreToolShortcutMap 覆盖全部 40 项）
+        if (Hotkeys.MoreToolShortcutMap.TryMap(id, out var moreAction))
+        {
+            DispatchMoreTool(moreAction);
+            return true;
+        }
+        return false;
+    }
+
+    private void CycleDisplayFilter()
+    {
+        var cur = PdfAppearanceService.Load();
+        var nextMode = cur.PdfMode switch
+        {
+            PdfDisplayFilterMode.Original => PdfDisplayFilterMode.Inverted,
+            PdfDisplayFilterMode.Inverted => PdfDisplayFilterMode.Grayscale,
+            PdfDisplayFilterMode.Grayscale => PdfDisplayFilterMode.PaperGray,
+            _ => PdfDisplayFilterMode.Original,
+        };
+        var next = new AppearanceSettings { Theme = cur.Theme, PdfMode = nextMode };
+        PdfAppearanceService.Save(next);
+        if (_session.ActiveWorkingPath is not null) BuildReaderPages();
+        SetStatus($"页面显示模式已切换：{nextMode}");
+    }
+
     // MARK: - 外部命令行 / 资源管理器右键菜单入口
 
     public void HandleExternalArgs(string[] args)
@@ -762,6 +939,11 @@ public partial class MainWindow : FluentWindow
         _renderCts?.Cancel();
         _thumbCts?.Cancel();
         TextEditorControl.ResetState();
+        // #28：解绑快捷键与全局热键
+        CommandShortcutService.Local.Changed -= OnShortcutConfigChanged;
+        _bossHotKey.Dispose();
+        _visibility.Dispose();
+        // #30：逐个标签清理临时目录与资源（含标签自己的 Session）
         foreach (var tab in Workspace.Tabs.ToList())
         {
             foreach (var dir in tab.DragExtractTempDirs)
@@ -771,6 +953,7 @@ public partial class MainWindow : FluentWindow
             tab.DragExtractTempDirs.Clear();
             tab.Dispose();
         }
+        CleanupDragTempDirs();
         Workspace.Tabs.Clear();
         Workspace.ActiveTab = null;
         WorkspaceWindowRegistry.Shared.Unregister(this);
@@ -3377,6 +3560,7 @@ public partial class MainWindow : FluentWindow
         var shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
         var inTextInput = Keyboard.FocusedElement is TextBoxBase;
 
+        // 顶层固定阅读交互键（不属于可自定义的功能快捷键）：
         if (e.Key == Key.F11)
         {
             ToggleFullScreen();
@@ -3406,100 +3590,48 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
-        if (!ctrl) return;
+        // #30 标签页固定导航键（与 #28 可自定义快捷键共存：固定键在查表之前处理，不进入快捷键表）
+        if (ctrl)
+        {
+            if (e.Key == Key.Tab)
+            {
+                if (shift) Workspace.SelectPrevious();
+                else Workspace.SelectNext();
+                e.Handled = true;
+                return;
+            }
+            if (e.Key == Key.T && !shift)
+            {
+                OnNewTabClick(this, new RoutedEventArgs());
+                e.Handled = true;
+                return;
+            }
+            if (e.Key == Key.W && !shift)
+            {
+                if (ActiveTab is not null) CloseTabWithConfirm(ActiveTab);
+                e.Handled = true;
+                return;
+            }
+            // #31 Ctrl+Shift+P：批量打印（独立新通道，无文档也可用；不影响 #28 快捷键表）
+            if (e.Key == Key.P && shift)
+            {
+                OnBatchPrintClick(this, new RoutedEventArgs());
+                e.Handled = true;
+                return;
+            }
+        }
 
-        // #30 标签页快捷键
-        if (e.Key == Key.Tab)
+        // #28：所有功能快捷键统一查表分发（默认全部为空，绝不保留旧硬编码键位）。
+        // 使用物理键转换后的 KeyChord 与 CommandShortcutService.Local 精确匹配；文本框内放行文本编辑键。
+        if (_shortcutDispatcher.TryHandleKeyDown(e))
         {
-            if (shift) Workspace.SelectPrevious();
-            else Workspace.SelectNext();
-            e.Handled = true;
-            return;
-        }
-        if (e.Key == Key.T && !shift)
-        {
-            OnNewTabClick(this, new RoutedEventArgs());
-            e.Handled = true;
-            return;
-        }
-        if (e.Key == Key.W && !shift)
-        {
-            if (ActiveTab is not null) CloseTabWithConfirm(ActiveTab);
-            e.Handled = true;
             return;
         }
 
-        switch (e.Key)
-        {
-            case Key.O:
-                OnOpenClick(this, new RoutedEventArgs());
-                e.Handled = true;
-                break;
-            case Key.S:
-                if (_session.HasDocument) PerformSave(saveAs: shift);
-                e.Handled = true;
-                break;
-            case Key.P:
-                if (shift)
-                {
-                    // Ctrl+Shift+P：批量打印（独立新通道，无文档也可用；不影响 Ctrl+P 打印当前文档）
-                    OnBatchPrintClick(this, new RoutedEventArgs());
-                }
-                else if (_session.HasDocument)
-                {
-                    OnPrintClick(this, new RoutedEventArgs());
-                }
-                e.Handled = true;
-                break;
-            case Key.F:
-                if (_session.HasDocument) { SearchBox.Focus(); SearchBox.SelectAll(); }
-                e.Handled = true;
-                break;
-            case Key.G:
-                if (_session.HasDocument) NavigateSearchHit(shift ? -1 : +1);
-                e.Handled = true;
-                break;
-            case Key.E when shift:
-                if (_session.HasDocument) OnEditTextClick(this, new RoutedEventArgs());
-                e.Handled = true;
-                break;
-            case Key.A when shift:
-                if (_session.HasDocument)
-                    V1FeatureDialogs.ShowAiAssistantDialog(this, _session.ActiveWorkingPath!, _session.CurrentPassword,
-                        pIdx => ScrollToPage(pIdx),
-                        bms => StageInPlaceEdit($"AI 生成书签（{bms.Count} 项）", (s, d, pw, _) => PdfBookmarkService.WriteLossless(bms, s, d, pw)));
-                e.Handled = true;
-                break;
-            case Key.Z when !inTextInput:
-                if (shift) OnRedoClick(this, new RoutedEventArgs());
-                else OnUndoClick(this, new RoutedEventArgs());
-                e.Handled = true;
-                break;
-            case Key.Y when !inTextInput:
-                OnRedoClick(this, new RoutedEventArgs());
-                e.Handled = true;
-                break;
-            case Key.OemPlus or Key.Add:
-                if (_session.HasDocument) OnZoomInClick(this, new RoutedEventArgs());
-                e.Handled = true;
-                break;
-            case Key.OemMinus or Key.Subtract:
-                if (_session.HasDocument) OnZoomOutClick(this, new RoutedEventArgs());
-                e.Handled = true;
-                break;
-            case Key.D0 or Key.NumPad0:
-                if (_session.HasDocument)
-                {
-                    if (_isTextEditMode) TextEditorControl.SetEditorZoom(1.0);
-                    else SetZoom(1.0);
-                }
-                e.Handled = true;
-                break;
-            case Key.D9 or Key.NumPad9:
-                if (_session.HasDocument && !_isTextEditMode) OnZoomFitPageClick(this, new RoutedEventArgs());
-                e.Handled = true;
-                break;
+        // 无绑定时不拦截任何按键（原 Ctrl+O/S/Z/P 等硬编码已全部移除）。
         }
+
+        // 无绑定时不拦截任何按键（原 Ctrl+O/S/Z/P 等硬编码已全部移除）。
     }
 
     private void OnWindowPreviewKeyUp(object sender, KeyEventArgs e)

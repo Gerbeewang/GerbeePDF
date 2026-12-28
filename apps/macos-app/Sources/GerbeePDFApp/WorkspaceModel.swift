@@ -607,7 +607,17 @@ struct WorkspaceShellView: View {
         .onAppear {
             FinderRequestBridge.start()
             env.appearance.apply()
+            ShortcutCenter.shared.start()
+            AppDelegate.refreshMenuShortcuts()
             NSWindow.allowsAutomaticWindowTabbing = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .gerbeeShortcutsChanged)) { _ in
+            // 菜单为 SwiftUI 生成，绑定变化触发菜单重建后（下一个 RunLoop）再同步 AppKit keyEquivalent
+            DispatchQueue.main.async { AppDelegate.refreshMenuShortcuts() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { AppDelegate.refreshMenuShortcuts() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .gerbeeCheckUpdate)) { _ in
+            updater.check()
         }
         .onChange(of: windowModel.activeTabID) { _, _ in
             if let win = windowModel.nsWindow, !windowModel.isMain {
