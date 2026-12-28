@@ -568,7 +568,7 @@ struct MainWorkspaceExternalDropDelegate: DropDelegate {
         let providers = info.itemProviders(for: [.fileURL])
         guard !providers.isEmpty else { return false }
         DropLoader.loadURLs(providers) { urls in
-            OpenExternalFiles.open(urls, state: state)
+            WorkspaceCoordinator.shared.openDocuments(urls, in: state.windowModel)
         }
         return true
     }

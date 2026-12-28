@@ -14,7 +14,7 @@ import UniformTypeIdentifiers
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 系统可能在 100ms 内多次回调 application(_:open:)（例如 `open -a 应用 a.pdf b.pdf` 或访达多选），
-    /// 短暂聚合后再统一分发：1 个文件直接打开，多个文件弹合并面板。
+    /// 短暂聚合后再统一分发：每个文件各开一个标签（不再自动进入合并面板）。
     private var pendingOpenURLs: [URL] = []
     private var openCoalesceWork: DispatchWorkItem?
 
@@ -37,7 +37,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.pendingOpenURLs = []
             self.openCoalesceWork = nil
             guard !batch.isEmpty else { return }
-            OpenExternalFiles.open(batch, state: AppState.shared)
+            MainActor.assumeIsolated {
+                WorkspaceCoordinator.shared.openDocuments(batch, in: nil)
+            }
             AppDelegate.restoreMainWindowIfNeeded()
         }
         openCoalesceWork = work
@@ -46,41 +48,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     static func restoreMainWindowIfNeeded() {
-        NSApp.activate(ignoringOtherApps: true)
-        for window in NSApp.windows where window.canBecomeKey {
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            window.makeKeyAndOrderFront(nil)
-        }
+        WorkspaceCoordinator.shared.restoreMainWindowIfNeeded()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let canClose = MainActor.assumeIsolated {
-            AppState.shared.confirmSaveOrDiscardIfNeeded(promptTitle: "退出前是否保存修改？")
+            WorkspaceCoordinator.shared.confirmAllBeforeTerminate()
         }
         return canClose ? .terminateNow : .terminateCancel
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
-            AppState.shared.cleanupTemporaryHistory()
+            WorkspaceCoordinator.shared.cleanupAll()
         }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // Dock 点击 / 重新激活时：把最小化或隐藏的窗口恢复出来；
+        // Dock 点击 / 重新激活时：只恢复主窗口，不把所有独立窗口一起弹到前台；
         // 没有任何窗口时交给 SwiftUI 的 Window 重新创建窗口。
-        sender.activate(ignoringOtherApps: true)
-        guard !sender.windows.isEmpty else { return true }
-        for window in sender.windows where window.canBecomeKey {
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            window.makeKeyAndOrderFront(nil)
-        }
+        WorkspaceCoordinator.shared.restoreMainWindowIfNeeded()
         return true
     }
 }
 
 /// 在 macOS 15+ 显式启用 SwiftUI `Window` 单例场景的原生全屏能力（否则 `Window` 默认禁用绿灯全屏）。
-private struct EnableFullScreenModifier: ViewModifier {
+struct EnableFullScreenModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(macOS 15.0, *) {
             content.windowFullScreenBehavior(.enabled)
@@ -92,47 +85,60 @@ private struct EnableFullScreenModifier: ViewModifier {
 
 @main
 struct GerbeePDFApp: App {
-    @StateObject private var state = AppState.shared
-    @StateObject private var updater = UpdateChecker()
+    @StateObject private var coordinator = WorkspaceCoordinator.shared
+    @StateObject private var env = AppEnvironment.shared
+    @StateObject private var updater = UpdateChecker.shared
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
         // 单窗口应用：必须用 Window 而不是 WindowGroup。WindowGroup 会把每次「打开方式 / open -a 文件」
         // 当成新的窗口请求，导致每打开一个文件就多出一个窗口（多选文件时窗口成倍增加）；
         // 文件打开统一走 AppDelegate.application(_:open:) 这一个入口，同时显式启用原生全屏。
+        // #30：窗口内自建多标签（WorkspaceShellView），支持标签切换与拖出独立 NSWindow。
         Window("GerbeePDF", id: "main") {
-            ContentView()
-                .environmentObject(state)
+            WorkspaceShellView(windowModel: coordinator.mainWindow)
+                .environmentObject(coordinator)
+                .environmentObject(env)
                 .environmentObject(updater)
-                .preferredColorScheme(state.appearance.colorScheme)
+                .preferredColorScheme(env.appearance.colorScheme)
                 .frame(minWidth: 900, minHeight: 620)
                 .modifier(EnableFullScreenModifier())
                 .background(WindowAccessor { window in
                     window.configureForGerbeeMainWindow()
                 })
-                .onAppear {
-                    FinderRequestBridge.start()
-                    state.appearance.apply()
-                }
         }
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("打开…") { OpenPanel.openDocument(state: state) }
+                Button("打开…") { OpenPanel.openDocuments(for: coordinator.keyWindowModel) }
                     .keyboardShortcut("o", modifiers: .command)
+                Button("新建标签页") { OpenPanel.openDocuments(for: coordinator.keyWindowModel) }
+                    .keyboardShortcut("t", modifiers: .command)
+                Divider()
+                Button("关闭标签页") { if let tab = coordinator.activeTab { _ = coordinator.closeTab(tab) } }
+                    .keyboardShortcut("w", modifiers: .command)
+                    .disabled(coordinator.activeTab == nil)
+                Button("下一个标签页") { coordinator.selectNextTab() }
+                    .keyboardShortcut(.tab, modifiers: .control)
+                    .disabled((coordinator.keyWindowModel.tabs.count) < 2)
+                Button("上一个标签页") { coordinator.selectPreviousTab() }
+                    .keyboardShortcut(.tab, modifiers: [.control, .shift])
+                    .disabled((coordinator.keyWindowModel.tabs.count) < 2)
             }
             CommandGroup(replacing: .saveItem) {
-                Button("保存") { state.saveDocument() }
+                Button("保存") { coordinator.activeState?.saveDocument() }
                     .keyboardShortcut("s", modifiers: .command)
-                    .disabled(state.document == nil || state.needsPassword)
-                Button("另存为…") { state.saveDocumentAs() }
+                    .disabled(coordinator.activeState == nil || coordinator.activeState?.document == nil || coordinator.activeState?.needsPassword == true)
+                Button("另存为…") { coordinator.activeState?.saveDocumentAs() }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
-                    .disabled(state.document == nil || state.needsPassword)
+                    .disabled(coordinator.activeState == nil || coordinator.activeState?.document == nil || coordinator.activeState?.needsPassword == true)
             }
             CommandGroup(replacing: .undoRedo) {
-                Button(state.undoMenuTitle) { state.performUndoCommand() }
+                Button(coordinator.activeState?.undoMenuTitle ?? "撤销") { coordinator.activeState?.performUndoCommand() }
                     .keyboardShortcut("z", modifiers: .command)
-                Button(state.redoMenuTitle) { state.performRedoCommand() }
+                    .disabled(coordinator.activeState == nil)
+                Button(coordinator.activeState?.redoMenuTitle ?? "重做") { coordinator.activeState?.performRedoCommand() }
                     .keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(coordinator.activeState == nil)
             }
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") { updater.check() }
@@ -140,55 +146,60 @@ struct GerbeePDFApp: App {
             CommandGroup(replacing: .printItem) {
                 Button("打印…") { PrintService.Console.shared.printCurrentDocument(nil) }
                     .keyboardShortcut("p", modifiers: .command)
-                    .disabled(state.document == nil)
+                    .disabled(coordinator.activeState?.document == nil)
             }
             CommandGroup(after: .pasteboard) {
                 Divider()
                 Button("导入文档并转为 PDF…") {
-                    if state.document != nil { state.showImportSheet = true }
-                    else { NotificationCenter.default.post(name: .gerbeeOpenImportSheet, object: nil) }
+                    if let st = coordinator.activeState, st.document != nil { st.showImportSheet = true }
+                    else if let st = coordinator.activeState { st.showImportSheet = true }
+                    else { env.showImportSheet = true }
                 }
-                Button("AI 助手…") { state.showAIAssistantSheet = true }
+                Button("AI 助手…") {
+                    if let st = coordinator.activeState { st.showAIAssistantSheet = true }
+                    else { env.showImportSheet = false }
+                }
                     .keyboardShortcut("a", modifiers: [.command, .shift])
-                    .disabled(state.document == nil)
-                Button("批量工作流…") { state.showWorkflowBatchSheet = true }
-                Button("对比两个 PDF…") { state.showCompareSheet = true }
-                    .disabled(state.document == nil)
-                Button("修复 PDF…") { state.showRepairSheet = true }
+                    .disabled(coordinator.activeState?.document == nil)
+                Button("批量工作流…") { coordinator.activeState?.showWorkflowBatchSheet = true }
+                Button("对比两个 PDF…") { coordinator.activeState?.showCompareSheet = true }
+                    .disabled(coordinator.activeState?.document == nil)
+                Button("修复 PDF…") { coordinator.activeState?.showRepairSheet = true }
                 // 全文搜索：与标题栏「上/下一个匹配」按钮同一动作。本组排在系统「查找」子菜单之前，
                 // 同一快捷键以菜单顺序靠前者为准，因此 ⌘G / ⇧⌘G 由这里接管（不再落到 PDFKit 自带查找）。
-                Button("下一个匹配") { state.stepSearchHit(1) }
+                Button("下一个匹配") { coordinator.activeState?.stepSearchHit(1) }
                     .keyboardShortcut("g", modifiers: .command)
-                    .disabled(state.searchHits.isEmpty)
-                Button("上一个匹配") { state.stepSearchHit(-1) }
+                    .disabled(coordinator.activeState?.searchHits.isEmpty ?? true)
+                Button("上一个匹配") { coordinator.activeState?.stepSearchHit(-1) }
                     .keyboardShortcut("g", modifiers: [.command, .shift])
-                    .disabled(state.searchHits.isEmpty)
+                    .disabled(coordinator.activeState?.searchHits.isEmpty ?? true)
             }
             CommandGroup(after: .toolbar) {
-                Button("放大") { state.zoomIn() }
+                Button("放大") { coordinator.activeState?.zoomIn() }
                     .keyboardShortcut("=", modifiers: .command)
-                    .disabled(state.document == nil)
-                Button("缩小") { state.zoomOut() }
+                    .disabled(coordinator.activeState?.document == nil)
+                Button("缩小") { coordinator.activeState?.zoomOut() }
                     .keyboardShortcut("-", modifiers: .command)
-                    .disabled(state.document == nil)
-                Button("实际大小（100%）") { state.zoomActualSize() }
+                    .disabled(coordinator.activeState?.document == nil)
+                Button("实际大小（100%）") { coordinator.activeState?.zoomActualSize() }
                     .keyboardShortcut("0", modifiers: .command)
-                    .disabled(state.document == nil)
-                Button("适合窗口") { state.zoomFitPage() }
+                    .disabled(coordinator.activeState?.document == nil)
+                Button("适合窗口") { coordinator.activeState?.zoomFitPage() }
                     .keyboardShortcut("9", modifiers: .command)
-                    .disabled(state.document == nil)
+                    .disabled(coordinator.activeState?.document == nil)
                 Divider()
-                Button(state.isTextEditMode ? "退出文字编辑" : "编辑 PDF 文字") {
-                    state.isSelectionMode = false
-                    state.isTextEditMode.toggle()
+                Button((coordinator.activeState?.isTextEditMode ?? false) ? "退出文字编辑" : "编辑 PDF 文字") {
+                    guard let st = coordinator.activeState else { return }
+                    st.isSelectionMode = false
+                    st.isTextEditMode.toggle()
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(state.document == nil)
+                .disabled(coordinator.activeState?.document == nil)
             }
         }
         Settings {
             SettingsView()
-                .environmentObject(state)
+                .environmentObject(env)
                 .environmentObject(updater)
                 .frame(width: 560, height: 460)
         }
@@ -278,6 +289,7 @@ extension NSWindow {
 
 struct ContentView: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var env: AppEnvironment
     @EnvironmentObject var updater: UpdateChecker
 
     var body: some View {
@@ -308,15 +320,10 @@ struct ContentView: View {
             }
         }
         .toolbar { toolbarContent }
-        .onReceive(NotificationCenter.default.publisher(for: .gerbeeOpenImportSheet)) { _ in
-            state.showImportSheet = true
-        }
-        .sheet(isPresented: $state.showAbout) { AboutView().environmentObject(updater) }
         .sheet(isPresented: $updater.showUpdateSheet) {
             UpdatePromptSheet()
                 .environmentObject(updater)
         }
-        .sheet(isPresented: $state.showSettings) { SettingsView().environmentObject(state).environmentObject(updater) }
         .sheet(isPresented: $state.showMetadataSheet) { MetadataSheet() }
         .sheet(isPresented: $state.showMergeSheet) { MergeSheet() }
         .sheet(isPresented: $state.showSplitSheet) { SplitSheet() }
@@ -332,7 +339,6 @@ struct ContentView: View {
         .sheet(isPresented: $state.showVolumeSheet) { VolumeSheet() }
         .sheet(isPresented: $state.showOCRCSheet) { OCRSheet() }
         .sheet(isPresented: $state.showWordExportSheet) { WordExportSheet() }
-        .sheet(isPresented: $state.showFinderGuide) { FinderGuideSheet() }
         .sheet(isPresented: $state.showAnnotationPanel) { AnnotationSheet() }
         .sheet(isPresented: $state.showExtractImagesSheet) { ExtractImagesSheet() }
         .sheet(isPresented: $state.showCropSheet) { CropSheet() }
@@ -405,10 +411,10 @@ struct ContentView: View {
                 .disabled(state.document == nil).help("压缩 PDF 体积")
             Button { state.showPrintSheet = true } label: { Label("打印", systemImage: "printer") }
                 .disabled(state.document == nil).help("打印当前 PDF（⌘P）")
-            Button { state.showFinderGuide = true } label: { Label("右键菜单", systemImage: "contextualmenu.and.cursorarrow") }
+            Button { env.showFinderGuide = true } label: { Label("右键菜单", systemImage: "contextualmenu.and.cursorarrow") }
                 .help("Finder 右键菜单与系统扩展")
             Spacer()
-            Button { state.showAbout = true } label: { Label("关于", systemImage: "info.circle") }
+            Button { env.showAbout = true } label: { Label("关于", systemImage: "info.circle") }
         }
     }
 }
@@ -427,12 +433,12 @@ struct EmptyStateView: View {
             Text("本地离线 PDF 工作台 · 查看 / 组织 / 压缩 / 导出")
                 .foregroundStyle(.secondary)
             HStack(spacing: 12) {
-                Button("打开 PDF 或图片…") { OpenPanel.openDocument(state: state) }
+                Button("打开 PDF 或图片…") { OpenPanel.openDocuments(for: state.windowModel) }
                     .buttonStyle(.borderedProminent)
                 Button("合并多个文件…") { state.showMergeSheet = true }
                 Button("批量重命名…") { state.showRenameSheet = true }
             }
-            Text("也支持把 PDF / JPG / PNG 拖到这里，或从访达右键菜单选择 GerbeePDF")
+            Text("支持一次打开多个文件（各开一个标签）；也可把 PDF / JPG / PNG 拖到这里，或从访达右键菜单选择 GerbeePDF")
                 .font(.footnote).foregroundStyle(.tertiary)
             if let err = state.openError {
                 Text(err).foregroundStyle(.red).font(.callout)
@@ -448,7 +454,7 @@ struct EmptyStateView: View {
 
     private func handleDrop(_ providers: [NSItemProvider]) {
         DropLoader.loadURLs(providers) { urls in
-            OpenExternalFiles.open(urls, state: state)
+            WorkspaceCoordinator.shared.openDocuments(urls, in: state.windowModel)
         }
     }
 }
@@ -466,15 +472,24 @@ struct ToastView: View {
 // MARK: - 打开面板
 
 enum OpenPanel {
+    /// ⌘O / 工具栏「打开」/ 新建标签：允许一次选择多个文件，每个文件开一个标签（不再替换当前标签，也不再自动合并）。
     @MainActor
     static func openDocument(state: AppState) {
-        guard state.confirmSaveOrDiscardIfNeeded(promptTitle: "打开新文件前是否保存当前修改？") else { return }
+        openDocuments(for: state.windowModel)
+    }
+
+    @MainActor
+    static func openDocuments(for window: WorkspaceWindowModel?) {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.pdf, .png, .jpeg]
-        panel.allowsMultipleSelection = false
-        panel.message = "选择 PDF 或图片文件"
-        if panel.runModal() == .OK, let url = panel.url {
-            OpenExternalFiles.open([url], state: state)
+        var types: [UTType] = [.pdf, .image, .html, .rtf, .plainText]
+        for ext in ["md", "markdown", "docx", "doc", "odt"] {
+            if let t = UTType(filenameExtension: ext) { types.append(t) }
+        }
+        panel.allowedContentTypes = types
+        panel.allowsMultipleSelection = true
+        panel.message = "选择 PDF 或图片文件（可多选，每份文件各开一个标签）"
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            WorkspaceCoordinator.shared.openDocuments(panel.urls, in: window)
         }
     }
 }
@@ -606,6 +621,7 @@ struct PasswordPromptView: View {
 
 struct DocumentHeaderBar: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var env: AppEnvironment
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
@@ -678,16 +694,16 @@ struct DocumentHeaderBar: View {
                     Menu {
                         ForEach(GerbeePDFDisplayMode.allCases, id: \.self) { mode in
                             Button {
-                                state.pdfDisplayMode = mode
+                                env.pdfDisplayMode = mode
                             } label: {
                                 HStack {
                                     Text(mode.displayName)
-                                    if state.pdfDisplayMode == mode { Image(systemName: "checkmark") }
+                                    if env.pdfDisplayMode == mode { Image(systemName: "checkmark") }
                                 }
                             }
                         }
                     } label: {
-                        Image(systemName: state.pdfDisplayMode == .original ? "eye" : "eye.trianglebadge.exclamationmark")
+                        Image(systemName: env.pdfDisplayMode == .original ? "eye" : "eye.trianglebadge.exclamationmark")
                     }
                     .menuStyle(.borderlessButton)
                     .help("页面显示模式（仅显示层，不影响文档颜色/打印/导出）")
@@ -814,7 +830,7 @@ struct SidebarView: View {
                                         Button("跳转到此页") {
                                             state.isSelectionMode = false
                                             state.currentPageIndex = pageIndex
-                                            NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                                            state.notifications.post(name: .gerbeeJumpToPage, object: pageIndex)
                                         }
                                         Button("选中该页") {
                                             state.selectedPages = [pageIndex]
@@ -973,7 +989,7 @@ struct PageOrganizerGridView: View {
                                     onDoubleClick: {
                                         state.currentPageIndex = pageIndex
                                         state.isSelectionMode = false
-                                        NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                                        state.notifications.post(name: .gerbeeJumpToPage, object: pageIndex)
                                     }
                                 )
                             )
@@ -1001,7 +1017,7 @@ struct PageOrganizerGridView: View {
                                 Button("在阅读模式打开此页") {
                                     state.currentPageIndex = pageIndex
                                     state.isSelectionMode = false
-                                    NotificationCenter.default.post(name: .gerbeeJumpToPage, object: pageIndex)
+                                    state.notifications.post(name: .gerbeeJumpToPage, object: pageIndex)
                                 }
                                 Divider()
                                 Button("前移一页") {
@@ -1126,6 +1142,8 @@ struct ThumbnailCell: View {
 /// - 最高支持 6400% 缩放，支持 `⌘`/`⌥` + 滚轮以指针为中心平滑放大查看小字；
 /// - 放大后支持抓手模式 / 空格+拖动 / 鼠标中键拖动平移画布，以及外部文件拖拽拦截。
 final class GerbeePDFView: PDFView {
+    /// 所属标签的文档状态（弱引用，用于内部页面拖拽判断与外部文件拖入到当前标签所在窗口）
+    weak var documentState: AppState?
     var onBottomLeftHoverChanged: ((Bool) -> Void)?
     var onZoomScaleChanged: ((CGFloat) -> Void)?
     var isHandToolEnabled: Bool = false {
@@ -1388,15 +1406,16 @@ final class GerbeePDFView: PDFView {
             options: [.urlReadingFileURLsOnly: true]
         ) as? [URL]) ?? []
         guard !urls.isEmpty else { return false }
+        let targetWindow = MainActor.assumeIsolated { self.documentState?.windowModel }
         Task { @MainActor in
-            OpenExternalFiles.open(urls, state: AppState.shared)
+            WorkspaceCoordinator.shared.openDocuments(urls, in: targetWindow)
         }
         return true
     }
 
     private func isInternalPageDrag(_ sender: NSDraggingInfo) -> Bool {
         if sender.draggingPasteboard.types?.contains(.gerbeePageDrag) == true { return true }
-        return MainActor.assumeIsolated { AppState.shared.activeInternalDragPages != nil }
+        return MainActor.assumeIsolated { self.documentState?.activeInternalDragPages != nil }
     }
 
     private func hasExternalFileURLs(_ sender: NSDraggingInfo) -> Bool {
@@ -1410,13 +1429,14 @@ final class GerbeePDFView: PDFView {
 struct PDFViewWrapper: NSViewRepresentable {
     let doc: PDFDocument
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var env: AppEnvironment
 
     func makeCoordinator() -> Coordinator { Coordinator(state: state) }
 
     func makeNSView(context: Context) -> GerbeePDFView {
         let view = GerbeePDFView()
-        PrintService.Console.shared.currentPDFView = view
-        PrintService.Console.shared.currentDocumentURL = state.documentURL
+        view.documentState = state
+        state.pdfView = view
         view.autoScales = true
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
@@ -1436,10 +1456,10 @@ struct PDFViewWrapper: NSViewRepresentable {
             }
         }
         context.coordinator.pdfView = view
-        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.jump(_:)),
-                                               name: .gerbeeJumpToPage, object: nil)
-        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.zoomCommand(_:)),
-                                               name: .gerbeeZoomCommand, object: nil)
+        state.notifications.addObserver(context.coordinator, selector: #selector(Coordinator.jump(_:)),
+                                        name: .gerbeeJumpToPage, object: nil)
+        state.notifications.addObserver(context.coordinator, selector: #selector(Coordinator.zoomCommand(_:)),
+                                        name: .gerbeeZoomCommand, object: nil)
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.pageChanged(_:)),
                                                name: .PDFViewPageChanged, object: view)
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.scaleChanged(_:)),
@@ -1457,10 +1477,11 @@ struct PDFViewWrapper: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: GerbeePDFView, context: Context) {
-        PrintService.Console.shared.currentPDFView = nsView
-        PrintService.Console.shared.currentDocumentURL = state.documentURL
+        nsView.documentState = state
+        state.pdfView = nsView
+        context.coordinator.state = state
         nsView.isHandToolEnabled = state.isHandPanTool
-        nsView.applyDisplayMode(state.pdfDisplayMode)
+        nsView.applyDisplayMode(env.pdfDisplayMode)
         if nsView.document !== doc {
             nsView.document = doc
             nsView.configureDropHandling()
@@ -1498,14 +1519,16 @@ struct PDFViewWrapper: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: GerbeePDFView, coordinator: Coordinator) {
+        coordinator.state.notifications.removeObserver(coordinator)
         NotificationCenter.default.removeObserver(coordinator)
+        if coordinator.state.pdfView === nsView { coordinator.state.pdfView = nil }
         nsView.onBottomLeftHoverChanged = nil
         nsView.onZoomScaleChanged = nil
     }
 
     final class Coordinator: NSObject {
         weak var pdfView: GerbeePDFView?
-        let state: AppState
+        var state: AppState
         /// 最近一次同步到 PDFView 的页码（用来捕捉「只改 state.currentPageIndex、未发 jump 通知」的翻页）。
         var lastSyncedPage: Int?
         var lastHitKey: String = ""
@@ -1883,29 +1906,39 @@ enum FinderRequestBridge {
 
     @MainActor
     static func execute(action: GerbeeShared.Request.Action, paths: [String]) {
-        let state = AppState.shared
         let urls = paths.compactMap { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
         guard !urls.isEmpty else { return }
         AppDelegate.restoreMainWindowIfNeeded()
+        // 外部请求需要一个承载任务/面板的文档状态：优先当前活动标签，其次临时新建一个无文档状态挂到当前窗口
+        let window = WorkspaceCoordinator.shared.keyWindowModel
+        let state: AppState = {
+            if let active = window.activeState { return active }
+            let fresh = AppState()
+            let tab = DocumentTab(state: fresh)
+            window.append(tab, activate: true)
+            return fresh
+        }()
         switch action {
         case .open:
-            OpenExternalFiles.open(urls, state: state)
+            WorkspaceCoordinator.shared.openDocuments(urls, in: window)
             AppDelegate.restoreMainWindowIfNeeded()
         case .quickMerge:
             let out = OutputNaming.uniqueURL(basedOn: urls[0], suffix: "-合并", directory: urls[0].deletingLastPathComponent())
             state.runTask("正在合并 \(urls.count) 个文件…", onSuccess: { _ in
-                Task { @MainActor in state.open(url: out) }
+                Task { @MainActor in state.openInNewTab(url: out) }
             }) { progress in
                 try PDFDocumentService.merge(inputs: urls, outputURL: out, progress: progress)
                 return "已合并为 \(out.lastPathComponent)"
             }
         case .compress:
-            // 多选时逐个压缩
+            // 多选时逐个压缩，结果各开一个标签
             let targets = urls.filter { $0.pathExtension.lowercased() == "pdf" }
             let inputs = targets.isEmpty ? [urls[0]] : targets
             let outs = inputs.map { OutputNaming.uniqueURL(basedOn: $0, suffix: "-压缩") }
             state.runTask("正在压缩 \(inputs.count) 个 PDF…", onSuccess: { _ in
-                if let first = outs.first { Task { @MainActor in state.open(url: first) } }
+                Task { @MainActor in
+                    for out in outs { state.openInNewTab(url: out) }
+                }
             }) { progress in
                 var savedTotal: Int64 = 0
                 var lastResult: CompressionResult?
@@ -1956,39 +1989,13 @@ enum FinderRequestBridge {
 
 
 /// 处理来自系统“打开方式 / 拖到 Dock / open -a 文件 / 访达扩展”的文件打开请求。
+/// #30：每个文件各开一个标签（不再自动进入合并面板）；合并仍走显式「合并」按钮/面板。
 enum OpenExternalFiles {
     @MainActor
     static func open(_ urls: [URL], state: AppState) {
         guard !urls.isEmpty else { return }
         DispatchQueue.main.async {
-            if urls.count >= 2 {
-                // 多文件拖入：先整理输入（Word/HTML/Markdown 等转临时 PDF、跳过不支持的文件），再弹出合并面板预填
-                MergeInputPreparation.prepare(urls, state: state)
-                return
-            }
-            let first = urls[0]
-            if ImageSupport.isSupportedImage(first) {
-                let tmp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("gerbee-\(UUID().uuidString)-\(first.deletingPathExtension().lastPathComponent).pdf")
-                do {
-                    try PDFPageBuilder.writeImagePDF(images: [first], outputURL: tmp)
-                    state.open(url: tmp)
-                } catch {
-                    state.errorMessage = "无法转换图片：\(error.localizedDescription)"
-                }
-            } else if PDFImportService.isSupported(first) {
-                // 文档类（HTML/Word/RTF/文本/Markdown）自动转为临时 PDF 后打开
-                let tmp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("gerbee-\(UUID().uuidString)-\(first.deletingPathExtension().lastPathComponent)-转换.pdf")
-                do {
-                    _ = try PDFImportService.importToPDF(inputURL: first, outputURL: tmp)
-                    state.open(url: tmp)
-                } catch {
-                    state.errorMessage = "无法转换文件：\(error.localizedDescription)"
-                }
-            } else {
-                state.open(url: first)
-            }
+            WorkspaceCoordinator.shared.openDocuments(urls, in: state.windowModel)
         }
     }
 }

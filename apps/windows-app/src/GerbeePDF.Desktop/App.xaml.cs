@@ -118,16 +118,17 @@ public partial class App : Application
                     using var reader = new StreamReader(server, Encoding.UTF8);
                     var payload = await reader.ReadToEndAsync(token);
                     var forwarded = JsonSerializer.Deserialize<string[]>(payload);
-                    if (forwarded is { Length: > 0 } && _mainWindow is not null)
+                    var targetWindow = WorkspaceWindowRegistry.Shared.ActiveWindow ?? _mainWindow;
+                    if (forwarded is { Length: > 0 } && targetWindow is not null)
                     {
-                        _ = _mainWindow.Dispatcher.BeginInvoke(() =>
+                        _ = targetWindow.Dispatcher.BeginInvoke(() =>
                         {
-                            if (_mainWindow.WindowState == WindowState.Minimized)
-                                _mainWindow.WindowState = WindowState.Normal;
-                            _mainWindow.Topmost = true;
-                            _mainWindow.Activate();
-                            _mainWindow.Topmost = false;
-                            _mainWindow.HandleExternalArgs(forwarded);
+                            if (targetWindow.WindowState == WindowState.Minimized)
+                                targetWindow.WindowState = WindowState.Normal;
+                            targetWindow.Topmost = true;
+                            targetWindow.Activate();
+                            targetWindow.Topmost = false;
+                            targetWindow.HandleExternalArgs(forwarded);
                         });
                     }
                 }

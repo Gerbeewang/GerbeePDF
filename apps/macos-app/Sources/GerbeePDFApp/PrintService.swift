@@ -17,11 +17,13 @@ public enum PrintService {
     public typealias ScalingMode = PrintConfig.Scaling
 
     /// 打印控制台：集中处理打印命令，方便 Cmd+P / 菜单 / 按钮共用。
+    /// #30 多标签：所有打印方法都接收显式的标签 `AppState`（或当前 key window 的活动标签），
+    /// 不再依赖单例 currentPDFView / currentDocumentURL 的“最后一次写入者获胜”。
     @MainActor
     public final class Console: NSObject {
         public static let shared = Console()
 
-        /// 当前绑定到哪个文档（由主界面与 AppState 更新，确保加密文档已解锁实例可用于打印）。
+        /// 旧单例兼容属性（仅作兜底，不再作为主路径）
         public weak var currentPDFView: PDFView?
         public weak var currentDocument: PDFDocument?
         public var currentDocumentURL: URL?
@@ -31,18 +33,34 @@ public enum PrintService {
             super.init()
         }
 
-        /// 按 Cmd+P：若当前有 PDFView 则用 PDFView 打印（保留批注外观）；
-        /// 否则优先用已解锁的 currentDocument，避免加密文档在非阅读态打印失败。
+        /// 解析活动标签的文档状态：显式传入优先，其次 key window 的活动标签。
+        private func resolveState(_ explicit: AppState?) -> AppState? {
+            if let explicit { return explicit }
+            return WorkspaceCoordinator.shared.activeState
+        }
+
+        /// 按 Cmd+P：若当前标签有 PDFView 则用 PDFView 打印（保留批注外观）；
+        /// 否则优先用已解锁的 document，避免加密文档在非阅读态打印失败。
         @objc public func printCurrentDocument(_ sender: Any?) {
-            if let view = currentPDFView, let doc = view.document {
+            printCurrentDocument(sender, state: nil)
+        }
+
+        func printCurrentDocument(_ sender: Any?, state explicitState: AppState?) {
+            let state = resolveState(explicitState)
+            let view = state?.pdfView ?? currentPDFView
+            let doc = state?.document ?? currentDocument
+            let url = state?.documentURL ?? currentDocumentURL
+            if let view, let viewDoc = view.document {
                 let config = PrintConfig()
-                let prepared = prepareForView(view: view, doc: doc, config: config)
-                let info = makePrintInfo(config: config, document: doc, prepared: prepared != nil)
-                view.print(with: info, autoRotate: config.autoRotate, pageScaling: scaling(for: config, sourcePageCount: doc.pageCount, prepared: prepared))
-                scheduleCleanup(prepared)
-            } else if let doc = currentDocument {
-                PrintService.print(document: doc, jobTitle: currentDocumentURL?.deletingPathExtension().lastPathComponent)
-            } else if let url = currentDocumentURL, let doc = PDFDocument(url: url), !doc.isLocked {
+                let prepared = prepareForView(view: view, doc: viewDoc, config: config,
+                                              url: state?.documentURL ?? currentDocumentURL,
+                                              password: state?.currentPassword)
+                let info = makePrintInfo(config: config, document: viewDoc, prepared: prepared != nil)
+                view.print(with: info, autoRotate: config.autoRotate, pageScaling: scaling(for: config, sourcePageCount: viewDoc.pageCount, prepared: prepared))
+                scheduleCleanup(prepared, state: state)
+            } else if let doc {
+                PrintService.print(document: doc, jobTitle: url?.deletingPathExtension().lastPathComponent)
+            } else if let url, let doc = PDFDocument(url: url), !doc.isLocked {
                 PrintService.print(document: doc, jobTitle: url.deletingPathExtension().lastPathComponent)
             }
         }
@@ -50,20 +68,28 @@ public enum PrintService {
         /// 按配置打开系统打印面板（有 PDFView 时保留批注外观；否则用 document.printOperation）。
         /// - 返回 true 表示已发起打印（非另存为）。
         @discardableResult
-        public func printConfigured(config: PrintConfig, jobTitle: String? = nil,
-                                    saveAs: URL? = nil) -> Bool {
+        func printConfigured(config: PrintConfig, jobTitle: String? = nil,
+                             saveAs: URL? = nil, state explicitState: AppState? = nil) -> Bool {
+            let state = resolveState(explicitState)
             if let saveURL = saveAs {
-                return PrintService.saveAsPDF(config: config, to: saveURL)
+                return PrintService.saveAsPDF(config: config, to: saveURL,
+                                              password: state?.currentPassword,
+                                              url: state?.documentURL)
             }
-            if let view = currentPDFView, let doc = view.document {
-                let prepared = prepareForView(view: view, doc: doc, config: config)
-                let info = makePrintInfo(config: config, document: doc, prepared: prepared != nil)
-                let mode = scaling(for: config, sourcePageCount: doc.pageCount, prepared: prepared)
+            let view = state?.pdfView ?? currentPDFView
+            let doc = state?.document ?? currentDocument
+            let url = state?.documentURL ?? currentDocumentURL
+            if let view, let viewDoc = view.document {
+                let prepared = prepareForView(view: view, doc: viewDoc, config: config,
+                                              url: state?.documentURL ?? currentDocumentURL,
+                                              password: state?.currentPassword)
+                let info = makePrintInfo(config: config, document: viewDoc, prepared: prepared != nil)
+                let mode = scaling(for: config, sourcePageCount: viewDoc.pageCount, prepared: prepared)
                 view.print(with: info, autoRotate: config.autoRotate, pageScaling: mode)
-                scheduleCleanup(prepared)
+                scheduleCleanup(prepared, state: state)
                 return true
             }
-            if let doc = currentDocument ?? currentDocumentURL.flatMap({ PDFDocument(url: $0) }) {
+            if let doc = doc ?? url.flatMap({ PDFDocument(url: $0) }) {
                 let info = makePrintInfo(config: config, document: doc)
                 if let op = doc.printOperation(for: info, scalingMode: scaling(for: config, sourcePageCount: doc.pageCount, prepared: nil),
                                                autoRotate: config.autoRotate) {
@@ -128,8 +154,9 @@ public enum PrintService {
 
         /// 若配置需要非默认页范围 / 纸张 / 边距 / 缩放，先用 PrintPreparation 生成临时 PDF，
         /// 再用其进行打印，保证与预览和另存为 PDF 结果一致。
-        private func prepareForView(view: PDFView, doc: PDFDocument, config: PrintConfig) -> URL? {
-            guard let url = currentDocumentURL else { return nil }
+        private func prepareForView(view: PDFView, doc: PDFDocument, config: PrintConfig,
+                                    url: URL?, password: String?) -> URL? {
+            guard let url else { return nil }
             let needsPreparation = !config.isDefaultForDirectPrint
             guard needsPreparation else { return nil }
             let tmp = FileManager.default.temporaryDirectory
@@ -145,9 +172,11 @@ public enum PrintService {
             }
         }
 
-        private func scheduleCleanup(_ url: URL?) {
+        private func scheduleCleanup(_ url: URL?, state: AppState? = nil) {
             guard let url else { return }
-            if let doc = currentDocument ?? currentDocumentURL.flatMap({ PDFDocument(url: $0) }) {
+            if let state {
+                if let view = state.pdfView { view.document = state.document }
+            } else if let doc = currentDocument ?? currentDocumentURL.flatMap({ PDFDocument(url: $0) }) {
                 currentPDFView?.document = doc
             }
             // 系统打印面板可能等待用户确认较长时间：延迟清理并挂在应用退出时兜底删除
@@ -228,8 +257,8 @@ public enum PrintService {
 
     /// 「另存为 PDF」：不弹打印机对话框，直接把按配置排版后的结果写到指定文件。
     @discardableResult
-    public static func saveAsPDF(config: PrintConfig, to outputURL: URL, password: String? = nil) -> Bool {
-        guard let url = Console.shared.currentDocumentURL else { return false }
+    public static func saveAsPDF(config: PrintConfig, to outputURL: URL, password: String? = nil, url explicitURL: URL? = nil) -> Bool {
+        guard let url = explicitURL ?? Console.shared.currentDocumentURL else { return false }
         do {
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("gerbee-saveprint-\(UUID().uuidString).pdf")

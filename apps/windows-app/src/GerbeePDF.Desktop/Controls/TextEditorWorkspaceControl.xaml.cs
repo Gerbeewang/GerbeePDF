@@ -109,7 +109,10 @@ public partial class TextEditorWorkspaceControl : UserControl
         string? password,
         int pageCount,
         IReadOnlyList<PageDimensionInfo> pageDims,
-        int initialPageIndex)
+        int initialPageIndex,
+        Dictionary<int, List<EditableTextBlock>>? draftBlocks = null,
+        double draftZoom = 1.25,
+        bool draftRemoveUnderlying = false)
     {
         _loadCts?.Cancel();
         _activePath = activePath;
@@ -117,14 +120,27 @@ public partial class TextEditorWorkspaceControl : UserControl
         _pageCount = pageCount;
         _pageDims = pageDims;
         _blocksByPage.Clear();
+        if (draftBlocks is not null)
+        {
+            foreach (var kv in draftBlocks) _blocksByPage[kv.Key] = kv.Value.ToList();
+        }
         _selectedBlock = null;
         _activeTextBox = null;
-        _editorZoom = 1.25;
-        ChkRemoveUnderlying.IsChecked = false;
+        _editorZoom = draftZoom;
+        ChkRemoveUnderlying.IsChecked = draftRemoveUnderlying;
         _currentPageIndex = Math.Clamp(initialPageIndex, 0, Math.Max(0, pageCount - 1));
         UpdateChrome();
         _ = LoadPageAsync(_currentPageIndex);
     }
+
+    /// <summary>#30：切出当前标签前保存未应用的文字编辑草稿。</summary>
+    public Dictionary<int, List<EditableTextBlock>> SnapshotDraftBlocks()
+    {
+        return _blocksByPage.ToDictionary(kv => kv.Key, kv => kv.Value.ToList());
+    }
+
+    public double EditorZoom => _editorZoom;
+    public bool RemoveUnderlyingText => ChkRemoveUnderlying.IsChecked == true;
 
     public void NavigateToPage(int pageIndex)
     {

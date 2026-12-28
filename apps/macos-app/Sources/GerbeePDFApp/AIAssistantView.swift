@@ -357,7 +357,7 @@ struct AIAssistantSheet: View {
                     let pageCount = state.document?.pageCount ?? 1
                     let safe = min(max(0, c.pageIndex), max(0, pageCount - 1))
                     state.currentPageIndex = safe
-                    NotificationCenter.default.post(name: .gerbeeJumpToPage, object: safe)
+                    state.notifications.post(name: .gerbeeJumpToPage, object: safe)
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "doc.text.magnifyingglass").font(.caption2)
@@ -466,7 +466,7 @@ struct AIAssistantSheet: View {
                 Text("页").font(.caption2)
                 Button {
                     state.currentPageIndex = item.pageIndex
-                    NotificationCenter.default.post(name: .gerbeeJumpToPage, object: item.pageIndex)
+                    state.notifications.post(name: .gerbeeJumpToPage, object: item.pageIndex)
                 } label: { Image(systemName: "arrow.right.circle") }.buttonStyle(.borderless).font(.caption2)
             }
             ForEach(item.children) { child in tocEditableRows(child, depth: depth + 1) }

@@ -57,6 +57,7 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
@@ -115,9 +116,38 @@
             </DockPanel>
         </Border>
 
+        <!-- #30 多文档标签栏：切换 / 关闭 / 新建 / 新窗口（可拖拽重排与拖出） -->
+        <Border x:Name="TabBarBorder"
+                Grid.Row="2"
+                Background="#F2F4F8"
+                BorderBrush="#E2E6EC"
+                BorderThickness="0,0,0,1"
+                Visibility="Collapsed">
+            <DockPanel LastChildFill="True" Margin="8,4">
+                <Button DockPanel.Dock="Right"
+                        Style="{StaticResource ToolbarBtn}"
+                        Content="＋ 新标签"
+                        ToolTip="打开新文件为新标签 (Ctrl+T)"
+                        Click="OnNewTabClick" />
+                <Button x:Name="BtnDetachTab"
+                        DockPanel.Dock="Right"
+                        Style="{StaticResource ToolbarBtn}"
+                        Content="在新窗口打开"
+                        ToolTip="将当前标签拖出/在新窗口打开"
+                        Click="OnDetachActiveTabClick" />
+                <ScrollViewer HorizontalScrollBarVisibility="Hidden"
+                              VerticalScrollBarVisibility="Disabled"
+                              CanContentScroll="False">
+                    <StackPanel x:Name="TabItemsPanel"
+                                Orientation="Horizontal"
+                                VerticalAlignment="Center" />
+                </ScrollViewer>
+            </DockPanel>
+        </Border>
+
         <!-- 文档次级控制栏：翻页 / 缩放 / 尺寸摘要 / 全文搜索 -->
         <Border x:Name="DocSubBar"
-                Grid.Row="2"
+                Grid.Row="3"
                 Background="#F9FAFC"
                 BorderBrush="#E4E8EE"
                 BorderThickness="0,0,0,1"
@@ -182,7 +212,7 @@
         </Border>
 
         <!-- 主工作区 -->
-        <Grid Grid.Row="3">
+        <Grid Grid.Row="4">
             <!-- 欢迎空态 -->
             <Grid x:Name="WelcomeView" Background="#F5F6F8">
                 <Border MaxWidth="680"
@@ -212,7 +242,7 @@
                                            FontWeight="SemiBold"
                                            Foreground="#184C82"
                                            HorizontalAlignment="Center" />
-                                <TextBlock Text="单文件直接打开 · 多文件自动进入合并 · 100% 本地离线无上传"
+                                <TextBlock Text="打开多份文件各自成标签 · 合并请点「合并」 · 100% 本地离线无上传"
                                            FontSize="12.5"
                                            Foreground="#5A6C82"
                                            HorizontalAlignment="Center"
@@ -410,7 +440,7 @@
         </Grid>
 
         <!-- 底部状态栏 -->
-        <Border Grid.Row="4"
+        <Border Grid.Row="5"
                 Background="#FFFFFF"
                 BorderBrush="#E2E6EC"
                 BorderThickness="0,1,0,0"

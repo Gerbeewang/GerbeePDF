@@ -128,7 +128,7 @@ struct MergeSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在合并 \(inputs.count) 个文件…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: output, password: password) }
+            Task { @MainActor in state.openInNewTab(url: output, password: password) }
         }) { progress in
             try PDFDocumentService.merge(inputs: inputs, outputURL: output, password: password, progress: progress)
             return "已合并为 \(output.lastPathComponent)（\(inputs.count) 个来源）"
