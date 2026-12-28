@@ -173,6 +173,10 @@ internal static partial class V1FeatureDialogs
         // 引用做成可点击按钮：jumpToPage 参数此前传入却从未调用，导致页码引用无法跳转（macOS 支持）。
         var citePanel = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
         var qaStatus = new TextBlock { Foreground = Brushes.DimGray, Margin = new Thickness(0, 4, 0, 0) };
+        // 取消能力（与 macOS「停止」按钮对齐）：整条链路都支持 CancellationToken，
+        // 但此前 UI 从不传，长文档分块总结一旦跑偏只能强杀进程。
+        CancellationTokenSource? qaCts = null;
+        CancellationTokenSource? sumCts = null;
         Button? askBtn = null;
         askBtn = DialogHelpers.MakePrimaryButton("发送", async (_, _) =>
         {
@@ -188,9 +192,12 @@ internal static partial class V1FeatureDialogs
             try
             {
                 var errors = new List<string>();
+                qaCts?.Cancel();
+                qaCts?.Dispose();
+                qaCts = new CancellationTokenSource();
                 var ans = await AiDocumentSummarizer.AnswerDocumentAsync(
                     q, docState.DocText.FullText, docState.Title, pref, providerId,
-                    onError: msg => errors.Add(msg));
+                    onError: msg => errors.Add(msg), ct: qaCts.Token);
                 var sb = new StringBuilder();
                 sb.AppendLine($"问：{q}");
                 sb.AppendLine($"[{AiEngineRouter.EngineDisplayName(AiDocumentSummarizer.ToEngineKindWin(ans.Engine))}]");
@@ -240,8 +247,20 @@ internal static partial class V1FeatureDialogs
         {
             if (e.Key == System.Windows.Input.Key.Enter) { e.Handled = true; askBtn?.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); }
         };
+        var stopBtn = DialogHelpers.MakeSecondaryButton("停止", (_, _) =>
+        {
+            // 取消在途推理（本地模型会终止 Helper 进程释放内存）。
+            qaCts?.Cancel();
+            sumCts?.Cancel();
+            AiLocalLlmService.Shared.ReleaseMemory();
+            qaStatus.Text = "已停止";
+        });
+        stopBtn.Margin = new Thickness(8, 0, 0, 0);
+        var askRow = new StackPanel { Orientation = Orientation.Horizontal };
+        askRow.Children.Add(askBtn);
+        askRow.Children.Add(stopBtn);
         qaPanel.Children.Add(DialogHelpers.MakeLabeledRow("输入问题", qBox, 70));
-        qaPanel.Children.Add(askBtn);
+        qaPanel.Children.Add(askRow);
         qaPanel.Children.Add(qaStatus);
         qaPanel.Children.Add(qaOut);
         qaPanel.Children.Add(citePanel);
@@ -260,12 +279,16 @@ internal static partial class V1FeatureDialogs
             var providerId = SelectedProviderId(apiCombo, store);
             if (sumBtn is not null) sumBtn.IsEnabled = false;
             var errors = new List<string>();
+            sumCts?.Cancel();
+            sumCts?.Dispose();
+            sumCts = new CancellationTokenSource();
             try
             {
                 var s = await AiDocumentSummarizer.SummarizeDocumentAsync(
                     docState.DocText.FullText, docState.Title, docState.DocText.PageCount, pref, providerId,
                     onError: msg => { errors.Add(msg); },
-                    onProgress: msg => summaryStatus.Text = msg);
+                    onProgress: msg => summaryStatus.Text = msg,
+                    ct: sumCts.Token);
                 lastSummary = s;
                 var sb = new StringBuilder();
                 sb.AppendLine(s.SummaryMarkdown);

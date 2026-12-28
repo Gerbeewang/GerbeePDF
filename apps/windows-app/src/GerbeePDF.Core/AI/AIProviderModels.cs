@@ -97,8 +97,11 @@ public sealed class AiApiProvider
         if (preset is not null && !preset.RequiresApiKey) return true;
         if (Uri.TryCreate(BaseUrl.Trim(), UriKind.Absolute, out var uri))
         {
-            var host = uri.Host.ToLowerInvariant();
-            return host is "localhost" or "127.0.0.1" or "::1";
+            // Uri.Host 对 IPv6 字面量返回带方括号的 "[::1]"，必须先剥掉，
+            // 否则本机服务会被误判为「未配置 Key」。
+            var host = uri.Host.ToLowerInvariant().Trim('[', ']');
+            if (host is "localhost" or "127.0.0.1" or "::1") return true;
+            if (System.Net.IPAddress.TryParse(host, out var ip) && System.Net.IPAddress.IsLoopback(ip)) return true;
         }
         return false;
     }
