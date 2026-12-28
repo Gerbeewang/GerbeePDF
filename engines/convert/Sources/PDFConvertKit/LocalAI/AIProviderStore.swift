@@ -315,16 +315,19 @@ public final class AIProviderStore: ObservableObject {
         "\(confirmKey).\(id.uuidString)"
     }
 
-    /// 该服务商是否已确认上传（旧版全局确认视为已确认，兼容升级用户）。
+    /// 该服务商是否已确认上传（严格按 provider.id 隔离，不再被旧版全局标记绕过）。
     public func uploadConfirmed(for provider: AIAPIProvider) -> Bool {
-        defaults.bool(forKey: Self.confirmKey(for: provider.id)) || uploadConfirmed
+        defaults.bool(forKey: Self.confirmKey(for: provider.id))
     }
 
     public func confirmUpload(for provider: AIAPIProvider) {
         defaults.set(true, forKey: Self.confirmKey(for: provider.id))
     }
 
-    public func confirmUpload() { uploadConfirmed = true }
+    public func confirmUpload() {
+        uploadConfirmed = true
+        if let cur = defaultConfig { confirmUpload(for: cur) }
+    }
     public func resetUploadConfirmation() { uploadConfirmed = false }
 
     public func resetUploadConfirmation(for provider: AIAPIProvider) {
@@ -362,7 +365,8 @@ public final class AIProviderStore: ObservableObject {
                !legacySecret.isEmpty {
                 try setAPIKey(legacySecret, for: provider)
             }
-            uploadConfirmed = legacy.uploadConfirmed ?? false
+            uploadConfirmed = false
+            if legacy.uploadConfirmed == true { confirmUpload(for: provider) }
             defaults.removeObject(forKey: legacyKey)
             GerbeeAIPaths.log("migrated legacy external AI config")
         } catch {

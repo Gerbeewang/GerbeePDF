@@ -122,13 +122,12 @@ public enum ExternalAIUploadGate {
     }
 
     /// 首次开启确认时的告知文案。
-    /// 必须与实际外发内容一致：在线 API 走「整份文档提取文字喂给模型」路线（超长文档分块上传），
-    /// 因此如实告知会发送整篇文字，而不是只发「相关片段」。
+    /// 必须与实际外发内容一致：在线 API 走「整份文档提取文字喂给模型」路线（长文档分块上传），
+    /// 扫描页默认直接渲染为图片发给视觉 API（免本地 OCR）。
     public static let confirmationMessage = """
-    外部 API 默认关闭。开启后，AI 问答与长文档总结会把**当前文档提取出的全部文字**发送到您配置的外部服务\
-    （OpenAI 兼容端点）。不含原始 PDF 文件本身，也不含图片；扫描件会先在本机 OCR 成文字再上传。\
-    长文档会分块上传，单次最多约 2.8 万字符，合计可能包含整篇文档的全部文字。\
-    API Key 将保存在本机系统钥匙串中，不会写入偏好设置或仓库。\
+    外部 API 默认关闭。开启后，AI 问答与长文档总结会把**当前文档提取出的文字**发送到您配置的外部服务\
+    （OpenAI 兼容端点）；对于无文字层的扫描页，默认会把页面渲染为 JPEG 图片直接发给视觉模型（免本地 OCR 等待，可在 AI 助手中关闭改走本地 OCR）。\
+    不含原始 PDF 文件本身；长文档会分块上传。API Key 仅保存在本机系统钥匙串中，不会写入偏好设置或仓库。\
     如不同意上传，请保持此功能关闭或改用本地模型；本地模型完全离线，不会上传任何内容。
     """
 }
@@ -211,6 +210,7 @@ public enum ExternalAIError: LocalizedError {
     case notConfigured
     case invalidURL(String)
     case httpStatus(Int, String)
+    case visionUnsupported(String)
     case emptyResponse
     case transport(String)
 
@@ -219,6 +219,7 @@ public enum ExternalAIError: LocalizedError {
         case .notConfigured: return "外部 API 未就绪（需开启、确认上传并配置端点 / 模型 / Key）"
         case .invalidURL(let s): return "外部 API 地址无效：\(s)"
         case .httpStatus(let code, let body): return "外部 API 返回 HTTP \(code)：\(body.prefix(200))"
+        case .visionUnsupported(let msg): return "当前 API 模型不支持直接看图（\(msg)），将尝试本地 OCR 后重试。"
         case .emptyResponse: return "外部 API 返回空内容"
         case .transport(let msg): return "外部 API 请求失败：\(msg)"
         }
@@ -232,16 +233,24 @@ public enum ExternalAIClient {
         public init(role: String, content: String) { self.role = role; self.content = content }
     }
 
-    private struct ChatRequest: Codable {
-        struct Options: Codable {
-            var temperature: Double
-            var max_tokens: Int
-        }
-        var model: String
-        var messages: [ChatMessage]
-        var temperature: Double
-        var max_tokens: Int
-        var stream: Bool
+    /// 推理系列模型（o1 / o3 / o4）要求 `max_completion_tokens` 且通常不支持自定义 temperature。
+    public static func isReasoningModel(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let base = lower.split(separator: "/").last.map(String.init) ?? lower
+        return base.hasPrefix("o1") || base.hasPrefix("o3") || base.hasPrefix("o4")
+    }
+
+    /// 判断 HTTP 错误体是否表明当前模型不支持多模态图片输入。
+    public static func looksLikeVisionUnsupported(statusCode: Int, body: String) -> Bool {
+        guard statusCode == 400 || statusCode == 422 else { return false }
+        let lower = body.lowercased()
+        let hasImageWord = lower.contains("image") || lower.contains("vision") || lower.contains("multimodal")
+            || lower.contains("image_url") || lower.contains("content must be a string")
+        let hasRejectWord = lower.contains("not support") || lower.contains("unsupported")
+            || lower.contains("invalid") || lower.contains("expected string") || lower.contains("not allowed")
+            || lower.contains("does not support") || lower.contains("cannot process")
+            || lower.contains("only support") || lower.contains("text-only") || lower.contains("multi_modal")
+        return hasImageWord && hasRejectWord
     }
 
     private struct ChatResponse: Codable {
@@ -253,9 +262,10 @@ public enum ExternalAIClient {
         var choices: [Choice]?
     }
 
-    /// 组装 OpenAI 兼容 `/chat/completions` POST 请求（纯函数，便于单元测试）。
+    /// 组装 OpenAI 兼容 `/chat/completions` POST 请求（纯函数，支持纯文本与多模态 JPEG 图片）。
     public static func makeRequest(config: ExternalAIConfig, apiKey: String,
                                    system: String, user: String,
+                                   images: [Data] = [],
                                    temperature: Double = 0.2,
                                    maxTokens: Int = 1024,
                                    timeout: TimeInterval = 30) throws -> URLRequest {
@@ -277,14 +287,39 @@ public enum ExternalAIClient {
         req.httpMethod = "POST"
         req.timeoutInterval = timeout
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        let messages: [ChatMessage] = [
-            ChatMessage(role: "system", content: system),
-            ChatMessage(role: "user", content: user),
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+        }
+        let userContent: Any
+        if images.isEmpty {
+            userContent = user
+        } else {
+            var parts: [[String: Any]] = [["type": "text", "text": user]]
+            for imgData in images {
+                let b64 = imgData.base64EncodedString()
+                parts.append([
+                    "type": "image_url",
+                    "image_url": ["url": "data:image/jpeg;base64,\(b64)"]
+                ])
+            }
+            userContent = parts
+        }
+        var payload: [String: Any] = [
+            "model": config.model,
+            "messages": [
+                ["role": "system", "content": system],
+                ["role": "user", "content": userContent]
+            ],
+            "stream": false
         ]
-        let body = ChatRequest(model: config.model, messages: messages, temperature: temperature,
-                               max_tokens: maxTokens, stream: false)
-        req.httpBody = try JSONEncoder().encode(body)
+        if isReasoningModel(config.model) {
+            payload["max_completion_tokens"] = max(16, maxTokens)
+        } else {
+            payload["temperature"] = temperature
+            payload["max_tokens"] = max(16, maxTokens)
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
         return req
     }
 
@@ -346,21 +381,27 @@ public enum ExternalAIClient {
         return out.url
     }
 
-    /// 发起请求并返回模型文本。仅在调用方已确认上传且配置就绪时使用。
+    /// 发起请求并返回模型文本（支持附带 JPEG 页面图片直传多模态视觉模型）。仅在调用方已确认上传且配置就绪时使用。
     public static func chat(config: ExternalAIConfig, apiKey: String,
                             system: String, user: String,
+                            images: [Data] = [],
                             temperature: Double = 0.2,
                             maxTokens: Int = 1024,
                             timeout: TimeInterval? = nil) async throws -> String {
-        // 按请求规模放宽超时：长文档 + 长输出在 gpt-4o-mini / DeepSeek 等服务端常需 20~60 秒，
-        // 固定 30 秒会让长文档总结必然超时并静默降级为抽取式。
-        let estimated = timeout ?? min(600, max(60, 60 + Double(system.count + user.count) / 200 + Double(maxTokens) / 4))
+        // 按请求规模与图片数量放宽超时：长文档或视觉请求常需 30~120 秒。
+        let textBonus = Double(system.count + user.count) / 200.0
+        let tokenBonus = Double(maxTokens) / 4.0
+        let imageBonus = Double(images.count) * 10.0
+        let estimated = timeout ?? min(600.0, max(60.0, 60.0 + textBonus + tokenBonus + imageBonus))
         let req = try makeRequest(config: config, apiKey: apiKey, system: system, user: user,
-                                  temperature: temperature, maxTokens: maxTokens, timeout: estimated)
+                                  images: images, temperature: temperature, maxTokens: maxTokens, timeout: estimated)
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 let body = String(data: data, encoding: .utf8) ?? ""
+                if !images.isEmpty && looksLikeVisionUnsupported(statusCode: http.statusCode, body: body) {
+                    throw ExternalAIError.visionUnsupported("HTTP \(http.statusCode): \(body.prefix(160))")
+                }
                 throw ExternalAIError.httpStatus(http.statusCode, body)
             }
             return try parseContent(from: data)

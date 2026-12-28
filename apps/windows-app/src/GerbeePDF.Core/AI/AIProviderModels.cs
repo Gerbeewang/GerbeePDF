@@ -117,6 +117,8 @@ public sealed class AiProviderStore
         public List<AiApiProvider> Providers { get; set; } = [];
         public Guid? DefaultProviderId { get; set; }
         public bool UploadConfirmed { get; set; }
+        /// <summary>按服务商 ID 隔离的上传确认集合（新增第三方服务商必须重新确认）。</summary>
+        public List<string> ConfirmedProviderIds { get; set; } = [];
         public Dictionary<string, string> EncryptedKeys { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public bool OnboardingDone { get; set; }
         public string EnginePreference { get; set; } = "local";
@@ -144,6 +146,7 @@ public sealed class AiProviderStore
         Providers = s.Providers.Select(CloneProvider).ToList(),
         DefaultProviderId = s.DefaultProviderId,
         UploadConfirmed = s.UploadConfirmed,
+        ConfirmedProviderIds = (s.ConfirmedProviderIds ?? []).ToList(),
         EncryptedKeys = new Dictionary<string, string>(s.EncryptedKeys, StringComparer.OrdinalIgnoreCase),
         OnboardingDone = s.OnboardingDone,
         EnginePreference = s.EnginePreference
@@ -167,7 +170,15 @@ public sealed class AiProviderStore
                     if (loaded is not null)
                     {
                         loaded.Providers ??= [];
+                        loaded.ConfirmedProviderIds ??= [];
                         loaded.EncryptedKeys = new Dictionary<string, string>(loaded.EncryptedKeys ?? [], StringComparer.OrdinalIgnoreCase);
+                        // 一次性迁移旧版全局确认标记：仅赋给当时的默认服务商，绝不放开全部新增服务商。
+                        if (loaded.UploadConfirmed && loaded.ConfirmedProviderIds.Count == 0 && loaded.Providers.Count > 0)
+                        {
+                            var defId = loaded.DefaultProviderId ?? loaded.Providers[0].Id;
+                            loaded.ConfirmedProviderIds.Add(defId.ToString("N"));
+                            loaded.UploadConfirmed = false;
+                        }
                         _state = loaded;
                         return;
                     }
@@ -242,12 +253,31 @@ public sealed class AiProviderStore
         lock (_lock)
         {
             var idx = _state.Providers.FindIndex(p => p.Id == provider.Id);
-            if (idx >= 0) _state.Providers[idx] = CloneProvider(provider);
-            else _state.Providers.Add(CloneProvider(provider));
+            var endpointChanged = false;
+            if (idx >= 0)
+            {
+                endpointChanged = !string.Equals(_state.Providers[idx].Endpoint(), provider.Endpoint(), StringComparison.OrdinalIgnoreCase);
+                _state.Providers[idx] = CloneProvider(provider);
+            }
+            else
+            {
+                _state.Providers.Add(CloneProvider(provider));
+            }
             if (_state.DefaultProviderId is null) _state.DefaultProviderId = provider.Id;
             var key = apiKey?.Trim() ?? "";
             if (key.Length > 0)
+            {
                 _state.EncryptedKeys[provider.Id.ToString("N")] = PdfAIAssistantService.EncryptSecret(key);
+            }
+            else if (endpointChanged)
+            {
+                // 服务地址变更且未提供新 Key：必须清除旧 Key，防止把旧服务商 Key 发到新地址（R6-03 / R7-01）。
+                _state.EncryptedKeys.Remove(provider.Id.ToString("N"));
+            }
+            if (endpointChanged)
+            {
+                _state.ConfirmedProviderIds.RemoveAll(x => string.Equals(x, provider.Id.ToString("N"), StringComparison.OrdinalIgnoreCase));
+            }
             SaveLocked();
         }
     }
@@ -258,6 +288,7 @@ public sealed class AiProviderStore
         {
             _state.Providers.RemoveAll(p => p.Id == id);
             _state.EncryptedKeys.Remove(id.ToString("N"));
+            _state.ConfirmedProviderIds.RemoveAll(x => string.Equals(x, id.ToString("N"), StringComparison.OrdinalIgnoreCase));
             if (_state.DefaultProviderId == id) _state.DefaultProviderId = _state.Providers.FirstOrDefault()?.Id;
             SaveLocked();
         }
@@ -285,10 +316,67 @@ public sealed class AiProviderStore
     public bool IsReady(AiApiProvider p) =>
         p.Endpoint().Length > 0 && !string.IsNullOrWhiteSpace(p.ModelId) && (p.IsKeyOptional() || HasApiKey(p.Id));
 
+    public bool IsUploadConfirmed(Guid providerId)
+    {
+        lock (_lock)
+        {
+            return _state.ConfirmedProviderIds.Any(x => string.Equals(x, providerId.ToString("N"), StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    public void ConfirmUpload(Guid providerId)
+    {
+        lock (_lock)
+        {
+            var key = providerId.ToString("N");
+            if (!_state.ConfirmedProviderIds.Any(x => string.Equals(x, key, StringComparison.OrdinalIgnoreCase)))
+                _state.ConfirmedProviderIds.Add(key);
+            SaveLocked();
+        }
+    }
+
+    public void ResetUploadConfirmation(Guid? providerId = null)
+    {
+        lock (_lock)
+        {
+            if (providerId.HasValue)
+                _state.ConfirmedProviderIds.RemoveAll(x => string.Equals(x, providerId.Value.ToString("N"), StringComparison.OrdinalIgnoreCase));
+            else
+                _state.ConfirmedProviderIds.Clear();
+            _state.UploadConfirmed = false;
+            SaveLocked();
+        }
+    }
+
     public bool UploadConfirmed
     {
-        get => State.UploadConfirmed;
-        set { lock (_lock) { _state.UploadConfirmed = value; SaveLocked(); } }
+        get => State.UploadConfirmed || (DefaultProvider is { } d && IsUploadConfirmed(d.Id));
+        set
+        {
+            lock (_lock)
+            {
+                _state.UploadConfirmed = false;
+                if (value)
+                {
+                    var defId = _state.DefaultProviderId ?? _state.Providers.FirstOrDefault()?.Id;
+                    if (defId.HasValue)
+                    {
+                        var key = defId.Value.ToString("N");
+                        if (!_state.ConfirmedProviderIds.Any(x => string.Equals(x, key, StringComparison.OrdinalIgnoreCase)))
+                            _state.ConfirmedProviderIds.Add(key);
+                    }
+                    else
+                    {
+                        _state.UploadConfirmed = true;
+                    }
+                }
+                else
+                {
+                    _state.ConfirmedProviderIds.Clear();
+                }
+                SaveLocked();
+            }
+        }
     }
 
     public bool OnboardingDone

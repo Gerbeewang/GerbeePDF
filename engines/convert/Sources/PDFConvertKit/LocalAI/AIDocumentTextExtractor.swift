@@ -4,6 +4,8 @@ import Foundation
 import PDFCoreKit
 import PDFKit
 import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import Vision
 
 // MARK: - 文档文本抽取（文本层优先 + 扫描页自动 OCR）
@@ -17,16 +19,20 @@ public struct AIDocumentText: Sendable, Equatable {
     public var usedOCR: Bool
     /// 使用 OCR 的页索引
     public var ocrPages: [Int]
-    /// 文本层为空 / OCR 也无法识别的页
+    /// 文本层为空 / OCR 也无法识别的页（API 模式下即待直传图片的扫描页）
     public var emptyPages: [Int]
+    /// 是否跳过本地 OCR（例如 API 模式下直传扫描页图片）
+    public var skippedOCR: Bool
 
-    public init(fullText: String, pageCount: Int, pages: [String], usedOCR: Bool, ocrPages: [Int], emptyPages: [Int]) {
+    public init(fullText: String, pageCount: Int, pages: [String], usedOCR: Bool,
+                ocrPages: [Int], emptyPages: [Int], skippedOCR: Bool = false) {
         self.fullText = fullText
         self.pageCount = pageCount
         self.pages = pages
         self.usedOCR = usedOCR
         self.ocrPages = ocrPages
         self.emptyPages = emptyPages
+        self.skippedOCR = skippedOCR
     }
 
     public var characterCount: Int { fullText.count }
@@ -101,7 +107,35 @@ public enum AIDocumentTextExtractor {
             return "【第 \(idx + 1) 页】\n\(text)"
         }.joined(separator: "\n\n")
         return AIDocumentText(fullText: full, pageCount: total, pages: pageList,
-                              usedOCR: !ocrPages.isEmpty, ocrPages: ocrPages, emptyPages: emptyPages)
+                              usedOCR: !ocrPages.isEmpty, ocrPages: ocrPages, emptyPages: emptyPages,
+                              skippedOCR: !allowOCR && !emptyPages.isEmpty)
+    }
+
+    /// 将指定页渲染为 JPEG bytes，供在线视觉 API 直接看图（免本地 OCR）。
+    public static func renderPageJPEG(url: URL, pageIndex: Int, password: String? = nil,
+                                      dpi: CGFloat = 144, maxDimension: CGFloat = 1600,
+                                      quality: CGFloat = 0.8) -> Data? {
+        guard let doc = try? PDFDocumentService.open(url: url, password: password),
+              let page = doc.page(at: pageIndex) else { return nil }
+        return renderPageJPEG(page: page, dpi: dpi, maxDimension: maxDimension, quality: quality)
+    }
+
+    public static func renderPageJPEG(page: PDFPage, dpi: CGFloat = 144,
+                                      maxDimension: CGFloat = 1600, quality: CGFloat = 0.8) -> Data? {
+        let disp = page.gerbeeDisplaySize
+        let maxSide = max(disp.width, disp.height)
+        guard maxSide > 0 else { return nil }
+        let rawPixels = maxSide * dpi / 72.0
+        let effectiveDPI = rawPixels > maxDimension ? dpi * (maxDimension / rawPixels) : dpi
+        guard let cg = Rasterizer.render(page: page, dpi: max(72, effectiveDPI)) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, cg, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
     }
 
     /// 单页 OCR（Apple Vision，与 GerbeeTranslate OCRHelper 同类的系统框架方案，离线、无额外依赖）。

@@ -54,13 +54,16 @@ public enum AIEngineKind: String, Codable, Sendable {
 public struct AIGenerateRequest: Sendable {
     public var system: String
     public var user: String
+    /// 附带给视觉 API 的 JPEG 页面图片（仅 `.externalAPI` 路径发送；本地 GGUF 忽略）。
+    public var images: [Data]
     public var temperature: Double
     public var maxTokens: Int
     public var providerID: UUID?
 
-    public init(system: String, user: String, temperature: Double = 0.2, maxTokens: Int = 2048, providerID: UUID? = nil) {
-        self.system = system; self.user = user; self.temperature = temperature
-        self.maxTokens = maxTokens; self.providerID = providerID
+    public init(system: String, user: String, images: [Data] = [],
+                temperature: Double = 0.2, maxTokens: Int = 2048, providerID: UUID? = nil) {
+        self.system = system; self.user = user; self.images = images
+        self.temperature = temperature; self.maxTokens = maxTokens; self.providerID = providerID
     }
 }
 
@@ -99,6 +102,7 @@ public enum AIEngineError: LocalizedError {
     case localModelFailed(String)
     case apiNotConfigured
     case apiNeedsUploadConfirmation
+    case apiVisionUnsupported(String)
     case apiFailed(String)
     case emptyResponse
 
@@ -110,7 +114,8 @@ public enum AIEngineError: LocalizedError {
         case .apiNotConfigured:
             return "尚未配置在线 API。请在设置 → AI 助手中添加 API 配置（Base URL / 模型 / API Key）。"
         case .apiNeedsUploadConfirmation:
-            return "首次使用在线 API 需要确认：文档文本会发送到外部服务。请在设置 → AI 助手中确认后再试。"
+            return "首次使用在线 API 需要确认：文档文本或扫描页图片会发送到外部服务。请在设置 → AI 助手中确认后再试。"
+        case .apiVisionUnsupported(let m): return m
         case .apiFailed(let m): return "在线 API 调用失败：\(m)"
         case .emptyResponse: return "模型返回了空内容"
         }
@@ -194,6 +199,10 @@ public enum AIEngineRouter {
                 }
             } catch {
                 if error is CancellationError { throw error }
+                if let visionErr = error as? AIEngineError, case .apiVisionUnsupported = visionErr {
+                    onError?(visionErr.localizedDescription)
+                    throw visionErr
+                }
                 let msg = "\(engine.displayName)：\(error.localizedDescription)"
                 errors.append(msg)
                 onError?(msg)
@@ -245,8 +254,14 @@ public enum AIEngineRouter {
             return try await ExternalAIClient.chat(
                 config: config, apiKey: key,
                 system: request.system, user: request.user,
+                images: request.images,
                 temperature: provider.temperature,
                 maxTokens: min(request.maxTokens, provider.maxTokens))
+        } catch let e as ExternalAIError {
+            if case .visionUnsupported = e {
+                throw AIEngineError.apiVisionUnsupported(e.localizedDescription)
+            }
+            throw AIEngineError.apiFailed(e.localizedDescription)
         } catch {
             throw AIEngineError.apiFailed(error.localizedDescription)
         }

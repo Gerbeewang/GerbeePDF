@@ -15,6 +15,7 @@ public enum FieldValueSource: String, Codable, Sendable {
     case labelBelow     // 标签下方取值
     case line           // 指定行
     case naturalLanguage // NLTagger 兜底
+    case ai              // AI 大模型识别（本地或在线 API）
     public var displayName: String {
         switch self {
         case .regex: return "正则"
@@ -22,6 +23,7 @@ public enum FieldValueSource: String, Codable, Sendable {
         case .labelBelow: return "标签下方"
         case .line: return "行定位"
         case .naturalLanguage: return "自然语言"
+        case .ai: return "AI 识别"
         }
     }
 }
@@ -186,66 +188,160 @@ public struct FieldRuleSet: Codable, Sendable, Equatable {
     public var id: String
     public var displayName: String
     public var rules: [FieldRule]
-    public init(id: String, displayName: String, rules: [FieldRule]) {
+    /// 默认命名模板（供 UI 切换预设时自动填充）。
+    public var defaultTemplate: String
+    public init(id: String, displayName: String, rules: [FieldRule], defaultTemplate: String = "{标题}") {
         self.id = id
         self.displayName = displayName
         self.rules = rules
+        self.defaultTemplate = defaultTemplate
     }
 
-    /// 内置规则库。
+    /// 内置规则库（覆盖财务/法务/物流/通用/学术/银行/医疗/工程/HR 等高频场景）。
     public static let builtIn: [FieldRuleSet] = [
         .invoice,
         .contract,
         .waybill,
         .genericTitle,
+        .academic,
+        .bankReceipt,
+        .medical,
+        .engineering,
+        .hrDocument,
     ]
 
-    public static let invoice = FieldRuleSet(id: "invoice", displayName: "发票（增值税发票 / 电子发票）", rules: [
-        // 发票号码：标签右侧或正则（8 位或 20 位电子发票号）
-        FieldRule(name: "发票号码", pattern: #"(?:发票号码|发票号)\s*[：:]\s*([A-Za-z0-9]{8,20})"#,
-                  position: .labelRight, label: "发票号码", valuePattern: #"([A-Za-z0-9]{8,20})"#, cleaning: .trim, priority: 0, baseConfidence: 0.95),
-        FieldRule(name: "发票号码", pattern: #"\b(\d{20}|\d{8})\b"#, position: .regex, cleaning: .digitsOnly, priority: 1, baseConfidence: 0.65),
-        FieldRule(name: "发票代码", pattern: #"(?:发票代码)\s*[：:]\s*(\d{10,12})"#,
-                  position: .labelRight, label: "发票代码", valuePattern: #"(\d{10,12})"#, cleaning: .digitsOnly, priority: 0, baseConfidence: 0.95, required: false),
-        FieldRule(name: "开票日期", pattern: #"(?:开票日期|日期)\s*[：:]?\s*(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#,
-                  position: .labelRight, label: "开票日期", valuePattern: #"(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, cleaning: .trim, priority: 0, baseConfidence: 0.95),
-        FieldRule(name: "价税合计", pattern: #"(?:价税合计|小写)\s*[（(]?小写[)）]?\s*[¥￥]?\s*([0-9,]+\.\d{2})"#,
-                  position: .labelRight, label: "价税合计", valuePattern: #"([0-9,]+\.\d{2})"#, cleaning: .trim, priority: 0, baseConfidence: 0.9, required: false),
-        FieldRule(name: "金额", pattern: #"(?:金额|合计)\s*[¥￥]?\s*([0-9,]+\.\d{2})"#,
-                  position: .labelRight, label: "金额", valuePattern: #"([0-9,]+\.\d{2})"#, cleaning: .trim, priority: 1, baseConfidence: 0.8, required: false),
-        FieldRule(name: "税额", pattern: #"(?:税额)\s*[¥￥]?\s*([0-9,]+\.\d{2})"#,
-                  position: .labelRight, label: "税额", valuePattern: #"([0-9,]+\.\d{2})"#, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
-        FieldRule(name: "购买方名称", pattern: #"(?:购买方名称|购买方)\s*[：:]?\s*([^\s：:]{2,40})"#,
-                  position: .labelRight, label: "购买方名称", valuePattern: #"([^\s：:]{2,40})"#, cleaning: .trim, priority: 1, baseConfidence: 0.75, required: false),
-        FieldRule(name: "销售方名称", pattern: #"(?:销售方名称|销售方)\s*[：:]?\s*([^\s：:]{2,40})"#,
-                  position: .labelRight, label: "销售方名称", valuePattern: #"([^\s：:]{2,40})"#, cleaning: .trim, priority: 1, baseConfidence: 0.75, required: false),
-        FieldRule(name: "标题", pattern: #"(增值税[^\n]{0,12}发票|电子发票|普通发票)"#, position: .regex, cleaning: .trim, priority: 2, baseConfidence: 0.7, required: false),
-    ])
+    public static let invoice = FieldRuleSet(
+        id: "invoice",
+        displayName: "发票报销（普票/专票）",
+        rules: [
+            FieldRule(name: "发票类型", pattern: #"(专用发票|专票|普通发票|普票|电子发票|行程单)"#, position: .regex, cleaning: .trim, priority: 0, baseConfidence: 0.9, required: false),
+            // 发票号码：标签右侧或正则（8 位或 20 位电子发票号）
+            FieldRule(name: "发票号码", pattern: #"(?:发票号码|发票号)\s*[：:]\s*([A-Za-z0-9]{5,24})"#,
+                      position: .labelRight, label: "发票号码", valuePattern: #"([A-Za-z0-9]{5,24})"#, cleaning: .trim, priority: 0, baseConfidence: 0.95),
+            FieldRule(name: "发票号码", pattern: #"\b(\d{20}|\d{8})\b"#, position: .regex, cleaning: .digitsOnly, priority: 1, baseConfidence: 0.65),
+            FieldRule(name: "发票代码", pattern: #"(?:发票代码)\s*[：:]\s*(\d{10,12})"#,
+                      position: .labelRight, label: "发票代码", valuePattern: #"(\d{10,12})"#, cleaning: .digitsOnly, priority: 0, baseConfidence: 0.95, required: false),
+            FieldRule(name: "开票日期", pattern: #"(?:开票日期|日期)\s*[：:]?\s*(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#,
+                      position: .labelRight, label: "开票日期", valuePattern: #"(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, cleaning: .trim, priority: 0, baseConfidence: 0.95, required: false),
+            FieldRule(name: "价税合计", pattern: #"(?:价税合计|小写)\s*[（(]?小写[)）]?\s*[¥￥]?\s*([0-9,]+(?:\.\d{1,2})?)"#,
+                      position: .labelRight, label: "价税合计", valuePattern: #"([0-9,]+(?:\.\d{1,2})?)"#, cleaning: .trim, priority: 0, baseConfidence: 0.9, required: false),
+            FieldRule(name: "金额", pattern: #"(?:金额|合计)\s*[¥￥]?\s*([0-9,]+\.\d{2})"#,
+                      position: .labelRight, label: "金额", valuePattern: #"([0-9,]+\.\d{2})"#, cleaning: .trim, priority: 1, baseConfidence: 0.8, required: false),
+            FieldRule(name: "税额", pattern: #"(?:税额)\s*[¥￥]?\s*([0-9,]+\.\d{2})"#,
+                      position: .labelRight, label: "税额", valuePattern: #"([0-9,]+\.\d{2})"#, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
+            FieldRule(name: "购买方名称", pattern: #"(?:购买方名称|购买方)\s*[：:]?\s*([^\s：:]{2,40})"#,
+                      position: .labelRight, label: "购买方名称", valuePattern: #"([^\s：:]{2,40})"#, cleaning: .trim, priority: 1, baseConfidence: 0.75, required: false),
+            FieldRule(name: "销售方名称", pattern: #"(?:销售方名称|销方名称|销售方)\s*[：:]?\s*([^\s：:]{2,60})"#,
+                      position: .labelRight, label: "销售方名称", valuePattern: #"([^\s：:]{2,60})"#, cleaning: .trim, priority: 1, baseConfidence: 0.75, required: false),
+            FieldRule(name: "标题", pattern: #"(增值税[^\n]{0,12}发票|电子发票|普通发票)"#, position: .regex, cleaning: .trim, priority: 2, baseConfidence: 0.7, required: false),
+        ],
+        defaultTemplate: "{发票类型}-{发票号码}-{销售方名称}-{价税合计}元"
+    )
 
-    public static let contract = FieldRuleSet(id: "contract", displayName: "合同", rules: [
-        FieldRule(name: "合同编号", pattern: #"(?:合同编号|合同号|编号)\s*[：:]\s*([A-Za-z0-9\-_/]{3,30})"#,
-                  position: .labelRight, label: "合同编号", valuePattern: #"([A-Za-z0-9\-_/]{3,30})"#, cleaning: .trim, priority: 0, baseConfidence: 0.95),
-        FieldRule(name: "日期", pattern: #"(?:签订日期|签署日期|日期)\s*[：:]?\s*(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#,
-                  position: .labelRight, label: "日期", valuePattern: #"(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, cleaning: .trim, priority: 0, baseConfidence: 0.85),
-        FieldRule(name: "标题", pattern: #"([^\n]{2,30}(?:合同|协议|协议书))"#, position: .regex, cleaning: .trim, priority: 1, baseConfidence: 0.8),
-        FieldRule(name: "金额", pattern: #"(?:金额|总价|合同价)\s*[：:]?\s*[¥￥]?\s*([0-9,]+(?:\.\d{2})?)"#,
-                  position: .labelRight, label: "金额", valuePattern: #"([0-9,]+(?:\.\d{2})?)"#, cleaning: .digitsOnly, priority: 0, baseConfidence: 0.8, required: false),
-    ])
+    public static let contract = FieldRuleSet(
+        id: "contract",
+        displayName: "合同协议",
+        rules: [
+            FieldRule(name: "合同类型", pattern: #"([^\s\n]{2,16}(?:合同|协议书|协议))"#, position: .regex, cleaning: .trim, priority: 1, baseConfidence: 0.8, required: false),
+            FieldRule(name: "合同编号", pattern: #"(?:合同编号|合同号|编号)\s*[：:]\s*([A-Za-z0-9\-_/]{3,30})"#,
+                      position: .labelRight, label: "合同编号", valuePattern: #"([A-Za-z0-9\-_/]{3,30})"#, cleaning: .trim, priority: 0, baseConfidence: 0.95),
+            FieldRule(name: "甲方", pattern: #"(?:甲方|委托方|买方)\s*[：:]\s*([^\r\n：:]{2,40})"#,
+                      position: .labelRight, label: "甲方", valuePattern: #"([^\r\n：:]{2,40})"#, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
+            FieldRule(name: "乙方", pattern: #"(?:乙方|受托方|卖方)\s*[：:]\s*([^\r\n：:]{2,40})"#,
+                      position: .labelRight, label: "乙方", valuePattern: #"([^\r\n：:]{2,40})"#, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
+            FieldRule(name: "日期", pattern: #"(?:签订日期|签署日期|日期)\s*[：:]?\s*(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#,
+                      position: .labelRight, label: "日期", valuePattern: #"(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
+            FieldRule(name: "标题", pattern: #"([^\n]{2,30}(?:合同|协议|协议书))"#, position: .regex, cleaning: .trim, priority: 1, baseConfidence: 0.8, required: false),
+            FieldRule(name: "金额", pattern: #"(?:合同金额|总价|合同价|金额)\s*[：:]?\s*[¥￥]?\s*([0-9,]+(?:\.\d{2})?)"#,
+                      position: .labelRight, label: "金额", valuePattern: #"([0-9,]+(?:\.\d{2})?)"#, cleaning: .digitsOnly, priority: 0, baseConfidence: 0.8, required: false),
+        ],
+        defaultTemplate: "{合同类型}-{甲方}-{乙方}-{日期:yyyyMMdd}"
+    )
 
-    public static let waybill = FieldRuleSet(id: "waybill", displayName: "运单 / 快递单", rules: [
-        FieldRule(name: "运单号", pattern: #"(?:运单号|快递单号|单号|物流单号)\s*[：:]?\s*([A-Za-z0-9]{8,24})"#,
-                  position: .labelRight, label: "运单号", valuePattern: #"([A-Za-z0-9]{8,24})"#, cleaning: .trim, priority: 0, baseConfidence: 0.9),
-        FieldRule(name: "日期", pattern: #"(?:日期|寄件日期)\s*[：:]?\s*(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#,
-                  position: .labelRight, label: "日期", valuePattern: #"(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
-        FieldRule(name: "收件人", pattern: #"(?:收件人)\s*[：:]?\s*([^\s：:]{2,20})"#,
-                  position: .labelRight, label: "收件人", valuePattern: #"([^\s：:]{2,20})"#, cleaning: .trim, priority: 0, baseConfidence: 0.75, required: false),
-    ])
+    public static let waybill = FieldRuleSet(
+        id: "waybill",
+        displayName: "物流运单 / 快递单",
+        rules: [
+            FieldRule(name: "承运商", pattern: #"(顺丰|圆通|中通|申通|韵达|京东物流|极兔|德邦|EMS|邮政|DHL|FedEx)"#, position: .regex, cleaning: .trim, priority: 0, baseConfidence: 0.9, required: false),
+            FieldRule(name: "运单号", pattern: #"(?:运单号|快递单号|单号|物流单号)\s*[：:]?\s*([A-Za-z0-9\-]{6,28})"#,
+                      position: .labelRight, label: "运单号", valuePattern: #"([A-Za-z0-9\-]{6,28})"#, cleaning: .trim, priority: 0, baseConfidence: 0.9),
+            FieldRule(name: "日期", pattern: #"(?:日期|寄件日期)\s*[：:]?\s*(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#,
+                      position: .labelRight, label: "日期", valuePattern: #"(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
+            FieldRule(name: "收件人", pattern: #"(?:收件人|收货人)\s*[：:]?\s*([^\s：:]{2,20})"#,
+                      position: .labelRight, label: "收件人", valuePattern: #"([^\s：:]{2,20})"#, cleaning: .trim, priority: 0, baseConfidence: 0.75, required: false),
+        ],
+        defaultTemplate: "{承运商}-{运单号}-{收件人}-{日期:yyyyMMdd}"
+    )
 
-    public static let genericTitle = FieldRuleSet(id: "title", displayName: "通用标题 / 日期", rules: [
-        FieldRule(name: "标题", pattern: #"^\s*([^\n]{2,40})"#, position: .line, lineIndex: 0, cleaning: .trim, priority: 0, baseConfidence: 0.7),
-        FieldRule(name: "日期", pattern: #"(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, position: .regex, cleaning: .trim, priority: 1, baseConfidence: 0.75, required: false),
-        FieldRule(name: "金额", pattern: #"[¥￥]\s*([0-9,]+\.\d{2})"#, position: .regex, cleaning: .digitsOnly, priority: 2, baseConfidence: 0.65, required: false),
-    ])
+    public static let genericTitle = FieldRuleSet(
+        id: "title",
+        displayName: "通用文档 / 标题日期",
+        rules: [
+            FieldRule(name: "文档类型", pattern: #"(通知|公告|报告|方案|纪要|说明|证明|函|清单|手册|总结)"#, position: .regex, cleaning: .trim, priority: 0, baseConfidence: 0.7, required: false),
+            FieldRule(name: "标题", pattern: #"^\s*([^\n]{2,40})"#, position: .line, lineIndex: 0, cleaning: .trim, priority: 0, baseConfidence: 0.7),
+            FieldRule(name: "日期", pattern: #"(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, position: .regex, cleaning: .trim, priority: 1, baseConfidence: 0.75, required: false),
+            FieldRule(name: "金额", pattern: #"[¥￥]\s*([0-9,]+\.\d{2})"#, position: .regex, cleaning: .digitsOnly, priority: 2, baseConfidence: 0.65, required: false),
+        ],
+        defaultTemplate: "{日期:yyyyMMdd}-{标题}"
+    )
+
+    public static let academic = FieldRuleSet(
+        id: "academic",
+        displayName: "学术论文 / 研究报告",
+        rules: [
+            FieldRule(name: "年份", pattern: #"\b((?:19|20)\d{2})\b"#, position: .regex, cleaning: .digitsOnly, priority: 0, baseConfidence: 0.75, required: false),
+            FieldRule(name: "第一作者", pattern: #"(?:作者|Author[s]?)\s*[：:]\s*([^\r\n,，;；]{2,24})"#, position: .labelRight, label: "作者", valuePattern: #"([^\r\n,，;；]{2,24})"#, cleaning: .trim, priority: 0, baseConfidence: 0.8, required: false),
+            FieldRule(name: "论文标题", pattern: #"^\s*([^\n]{4,60})"#, position: .line, lineIndex: 0, cleaning: .trim, priority: 0, baseConfidence: 0.75),
+        ],
+        defaultTemplate: "{年份}-{第一作者}-{论文标题}"
+    )
+
+    public static let bankReceipt = FieldRuleSet(
+        id: "bank",
+        displayName: "银行回单 / 付款凭证",
+        rules: [
+            FieldRule(name: "交易日期", pattern: #"(?:交易日期|记账日期|日期)\s*[：:]?\s*(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, position: .labelRight, label: "交易日期", valuePattern: #"(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, cleaning: .trim, priority: 0, baseConfidence: 0.9, required: false),
+            FieldRule(name: "付款方", pattern: #"(?:付款人|付款方|付方户名|户名)\s*[：:]\s*([^\r\n]{2,40})"#, position: .labelRight, label: "付款人", valuePattern: #"([^\r\n]{2,40})"#, cleaning: .trim, priority: 0, baseConfidence: 0.8, required: false),
+            FieldRule(name: "收款方", pattern: #"(?:收款人|收款方|收方户名)\s*[：:]\s*([^\r\n]{2,40})"#, position: .labelRight, label: "收款人", valuePattern: #"([^\r\n]{2,40})"#, cleaning: .trim, priority: 0, baseConfidence: 0.8, required: false),
+            FieldRule(name: "金额", pattern: #"(?:交易金额|金额|小写)\s*[：:]?\s*[¥￥RMB\s]*([0-9,]+\.\d{2})"#, position: .labelRight, label: "金额", valuePattern: #"([0-9,]+\.\d{2})"#, cleaning: .trim, priority: 0, baseConfidence: 0.9, required: false),
+        ],
+        defaultTemplate: "{交易日期:yyyyMMdd}-{付款方}-{收款方}-{金额}元"
+    )
+
+    public static let medical = FieldRuleSet(
+        id: "medical",
+        displayName: "医疗单据 / 检查报告",
+        rules: [
+            FieldRule(name: "就诊日期", pattern: #"(?:就诊日期|检查日期|报告日期|日期)\s*[：:]?\s*(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, position: .labelRight, label: "日期", valuePattern: #"(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
+            FieldRule(name: "医院", pattern: #"([^\r\n]{2,20}(?:医院|卫生院|诊所|体检中心))"#, position: .regex, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
+            FieldRule(name: "检查项目", pattern: #"(?:检查项目|项目|科室)\s*[：:]\s*([^\r\n]{2,24})"#, position: .labelRight, label: "检查项目", valuePattern: #"([^\r\n]{2,24})"#, cleaning: .trim, priority: 0, baseConfidence: 0.8, required: false),
+            FieldRule(name: "姓名", pattern: #"(?:姓名|患者)\s*[：:]\s*([^\s：:]{2,10})"#, position: .labelRight, label: "姓名", valuePattern: #"([^\s：:]{2,10})"#, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
+        ],
+        defaultTemplate: "{就诊日期:yyyyMMdd}-{医院}-{检查项目}-{姓名}"
+    )
+
+    public static let engineering = FieldRuleSet(
+        id: "engineering",
+        displayName: "工程图纸 / 房产档案",
+        rules: [
+            FieldRule(name: "项目名称", pattern: #"(?:工程名称|项目名称|项目)\s*[：:]\s*([^\r\n]{2,30})"#, position: .labelRight, label: "项目名称", valuePattern: #"([^\r\n]{2,30})"#, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
+            FieldRule(name: "图号", pattern: #"(?:图号|图纸编号|编号)\s*[：:]\s*([A-Za-z0-9\-_/]{2,24})"#, position: .labelRight, label: "图号", valuePattern: #"([A-Za-z0-9\-_/]{2,24})"#, cleaning: .trim, priority: 0, baseConfidence: 0.9, required: false),
+            FieldRule(name: "图纸名称", pattern: #"(?:图名|图纸名称)\s*[：:]\s*([^\r\n]{2,30})"#, position: .labelRight, label: "图纸名称", valuePattern: #"([^\r\n]{2,30})"#, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
+            FieldRule(name: "版本", pattern: #"(?:版本|版次|Rev\.?)\s*[：:]?\s*([A-Za-z0-9.]{1,10})"#, position: .labelRight, label: "版本", valuePattern: #"([A-Za-z0-9.]{1,10})"#, cleaning: .trim, priority: 0, baseConfidence: 0.75, required: false),
+        ],
+        defaultTemplate: "{项目名称}-{图号}-{图纸名称}-{版本}"
+    )
+
+    public static let hrDocument = FieldRuleSet(
+        id: "hr",
+        displayName: "HR 简历 / 证照档案",
+        rules: [
+            FieldRule(name: "姓名", pattern: #"(?:姓名|Name)\s*[：:]\s*([^\s,，:：]{2,12})"#, position: .labelRight, label: "姓名", valuePattern: #"([^\s,，:：]{2,12})"#, cleaning: .trim, priority: 0, baseConfidence: 0.85, required: false),
+            FieldRule(name: "岗位或证件类型", pattern: #"(?:应聘岗位|岗位|职位|证件类型|证书名称)\s*[：:]\s*([^\r\n]{2,24})"#, position: .labelRight, label: "岗位", valuePattern: #"([^\r\n]{2,24})"#, cleaning: .trim, priority: 0, baseConfidence: 0.8, required: false),
+            FieldRule(name: "日期", pattern: #"(?:日期|签发日期|出生日期)\s*[：:]?\s*(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, position: .labelRight, label: "日期", valuePattern: #"(\d{4}\s*[年\-/.]\s*\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*日?)"#, cleaning: .trim, priority: 0, baseConfidence: 0.8, required: false),
+        ],
+        defaultTemplate: "{姓名}-{岗位或证件类型}-{日期:yyyyMMdd}"
+    )
 
     public static func byID(_ id: String) -> FieldRuleSet? {
         builtIn.first { $0.id.lowercased() == id.lowercased() }

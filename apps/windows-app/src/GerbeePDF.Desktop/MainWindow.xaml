@@ -77,6 +77,7 @@
                 <WrapPanel DockPanel.Dock="Left" VerticalAlignment="Center">
                     <Button Style="{StaticResource PrimaryToolbarBtn}" Content="打开" ToolTip="打开 PDF / 图片 / 文档 (Ctrl+O)" Click="OnOpenClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="合并" ToolTip="合并多个 PDF / 图片" Click="OnMergeClick" />
+                    <Button Style="{StaticResource ToolbarBtn}" Content="重命名" ToolTip="按 AI 或多行业预设批量重命名 PDF" Click="OnRenameClick" />
                     <Button x:Name="BtnSplit" Style="{StaticResource ToolbarBtn}" Content="拆分" IsEnabled="False" Click="OnSplitClick" />
                     <Button x:Name="BtnExportImages" Style="{StaticResource ToolbarBtn}" Content="导出图片" IsEnabled="False" Click="OnExportImagesClick" />
                     <Button x:Name="BtnCompress" Style="{StaticResource ToolbarBtn}" Content="压缩" IsEnabled="False" Click="OnCompressClick" />
@@ -221,6 +222,7 @@
                         <WrapPanel HorizontalAlignment="Center">
                             <Button Style="{StaticResource PrimaryToolbarBtn}" Content="打开 PDF / 图片…" Padding="18,9" Margin="6" Click="OnOpenClick" />
                             <Button Style="{StaticResource ToolbarBtn}" BorderBrush="#CFD6E0" Background="White" Content="合并多个文件…" Padding="14,9" Margin="6" Click="OnMergeClick" />
+                            <Button Style="{StaticResource ToolbarBtn}" BorderBrush="#CFD6E0" Background="White" Content="批量重命名…" Padding="14,9" Margin="6" Click="OnRenameClick" />
                             <Button Style="{StaticResource ToolbarBtn}" BorderBrush="#CFD6E0" Background="White" Content="导入文档转 PDF…" Padding="14,9" Margin="6" Click="OnImportDocumentClick" />
                             <Button Style="{StaticResource ToolbarBtn}" BorderBrush="#CFD6E0" Background="White" Content="修复损坏 PDF…" Padding="14,9" Margin="6" Click="OnRepairClick" />
                         </WrapPanel>

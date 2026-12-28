@@ -8,24 +8,31 @@ using System.Text.RegularExpressions;
 
 namespace GerbeePDF.Core;
 
-/// <summary>统一生成请求 / 结果（与 macOS AIEngineRouter 对齐）。</summary>
+/// <summary>统一生成请求 / 结果（与 macOS AIEngineRouter 对齐，支持多模态 JPEG 图片直传视觉 API）。</summary>
 public sealed record AiGenerateRequest(
     string System,
     string User,
     double Temperature = 0.2,
     int MaxTokens = 2048,
-    Guid? ProviderId = null);
+    Guid? ProviderId = null,
+    IReadOnlyList<byte[]>? Images = null);
 
 public sealed record AiGenerateResult(string Text, AiEngineKindWin Engine);
 
-public sealed class AiEngineException : PdfEngineException
+public class AiEngineException : PdfEngineException
 {
     public AiEngineException(string message) : base(message) { }
 }
 
+public sealed class AiVisionUnsupportedException : AiEngineException
+{
+    public AiVisionUnsupportedException(string message) : base(message) { }
+}
+
 public static class AiEngineRouter
 {
-    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(120) };
+    // 单次超时由 CallOpenAiCompatibleAsync 内按请求规模与图片数量自适应（60~600s）
+    private static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
 
     /// <summary>按用户偏好解析实际可尝试的引擎（首选在前；未安装/未配置/未确认上传的不会进入）。</summary>
     public static IReadOnlyList<AiEngineKindWin> ResolutionOrder(AiPreference preference, Guid? providerId = null)
@@ -33,7 +40,7 @@ public static class AiEngineRouter
         var localReady = AiLocalModelRegistry.Shared.SelectedModel is not null;
         var store = AiProviderStore.Shared;
         var provider = providerId.HasValue ? store.FindProvider(providerId.Value) : store.DefaultProvider;
-        var apiReady = store.UploadConfirmed && provider is not null && store.IsReady(provider);
+        var apiReady = provider is not null && store.IsUploadConfirmed(provider.Id) && store.IsReady(provider);
         return preference switch
         {
             AiPreference.Local => localReady ? [AiEngineKindWin.LocalLlm] : [],
@@ -59,7 +66,7 @@ public static class AiEngineRouter
             {
                 var p = providerId.HasValue ? store.FindProvider(providerId.Value) : store.DefaultProvider;
                 if (p is null) throw new AiEngineException("尚未配置在线 API。请在 AI 设置中添加 API 配置（Base URL / 模型 / API Key）。");
-                if (!store.UploadConfirmed) throw new AiEngineException("首次使用在线 API 需要确认：文档文本会发送到外部服务。请在 AI 设置中确认后再试。");
+                if (!store.IsUploadConfirmed(p.Id)) throw new AiEngineException("首次使用该在线 API 服务商需要确认：文档文本或扫描页图片会发送到外部服务。请在 AI 助手中确认后再试。");
                 throw new AiEngineException("在线 API 配置未就绪（请检查 Base URL / 模型 / API Key）。");
             }
             throw new AiEngineException("没有可用的 AI 引擎");
@@ -71,8 +78,9 @@ public static class AiEngineRouter
             {
                 if (engine == AiEngineKindWin.LocalLlm)
                 {
+                    // R7-02：本地推理使用用户在「推理参数」里设定的温度，请求 MaxTokens 仅作上限。
                     var text = await AiLocalLlmService.Shared.GenerateAsync(
-                        request.System, request.User, null, request.MaxTokens, request.Temperature, ct);
+                        request.System, request.User, null, request.MaxTokens, null, ct);
                     return new AiGenerateResult(text, AiEngineKindWin.LocalLlm);
                 }
                 if (engine == AiEngineKindWin.ExternalApi)
@@ -80,6 +88,11 @@ public static class AiEngineRouter
                     var text = await GenerateWithApiAsync(request, providerId, ct);
                     return new AiGenerateResult(text, AiEngineKindWin.ExternalApi);
                 }
+            }
+            catch (AiVisionUnsupportedException ve)
+            {
+                onError?.Invoke(ve.Message);
+                throw;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (OperationCanceledException oce)
@@ -114,44 +127,105 @@ public static class AiEngineRouter
         _ => "extractive"
     };
 
+    /// <summary>OpenAI 推理系列模型（o1 / o3 / o4）要求 max_completion_tokens 且通常不支持自定义 temperature。</summary>
+    public static bool IsReasoningModel(string model)
+    {
+        var lower = (model ?? "").Trim().ToLowerInvariant();
+        var slash = lower.LastIndexOf('/');
+        var name = slash >= 0 ? lower[(slash + 1)..] : lower;
+        return name.StartsWith("o1", StringComparison.Ordinal)
+            || name.StartsWith("o3", StringComparison.Ordinal)
+            || name.StartsWith("o4", StringComparison.Ordinal);
+    }
+
+    public static bool LooksLikeVisionUnsupported(int statusCode, string body)
+    {
+        if (statusCode is not (400 or 422)) return false;
+        var lower = (body ?? "").ToLowerInvariant();
+        var hasImage = lower.Contains("image") || lower.Contains("vision") || lower.Contains("multimodal")
+            || lower.Contains("image_url") || lower.Contains("content must be a string");
+        var hasReject = lower.Contains("not support") || lower.Contains("unsupported") || lower.Contains("invalid")
+            || lower.Contains("expected string") || lower.Contains("not allowed") || lower.Contains("cannot process")
+            || lower.Contains("only support") || lower.Contains("text-only") || lower.Contains("multi_modal");
+        return hasImage && hasReject;
+    }
+
     private static async Task<string> GenerateWithApiAsync(AiGenerateRequest request, Guid? providerId, CancellationToken ct)
     {
         var store = AiProviderStore.Shared;
         var provider = providerId.HasValue ? store.FindProvider(providerId.Value) : store.DefaultProvider;
         if (provider is null) throw new AiEngineException("尚未配置在线 API");
-        if (!store.UploadConfirmed) throw new AiEngineException("首次使用在线 API 需要确认上传");
+        if (!store.IsUploadConfirmed(provider.Id)) throw new AiEngineException("首次使用该在线 API 服务商需要确认上传");
         var key = store.GetApiKey(provider.Id);
         if (string.IsNullOrEmpty(key) && !provider.IsKeyOptional()) throw new AiEngineException("尚未配置 API Key");
+        // R7-02：尊重 API 配置中用户设定的温度与最大 tokens（请求值仅作上限）。
+        var maxTokens = provider.MaxTokens > 0 ? Math.Min(request.MaxTokens, provider.MaxTokens) : request.MaxTokens;
         return await CallOpenAiCompatibleAsync(provider, key, request.System, request.User,
-            request.Temperature, request.MaxTokens, ct);
+            provider.Temperature, maxTokens, ct, images: request.Images);
     }
 
     public static async Task<string> CallOpenAiCompatibleAsync(AiApiProvider cfg, string apiKey,
         string systemPrompt, string userPrompt, double temperature = 0.2, int maxTokens = 2048,
-        CancellationToken ct = default, string? baseUrlOverride = null)
+        CancellationToken ct = default, string? baseUrlOverride = null, IReadOnlyList<byte[]>? images = null)
     {
         var endpoint = (baseUrlOverride ?? cfg.Endpoint()).Trim();
         if (endpoint.Length == 0) throw new AiEngineException("API 地址无效");
-        var payload = new
+        object userContent;
+        if (images is { Count: > 0 })
         {
-            model = cfg.ModelId,
-            temperature,
-            max_tokens = Math.Max(16, maxTokens),
-            stream = false,
-            messages = new[]
+            var parts = new List<object> { new { type = "text", text = userPrompt } };
+            foreach (var img in images)
+            {
+                parts.Add(new
+                {
+                    type = "image_url",
+                    image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(img) }
+                });
+            }
+            userContent = parts;
+        }
+        else
+        {
+            userContent = userPrompt;
+        }
+
+        var payload = new Dictionary<string, object>
+        {
+            ["model"] = cfg.ModelId,
+            ["stream"] = false,
+            ["messages"] = new object[]
             {
                 new { role = "system", content = systemPrompt },
-                new { role = "user", content = userPrompt }
+                new { role = "user", content = userContent }
             }
         };
+        if (IsReasoningModel(cfg.ModelId))
+        {
+            payload["max_completion_tokens"] = Math.Max(16, maxTokens);
+        }
+        else
+        {
+            payload["temperature"] = temperature;
+            payload["max_tokens"] = Math.Max(16, maxTokens);
+        }
+
+        var imageCount = images?.Count ?? 0;
+        var timeoutSeconds = Math.Clamp(60 + (systemPrompt.Length + userPrompt.Length) / 200.0 + maxTokens / 4.0 + imageCount * 10.0, 60, 600);
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
+
         using var req = new HttpRequestMessage(HttpMethod.Post, endpoint);
         var key = (apiKey ?? "").Trim();
         if (key.Length > 0) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         req.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-        using var resp = await Http.SendAsync(req, ct);
-        var body = await resp.Content.ReadAsStringAsync(ct);
+        using var resp = await Http.SendAsync(req, timeoutCts.Token);
+        var body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
         if (!resp.IsSuccessStatusCode)
+        {
+            if (imageCount > 0 && LooksLikeVisionUnsupported((int)resp.StatusCode, body))
+                throw new AiVisionUnsupportedException($"当前 API 模型不支持直接看图（HTTP {(int)resp.StatusCode}），将尝试本地 OCR 后重试。");
             throw new AiEngineException($"HTTP {(int)resp.StatusCode}: {(body.Length > 200 ? body[..200] : body)}");
+        }
         var text = ParseChatContent(body);
         if (string.IsNullOrWhiteSpace(text)) throw new AiEngineException("API 返回了空内容");
         return text.Trim();

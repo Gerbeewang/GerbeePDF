@@ -16,10 +16,18 @@
     <string>6.0</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <!-- 允许本机 HTTP：在线 API 的「本地 Ollama」预设用 http://localhost:11434/v1，
+         缺此配置时打包后的 App 会被 ATS 拦截，用户看到「连接失败」却不知原因。
+         仅放行本机网络，不放开任意 HTTP。 -->
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.0</string>
+    <string>1.2.0</string>
     <key>CFBundleVersion</key>
-    <string>13</string>
+    <string>15</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSApplicationCategoryType</key>

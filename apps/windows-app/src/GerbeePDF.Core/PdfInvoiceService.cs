@@ -63,7 +63,9 @@ public static class PdfInvoiceService
         var fields = PdfContentFieldExtractor.ExtractFromPages([new ExtractedPageText(0, text)], "invoice");
         var number = fields.FirstOrDefault(f => f.Key == "发票号码")?.Value ?? "";
         var date = fields.FirstOrDefault(f => f.Key is "开票日期" or "日期")?.Value ?? "";
-        var amtRaw = fields.FirstOrDefault(f => f.Key == "金额")?.Value?.Replace(",", "");
+        // 优先取「价税合计」（与 macOS InvoiceService 一致），旧样本无该字段时回退「金额」
+        var amtRaw = (fields.FirstOrDefault(f => f.Key == "价税合计")?.Value
+            ?? fields.FirstOrDefault(f => f.Key == "金额")?.Value)?.Replace(",", "");
         double? amount = double.TryParse(amtRaw, out var a) ? a : null;
         var conf = (kind != "未知/其他单据" ? 0.35 : 0.15)
             + (!string.IsNullOrEmpty(number) ? 0.25 : 0.0)

@@ -18,6 +18,19 @@ namespace GerbeePDF.Core;
 /// </summary>
 public static class LLMHelperProgram
 {
+    /// <summary>
+    /// 杀死即关闭的 Job Object：懒初始化且容错（受限环境下创建失败不应让 Helper 在 Main 前直接崩溃）。
+    /// </summary>
+    private static readonly Lazy<JobObject?> KillOnCloseJob = new(() =>
+    {
+        try { return JobObject.CreateKillOnClose(); }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[warn] Job Object 创建失败，llama-server 强杀后可能残留: {ex.Message}");
+            return null;
+        }
+    });
+
     private static int _serverPort;
     private static Process? _server;
     private static string _loadedModel = "";
@@ -147,6 +160,10 @@ public static class LLMHelperProgram
         psi.ArgumentList.Add(Math.Max(0, nGpu).ToString());
         var sw = Stopwatch.StartNew();
         _server = Process.Start(psi) ?? throw new InvalidOperationException("无法启动 llama-server.exe");
+        // 作业分配失败必须可见：此前静默 catch 会让「强杀后 llama-server 变孤儿」的问题
+        // 看起来已修而实际未修。失败时记日志（仍有 ProcessExit 兜底正常退出路径）。
+        try { KillOnCloseJob.Value?.Assign(_server); }
+        catch (Exception ex) { Console.Error.WriteLine($"[warn] Job Object 分配失败，llama-server 强杀后可能残留: {ex.Message}"); }
         _ = _server.StandardOutput.ReadToEndAsync();
         _ = _server.StandardError.ReadToEndAsync();
         var deadline = DateTime.UtcNow.AddSeconds(180);
@@ -230,6 +247,7 @@ public static class LLMHelperProgram
         sw.Stop();
         var promptTokens = 0;
         var genTokens = 0;
+        var truncated = false;
         try
         {
             using var doc = JsonDocument.Parse(respText);
@@ -238,11 +256,20 @@ public static class LLMHelperProgram
                 if (usage.TryGetProperty("prompt_tokens", out var pt)) promptTokens = pt.GetInt32();
                 if (usage.TryGetProperty("completion_tokens", out var ct)) genTokens = ct.GetInt32();
             }
+            if (doc.RootElement.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0)
+            {
+                var first = choices[0];
+                if (first.TryGetProperty("finish_reason", out var fr) && fr.ValueKind == JsonValueKind.String
+                    && string.Equals(fr.GetString(), "length", StringComparison.OrdinalIgnoreCase))
+                {
+                    truncated = true;
+                }
+            }
         }
         catch { }
         // 去除可能残留的思考块
         reply = System.Text.RegularExpressions.Regex.Replace(reply, @"<think>[\s\S]*?</think>\s*", "").Trim();
-        Emit(new { ok = true, text = reply, prompt_tokens = promptTokens, gen_tokens = genTokens, ttft_ms = 0, total_ms = (int)sw.ElapsedMilliseconds });
+        Emit(new { ok = true, text = reply, prompt_tokens = promptTokens, gen_tokens = genTokens, ttft_ms = 0, total_ms = (int)sw.ElapsedMilliseconds, truncated });
     }
 
     private static void StopServer()

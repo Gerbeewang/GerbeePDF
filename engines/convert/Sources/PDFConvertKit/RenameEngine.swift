@@ -172,7 +172,22 @@ public struct RenameUndoResult: Sendable {
 
 // MARK: - 重命名引擎
 
-/// 批量重命名引擎：内容字段抽取 → 模板渲染 → 冲突/缺失检查 → 预览 → 执行（只改文件名不改内容）→ 日志 → 撤销。
+/// 重命名识别模式（#2 与 Issue #26）。
+public enum RenameRecognitionMode: String, Codable, Sendable, CaseIterable {
+    case autoAI     // 优先 AI，失败回退规则
+    case aiOnly     // 仅 AI（需已安装本地模型或配置在线 API）
+    case ruleOnly   // 仅规则提取（离线快）
+
+    public var displayName: String {
+        switch self {
+        case .autoAI: return "优先 AI（失败回退规则）"
+        case .aiOnly: return "仅 AI 识别"
+        case .ruleOnly: return "仅规则提取（离线快）"
+        }
+    }
+}
+
+/// 批量重命名引擎：内容字段抽取（规则 / AI 文本 / AI 视觉直传）→ 模板渲染 → 冲突/缺失检查 → 预览 → 执行（默认复制到输出目录 / 或原地改名）→ 日志 → 撤销。
 /// #2 与 #18 共用。
 public enum RenameEngine {
 
@@ -184,16 +199,253 @@ public enum RenameEngine {
         public var customRules: [FieldRule]
         public var allowOCRFallback: Bool
         public var maxNameBytes: Int
-        public init(ruleSet: FieldRuleSet = .invoice, template: String = "{发票号码}_{开票日期:yyyyMMdd}",
+        /// 输出目录（非空则默认复制到该目录并保留原文件；nil 则原地重命名）
+        public var outputDirectory: URL?
+        /// 识别模式（规则 / AI 优先 / 仅 AI）
+        public var recognitionMode: RenameRecognitionMode
+        /// AI 引擎偏好（local / api）
+        public var aiPreference: AIEnginePreference
+        /// 指定在线 API providerID
+        public var aiProviderID: UUID?
+        public init(ruleSet: FieldRuleSet = .invoice,
+                    template: String = "{发票类型}-{发票号码}-{销售方名称}-{价税合计}元",
                     conflictPolicy: RenameConflictPolicy = .appendSuffix, customRules: [FieldRule] = [],
-                    allowOCRFallback: Bool = true, maxNameBytes: Int = 200) {
+                    allowOCRFallback: Bool = true, maxNameBytes: Int = 200,
+                    outputDirectory: URL? = nil,
+                    recognitionMode: RenameRecognitionMode = .ruleOnly,
+                    aiPreference: AIEnginePreference = .local,
+                    aiProviderID: UUID? = nil) {
             self.ruleSet = ruleSet
             self.template = template
             self.conflictPolicy = conflictPolicy
             self.customRules = customRules
             self.allowOCRFallback = allowOCRFallback
             self.maxNameBytes = maxNameBytes
+            self.outputDirectory = outputDirectory
+            self.recognitionMode = recognitionMode
+            self.aiPreference = aiPreference
+            self.aiProviderID = aiProviderID
         }
+    }
+
+    /// 规范化发票类型短标签（专票 / 普票 / 电子发票 / 行程单）。
+    public static func normalizeInvoiceType(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.contains("专用") || s.contains("专票") { return "专票" }
+        if s.contains("普通") || s.contains("普票") { return "普票" }
+        if s.contains("行程单") { return "行程单" }
+        if s.contains("电子") { return "电子发票" }
+        return s
+    }
+
+    /// 规范化金额字符串（去掉货币符号与尾随“元”，避免模板 `{价税合计}元` 变 `元元`）。
+    public static func normalizeAmount(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.replacingOccurrences(of: "¥", with: "")
+            .replacingOccurrences(of: "￥", with: "")
+            .replacingOccurrences(of: "元", with: "")
+            .replacingOccurrences(of: "RMB", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return s
+    }
+
+    /// 从 AI 输出中解析 JSON 字段字典（容忍 ```json 包裹或前后解释文字）。
+    public static func parseAIJSONFields(_ raw: String) -> [String: String] {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"), start <= end {
+            text = String(text[start...end])
+        }
+        guard let data = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        var out: [String: String] = [:]
+        for (k, v) in obj {
+            let s: String
+            if let str = v as? String { s = str.trimmingCharacters(in: .whitespacesAndNewlines) }
+            else if let num = v as? NSNumber { s = num.stringValue }
+            else { continue }
+            if !s.isEmpty && s != "null" && s != "无" && s != "未知" && s != "N/A" {
+                out[k] = s
+            }
+        }
+        return out
+    }
+
+    /// 规范化提取字段值（例如发票类型缩写、金额去“元”等）。
+    public static func normalizeExtractedFields(_ values: [String: String], ruleID: String) -> [String: String] {
+        var out = values
+        if ruleID == "invoice" {
+            if let t = out["发票类型"] ?? out["标题"] {
+                let norm = normalizeInvoiceType(t)
+                if !norm.isEmpty { out["发票类型"] = norm }
+            }
+            if let a = out["价税合计"] ?? out["金额"] {
+                let norm = normalizeAmount(a)
+                if !norm.isEmpty { out["价税合计"] = norm }
+            }
+        } else if let a = out["金额"] {
+            let norm = normalizeAmount(a)
+            if !norm.isEmpty { out["金额"] = norm }
+        }
+        return out
+    }
+
+    /// 构建给 AI 的结构化字段提取提示词。
+    public static func buildAIExtractionPrompt(fieldNames: [String], ruleSet: FieldRuleSet, docText: String, hasImage: Bool) -> (system: String, user: String) {
+        let system = "你是文档结构化信息提取助手。严格只输出一个合法 JSON 对象，键名必须完全使用用户指定的字段名，不要输出任何额外说明或 Markdown 代码块。如果某个字段未找到，设为空字符串 \"\"。"
+        let hints: String
+        if ruleSet.id == "invoice" {
+            hints = "\n特殊规范：\n- 「发票类型」只填：专票、普票、电子发票 或 行程单（增值税专用发票写“专票”，增值税普通发票写“普票”）。\n- 「价税合计」只填数字金额，不要带 ¥ 或“元”。\n- 「销售方名称」填写销售方完整公司名称。\n"
+        } else {
+            hints = "\n特殊规范：\n- 金额字段只填数字，不要带 ¥ 或“元”。\n- 日期尽量输出 YYYY-MM-DD 格式。\n"
+        }
+        let schema = fieldNames.map { "\"\($0)\": \"\"" }.joined(separator: ", ")
+        let body = docText.isEmpty && hasImage
+            ? "（请直接查看附带的文档首页/页面图片提取以下字段）"
+            : "文档内容：\n\(String(docText.prefix(8000)))"
+        let user = "文档类别：\(ruleSet.displayName)\n请提取以下字段并严格按 JSON 输出：{\(schema)}\(hints)\n\(body)"
+        return (system, user)
+    }
+
+    /// 使用 AI（本地模型或在线 API；API 模式下扫描件直传图片免 OCR）生成预览计划。
+    public static func planWithAI(urls: [URL], options: PreviewOptions, password: String? = nil,
+                                  progress: ProgressHandler? = nil) async -> [RenamePlanItem] {
+        guard options.recognitionMode != .ruleOnly else {
+            return (try? plan(urls: urls, options: options, password: password, progress: progress)) ?? []
+        }
+        let rules = options.ruleSet.rules + options.customRules
+        let fieldNames = Array(NSOrderedSet(array: rules.map(\.name))) as? [String] ?? rules.map(\.name)
+        var items: [RenamePlanItem] = []
+        var seenTargets = Set<String>()
+
+        for (i, url) in urls.enumerated() {
+            let base = url.deletingPathExtension().lastPathComponent
+            let ext = url.pathExtension
+            var values: [String: String] = [:]
+            var summary = ""
+            var missing: [String] = []
+            var usedAI = false
+            var aiError = ""
+            var minConf = 0.0
+
+            let allowOCR = options.aiPreference == .local ? options.allowOCRFallback : false
+            let docText = try? AIDocumentTextExtractor.extract(url: url, password: password, allowOCR: allowOCR)
+            let rawText = docText?.fullText ?? ""
+            var images: [Data] = []
+            if options.aiPreference == .api, let dt = docText, !dt.emptyPages.isEmpty {
+                images = dt.emptyPages.prefix(2).compactMap { idx in
+                    AIDocumentTextExtractor.renderPageJPEG(url: url, pageIndex: idx, password: password)
+                }
+            }
+            if !rawText.isEmpty || !images.isEmpty {
+                let prompt = buildAIExtractionPrompt(fieldNames: fieldNames, ruleSet: options.ruleSet, docText: rawText, hasImage: !images.isEmpty)
+                do {
+                    let r = try await AIEngineRouter.generate(
+                        AIGenerateRequest(system: prompt.system, user: prompt.user, images: images,
+                                          temperature: 0.0, maxTokens: 512, providerID: options.aiProviderID),
+                        preference: options.aiPreference, providerID: options.aiProviderID)
+                    let parsed = normalizeExtractedFields(parseAIJSONFields(r.text), ruleID: options.ruleSet.id)
+                    if !parsed.isEmpty {
+                        values = parsed
+                        usedAI = true
+                        minConf = 0.92
+                    }
+                } catch {
+                    aiError = error.localizedDescription
+                }
+            }
+            if options.recognitionMode == .autoAI {
+                if let ruleExt = try? ContentFieldExtractor.extract(url: url, rules: rules, password: password,
+                                                                    allowOCRFallback: options.allowOCRFallback) {
+                    let ruleVals = normalizeExtractedFields(ruleExt.valuesByName, ruleID: options.ruleSet.id)
+                    if !usedAI {
+                        values = ruleVals
+                        minConf = ruleExt.fields.values.map(\.confidence).min() ?? 0.7
+                    } else {
+                        for (k, v) in ruleVals where (values[k] ?? "").isEmpty {
+                            values[k] = v
+                        }
+                    }
+                }
+            }
+
+            let tplKeys = templateFieldNames(options.template)
+            missing = tplKeys.filter { (values[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            if values.isEmpty && !aiError.isEmpty && missing.isEmpty {
+                missing = ["AI 识别失败"]
+            }
+
+            let tag = usedAI ? "[AI] " : "[规则] "
+            if !values.isEmpty {
+                summary = tag + values.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+            } else {
+                summary = aiError.isEmpty ? "未提取到字段" : "AI 识别失败：\(aiError)"
+            }
+
+            let newBase = FileNameTemplate.makeBaseName(template: options.template,
+                                                        fields: values,
+                                                        originalBaseName: base, index: i + 1,
+                                                        maxBytes: options.maxNameBytes)
+            let newName = ext.isEmpty ? newBase : "\(newBase).\(ext)"
+            let dir = options.outputDirectory ?? url.deletingLastPathComponent()
+            var target = dir.appendingPathComponent(newName)
+            var conflict = false
+            var reasonParts: [String] = []
+            if !missing.isEmpty {
+                reasonParts.append("缺少字段：\(missing.joined(separator: "、"))（待确认）")
+            }
+            if options.outputDirectory == nil && target.standardizedFileURL == url.standardizedFileURL {
+                conflict = true
+                reasonParts.append("新名称与原名称相同")
+            } else if seenTargets.contains(target.standardizedFileURL.path) ||
+                        (FileManager.default.fileExists(atPath: target.path) && target.standardizedFileURL != url.standardizedFileURL) {
+                if options.conflictPolicy == .appendSuffix {
+                    var n = 2
+                    while true {
+                        let candidateBase = "\(newBase)-\(n)"
+                        let candidate = dir.appendingPathComponent(ext.isEmpty ? candidateBase : "\(candidateBase).\(ext)")
+                        if !FileManager.default.fileExists(atPath: candidate.path) && !seenTargets.contains(candidate.standardizedFileURL.path) {
+                            target = candidate
+                            break
+                        }
+                        n += 1
+                    }
+                    reasonParts.append("重名已自动追加序号")
+                } else {
+                    conflict = true
+                    reasonParts.append("目标名称已存在（冲突，跳过）")
+                }
+            }
+            seenTargets.insert(target.standardizedFileURL.path)
+            let skipped = !missing.isEmpty || conflict
+            let fakeFields = Dictionary(uniqueKeysWithValues: values.map { k, v in
+                (k, ExtractedField(name: k, value: v, pageIndex: 0, confidence: minConf,
+                                   snippet: v, source: usedAI ? .ai : .regex))
+            })
+            let fakeExtraction = DocumentFieldExtraction(filePath: url.path, fields: fakeFields, missingFields: missing,
+                                                         usedOCR: docText?.usedOCR ?? false,
+                                                         pageCount: docText?.pageCount ?? 1)
+            items.append(RenamePlanItem(id: UUID(), originalURL: url, originalName: url.lastPathComponent,
+                                        newName: target.lastPathComponent, newURL: target,
+                                        missingFields: missing, conflict: conflict, skipped: skipped,
+                                        reason: reasonParts.joined(separator: "；"), fieldSummary: summary,
+                                        extraction: fakeExtraction))
+            progress?(Double(i + 1) / Double(max(1, urls.count)))
+        }
+        progress?(1.0)
+        return items
+    }
+
+    static func templateFieldNames(_ template: String) -> [String] {
+        let pattern = #"\{([^{}:]+)(?::[^{}]+)?\}"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = template as NSString
+        var out: [String] = []
+        for m in regex.matches(in: template, range: NSRange(location: 0, length: ns.length)) {
+            let name = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+            if ["序号", "index", "n", "原文件名", "original"].contains(name) { continue }
+            if !out.contains(name) { out.append(name) }
+        }
+        return out
     }
 
     /// 生成重命名预览计划（不修改任何文件）。
@@ -213,13 +465,25 @@ public enum RenameEngine {
                                                                allowOCRFallback: options.allowOCRFallback) { p in
                     progress?((Double(i) + p) / Double(max(1, urls.count)))
                 }
-                extraction = result
-                if !result.isComplete {
+                let normValues = normalizeExtractedFields(result.valuesByName, ruleID: options.ruleSet.id)
+                let tplKeys = templateFieldNames(options.template)
+                if !tplKeys.isEmpty {
+                    missing = tplKeys.filter { (normValues[$0] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                } else if !result.isComplete {
                     missing = result.missingFields
-                    // 自然语言兜底：把缺失字段尽量补上（但置信度较低仍视为待确认？此处按规则缺失直接待确认）
                 }
-                summary = result.fields.values.sorted { $0.name < $1.name }
-                    .map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+                summary = normValues.sorted { $0.key < $1.key }
+                    .map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+                let updatedFields = Dictionary(uniqueKeysWithValues: normValues.map { k, v in
+                    let orig = result.fields[k]
+                    return (k, ExtractedField(name: k, value: v, pageIndex: orig?.pageIndex ?? 0,
+                                              confidence: orig?.confidence ?? 0.75,
+                                              snippet: orig?.snippet ?? v,
+                                              source: orig?.source ?? .regex,
+                                              ruleName: orig?.ruleName ?? ""))
+                })
+                extraction = DocumentFieldExtraction(filePath: url.path, fields: updatedFields, missingFields: missing,
+                                                     usedOCR: result.usedOCR, pageCount: result.pageCount)
             } catch {
                 missing = rules.filter { $0.required }.map { $0.name }
                 summary = "读取失败：\(error.localizedDescription)"
@@ -229,18 +493,18 @@ public enum RenameEngine {
                                                         originalBaseName: base, index: i + 1,
                                                         maxBytes: options.maxNameBytes)
             let newName = ext.isEmpty ? newBase : "\(newBase).\(ext)"
-            let dir = url.deletingLastPathComponent()
+            let dir = options.outputDirectory ?? url.deletingLastPathComponent()
             var target = dir.appendingPathComponent(newName)
             var conflict = false
             var reasonParts: [String] = []
             if !missing.isEmpty {
                 reasonParts.append("缺少字段：\(missing.joined(separator: "、"))（待确认）")
             }
-            if target.standardizedFileURL == url.standardizedFileURL {
+            if options.outputDirectory == nil && target.standardizedFileURL == url.standardizedFileURL {
                 conflict = true
                 reasonParts.append("新名称与原名称相同")
             } else if seenTargets.contains(target.standardizedFileURL.path) ||
-                        (FileManager.default.fileExists(atPath: target.path)) {
+                        (FileManager.default.fileExists(atPath: target.path) && target.standardizedFileURL != url.standardizedFileURL) {
                 if options.conflictPolicy == .appendSuffix {
                     var n = 2
                     while true {
@@ -281,26 +545,28 @@ public enum RenameEngine {
     /// 写入撤销日志到 `logDirectory`（默认 `~/Library/Application Support/GerbeePDF/rename-log/`）。
     @discardableResult
     public static func apply(items: [RenamePlanItem], logDirectory: URL? = nil,
+                             copyMode: Bool = false,
                              progress: ProgressHandler? = nil) -> (results: [RenameResultItem], logEntry: RenameLogEntry) {
         let fm = FileManager.default
         var results: [RenameResultItem] = []
-        let candidates = items.filter { !$0.skipped && $0.missingFields.isEmpty && !$0.conflict && $0.originalURL != $0.newURL }
+        let candidates = items.filter { !$0.skipped && $0.missingFields.isEmpty && !$0.conflict && (copyMode || $0.originalURL != $0.newURL) }
         for (i, item) in candidates.enumerated() {
-            // 重新检查目标是否被占用（执行前状态可能变化）
+            let dir = item.newURL.deletingLastPathComponent()
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
             var target = item.newURL
-            if fm.fileExists(atPath: target.path) {
-                let dir = target.deletingLastPathComponent()
+            if fm.fileExists(atPath: target.path) && (copyMode || target.standardizedFileURL != item.originalURL.standardizedFileURL) {
                 let base = target.deletingPathExtension().lastPathComponent
                 let ext = target.pathExtension
                 var n = 2
                 while true {
-                    let candidate = dir.appendingPathComponent("\(base)-\(n).\(ext)")
+                    let candidate = dir.appendingPathComponent(ext.isEmpty ? "\(base)-\(n)" : "\(base)-\(n).\(ext)")
                     if !fm.fileExists(atPath: candidate.path) { target = candidate; break }
                     n += 1
                 }
             }
             do {
-                try fm.moveItem(at: item.originalURL, to: target)
+                if copyMode { try fm.copyItem(at: item.originalURL, to: target) }
+                else { try fm.moveItem(at: item.originalURL, to: target) }
                 results.append(RenameResultItem(originalPath: item.originalURL.path, newPath: target.path, success: true))
             } catch {
                 results.append(RenameResultItem(originalPath: item.originalURL.path, newPath: target.path,
@@ -309,7 +575,7 @@ public enum RenameEngine {
             progress?(Double(i + 1) / Double(max(1, candidates.count)))
         }
         let entry = RenameLogEntry(items: results)
-        if !results.contains(where: { $0.success }) == false {
+        if !copyMode && results.contains(where: { $0.success }) {
             try? saveLog(entry, directory: logDirectory)
         }
         return (results, entry)

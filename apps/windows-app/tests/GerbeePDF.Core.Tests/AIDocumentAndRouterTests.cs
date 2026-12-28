@@ -169,6 +169,80 @@ public sealed class AIDocumentAndRouterTests : IDisposable
         await serverTask;
     }
 
+    [Fact]
+    public void ReasoningModelAndVisionUnsupportedDetection()
+    {
+        Assert.True(AiEngineRouter.IsReasoningModel("o4-mini"));
+        Assert.True(AiEngineRouter.IsReasoningModel("openai/o3-mini"));
+        Assert.False(AiEngineRouter.IsReasoningModel("gpt-4o-mini"));
+        Assert.True(AiEngineRouter.LooksLikeVisionUnsupported(400, "This model does not support image input"));
+        Assert.False(AiEngineRouter.LooksLikeVisionUnsupported(401, "Invalid API key"));
+    }
+
+    [Fact]
+    public void RenamePresets_DefaultInvoiceTemplateAndCopyMode()
+    {
+        Assert.True(PdfContentFieldExtractor.Presets.Count >= 9);
+        var invoice = PdfContentFieldExtractor.GetPreset("invoice");
+        Assert.Equal("{发票类型}-{发票号码}-{销售方}-{价税合计}元", invoice.DefaultTemplate);
+        var parsed = PdfContentFieldExtractor.NormalizeFields(
+            PdfContentFieldExtractor.ParseAiJsonFields("```json\n{\"发票类型\":\"增值税专用发票\",\"发票号码\":\"46566\",\"销售方\":\"测试科技有限公司\",\"价税合计\":\"¥19999元\"}\n```"),
+            "invoice");
+        var rendered = PdfContentFieldExtractor.RenderTemplate(invoice.DefaultTemplate, parsed, 1, "raw");
+        Assert.Equal("专票-46566-测试科技有限公司-19999元", rendered);
+
+        var src = Path.Combine(_dir, "orig-rename.pdf");
+        PdfEngineFacade.CreateBlankPdf(src, 1, "Test");
+        var outDir = Path.Combine(_dir, "已重命名");
+        var item = new RenamePreviewItem(src, "orig-rename.pdf", rendered + ".pdf", Path.Combine(outDir, rendered + ".pdf"), true, false, "test", 0.9);
+        var res = PdfRenameEngine.Apply([item], copyMode: true, outputDirectory: outDir);
+        Assert.Equal(1, res.RenamedCount);
+        Assert.True(File.Exists(src));
+        Assert.True(File.Exists(Path.Combine(outDir, rendered + ".pdf")));
+    }
+
+    [Fact]
+    public void UpdateSha256Parser_MatchesExpectedAsset()
+    {
+        var sums = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  GerbeePDF-Windows-x64-Setup.exe\n" +
+                   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *GerbeePDF-Windows-x64-Portable.zip\n";
+        Assert.Equal("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            UpdateCheckerService.ParseExpectedSha256(sums, "GerbeePDF-Windows-x64-Setup.exe"));
+        Assert.Equal("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            UpdateCheckerService.ParseExpectedSha256(sums, "GerbeePDF-Windows-x64-Portable.zip"));
+        Assert.Null(UpdateCheckerService.ParseExpectedSha256(sums, "other.dmg"));
+    }
+
+    [Fact]
+    public void ProviderStore_PerProviderConfirmationAndEndpointChangeClearsKey()
+    {
+        var path = Path.Combine(_dir, "providers-r7.json");
+        var store = new AiProviderStore(path, migrateLegacy: false);
+        var p1 = new AiApiProvider { Name = "OpenAI", BaseUrl = "https://api.openai.com/v1", ModelId = "gpt-4o-mini" };
+        var p2 = new AiApiProvider { Name = "DeepSeek", BaseUrl = "https://api.deepseek.com/v1", ModelId = "deepseek-chat" };
+        store.UpsertProvider(p1, "sk-old-1");
+        store.UpsertProvider(p2, "sk-old-2");
+        Assert.False(store.IsUploadConfirmed(p1.Id));
+        store.ConfirmUpload(p1.Id);
+        Assert.True(store.IsUploadConfirmed(p1.Id));
+        Assert.False(store.IsUploadConfirmed(p2.Id));
+
+        // 变更服务地址且不填新 Key：必须清除旧 Key 与确认状态
+        p1.BaseUrl = "https://evil.example.com/v1";
+        store.UpsertProvider(p1, "");
+        Assert.Equal("", store.GetApiKey(p1.Id));
+        Assert.False(store.IsUploadConfirmed(p1.Id));
+    }
+
+    [Fact]
+    public void Citations_DropOutOfRangePages()
+    {
+        var doc = "【第 1 页】\n第一页内容\n\n【第 2 页】\n第二页内容";
+        var cites = AiDocumentSummarizer.ExtractPageCitations("详见 [第1页] 与 [第99页]。", doc, totalPageCount: 2);
+        Assert.Single(cites);
+        Assert.Equal(0, cites[0].PageIndex);
+    }
+
     private static int GetFreePort()
     {
         var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);

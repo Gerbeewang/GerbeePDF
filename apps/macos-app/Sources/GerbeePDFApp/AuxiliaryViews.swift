@@ -67,6 +67,34 @@ struct AboutView: View {
     }
 }
 
+/// 检查更新弹窗（Issue #27）：先展示更新说明让用户决定是否下载，下载后自动校验并覆盖更新重启。
+struct UpdatePromptSheet: View {
+    @EnvironmentObject var updater: UpdateChecker
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("软件更新").font(.title3.bold())
+                Spacer()
+                Button("关闭") { dismiss() }
+                    .disabled(isInstalling)
+            }
+            UpdateStatusSectionView()
+            Text("当前版本：v\(GerbeePDFInfo.version)（Build \(GerbeePDFInfo.build)）")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(20)
+        .frame(width: 520)
+        .interactiveDismissDisabled(isInstalling)
+    }
+
+    private var isInstalling: Bool {
+        if case .installing = updater.state { return true }
+        return false
+    }
+}
+
 /// 检查更新状态展示（关于页与设置页「更新」标签页共用）：
 /// 覆盖检查中 / 已是最新 / 发现新版本 / 下载中 / 下载完成 / 失败 全部状态。
 struct UpdateStatusSectionView: View {
@@ -94,42 +122,53 @@ struct UpdateStatusSectionView: View {
                     HStack {
                         Image(systemName: "arrow.down.circle.fill").foregroundStyle(.blue)
                         Text("发现新版本 v\(info.version)").font(.headline)
+                        if let asset = UpdateChecker.preferredAsset(from: info), asset.size > 0 {
+                            Text(ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         Spacer()
                         Button("查看 Release 页面") { updater.openManualURL(info.htmlURL) }
                     }
-                    if !info.notes.isEmpty {
-                        ScrollView {
-                            Text(info.notes).font(.callout).frame(maxWidth: .infinity, alignment: .leading)
-                        }.frame(maxHeight: 110)
-                        .padding(8).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                    }
+                    ScrollView {
+                        Text(info.notes.isEmpty ? "（无更新说明）" : info.notes)
+                            .font(.callout).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }.frame(maxHeight: 160)
+                    .padding(8).background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
                     HStack {
-                        Button("下载更新") { updater.download(info) }.buttonStyle(.borderedProminent)
-                        Button("取消") { updater.cancelDownload() }
+                        Button("立即下载并自动更新") { updater.download(info) }.buttonStyle(.borderedProminent)
+                        Button("跳过此版本") { updater.skipVersion(info.version) }
+                        Button("稍后再说") { updater.showUpdateSheet = false }
                     }
                 }
             case .downloading(let info, let progress):
                 VStack(alignment: .leading, spacing: 6) {
                     Text("正在下载 v\(info.version)…").font(.headline)
                     ProgressView(value: progress).progressViewStyle(.linear)
-                    Text("\(Int(progress * 100))%").font(.caption).monospacedDigit()
+                    Text("\(Int(progress * 100))%（下载并校验完成后将自动覆盖更新并重启）").font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     HStack {
                         Spacer()
                         Button("取消下载") { updater.cancelDownload() }
                     }
                 }
-            case .downloaded(let info, let fileURL):
+            case .installing(let info, let message):
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在更新至 v\(info.version)").font(.headline)
+                    }
+                    Text(message).font(.callout).foregroundStyle(.secondary)
+                }
+            case .downloaded(let info, let fileURL, let note):
                 VStack(alignment: .leading, spacing: 8) {
                     Text("下载完成：v\(info.version)").font(.headline)
                     Text(fileURL.path).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    Text("已保存到“下载”目录。替换应用后，如右键菜单未刷新，可重新注册扩展或重启 Finder。")
-                        .font(.caption).foregroundStyle(.orange)
+                    Text(note).font(.caption).foregroundStyle(.orange)
                     HStack {
                         Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
                         Button("重新注册扩展 / 重启 Finder") {
-                            let msg = FinderExtensionManager.reregisterExtension(restartFinder: true)
+                            _ = FinderExtensionManager.reregisterExtension(restartFinder: true)
                             updater.state = .upToDate(current: GerbeePDFInfo.version, latest: "\(info.version)（已下载）")
-                            _ = msg
                         }
                     }
                 }

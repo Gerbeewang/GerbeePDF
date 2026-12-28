@@ -285,7 +285,11 @@ struct AIExternalSettingsView: View {
                 HStack {
                     Text("在线 API 配置（OpenAI 兼容）").font(.headline)
                     Spacer()
-                    if !providerStore.uploadConfirmed {
+                    if let cur = providerStore.defaultConfig {
+                        if !providerStore.uploadConfirmed(for: cur) {
+                            Text("当前默认服务商需先确认上传").font(.caption).foregroundStyle(.orange)
+                        }
+                    } else if !providerStore.uploadConfirmed {
                         Text("首次使用需确认上传").font(.caption).foregroundStyle(.orange)
                     }
                 }
@@ -321,7 +325,7 @@ struct AIExternalSettingsView: View {
                     Spacer()
                     Button("前往上传确认") {
                         showUploadConfirm = true
-                    }.disabled(providerStore.uploadConfirmed)
+                    }.disabled(providerStore.defaultConfig.map { providerStore.uploadConfirmed(for: $0) } ?? false)
                 }
                 Text("已内置主流服务商预设：" + AIProviderPresets.all.map { $0.name }.joined(separator: " / ")).font(.caption2).foregroundStyle(.tertiary)
                 Text("API Key 仅保存到系统钥匙串，不写入偏好设置文件；首次使用在线 API 会明确告知并征得确认，之后不会再弹窗。")

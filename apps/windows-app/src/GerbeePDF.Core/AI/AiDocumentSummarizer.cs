@@ -85,15 +85,93 @@ public static class AiDocumentSummarizer
         Guid? providerId = null,
         Action<string>? onError = null,
         Action<string>? onProgress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<(int PageIndex, byte[] Jpeg)>? scanImages = null,
+        Action? onVisionUnsupported = null)
     {
         var normalized = documentText.Trim();
+        var useImages = preference == AiPreference.Api && scanImages is { Count: > 0 };
         var pagesForFallback = ParsePageBlocks(normalized);
         var baseline = PdfAIAssistantService.SummarizeLocal(pagesForFallback);
-        if (normalized.Length == 0)
+        if (normalized.Length == 0 && !useImages)
         {
             onError?.Invoke("文档没有可用的文字内容");
             return baseline;
+        }
+
+        if (useImages)
+        {
+            try
+            {
+                const int batchSize = 6;
+                var sortedImgs = scanImages!.OrderBy(x => x.PageIndex).ToList();
+                if (normalized.Length > 0 && sortedImgs.Count <= batchSize)
+                {
+                    onProgress?.Invoke($"正在把文字与 {sortedImgs.Count} 页扫描图直传 API 生成总结…");
+                    var labels = string.Join("、", sortedImgs.Select(x => $"第 {x.PageIndex + 1} 页"));
+                    var prompt = AiLlmPrompts.SummaryPrompt(normalized + $"\n\n（另附以下扫描页图片，请直接阅读图片内容并合并入总结：{labels}）");
+                    var r = await AiEngineRouter.GenerateAsync(
+                        new AiGenerateRequest(AiLlmPrompts.System, prompt, 0.2, 1800, providerId, sortedImgs.Select(x => x.Jpeg).ToList()),
+                        AiPreference.Api, providerId, onError, ct);
+                    return ParseModelSummary(r.Text, ToEngineKind(r.Engine), baseline);
+                }
+
+                var partials = new List<string>();
+                if (normalized.Length > 0)
+                {
+                    var textChunks = AiLlmPrompts.SplitIntoChunks(normalized, 14000);
+                    for (var i = 0; i < textChunks.Count; i++)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        onProgress?.Invoke($"正在总结文本部分 {i + 1}/{textChunks.Count}…");
+                        var r = await AiEngineRouter.GenerateAsync(
+                            new AiGenerateRequest(AiLlmPrompts.System,
+                                AiLlmPrompts.ChunkSummaryPrompt($"{title}（文本第 {i + 1} 部分）", textChunks[i]),
+                                0.2, 900, providerId),
+                            AiPreference.Api, providerId, null, ct);
+                        partials.Add($"【文本第 {i + 1} 部分】\n{r.Text}");
+                    }
+                }
+                var batches = sortedImgs.Chunk(batchSize).ToList();
+                for (var bi = 0; bi < batches.Count; bi++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var batch = batches[bi];
+                    var labels = string.Join("、", batch.Select(x => $"第 {x.PageIndex + 1} 页"));
+                    onProgress?.Invoke($"正在直传图片给 API 总结 {bi + 1}/{batches.Count}（{labels}）…");
+                    var prompt = $"以下是文档《{title}》的扫描页图片（按顺序对应：{labels}）。请直接阅读图片中的全部文字与表格，提炼核心信息并保留关键数字、结论与页码标记【第 N 页】：";
+                    var r = await AiEngineRouter.GenerateAsync(
+                        new AiGenerateRequest(AiLlmPrompts.System, prompt, 0.2, 1200, providerId, batch.Select(x => x.Jpeg).ToList()),
+                        AiPreference.Api, providerId, null, ct);
+                    partials.Add($"【扫描页 {labels}】\n{r.Text}");
+                }
+                var reduced = await AiLlmPrompts.ReducePartialsAsync(
+                    partials, 14000, 900, providerId,
+                    (req, token) => AiEngineRouter.GenerateAsync(req, AiPreference.Api, providerId, null, token),
+                    onProgress, ct);
+                onProgress?.Invoke("正在汇总全文…");
+                var final = await AiEngineRouter.GenerateAsync(
+                    new AiGenerateRequest(AiLlmPrompts.System,
+                        AiLlmPrompts.FinalSummaryPrompt(title, pageCount, reduced, Math.Max(normalized.Length, sortedImgs.Count * 800)),
+                        0.2, 2000, providerId),
+                    AiPreference.Api, providerId, onError, ct);
+                return ParseModelSummary(final.Text, ToEngineKind(final.Engine), baseline);
+            }
+            catch (AiVisionUnsupportedException ve)
+            {
+                onVisionUnsupported?.Invoke();
+                onError?.Invoke(ve.Message);
+                return baseline;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return baseline;
+            }
+            catch (Exception ex)
+            {
+                onError?.Invoke(ex.Message);
+                return baseline;
+            }
         }
 
         var settings = AiLocalLlmService.Shared.CurrentSettings;
@@ -197,26 +275,35 @@ public static class AiDocumentSummarizer
         Guid? providerId = null,
         bool grounded = true,
         Action<string>? onError = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int totalPageCount = 0,
+        IReadOnlyList<(int PageIndex, byte[] Jpeg)>? scanImages = null,
+        Action? onVisionUnsupported = null)
     {
         var q = question.Trim();
         if (q.Length == 0) return new AiAnswerResult(question, "请输入问题。", [], false, AiEngineKind.Extractive);
         var normalized = documentText.Trim();
-        if (normalized.Length == 0)
+        var useImages = preference == AiPreference.Api && scanImages is { Count: > 0 };
+        if (normalized.Length == 0 && !useImages)
             return new AiAnswerResult(question, "文档中没有可用的文字内容。", [], false, AiEngineKind.Extractive);
 
         var settings = AiLocalLlmService.Shared.CurrentSettings;
         var budget = preference == AiPreference.Local
             ? Math.Max(2000, Math.Min(10000, settings.ContextLength * 2 - 3500))
             : 12000;
+        var imagesToSend = useImages ? scanImages!.OrderBy(x => x.PageIndex).Take(8).ToList() : [];
         string context;
-        if (normalized.Length <= budget)
+        if (normalized.Length == 0)
+        {
+            var labels = string.Join("、", imagesToSend.Select(x => $"第 {x.PageIndex + 1} 页"));
+            context = $"（本文档为扫描件，已直接附上以下页面图片，请直接查看图片内容作答并标注 [第N页]：{labels}）";
+        }
+        else if (normalized.Length <= budget)
         {
             context = normalized;
         }
         else
         {
-            // 超长文档：用本地检索挑出最相关的片段（按页），再截断到预算
             var pages = ParsePageBlocks(normalized);
             var hits = PdfAIAssistantService.RetrieveTopChunks(pages, q, 10);
             var sb = new StringBuilder();
@@ -228,13 +315,26 @@ public static class AiDocumentSummarizer
             }
             context = sb.Length == 0 ? normalized[..Math.Min(budget, normalized.Length)] : sb.ToString();
         }
+        if (imagesToSend.Count > 0 && normalized.Length > 0)
+        {
+            var labels = string.Join("、", imagesToSend.Select(x => $"第 {x.PageIndex + 1} 页"));
+            context += $"\n\n（另附以下扫描页图片，请直接阅读图片内容并标注 [第N页]：{labels}）";
+        }
         try
         {
             var result = await AiEngineRouter.GenerateAsync(
-                new AiGenerateRequest(AiLlmPrompts.QaSystemPrompt(), AiLlmPrompts.QaPrompt(q, context), 0.2, 1200, providerId),
+                new AiGenerateRequest(AiLlmPrompts.QaSystemPrompt(), AiLlmPrompts.QaPrompt(q, context),
+                    0.2, 1200, providerId, imagesToSend.Select(x => x.Jpeg).ToList()),
                 preference, providerId, onError, ct);
-            var citations = ExtractPageCitations(result.Text, normalized);
+            var maxPages = Math.Max(totalPageCount, imagesToSend.Count > 0 ? imagesToSend.Max(x => x.PageIndex) + 1 : 0);
+            var citations = ExtractPageCitations(result.Text, normalized, maxPages);
             return new AiAnswerResult(q, result.Text, citations, grounded, ToEngineKind(result.Engine));
+        }
+        catch (AiVisionUnsupportedException ve)
+        {
+            onVisionUnsupported?.Invoke();
+            onError?.Invoke(ve.Message);
+            return new AiAnswerResult(q, ve.Message, [], false, AiEngineKind.Extractive);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -242,7 +342,6 @@ public static class AiDocumentSummarizer
         }
         catch (OperationCanceledException oce)
         {
-            // 令牌未取消说明是超时而非用户取消：必须报出真实原因，不能静默显示「已取消」。
             onError?.Invoke($"请求超时：{oce.Message}");
             var fallbackPages = ParsePageBlocks(normalized);
             return PdfAIAssistantService.AnswerLocal(fallbackPages, q, 4);
@@ -255,10 +354,11 @@ public static class AiDocumentSummarizer
         }
     }
 
-    /// <summary>从大模型回答中提取页码引用：解析 [第N页] / [pN] / 第 N 页，并附上对应页片段。</summary>
-    public static List<AiCitation> ExtractPageCitations(string answer, string documentText)
+    /// <summary>从大模型回答中提取页码引用：解析 [第N页] / [pN] / 第 N 页，丢弃越界页码并附上对应页片段。</summary>
+    public static List<AiCitation> ExtractPageCitations(string answer, string documentText, int totalPageCount = 0)
     {
         var pages = ParsePageBlocks(documentText);
+        var maxPage = Math.Max(totalPageCount, pages.Count == 0 ? 1 : pages.Max(p => p.PageIndex) + 1);
         var seen = new HashSet<int>();
         var citations = new List<AiCitation>();
         foreach (Match m in CitationRegex.Matches(answer))
@@ -268,7 +368,7 @@ public static class AiDocumentSummarizer
             {
                 if (m.Groups[g].Success && int.TryParse(m.Groups[g].Value, out var n)) { pageNum = n; break; }
             }
-            if (pageNum < 1 || !seen.Add(pageNum)) continue;
+            if (pageNum < 1 || pageNum > maxPage || !seen.Add(pageNum)) continue;
             var pageText = pages.FirstOrDefault(p => p.PageIndex == pageNum - 1)?.Text ?? "";
             var snippet = pageText.Trim();
             if (snippet.Length == 0 && pages.Count == 1) snippet = pages[0].Text.Trim();

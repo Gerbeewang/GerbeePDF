@@ -43,6 +43,8 @@ struct AIAssistantSheet: View {
     @State private var summaryTask: Task<Void, Never>?
     /// 在途的文档文字提取任务；切换文档时必须取消，避免旧文档结果覆盖新文档。
     @State private var extractTask: Task<Void, Never>?
+    /// API 模式下扫描页是否直接发图给视觉模型（免本地 OCR 等待）
+    @AppStorage("GerbeePDF.ai.sendScanImagesToAPI") private var sendScanImagesToAPI = true
 
     private let onboardingDoneKey = "GerbeePDF.ai.onboardingDone"
 
@@ -245,28 +247,52 @@ struct AIAssistantSheet: View {
         enginePreference = newValue
         enginePreference.savePreference()
         if newValue == .local && registry.selectedModel != nil { localService.restart() }
+        // 切换引擎时若文档尚未做 OCR（或需要补做 OCR），自动按当前引擎策略重新提取
+        if newValue == .local, let t = text, t.skippedOCR {
+            extractText(force: true, forceOCR: true)
+        } else if newValue == .api, sendScanImagesToAPI, text == nil {
+            extractText(force: false)
+        }
     }
 
     // MARK: 文档内容条
 
     private var documentBar: some View {
         HStack(spacing: 8) {
-            Button("重新提取文档文字") {
-                extractText(force: true)
+            Button("重新提取文字") {
+                extractText(force: true, forceOCR: true)
             }
             .controlSize(.small)
             .disabled(state.documentURL == nil || loadingText)
+            if enginePreference == .api {
+                Toggle("扫描页直传图片（免 OCR）", isOn: $sendScanImagesToAPI)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .onChange(of: sendScanImagesToAPI) { _, on in
+                        if !on, let t = text, t.skippedOCR {
+                            extractText(force: true, forceOCR: true)
+                        } else if on {
+                            extractText(force: true, forceOCR: false)
+                        }
+                    }
+            }
             if loadingText {
-                ProgressView(value: loadingProgress).frame(width: 120).controlSize(.small)
-                Text("正在读取并识别文档 \(Int(loadingProgress * 100))%…").font(.caption).foregroundStyle(.secondary)
+                ProgressView(value: loadingProgress).frame(width: 100).controlSize(.small)
+                Text("正在读取文档 \(Int(loadingProgress * 100))%…").font(.caption).foregroundStyle(.secondary)
             } else if let t = text {
-                Text("已提取 \(t.characterCount) 字 · \(t.pageCount) 页" + (t.usedOCR ? " · 其中 \(t.ocrPages.count) 页自动 OCR" : ""))
-                    .font(.caption).foregroundStyle(.secondary)
-                if !t.emptyPages.isEmpty {
-                    Text("· \(t.emptyPages.count) 页无文字").font(.caption).foregroundStyle(.orange)
+                if t.skippedOCR && enginePreference == .api && sendScanImagesToAPI {
+                    Text("已秒读 \(t.characterCount) 字 · \(t.pageCount) 页 · \(t.emptyPages.count) 页扫描件将直传 API 看图（免 OCR）")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("已提取 \(t.characterCount) 字 · \(t.pageCount) 页" + (t.usedOCR ? " · 其中 \(t.ocrPages.count) 页自动 OCR" : ""))
+                        .font(.caption).foregroundStyle(.secondary)
+                    if !t.emptyPages.isEmpty {
+                        Text("· \(t.emptyPages.count) 页无文字").font(.caption).foregroundStyle(.orange)
+                    }
                 }
             } else {
-                Text("打开 PDF 后会自动提取文字（文本层优先，扫描页自动 OCR）").font(.caption).foregroundStyle(.secondary)
+                Text(enginePreference == .api ? "打开 PDF 后直接秒读文本层；扫描页免 OCR 直传 API 看图" : "打开 PDF 后会自动提取文字（文本层优先，扫描页自动 OCR）")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
         }
@@ -527,18 +553,21 @@ struct AIAssistantSheet: View {
         extractText(force: false)
     }
 
-    private func extractText(force: Bool) {
+    private func extractText(force: Bool, forceOCR: Bool = false) {
         guard let url = state.documentURL else { return }
         if !force, text != nil, textSourceURL == url { return }
         loadingText = true
         loadingProgress = 0
         let password = state.currentPassword
+        // Issue #25：在线 API + 开启「扫描页直传图片」时跳过慢速本地 OCR，仅秒读文本层！
+        let allowOCR = forceOCR || enginePreference == .local || !sendScanImagesToAPI
         // 取消上一次提取：否则切换文档时旧文档的提取结果可能后完成并覆盖 text，
         // 导致随后提问把「旧文档全文」发送给在线 API（隐私风险）。
         extractTask?.cancel()
         extractTask = Task.detached(priority: .userInitiated) {
             do {
                 let result = try AIDocumentTextExtractor.extract(url: url, password: password,
+                                                                  allowOCR: allowOCR,
                                                                   progress: { p in
                     Task { @MainActor in loadingProgress = p }
                 })
@@ -595,14 +624,46 @@ struct AIAssistantSheet: View {
         lastAIError = ""
         let pref = enginePreference
         let pid = providerID
-        let docText = text?.fullText ?? ""
+        let currentDocText = text
+        let docText = currentDocText?.fullText ?? ""
+        let pageCount = currentDocText?.pageCount ?? (state.document?.pageCount ?? 1)
         let title = documentTitle
+        let docURL = state.documentURL
+        let password = state.currentPassword
+        let useVision = pref == .api && sendScanImagesToAPI && !(currentDocText?.emptyPages.isEmpty ?? true)
         askTask = Task {
             let errorBox = AIErrorBox()
-            let a = await AIAssistantService.answerDocumentAsync(
+            var scanImgs: [(pageIndex: Int, jpeg: Data)] = []
+            if useVision {
+                await MainActor.run { progressNote = "正在渲染扫描页直传 API 看图…" }
+                scanImgs = await Task.detached(priority: .userInitiated) {
+                    guard let url = docURL, let empty = currentDocText?.emptyPages else { return [(Int, Data)]() }
+                    return empty.prefix(8).compactMap { idx in
+                        AIDocumentTextExtractor.renderPageJPEG(url: url, pageIndex: idx, password: password).map { (idx, $0) }
+                    }
+                }.value
+            }
+            let visionFailed = AIBoolBox()
+            var a = await AIAssistantService.answerDocumentAsync(
                 question: q, text: docText, title: title,
-                preference: pref, providerID: pid,
-                onError: { msg in errorBox.append(msg) })
+                preference: pref, providerID: pid, pageCount: pageCount, scanImages: scanImgs,
+                onError: { msg in errorBox.append(msg) },
+                onVisionUnsupported: { visionFailed.value = true })
+            // 若 API 不支持看图，自动回退本地 OCR + 重试一次
+            if visionFailed.value, let url = docURL, !Task.isCancelled {
+                await MainActor.run { progressNote = "API 不支持看图，正在自动回退本地 OCR 并重试…" }
+                if let ocrResult = try? await Task.detached(priority: .userInitiated, operation: {
+                    try AIDocumentTextExtractor.extract(url: url, password: password, allowOCR: true)
+                }).value {
+                    await MainActor.run {
+                        if state.documentURL == url { text = ocrResult; textSourceURL = url }
+                    }
+                    a = await AIAssistantService.answerDocumentAsync(
+                        question: q, text: ocrResult.fullText, title: title,
+                        preference: pref, providerID: pid, pageCount: ocrResult.pageCount,
+                        onError: { msg in errorBox.append(msg) })
+                }
+            }
             await MainActor.run {
                 // 用户已点「停止」时丢弃结果，避免答案在停止后仍被追加。
                 if !Task.isCancelled && a.answer != "已取消" { history.append(a) }
@@ -619,9 +680,14 @@ struct AIAssistantSheet: View {
         guard !generating else { return }
         let pref = enginePreference
         let pid = providerID
-        let docText = text?.fullText ?? ""
+        let currentDocText = text
+        let docText = currentDocText?.fullText ?? ""
+        let pageCount = currentDocText?.pageCount ?? (state.document?.pageCount ?? 1)
         let title = state.summary?.title ?? state.documentURL?.deletingPathExtension().lastPathComponent ?? "文档"
-        guard !docText.isEmpty else {
+        let docURL = state.documentURL
+        let password = state.currentPassword
+        let useVision = pref == .api && sendScanImagesToAPI && !(currentDocText?.emptyPages.isEmpty ?? true)
+        guard !docText.isEmpty || useVision else {
             lastAIError = "文档文字尚未提取完成或没有可提取的文字。"
             return
         }
@@ -630,11 +696,38 @@ struct AIAssistantSheet: View {
         progressNote = ""
         summaryTask = Task {
             let errorBox = AIErrorBox()
-            let s = await AIAssistantService.summarizeDocumentAsync(
-                text: docText, title: title, pageCount: text?.pageCount ?? 1,
-                preference: pref, providerID: pid,
+            var scanImgs: [(pageIndex: Int, jpeg: Data)] = []
+            if useVision {
+                await MainActor.run { progressNote = "正在渲染扫描页直传 API 看图…" }
+                scanImgs = await Task.detached(priority: .userInitiated) {
+                    guard let url = docURL, let empty = currentDocText?.emptyPages else { return [(Int, Data)]() }
+                    return empty.compactMap { idx in
+                        AIDocumentTextExtractor.renderPageJPEG(url: url, pageIndex: idx, password: password).map { (idx, $0) }
+                    }
+                }.value
+            }
+            let visionFailed = AIBoolBox()
+            var s = await AIAssistantService.summarizeDocumentAsync(
+                text: docText, title: title, pageCount: pageCount,
+                preference: pref, providerID: pid, scanImages: scanImgs,
                 onError: { msg in errorBox.append(msg) },
-                onProgress: { msg in Task { @MainActor in progressNote = msg } })
+                onProgress: { msg in Task { @MainActor in progressNote = msg } },
+                onVisionUnsupported: { visionFailed.value = true })
+            if visionFailed.value, let url = docURL, !Task.isCancelled {
+                await MainActor.run { progressNote = "API 不支持看图，正在自动回退本地 OCR 并重试…" }
+                if let ocrResult = try? await Task.detached(priority: .userInitiated, operation: {
+                    try AIDocumentTextExtractor.extract(url: url, password: password, allowOCR: true)
+                }).value {
+                    await MainActor.run {
+                        if state.documentURL == url { text = ocrResult; textSourceURL = url }
+                    }
+                    s = await AIAssistantService.summarizeDocumentAsync(
+                        text: ocrResult.fullText, title: title, pageCount: ocrResult.pageCount,
+                        preference: pref, providerID: pid,
+                        onError: { msg in errorBox.append(msg) },
+                        onProgress: { msg in Task { @MainActor in progressNote = msg } })
+                }
+            }
             await MainActor.run {
                 // 用户已点「停止」时丢弃结果，避免残缺总结覆盖界面。
                 if !Task.isCancelled { summary = s }
@@ -667,14 +760,7 @@ struct AIAssistantSheet: View {
         panel.nameFieldStringValue = (state.documentURL?.deletingPathExtension().lastPathComponent ?? "summary") + "-总结.md"
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let out = panel.url else { return }
-        var md = AIAssistantService.markdown(s)
-        if !s.keyPoints.isEmpty {
-            md = "# \(s.title) 总结\n\n## 全文摘要\n\n\(s.abstract)\n\n## 核心要点\n\n" + s.keyPoints.map { "- \($0)" }.joined(separator: "\n") + "\n\n## 分章概述\n\n"
-            for sec in s.sections {
-                md += "### \(sec.heading)\n\n\(sec.summary)\n\n"
-            }
-            md += "\n<!-- 引擎：\(s.engine.displayName) -->\n"
-        }
+        let md = AIAssistantService.markdown(s)
         do {
             try md.write(to: out, atomically: true, encoding: .utf8)
             exportMessage = "总结已导出：\(out.lastPathComponent)"
@@ -712,6 +798,15 @@ final class AIErrorBox: @unchecked Sendable {
     private var messages: [String] = []
     func append(_ msg: String) { lock.lock(); messages.append(msg); lock.unlock() }
     var text: String { lock.lock(); defer { lock.unlock() }; return Array(Set(messages)).sorted().joined(separator: "；") }
+}
+
+private final class AIBoolBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var value: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return flag }
+        set { lock.lock(); defer { lock.unlock() }; flag = newValue }
+    }
 }
 
 

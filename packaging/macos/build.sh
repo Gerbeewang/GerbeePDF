@@ -54,8 +54,8 @@ VENDOR_HASH="$(find "$ROOT/Vendor/llm-lib/include" "$ROOT/Vendor/llm-lib/lib-arm
 NEED_HELPER_BUILD=0
 [ ! -x "$ROOT/build/helpers/LLMHelper" ] && NEED_HELPER_BUILD=1
 [ -n "$(find "$ROOT/Helpers/LLMHelper/main.cpp" -newer "$ROOT/build/helpers/LLMHelper" 2>/dev/null)" ] && NEED_HELPER_BUILD=1
-if [ -f "$LLM_STAMP" ] && [ "$(cat "$LLM_STAMP" 2>/dev/null)" != "$VENDOR_HASH" ]; then
-    echo "==> Vendor/llm-lib 已变更，重建 LLMHelper"
+if [ ! -f "$LLM_STAMP" ] || [ "$(cat "$LLM_STAMP" 2>/dev/null)" != "$VENDOR_HASH" ]; then
+    echo "==> Vendor/llm-lib 已变更或缺少哈希戳，重建 LLMHelper"
     NEED_HELPER_BUILD=1
 fi
 if [ "$NEED_HELPER_BUILD" = "1" ]; then

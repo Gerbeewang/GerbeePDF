@@ -312,6 +312,10 @@ struct ContentView: View {
             state.showImportSheet = true
         }
         .sheet(isPresented: $state.showAbout) { AboutView().environmentObject(updater) }
+        .sheet(isPresented: $updater.showUpdateSheet) {
+            UpdatePromptSheet()
+                .environmentObject(updater)
+        }
         .sheet(isPresented: $state.showSettings) { SettingsView().environmentObject(state).environmentObject(updater) }
         .sheet(isPresented: $state.showMetadataSheet) { MetadataSheet() }
         .sheet(isPresented: $state.showMergeSheet) { MergeSheet() }
@@ -391,6 +395,8 @@ struct ContentView: View {
         ToolbarItemGroup(placement: .primaryAction) {
             Button { state.showMergeSheet = true } label: { Label("合并", systemImage: "square.stack.3d.up") }
                 .help("合并多个 PDF/图片")
+            Button { state.showRenameSheet = true } label: { Label("重命名", systemImage: "character.cursor.ibeam") }
+                .help("按 AI 或多行业预设批量重命名 PDF")
             Button { state.showSplitSheet = true } label: { Label("拆分", systemImage: "scissors") }
                 .disabled(state.document == nil).help("拆分 PDF")
             Button { state.showExportImagesSheet = true } label: { Label("导出图片", systemImage: "photo.on.rectangle") }
@@ -424,6 +430,7 @@ struct EmptyStateView: View {
                 Button("打开 PDF 或图片…") { OpenPanel.openDocument(state: state) }
                     .buttonStyle(.borderedProminent)
                 Button("合并多个文件…") { state.showMergeSheet = true }
+                Button("批量重命名…") { state.showRenameSheet = true }
             }
             Text("也支持把 PDF / JPG / PNG 拖到这里，或从访达右键菜单选择 GerbeePDF")
                 .font(.footnote).foregroundStyle(.tertiary)

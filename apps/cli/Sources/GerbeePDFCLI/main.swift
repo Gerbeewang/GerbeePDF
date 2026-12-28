@@ -144,6 +144,8 @@ let switches = parsedArgs.switches
 let password = flags["password"]
 
 switch cmd {
+case "version", "--version", "-v":
+    print("GerbeePDF \(GerbeePDFInfo.version) (build \(GerbeePDFInfo.build))")
 case "appearance":
     // 查看 / 设置应用外观（跟随系统/浅色/深色）与 PDF 页面显示模式（仅显示层，不改文档）
     let sub = pos.first?.lowercased()

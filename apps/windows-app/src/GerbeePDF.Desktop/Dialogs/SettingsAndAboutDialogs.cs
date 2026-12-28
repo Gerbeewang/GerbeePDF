@@ -129,42 +129,14 @@ internal static class SettingsAndAboutDialogs
         var progress = new ProgressBar { Height = 6, Margin = new Thickness(0, 8, 0, 8), Visibility = Visibility.Collapsed };
         UpdateCheckResult? lastCheck = null;
 
-        var downloadBtn = DialogHelpers.MakePrimaryButton("下载并更新", async (_, _) =>
+        var downloadBtn = DialogHelpers.MakePrimaryButton("下载并自动更新", async (_, _) =>
         {
             if (lastCheck?.RecommendedAsset is null)
             {
                 Process.Start(new ProcessStartInfo(lastCheck?.ReleasePageUrl ?? GerbeeAppInfo.ReleasesUrl) { UseShellExecute = true });
                 return;
             }
-            var asset = lastCheck.RecommendedAsset;
-            progress.Visibility = Visibility.Visible;
-            progress.Value = 0;
-            try
-            {
-                var dlDir = Path.Combine(Path.GetTempPath(), "GerbeePDF-Updates");
-                var saved = await UpdateCheckerService.DownloadAssetAsync(asset, dlDir, p =>
-                    win.Dispatcher.Invoke(() => progress.Value = p * 100));
-                if (saved.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (MessageBox.Show(win, $"安装包已下载完成：\n{saved}\n\n是否立即运行安装程序？", "下载完成", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
-                    {
-                        Process.Start(new ProcessStartInfo(saved) { UseShellExecute = true });
-                    }
-                }
-                else
-                {
-                    MessageBox.Show(win, $"便携版压缩包已下载至：\n{saved}\n将在资源管理器中为你打开。", "下载完成", MessageBoxButton.OK, MessageBoxImage.Information);
-                    DialogHelpers.RevealInExplorer(saved);
-                }
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(win, $"下载失败：{ex.Message}", "更新错误", MessageBoxButton.OK, MessageBoxImage.Error);
-            }
-            finally
-            {
-                progress.Visibility = Visibility.Collapsed;
-            }
+            await RunWindowsUpdateFlowAsync(win, lastCheck, progress, updStatus);
         });
         downloadBtn.IsEnabled = false;
         downloadBtn.Margin = new Thickness(8, 0, 0, 0);
@@ -182,13 +154,16 @@ internal static class SettingsAndAboutDialogs
                         ? $"{lastCheck.RecommendedAsset.Name} ({ByteSizeFormatter.Format(lastCheck.RecommendedAsset.Size)})"
                         : "请前往 Releases 页面手动下载";
                     updStatus.Text = $"发现新版本 v{lastCheck.LatestVersion}！（推荐资产：{assetText}）";
+                    updNotes.Text = string.IsNullOrWhiteSpace(lastCheck.ReleaseNotes) ? "(无更新说明)" : lastCheck.ReleaseNotes;
                     downloadBtn.IsEnabled = true;
+                    // Issue #27：检查到新版本后先弹出更新说明弹窗，由用户决定是否立即下载并自动覆盖更新
+                    ShowUpdateNotesDialog(win, lastCheck);
                 }
                 else
                 {
                     updStatus.Text = $"当前已是最新版本 v{lastCheck.CurrentVersion}（线上最新 v{lastCheck.LatestVersion}）。";
+                    updNotes.Text = string.IsNullOrWhiteSpace(lastCheck.ReleaseNotes) ? "(无更新说明)" : lastCheck.ReleaseNotes;
                 }
-                updNotes.Text = string.IsNullOrWhiteSpace(lastCheck.ReleaseNotes) ? "(无更新说明)" : lastCheck.ReleaseNotes;
             }
             catch (Exception ex)
             {
@@ -335,5 +310,100 @@ v0.3.4 — v0.1.0
 • macOS 双架构客户端、Finder 扩展、25 项 PDF 离线工具与自动化流水线演进历史
 """;
         MoreAndEnhancementDialogs.ShowTextOutputDialog(owner, "更新日志", $"当前版本 v{GerbeeAppInfo.Version}", text);
+    }
+
+    /// <summary>Issue #27：发现新版本时弹出更新说明窗，由用户决定是否立即下载并自动覆盖更新。</summary>
+    public static void ShowUpdateNotesDialog(Window owner, UpdateCheckResult check)
+    {
+        var win = DialogHelpers.CreateDialog(owner, $"发现新版本 v{check.LatestVersion}", 560, 440, resizable: true);
+        var assetText = check.RecommendedAsset is not null
+            ? $"{check.RecommendedAsset.Name}（{ByteSizeFormatter.Format(check.RecommendedAsset.Size)}）"
+            : "无匹配安装包，请前往 Releases 页面下载";
+        var status = new TextBlock
+        {
+            Text = $"当前版本 v{check.CurrentVersion} → 最新版本 v{check.LatestVersion} · {assetText}",
+            FontWeight = FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        var notes = new TextBox
+        {
+            IsReadOnly = true,
+            Height = 200,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Background = Brushes.White,
+            Text = string.IsNullOrWhiteSpace(check.ReleaseNotes) ? "(无更新说明)" : check.ReleaseNotes
+        };
+        var progress = new ProgressBar { Height = 6, Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed };
+        var body = new StackPanel();
+        body.Children.Add(status);
+        body.Children.Add(notes);
+        body.Children.Add(progress);
+
+        var openPage = DialogHelpers.MakeSecondaryButton("查看 Release 页面", (_, _) =>
+            Process.Start(new ProcessStartInfo(check.ReleasePageUrl) { UseShellExecute = true }));
+        var later = DialogHelpers.MakeSecondaryButton("稍后再说", (_, _) => win.Close());
+        Button? updateBtn = null;
+        updateBtn = DialogHelpers.MakePrimaryButton("立即下载并自动更新", async (_, _) =>
+        {
+            if (check.RecommendedAsset is null)
+            {
+                Process.Start(new ProcessStartInfo(check.ReleasePageUrl) { UseShellExecute = true });
+                return;
+            }
+            if (updateBtn is not null) updateBtn.IsEnabled = false;
+            later.IsEnabled = false;
+            var ok = await RunWindowsUpdateFlowAsync(win, check, progress, status);
+            if (!ok)
+            {
+                if (updateBtn is not null) updateBtn.IsEnabled = true;
+                later.IsEnabled = true;
+            }
+        });
+        updateBtn.IsEnabled = check.RecommendedAsset is not null;
+
+        win.Content = DialogHelpers.CreatePinnedDialogLayout(
+            $"发现新版本 v{check.LatestVersion}",
+            check.IsPortableMode ? "下载校验完成后将自动解压覆盖当前便携版并重启（保留 .portable 与配置）。" : "下载校验完成后将静默运行安装程序自动覆盖并重启。",
+            body,
+            [openPage, later, updateBtn]);
+        win.ShowDialog();
+    }
+
+    private static async Task<bool> RunWindowsUpdateFlowAsync(Window win, UpdateCheckResult check, ProgressBar progress, TextBlock statusText)
+    {
+        if (check.RecommendedAsset is null) return false;
+        var asset = check.RecommendedAsset;
+        progress.Visibility = Visibility.Visible;
+        progress.Value = 0;
+        statusText.Text = $"正在下载 {asset.Name}…";
+        try
+        {
+            var dlDir = Path.Combine(Path.GetTempPath(), "GerbeePDF-Updates");
+            var saved = await UpdateCheckerService.DownloadAssetAsync(asset, dlDir, p =>
+                win.Dispatcher.BeginInvoke(() =>
+                {
+                    progress.Value = p * 100;
+                    statusText.Text = $"正在下载 {asset.Name}… {(int)Math.Round(p * 100)}%";
+                }));
+            statusText.Text = "正在校验安装包完整性（SHA-256）…";
+            await UpdateCheckerService.VerifySha256IfAvailableAsync(check, asset, saved);
+            statusText.Text = "校验通过，即将重启并自动覆盖更新…";
+            UpdateCheckerService.LaunchAutoInstall(saved, check.IsPortableMode);
+            await Task.Delay(300);
+            Application.Current.Shutdown();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            statusText.Text = $"更新失败：{ex.Message}";
+            MessageBox.Show(win, $"自动更新失败：{ex.Message}", "更新错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            return false;
+        }
+        finally
+        {
+            progress.Visibility = Visibility.Collapsed;
+        }
     }
 }

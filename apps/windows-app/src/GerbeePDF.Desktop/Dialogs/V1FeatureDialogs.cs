@@ -472,54 +472,187 @@ internal static partial class V1FeatureDialogs
         win.ShowDialog();
     }
 
-    // MARK: - #2 按内文批量重命名
+    // MARK: - #2 & Issue #26 按内文规则/AI 批量重命名（多行业预设 + 默认新建「已重命名」子目录 + 入口前置）
     public static void ShowRenameByContentDialog(Window owner, string? defaultPdf = null, string? password = null)
     {
-        var win = DialogHelpers.CreateDialog(owner, "按内文规则批量重命名", 700, 560, resizable: true);
+        var win = DialogHelpers.CreateDialog(owner, "批量重命名（AI / 多行业预设）", 820, 660, resizable: true);
         var files = new List<string>();
-        if (!string.IsNullOrEmpty(defaultPdf)) files.Add(defaultPdf);
-        var ruleCombo = new ComboBox { Padding = new Thickness(6, 4, 6, 4) };
-        foreach (var r in new[] { "invoice", "contract", "waybill", "title" }) ruleCombo.Items.Add(r);
-        ruleCombo.SelectedIndex = 0;
-        var tplBox = DialogHelpers.MakeTextBox("{发票号码}_{开票日期:yyyyMMdd}");
-        var listBox = new ListBox { Height = 210, Margin = new Thickness(0, 6, 0, 6) };
-        var skipCk = new CheckBox { Content = "重名时跳过（不勾选则自动追加序号）", Margin = new Thickness(0, 4, 0, 4) };
-        List<RenamePreviewItem> preview = [];
-
-        void RefreshPreview()
+        string? outputDir = null;
+        if (!string.IsNullOrEmpty(defaultPdf) && File.Exists(defaultPdf))
         {
-            preview = PdfRenameEngine.BuildPreview(files, ruleCombo.SelectedItem?.ToString() ?? "invoice", tplBox.Text, null, skipCk.IsChecked == true, password);
-            listBox.Items.Clear();
-            foreach (var it in preview)
-                listBox.Items.Add($"{(it.NeedsReview ? "[待确认]" : "[改名]")} {it.CurrentName} → {it.ProposedName}  ({it.SourceSummary})");
+            files.Add(defaultPdf);
+            var parent = Path.GetDirectoryName(defaultPdf);
+            if (!string.IsNullOrEmpty(parent)) outputDir = Path.Combine(parent, "已重命名");
         }
 
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 4) };
-        row.Children.Add(DialogHelpers.MakeSecondaryButton("添加文件…", (_, _) => { files.AddRange(PickOpenPdfs(win).Where(f => !files.Contains(f))); RefreshPreview(); }));
-        var prevBtn = DialogHelpers.MakeSecondaryButton("刷新预览", (_, _) => RefreshPreview()); prevBtn.Margin = new Thickness(8, 0, 0, 0);
-        var undoBtn = DialogHelpers.MakeSecondaryButton("撤销上次重命名", (_, _) =>
+        var ruleCombo = new ComboBox { Padding = new Thickness(6, 4, 6, 4), Width = 220 };
+        foreach (var p in PdfContentFieldExtractor.Presets) ruleCombo.Items.Add($"{p.Id}｜{p.DisplayName}");
+        ruleCombo.SelectedIndex = 0;
+
+        var modeCombo = new ComboBox { Padding = new Thickness(6, 4, 6, 4), Width = 190 };
+        modeCombo.Items.Add("auto｜优先 AI（失败回退规则）");
+        modeCombo.Items.Add("ai｜仅 AI 识别");
+        modeCombo.Items.Add("rule｜仅规则提取（离线快）");
+        modeCombo.SelectedIndex = 0;
+
+        var aiEngineCombo = new ComboBox { Padding = new Thickness(6, 4, 6, 4), Width = 110 };
+        aiEngineCombo.Items.Add("本地模型");
+        aiEngineCombo.Items.Add("在线 API");
+        aiEngineCombo.SelectedIndex = AiProviderStore.Shared.EnginePreference == "api" ? 1 : 0;
+
+        var tplBox = DialogHelpers.MakeTextBox(PdfContentFieldExtractor.Presets[0].DefaultTemplate);
+        ruleCombo.SelectionChanged += (_, _) =>
+        {
+            var idx = Math.Clamp(ruleCombo.SelectedIndex, 0, PdfContentFieldExtractor.Presets.Count - 1);
+            tplBox.Text = PdfContentFieldExtractor.Presets[idx].DefaultTemplate;
+        };
+
+        var copyCk = new CheckBox { Content = "保存到指定文件夹（保留原文件）", IsChecked = true, Margin = new Thickness(0, 4, 0, 2) };
+        var outDirText = new TextBlock
+        {
+            Text = outputDir ?? "选择文件夹或文件后默认新建「已重命名」子目录",
+            Foreground = Brushes.DimGray,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        var pickOutBtn = DialogHelpers.MakeSecondaryButton("更改…", (_, _) =>
+        {
+            var dlg = new OpenFolderDialog { Title = "选择重命名后文件保存目录" };
+            if (dlg.ShowDialog(win) == true)
+            {
+                outputDir = dlg.FolderName;
+                outDirText.Text = outputDir;
+            }
+        });
+        var outRow = new DockPanel { Margin = new Thickness(0, 2, 0, 4) };
+        DockPanel.SetDock(pickOutBtn, Dock.Right);
+        outRow.Children.Add(pickOutBtn);
+        outRow.Children.Add(outDirText);
+        copyCk.Checked += (_, _) => outRow.Visibility = Visibility.Visible;
+        copyCk.Unchecked += (_, _) => outRow.Visibility = Visibility.Collapsed;
+
+        var listBox = new ListBox { Height = 230, Margin = new Thickness(0, 6, 0, 6) };
+        var skipCk = new CheckBox { Content = "重名时跳过（不勾选则自动追加 -2/-3）", Margin = new Thickness(0, 2, 0, 4) };
+        var statusText = new TextBlock { Foreground = Brushes.DimGray, Margin = new Thickness(0, 2, 0, 2) };
+        List<RenamePreviewItem> preview = [];
+
+        string SelectedRuleId()
+        {
+            var idx = Math.Clamp(ruleCombo.SelectedIndex, 0, PdfContentFieldExtractor.Presets.Count - 1);
+            return PdfContentFieldExtractor.Presets[idx].Id;
+        }
+        string SelectedMode() => modeCombo.SelectedIndex switch { 1 => "ai", 2 => "rule", _ => "auto" };
+
+        void SetDefaultOutDirFromFolder(string? folder)
+        {
+            if (string.IsNullOrWhiteSpace(folder)) return;
+            outputDir = Path.Combine(folder, "已重命名");
+            outDirText.Text = outputDir;
+        }
+
+        async Task RefreshPreviewAsync()
+        {
+            if (files.Count == 0) { listBox.Items.Clear(); statusText.Text = "请先添加文件夹或 PDF 文件。"; return; }
+            var mode = SelectedMode();
+            var ruleId = SelectedRuleId();
+            var tpl = tplBox.Text;
+            var pref = aiEngineCombo.SelectedIndex == 1 ? AiPreference.Api : AiPreference.Local;
+            var skip = skipCk.IsChecked == true;
+            var targetDir = copyCk.IsChecked == true ? (outputDir ?? Path.Combine(Path.GetDirectoryName(files[0]) ?? ".", "已重命名")) : null;
+            if (copyCk.IsChecked == true && outputDir is null) { outputDir = targetDir; outDirText.Text = outputDir; }
+            statusText.Text = mode == "rule" ? "正在用规则提取预览…" : "正在调用 AI/规则识别并生成预览…";
+            listBox.Items.Clear();
+            try
+            {
+                var snapshot = files.ToList();
+                preview = await PdfRenameEngine.BuildPreviewWithAiAsync(
+                    snapshot, ruleId, tpl, mode, pref, null, null, skip, password,
+                    ocrProvider: path =>
+                    {
+                        try { return string.Join("\n", WindowsOcrService.Recognize(path, null, new OcrOptions(Dpi: 180), password).Select(r => r.Text)); }
+                        catch { return null; }
+                    },
+                    outputDirectory: targetDir,
+                    progress: p => win.Dispatcher.BeginInvoke(() => statusText.Text = $"正在识别 {(int)Math.Round(p * 100)}%…"));
+                foreach (var it in preview)
+                    listBox.Items.Add($"{(it.NeedsReview ? "[待确认]" : "[就绪]")} {it.CurrentName} → {it.ProposedName}  ({it.SourceSummary})");
+                statusText.Text = $"共 {preview.Count} 个文件，就绪 {preview.Count(x => !x.NeedsReview)} 个。";
+            }
+            catch (Exception ex)
+            {
+                statusText.Text = "预览失败：" + ex.Message;
+            }
+        }
+
+        var row = new WrapPanel { Margin = new Thickness(0, 4, 0, 4) };
+        var addFolderBtn = DialogHelpers.MakePrimaryButton("选择文件夹…", (_, _) =>
+        {
+            var dlg = new OpenFolderDialog { Title = "选择包含 PDF 的文件夹" };
+            if (dlg.ShowDialog(win) != true) return;
+            var found = Directory.GetFiles(dlg.FolderName, "*.pdf", SearchOption.TopDirectoryOnly)
+                .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase).ToList();
+            files = found;
+            SetDefaultOutDirFromFolder(dlg.FolderName);
+            _ = RefreshPreviewAsync();
+        });
+        var addFilesBtn = DialogHelpers.MakeSecondaryButton("添加文件…", (_, _) =>
+        {
+            var picked = PickOpenPdfs(win).ToList();
+            if (picked.Count == 0) return;
+            files.AddRange(picked.Where(f => !files.Contains(f, StringComparer.OrdinalIgnoreCase)));
+            if (outputDir is null) SetDefaultOutDirFromFolder(Path.GetDirectoryName(picked[0]));
+            _ = RefreshPreviewAsync();
+        });
+        addFilesBtn.Margin = new Thickness(8, 0, 0, 0);
+        var prevBtn = DialogHelpers.MakeSecondaryButton("生成 / 刷新预览", (_, _) => _ = RefreshPreviewAsync());
+        prevBtn.Margin = new Thickness(8, 0, 0, 0);
+        var undoBtn = DialogHelpers.MakeSecondaryButton("撤销上次原地重命名", (_, _) =>
         {
             try { MessageBox.Show(win, $"已恢复 {PdfRenameEngine.Undo()} 个文件名。", "已撤销"); }
             catch (Exception ex) { MessageBox.Show(win, ex.Message, "提示"); }
-        }); undoBtn.Margin = new Thickness(8, 0, 0, 0);
-        row.Children.Add(prevBtn); row.Children.Add(undoBtn);
+        });
+        undoBtn.Margin = new Thickness(8, 0, 0, 0);
+        row.Children.Add(addFolderBtn); row.Children.Add(addFilesBtn); row.Children.Add(prevBtn); row.Children.Add(undoBtn);
+
+        var optsRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 4) };
+        optsRow.Children.Add(new TextBlock { Text = "预设：", VerticalAlignment = VerticalAlignment.Center });
+        optsRow.Children.Add(ruleCombo);
+        optsRow.Children.Add(new TextBlock { Text = "  识别：", VerticalAlignment = VerticalAlignment.Center });
+        optsRow.Children.Add(modeCombo);
+        optsRow.Children.Add(new TextBlock { Text = "  AI：", VerticalAlignment = VerticalAlignment.Center });
+        optsRow.Children.Add(aiEngineCombo);
 
         var body = new StackPanel();
-        body.Children.Add(DialogHelpers.MakeLabeledRow("规则模板", ruleCombo));
+        body.Children.Add(row);
+        body.Children.Add(optsRow);
         body.Children.Add(DialogHelpers.MakeLabeledRow("命名模板", tplBox));
         body.Children.Add(skipCk);
-        body.Children.Add(row);
+        body.Children.Add(copyCk);
+        body.Children.Add(outRow);
+        body.Children.Add(statusText);
         body.Children.Add(listBox);
 
         var cancel = DialogHelpers.MakeSecondaryButton("关闭", (_, _) => win.Close());
-        var apply = DialogHelpers.MakePrimaryButton("执行重命名", (_, _) =>
+        var apply = DialogHelpers.MakePrimaryButton("导出重命名副本 / 执行", async (_, _) =>
         {
-            if (preview.Count == 0) RefreshPreview();
-            var res = PdfRenameEngine.Apply(preview, skipCk.IsChecked == true);
-            MessageBox.Show(win, $"已重命名 {res.RenamedCount} 个，跳过 {res.SkippedCount} 个。", "完成", MessageBoxButton.OK, MessageBoxImage.Information);
+            if (preview.Count == 0) await RefreshPreviewAsync();
+            if (preview.Count == 0) return;
+            var isCopy = copyCk.IsChecked == true;
+            var targetDir = isCopy ? (outputDir ?? Path.Combine(Path.GetDirectoryName(files[0]) ?? ".", "已重命名")) : null;
+            var res = PdfRenameEngine.Apply(preview, skipCk.IsChecked == true, copyMode: isCopy, outputDirectory: targetDir);
+            var msg = isCopy
+                ? $"已保存 {res.RenamedCount} 个重命名副本到：\n{targetDir}\n跳过 {res.SkippedCount} 个（原文件未改动）。"
+                : $"已重命名 {res.RenamedCount} 个，跳过 {res.SkippedCount} 个（可撤销）。";
+            if (res.Errors.Count > 0) msg += $"\n失败 {res.Errors.Count} 个：\n" + string.Join("\n", res.Errors.Take(5));
+            MessageBox.Show(win, msg, "完成", MessageBoxButton.OK, MessageBoxImage.Information);
+            if (isCopy && targetDir is not null && res.RenamedCount > 0)
+                DialogHelpers.RevealInExplorer(targetDir);
             win.Close();
         });
-        win.Content = DialogHelpers.CreatePinnedDialogLayout("按内文规则批量重命名", "占位符：{发票号码} {开票日期:yyyyMMdd} {金额} {序号:3} {原文件名}；仅改文件名不改内容。", body, [cancel, apply]);
+        win.Content = DialogHelpers.CreatePinnedDialogLayout(
+            "批量重命名（AI / 多行业预设）",
+            "默认发票格式：{发票类型}-{发票号码}-{销售方}-{价税合计}元；支持 9 套行业预设与 AI 识别（API 模式扫描件直传图片免 OCR）。",
+            body, [cancel, apply], scrollableBody: false);
         win.ShowDialog();
     }
 

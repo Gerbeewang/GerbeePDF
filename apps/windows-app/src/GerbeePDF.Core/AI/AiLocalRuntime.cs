@@ -82,7 +82,8 @@ public sealed class AiLocalLlmService : IDisposable
             throw new PdfEngineException("尚未安装本地模型。请先在 AI 助手中下载或导入 GGUF 模型（或在 AI 设置中安装）。");
 
         var settings = CurrentSettings;
-        var nPredict = Math.Max(32, maxOutputTokens ?? settings.MaxTokens);
+        // 用户在「推理参数」里设定的 MaxTokens 为上限，请求自带值不得超过它（R6-05 / R7-02）。
+        var nPredict = Math.Max(32, maxOutputTokens.HasValue ? Math.Min(maxOutputTokens.Value, settings.MaxTokens) : settings.MaxTokens);
         var loadRequest = JsonSerializer.Serialize(new
         {
             cmd = "load",
@@ -117,6 +118,8 @@ public sealed class AiLocalLlmService : IDisposable
             var text = resp.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "";
             text = text.Trim();
             if (text.Length == 0) throw new PdfEngineException("本地模型返回了空内容");
+            if (resp.TryGetProperty("truncated", out var tr) && tr.ValueKind == JsonValueKind.True)
+                throw new PdfEngineException($"输出因上下文长度不足被截断（已生成 {LastGenTokens} tokens）。请在「AI 设置 → 推理参数」中调大上下文长度后重试。");
             return text;
         }
         finally

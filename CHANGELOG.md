@@ -2,6 +2,40 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.2.0 — 2026-12-28
+
+### 中文（`[双端]` · Issue #25–#27 新功能 + 第七轮审计问题修复）
+- **AI 助手：在线 API 扫描页免 OCR 直传图片（Issue #25）**：使用在线 API 时打开 PDF 自动秒读文本层；无文字层的扫描页直接渲染为 JPEG 发给多模态视觉模型（免等待本地 OCR，问答/长文档总结/批量重命名均支持），状态栏实时提示「N 页扫描件将直传 API 看图（免 OCR）」。若所选模型不支持看图（HTTP 400/422），自动回退本地 OCR 并重试一次；新增「扫描页直传图片（免 OCR）」开关可随时关闭改走 OCR。
+- **批量重命名升级（Issue #26）**：入口前置到主界面工具栏「合并」旁（欢迎页「批量重命名…」同步新增）；支持 **9 套行业预设**（发票报销 / 合同协议 / 物流运单 / 通用标题 / 学术论文 / 银行回单 / 医疗单据 / 工程图纸 / HR 档案），选中自动填默认模板；**支持 AI 识别**（优先 AI / 仅 AI / 仅规则，本地模型或在线 API，API 模式扫描件直传图片免 OCR）；发票默认命名格式改为 `{发票类型}-{发票号码}-{销售方名称}-{价税合计}元`（如 `专票-46566-销售方全称-19999元`，自动规范化「增值税专用发票→专票」「¥19999元→19999」）；默认保存到源目录下新建的「已重命名」子文件夹并保留原文件，也可自选目录或切换原地改名。
+- **检查更新改为下载后自动覆盖更新（Issue #27）**：检查到新版本后**先弹出更新说明窗**（展示更新日志、安装包大小，可「跳过此版本」/「稍后再说」/「立即下载并自动更新」）→ 下载完成后自动校验 SHA-256 与签名（macOS 挂载 DMG 校验 Bundle ID 与 codesign；Windows 校验 SHA256SUMS.txt）→ 通过后**自动覆盖替换并重启**（macOS 后台脚本原子替换 `.app` 并重开；Windows 安装版静默运行安装程序，便携版由 PowerShell 脚本替换并保留 `.portable`）；只读/开发路径自动回退为保存安装包并提示手动替换。
+- **第七轮审计问题修复（双端）**：
+  - Windows API 配置编辑不再预填/复用旧 Key：Base URL 变更后「获取列表」「测试连接」「保存」均强制重填，保存时清除旧 Key（R7-01）；
+  - Windows 推理参数生效：本地温度/最大 tokens 与 API 温度/最大 tokens 均尊重用户设置（R7-02）；
+  - Windows 文档文字提取改为可取消的异步任务，问答/总结不再静默吞请求（R7-03）；取消后丢弃抽取式兜底结果（R7-09）；
+  - macOS 上传确认 UI 改读按服务商隔离状态，升级用户旧全局确认只迁移给默认服务商（R7-04）；Windows 同样改为按 `provider.Id` 隔离（R7-05）；
+  - macOS 修复 `LLMDownloadManager.cancel` 跨隔离域访问 warning（R7-06）、`build.sh` 缺失 `.llm-lib.stamp` 时自动补建（R7-07）、导出总结 Markdown 保留分章页码与显式第 1 页（R7-08）；
+  - Windows `JobObject` 改懒初始化容错，失败仅记 `[warn]` 不再让 LLMHelper 启动崩溃（R7-10）；补齐越界引用过滤、按请求规模自适应超时、`truncated` 截断提示、GGUF 后台导入、下载区不重叠、`设为默认` 不再强切引擎偏好、激活窗口不再重置临时选择、`ai-error.log` 改走 `AiPaths.Log` 2MB 轮转（R7-11）；
+  - 双端 `o1/o3/o4` 推理模型改用 `max_completion_tokens` 且不发 `temperature`（R7-12）；
+  - macOS CLI 新增 `--version` / `version` 子命令（R7-13）；`packaging/macos/Info.plist` 版本与 `VERSION` 对齐；重新生成双端安装包与 `SHA256SUMS`。
+- 补充回归测试：macOS 276 项全绿（2 项本地 GGUF 集成跳过）、Windows 47 项全绿；Windows 修复发票拼版金额回归（优先读「价税合计」）。
+- 已知遗留（不在本轮范围，记录于审计报告 R6 遗留项）：Windows 模型下载尚无断点续传；`R6-P2-03/12/29/34/35/37` 与 Swift 测试目标 5 处非致命编译警告仍待后续处理。
+
+### English (`[Dual-Platform]` · GitHub issues #25–#27 features + Round 7 audit fixes)
+- **AI assistant: scanned pages bypass local OCR and go straight to vision APIs (Issue #25)**: with the online API engine, opening a PDF instantly reads the text layer; pages without a text layer are rendered to JPEG and sent directly to the multimodal model (for Q&A, long-document summaries, and batch rename), with a live status hint "N scanned pages will be sent to the API as images (no OCR)". If the model rejects images (HTTP 400/422), it automatically falls back to local OCR and retries; a "Send scanned pages as images (skip OCR)" toggle lets users revert at any time.
+- **Batch rename upgrade (Issue #26)**: the entry point now sits in the main toolbar next to Merge (plus the welcome-screen "Batch rename…" button); includes **9 industry presets** (invoice, contract, waybill, generic title, academic, bank receipt, medical, engineering, HR) that auto-fill the template; **AI-assisted recognition** (AI-first / AI-only / rules-only; local model or online API, with scanned pages sent as images in API mode); the default invoice template is now `{发票类型}-{发票号码}-{销售方名称}-{价税合计}元` (e.g. `专票-46566-Seller Co-19999元`, normalizing "增值税专用发票→专票" and "¥19999元→19999"); output defaults to a new "已重命名" subfolder keeping originals, with a custom directory option or in-place rename.
+- **Check for updates now auto-installs (Issue #27)**: after finding a new version, an update-notes sheet appears first (release notes, asset size, with "Skip this version" / "Later" / "Download and auto-update"); after download it verifies SHA-256 and signatures (macOS mounts the DMG and checks Bundle ID + codesign; Windows checks SHA256SUMS.txt), then **replaces the app in place and relaunches** (macOS background script atomically swaps `.app`; Windows runs the installer silently or, for portable builds, replaces files via a PowerShell script while keeping `.portable`); read-only/development paths fall back to saving the package with manual instructions.
+- **Round 7 audit fixes (both platforms)**:
+  - Windows API config editing no longer pre-fills or reuses the old key: changing the Base URL requires re-entering the key for "List models", "Test", and "Save", and clears the old key on save (R7-01);
+  - Windows inference parameters now take effect: local temperature/max tokens and API temperature/max tokens all respect user settings (R7-02);
+  - Windows text extraction is a cancellable async task so Q&A/summary no longer silently drop requests (R7-03), and cancelled runs no longer overwrite output with the extractive baseline (R7-09);
+  - macOS upload-confirmation UI reads per-provider state and migrates the legacy global flag only to the default provider (R7-04); Windows now also isolates confirmation per `provider.Id` (R7-05);
+  - macOS fixed the cross-isolation warning in `LLMDownloadManager.cancel` (R7-06), the missing `.llm-lib.stamp` rebuild check in `build.sh` (R7-07), and summary Markdown export dropping section page numbers / explicit page 1 (R7-08);
+  - Windows `JobObject` is lazily initialised with error handling (failed creation only logs `[warn]`) so LLMHelper never crashes before `Main()` (R7-10); added out-of-range citation filtering, adaptive request timeouts, `truncated` notices, background GGUF import, non-overlapping download controls, "Set default" no longer forcing the engine preference, window activation preserving temporary selection, and `ai-error.log` routed through `AiPaths.Log` 2 MB rotation (R7-11);
+  - both platforms send `max_completion_tokens` and omit `temperature` for `o1/o3/o4` reasoning models (R7-12);
+  - macOS CLI gained `--version` / `version` (R7-13); `packaging/macos/Info.plist` synced with `VERSION`; both platform installers and `SHA256SUMS` regenerated.
+- Regression tests: macOS 276 passing (2 local-GGUF integration tests skipped), Windows 47 passing; fixed the Windows invoice-pack amount regression (prefer "价税合计").
+- Known remaining items (out of scope, recorded under Round 6 leftovers in the audit report): Windows model download has no resume yet; `R6-P2-03/12/29/34/35/37` and 5 non-fatal Swift test-target warnings still pending.
+
 ## v1.1.1 — 2026-12-28
 
 ### 中文（`[双端]` · AI 助手 P0/P1 缺陷修复）

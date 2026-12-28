@@ -162,13 +162,15 @@ final class AIAssistantConfigTests: XCTestCase {
         XCTAssertTrue(store.uploadConfirmed(for: p1), "p1 已确认")
         XCTAssertFalse(store.uploadConfirmed(for: p2), "p2 必须仍需确认——新增服务商不得沿用旧确认")
 
-        // 旧版全局确认对所有 provider 生效（兼容升级用户）
+        // 旧版全局标记不得绕过按服务商隔离：确认 p1 后 p2 仍需独立确认
+        store.setDefault(p1)
         store.confirmUpload()
-        XCTAssertTrue(store.uploadConfirmed(for: p2), "全局确认后 p2 也视为已确认")
+        XCTAssertTrue(store.uploadConfirmed(for: p1), "p1 已确认")
+        XCTAssertFalse(store.uploadConfirmed(for: p2), "全局标记不得绕过 p2 的确认")
 
-        store.resetUploadConfirmation()
-        XCTAssertFalse(store.uploadConfirmed(for: p2), "重置全局标记后 p2 回到未确认")
-        XCTAssertTrue(store.uploadConfirmed(for: p1), "p1 的按 provider 确认不受影响")
+        store.resetUploadConfirmation(for: p1)
+        XCTAssertFalse(store.uploadConfirmed(for: p1), "重置 p1 后回到未确认")
+        XCTAssertFalse(store.uploadConfirmed(for: p2), "p2 仍未确认")
     }
 
     func testProviderEndpointAndModelsURL() {
@@ -387,6 +389,85 @@ final class AIAssistantConfigTests: XCTestCase {
             let size = group.reduce(0) { $0 + $1.count + 2 }
             XCTAssertLessThanOrEqual(size, 500, "非末组不得超过预算")
         }
+    }
+
+    // MARK: - Issue #25 / #26 / #27 & R7 回归测试
+
+    func testMultimodalRequestAndReasoningModel() throws {
+        let cfg = ExternalAIConfig(enabled: true, baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini", hasAPIKey: true, uploadConfirmed: true)
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let req = try ExternalAIClient.makeRequest(config: cfg, apiKey: "sk-test", system: "sys", user: "请看图", images: [jpeg], temperature: 0.3, maxTokens: 512)
+        let obj = try JSONSerialization.jsonObject(with: req.httpBody!) as! [String: Any]
+        let msgs = obj["messages"] as! [[String: Any]]
+        let parts = msgs[1]["content"] as! [[String: Any]]
+        XCTAssertEqual(parts.count, 2)
+        XCTAssertEqual(parts[0]["type"] as? String, "text")
+        XCTAssertEqual(parts[1]["type"] as? String, "image_url")
+        let imgURL = (parts[1]["image_url"] as! [String: Any])["url"] as! String
+        XCTAssertTrue(imgURL.hasPrefix("data:image/jpeg;base64,"))
+        XCTAssertEqual(obj["max_tokens"] as? Int, 512)
+
+        // R7-12: o4-mini 必须发送 max_completion_tokens 且不含 temperature
+        let o4 = ExternalAIConfig(enabled: true, baseURL: "https://api.openai.com/v1", model: "o4-mini", hasAPIKey: true, uploadConfirmed: true)
+        let o4Req = try ExternalAIClient.makeRequest(config: o4, apiKey: "sk-test", system: "sys", user: "hi", maxTokens: 256)
+        let o4Obj = try JSONSerialization.jsonObject(with: o4Req.httpBody!) as! [String: Any]
+        XCTAssertEqual(o4Obj["max_completion_tokens"] as? Int, 256)
+        XCTAssertNil(o4Obj["max_tokens"])
+        XCTAssertNil(o4Obj["temperature"])
+
+        XCTAssertTrue(ExternalAIClient.looksLikeVisionUnsupported(statusCode: 400, body: "This model does not support image input"))
+        XCTAssertFalse(ExternalAIClient.looksLikeVisionUnsupported(statusCode: 401, body: "Invalid API key"))
+    }
+
+    func testSummaryMarkdownKeepsKeyPointsAndExplicitPageOne() {
+        let s = AISummary(
+            title: "年度报告",
+            abstract: "总结摘要。",
+            sections: [
+                .init(heading: "第一章 绪论", pageIndex: 0, summary: "开篇。", keyPoints: [], hasExplicitPage: true),
+                .init(heading: "无页码章节", pageIndex: 0, summary: "未标页码。", keyPoints: [], hasExplicitPage: false),
+                .init(heading: "第二章 财务", pageIndex: 2, summary: "数据。", keyPoints: [], hasExplicitPage: true),
+            ],
+            engine: .externalAPI,
+            keyPoints: ["要点一", "要点二"]
+        )
+        let md = AIAssistantService.markdown(s)
+        XCTAssertTrue(md.contains("## 核心要点"))
+        XCTAssertTrue(md.contains("- 要点一"))
+        XCTAssertTrue(md.contains("### 第一章 绪论（第 1 页）"), "显式第 1 页应保留：\(md)")
+        XCTAssertTrue(md.contains("### 无页码章节\n"), "未标页码不应谎报第 1 页：\(md)")
+        XCTAssertTrue(md.contains("### 第二章 财务（第 3 页）"), "有页码章节应保留：\(md)")
+    }
+
+    func testRenamePresetsDefaultTemplateAndAIJSON() throws {
+        XCTAssertGreaterThanOrEqual(FieldRuleSet.builtIn.count, 9, "应提供多行业预设")
+        XCTAssertEqual(FieldRuleSet.invoice.defaultTemplate, "{发票类型}-{发票号码}-{销售方名称}-{价税合计}元")
+        XCTAssertEqual(RenameEngine.normalizeInvoiceType("增值税专用发票"), "专票")
+        XCTAssertEqual(RenameEngine.normalizeInvoiceType("增值税普通发票"), "普票")
+        XCTAssertEqual(RenameEngine.normalizeAmount("¥19999元"), "19999")
+        let rendered = FileNameTemplate.makeBaseName(
+            template: FieldRuleSet.invoice.defaultTemplate,
+            fields: RenameEngine.normalizeExtractedFields(
+                RenameEngine.parseAIJSONFields("```json\n{\"发票类型\":\"增值税专用发票\",\"发票号码\":\"46566\",\"销售方名称\":\"测试科技有限公司\",\"价税合计\":\"¥19999元\"}\n```"),
+                ruleID: "invoice"),
+            originalBaseName: "raw", index: 1)
+        XCTAssertEqual(rendered, "专票-46566-测试科技有限公司-19999元")
+
+        // 验证 copyMode 保留原文件并输出到子目录
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-rename-copy-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let src = tmp.appendingPathComponent("orig.pdf")
+        try Data("pdf".utf8).write(to: src)
+        let outDir = tmp.appendingPathComponent("已重命名", isDirectory: true)
+        let item = RenamePlanItem(id: UUID(), originalURL: src, originalName: "orig.pdf",
+                                  newName: "专票-46566-测试-19999元.pdf",
+                                  newURL: outDir.appendingPathComponent("专票-46566-测试-19999元.pdf"),
+                                  missingFields: [], conflict: false, skipped: false, reason: "", fieldSummary: "", extraction: nil)
+        let r = RenameEngine.apply(items: [item], copyMode: true)
+        XCTAssertEqual(r.results.filter(\.success).count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: src.path), "copyMode 不得删除原文件")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: item.newURL.path))
     }
 }
 

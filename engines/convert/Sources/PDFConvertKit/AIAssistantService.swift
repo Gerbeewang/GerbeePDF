@@ -246,6 +246,16 @@ public struct AISummary: Codable, Sendable, Equatable {
         public var pageIndex: Int
         public var summary: String
         public var keyPoints: [String]
+        /// 模型是否显式标注了页码（区分「真实第 1 页」与「未标注页码」）
+        public var hasExplicitPage: Bool
+
+        public init(heading: String, pageIndex: Int, summary: String, keyPoints: [String] = [], hasExplicitPage: Bool? = nil) {
+            self.heading = heading
+            self.pageIndex = pageIndex
+            self.summary = summary
+            self.keyPoints = keyPoints
+            self.hasExplicitPage = hasExplicitPage ?? (pageIndex > 0)
+        }
     }
 }
 
@@ -384,13 +394,21 @@ public enum AIAssistantService {
     public static func markdown(_ summary: AISummary) -> String {
         var out = "# \(summary.title) 摘要\n\n"
         out += "## 全文摘要\n\n\(summary.abstract)\n\n"
-        for s in summary.sections {
-            // pageIndex 为 0 且标题里没有页码时，说明模型未标注页码；
-            // 此时不显示「（第 1 页）」，避免把未知页码谎报成第 1 页。
-            let pageNote = s.pageIndex > 0 ? "（第 \(s.pageIndex + 1) 页）" : ""
-            out += "## \(s.heading)\(pageNote)\n\n\(s.summary)\n\n"
-            for p in s.keyPoints { out += "- \(p)\n" }
+        if !summary.keyPoints.isEmpty {
+            out += "## 核心要点\n\n"
+            for p in summary.keyPoints { out += "- \(p)\n" }
             out += "\n"
+        }
+        if !summary.sections.isEmpty {
+            out += "## 分章概述\n\n"
+        }
+        for s in summary.sections {
+            // 仅当模型显式标注了页码（或 pageIndex > 0）时输出页码，避免未标注时谎报「第 1 页」，
+            // 同时不漏掉模型真实标注的「（第 1 页）」。
+            let pageNote = (s.hasExplicitPage || s.pageIndex > 0) ? "（第 \(s.pageIndex + 1) 页）" : ""
+            out += "### \(s.heading)\(pageNote)\n\n\(s.summary)\n\n"
+            for p in s.keyPoints { out += "- \(p)\n" }
+            if !s.keyPoints.isEmpty { out += "\n" }
         }
         out += "\n<!-- 引擎：\(summary.engine.displayName) -->\n"
         return out
@@ -833,21 +851,103 @@ public extension AIAssistantService {
         }
     }
 
-    /// 新的全文总结：优先把全文喂给真实大模型（本地 GGUF / 在线 API / Apple 设备端），
-    /// 超长文档先分块总结再汇总；全部失败才回退抽取式。
+    /// 新的全文总结：优先把全文喂给真实大模型（本地 GGUF / 在线 API）；
+    /// API 模式下对于扫描页可直接传入 JPEG 图片列表（免本地 OCR）；若服务端不支持看图，抛出 `.apiVisionUnsupported` 供上层自动回退 OCR。
     static func summarizeDocumentAsync(text: String, title: String, pageCount: Int,
                                        preference: AIEnginePreference,
                                        providerID: UUID? = nil,
+                                       scanImages: [(pageIndex: Int, jpeg: Data)] = [],
                                        onError: (@Sendable (String) -> Void)? = nil,
-                                       onProgress: (@Sendable (String) -> Void)? = nil) async -> AISummary {
+                                       onProgress: (@Sendable (String) -> Void)? = nil,
+                                       onVisionUnsupported: (@Sendable () -> Void)? = nil) async -> AISummary {
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else {
+        let useImages = preference == .api && !scanImages.isEmpty
+        guard !normalized.isEmpty || useImages else {
             onError?("文档没有可用的文字内容")
             return AISummary(title: title, abstract: "", sections: [], engine: .extractive, keyPoints: [])
         }
         // 抽取式基线（只有大模型全部失败时使用）
         let baselineChunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: pageCount))
         let baseline = summarize(chunks: baselineChunks)
+
+        // 纯扫描 / 含扫描页 + 在线 API 直传图片（免本地 OCR）
+        if useImages {
+            do {
+                let batchSize = 6
+                let sortedImgs = scanImages.sorted { $0.pageIndex < $1.pageIndex }
+                var partials: [String] = []
+                var usedEngine: AIEngineKind = .externalAPI
+                if !normalized.isEmpty && sortedImgs.count <= batchSize {
+                    onProgress?("正在把文字与 \(sortedImgs.count) 页扫描图直传 API 生成总结…")
+                    let imgLabels = sortedImgs.map { "第 \($0.pageIndex + 1) 页" }.joined(separator: "、")
+                    let userPrompt = LLMPrompts.summaryPrompt(fullText: normalized + "\n\n（另附以下扫描页图片，请直接阅读图片内容并合并入总结：\(imgLabels)）")
+                    let r = try await AIEngineRouter.generate(
+                        AIGenerateRequest(system: LLMPrompts.system, user: userPrompt,
+                                          images: sortedImgs.map(\.jpeg),
+                                          temperature: 0.2, maxTokens: 1800, providerID: providerID),
+                        preference: .api, providerID: providerID, onError: onError)
+                    return parseModelSummary(r.text, title: title, pageCount: pageCount, engine: r.engine, fallback: baseline)
+                }
+                if !normalized.isEmpty {
+                    let textChunks = splitIntoChunks(normalized, maxChars: 14000)
+                    for (i, ch) in textChunks.enumerated() {
+                        try Task.checkCancellation()
+                        onProgress?("正在总结文本部分 \(i + 1)/\(textChunks.count)…")
+                        let r = try await AIEngineRouter.generate(
+                            AIGenerateRequest(system: LLMPrompts.system,
+                                              user: LLMPrompts.chunkSummaryPrompt(heading: "\(title)（文本第 \(i + 1) 部分）", text: ch),
+                                              temperature: 0.2, maxTokens: 900, providerID: providerID),
+                            preference: .api, providerID: providerID)
+                        partials.append("【文本第 \(i + 1) 部分】\n" + r.text)
+                        usedEngine = r.engine
+                    }
+                }
+                let batches = stride(from: 0, to: sortedImgs.count, by: batchSize).map {
+                    Array(sortedImgs[$0..<min($0 + batchSize, sortedImgs.count)])
+                }
+                for (bi, batch) in batches.enumerated() {
+                    try Task.checkCancellation()
+                    let pageLabel = batch.map { "第 \($0.pageIndex + 1) 页" }.joined(separator: "、")
+                    onProgress?("正在直传图片给 API 总结 \(bi + 1)/\(batches.count)（\(pageLabel)）…")
+                    let prompt = "以下是文档《\(title)》的扫描页图片（按顺序对应：\(pageLabel)）。请直接阅读图片中的全部文字与表格，提炼核心信息并保留关键数字、结论与页码标记【第 N 页】："
+                    let r = try await AIEngineRouter.generate(
+                        AIGenerateRequest(system: LLMPrompts.system, user: prompt,
+                                          images: batch.map(\.jpeg),
+                                          temperature: 0.2, maxTokens: 1200, providerID: providerID),
+                        preference: .api, providerID: providerID)
+                    partials.append("【扫描页 \(pageLabel)】\n" + r.text)
+                    usedEngine = r.engine
+                }
+                guard !partials.isEmpty else { throw AIEngineError.emptyResponse }
+                let reduced = try await reducePartials(
+                    partials, maxChars: 14000, maxTokensPerRound: 900, providerID: providerID,
+                    generate: { req in
+                        try await AIEngineRouter.generate(req, preference: .api, providerID: providerID)
+                    }, onProgress: onProgress)
+                onProgress?("正在汇总全文…")
+                let final = try await AIEngineRouter.generate(
+                    AIGenerateRequest(system: LLMPrompts.system,
+                                      user: LLMPrompts.finalSummaryPrompt(title: title, pageCount: pageCount,
+                                                                          partialSummaries: reduced,
+                                                                          totalChars: max(normalized.count, sortedImgs.count * 800)),
+                                      temperature: 0.2, maxTokens: 2000, providerID: providerID),
+                    preference: .api, providerID: providerID, onError: onError)
+                usedEngine = final.engine
+                return parseModelSummary(final.text, title: title, pageCount: pageCount, engine: usedEngine, fallback: baseline)
+            } catch let e as AIEngineError {
+                if case .apiVisionUnsupported = e {
+                    onVisionUnsupported?()
+                    onError?(e.localizedDescription)
+                    return baseline
+                }
+                onError?(e.localizedDescription)
+                return baseline
+            } catch {
+                if error is CancellationError { return baseline }
+                onError?(error.localizedDescription)
+                return baseline
+            }
+        }
 
         // 模型上下文预算：本地模型按设置上下文，在线 API 给较大的单次文本量
         var singleShotBudget = 14000
@@ -949,10 +1049,11 @@ public extension AIAssistantService {
         var currentHeading = ""
         var currentBody = ""
         var currentPage = 0
+        var currentHasPage = false
         var conclusion = ""
 
         /// 从「### 标题（第N页）」「### 标题 [pN]」「### 标题 第 N 页」里抽出页码，
-        /// 并把页码从标题中剥离。解析不到时返回 nil（调用方保持 0，导出时不再谎报「第 1 页」）。
+        /// 并把页码从标题中剥离。解析不到时返回 nil（调用方保持 0 且 hasExplicitPage = false）。
         func parseHeadingPage(_ raw: String) -> (heading: String, page: Int?) {
             let pattern = try? NSRegularExpression(
                 pattern: #"[（(]\s*(?:第\s*(\d+)\s*页|p(\d+))\s*[）)]|\[\s*(?:第\s*(\d+)\s*页|p(\d+))\s*\]|第\s*(\d+)\s*页"#)
@@ -977,11 +1078,13 @@ public extension AIAssistantService {
             let body = currentBody.trimmingCharacters(in: .whitespacesAndNewlines)
             if !currentHeading.isEmpty || !body.isEmpty {
                 sections.append(.init(heading: currentHeading.isEmpty ? "概述" : currentHeading,
-                                      pageIndex: currentPage, summary: body, keyPoints: []))
+                                      pageIndex: currentPage, summary: body, keyPoints: [],
+                                      hasExplicitPage: currentHasPage))
             }
             currentHeading = ""
             currentBody = ""
             currentPage = 0
+            currentHasPage = false
         }
 
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -1000,6 +1103,7 @@ public extension AIAssistantService {
                     mode = 3
                     let parsed = parseHeadingPage(h)
                     currentHeading = parsed.heading
+                    currentHasPage = parsed.page != nil
                     currentPage = max(0, (parsed.page ?? 1) - 1)
                 }
                 continue
@@ -1008,6 +1112,7 @@ public extension AIAssistantService {
                 if mode == 3 { flushSection() }
                 let parsed = parseHeadingPage(String(line.dropFirst(4)).trimmingCharacters(in: .whitespaces))
                 currentHeading = parsed.heading
+                currentHasPage = parsed.page != nil
                 currentPage = max(0, (parsed.page ?? 1) - 1)
                 currentBody = ""
                 mode = 3
@@ -1040,17 +1145,21 @@ public extension AIAssistantService {
         return AISummary(title: title, abstract: abstract, sections: sections, engine: engine, keyPoints: keyPoints)
     }
 
-    /// 面向大模型的全文问答：把完整文档文本（超长时分块检索/截断）直接喂给真实大模型，不再只依赖抽取式检索。
+    /// 面向大模型的全文问答：把完整文档文本（或 API 模式下的扫描页 JPEG 图片）直接喂给真实大模型。
     static func answerDocumentAsync(question: String, text: String, title: String,
                                     preference: AIEnginePreference,
                                     providerID: UUID? = nil,
-                                    onError: (@Sendable (String) -> Void)? = nil) async -> AIAnswer {
+                                    pageCount: Int = 1,
+                                    scanImages: [(pageIndex: Int, jpeg: Data)] = [],
+                                    onError: (@Sendable (String) -> Void)? = nil,
+                                    onVisionUnsupported: (@Sendable () -> Void)? = nil) async -> AIAnswer {
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
             return AIAnswer(question: question, answer: "请输入问题。", citations: [], engine: .extractive, grounded: false)
         }
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else {
+        let useImages = preference == .api && !scanImages.isEmpty
+        guard !normalized.isEmpty || useImages else {
             return AIAnswer(question: question, answer: "文档中没有可用的文字内容。", citations: [], engine: .extractive, grounded: false)
         }
         // 构建上下文：本地模型按上下文长度截断；在线 API 给更大窗口
@@ -1060,11 +1169,14 @@ public extension AIAssistantService {
             budget = max(2000, min(10000, ctx * 2 - 3500))
         }
         let context: String
-        if normalized.count <= budget {
+        if normalized.isEmpty {
+            let labels = scanImages.prefix(8).map { "第 \($0.pageIndex + 1) 页" }.joined(separator: "、")
+            context = "（本文档为扫描件，已直接附上以下页面图片，请直接查看图片内容作答并标注 [第N页]：\(labels)）"
+        } else if normalized.count <= budget {
             context = normalized
         } else {
             // 超长文档：用本地检索挑出最相关的片段（按页），再截断到预算
-            let chunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: 1))
+            let chunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: max(1, pageCount)))
             let hits = DocumentIndexer.semanticSearch(query: q, in: chunks, topK: 10)
             let picked = hits.isEmpty ? Array(chunks.prefix(8)) : hits.map { $0.chunk }
             var joined = ""
@@ -1075,27 +1187,43 @@ public extension AIAssistantService {
             }
             context = joined.isEmpty ? String(normalized.prefix(budget)) : joined
         }
+        let imagesToSend = useImages ? Array(scanImages.sorted { $0.pageIndex < $1.pageIndex }.prefix(8)) : []
+        var finalContext = context
+        if !imagesToSend.isEmpty && !normalized.isEmpty {
+            let labels = imagesToSend.map { "第 \($0.pageIndex + 1) 页" }.joined(separator: "、")
+            finalContext += "\n\n（另附以下扫描页图片，请直接阅读图片内容并标注 [第N页]：\(labels)）"
+        }
         do {
             let result = try await AIEngineRouter.generate(
                 AIGenerateRequest(system: LLMPrompts.qaSystemPrompt(),
-                                  user: LLMPrompts.qaPrompt(question: q, context: context),
+                                  user: LLMPrompts.qaPrompt(question: q, context: finalContext),
+                                  images: imagesToSend.map(\.jpeg),
                                   temperature: 0.2, maxTokens: 1200, providerID: providerID),
                 preference: preference, providerID: providerID, onError: onError)
             // 从回答里提取页码引用（[第N页] / [pN] / 第 N 页）
-            let citations = extractPageCitations(from: result.text, text: normalized)
+            let citations = extractPageCitations(from: result.text, text: normalized, totalPageCount: max(pageCount, (imagesToSend.map(\.pageIndex).max() ?? 0) + 1))
             return AIAnswer(question: q, answer: result.text, citations: citations,
                             engine: result.engine, grounded: true)
+        } catch let e as AIEngineError {
+            if case .apiVisionUnsupported = e {
+                onVisionUnsupported?()
+                onError?(e.localizedDescription)
+                return AIAnswer(question: q, answer: e.localizedDescription, citations: [], engine: .extractive, grounded: false)
+            }
+            onError?(e.localizedDescription)
+            let chunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: max(1, pageCount)))
+            return answer(question: q, chunks: chunks)
         } catch {
             if error is CancellationError { return AIAnswer(question: q, answer: "已取消", citations: [], engine: .extractive, grounded: false) }
             onError?(error.localizedDescription)
             // 大模型不可用时，退回本地抽取式回答
-            let chunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: 1))
+            let chunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: max(1, pageCount)))
             return answer(question: q, chunks: chunks)
         }
     }
 
     /// 从大模型回答中提取页码引用：解析 [第N页]、[pN]、第 N 页 等格式并附上对应页的片段。
-    static func extractPageCitations(from answer: String, text: String) -> [AIAnswer.Citation] {
+    static func extractPageCitations(from answer: String, text: String, totalPageCount: Int = 0) -> [AIAnswer.Citation] {
         let pattern = try? NSRegularExpression(pattern: #"\[第\s*(\d+)\s*页\]|\[p(\d+)\]|第\s*(\d+)\s*页"#)
         let ns = answer as NSString
         var pageNumbers: [Int] = []
@@ -1111,10 +1239,11 @@ public extension AIAssistantService {
         }
         var citations: [AIAnswer.Citation] = []
         let pageBlocks = parsePageBlocks(text)
+        let upper = max(pageBlocks.count, totalPageCount)
         // 模型可能幻觉出超出文档范围的页码；越界引用直接丢弃，
         // 否则 pageIndex 会被写成非法值（缩略图高亮丢失、页码 HUD 显示不存在的页）。
-        for n in pageNumbers.prefix(5) where n >= 1 && n <= pageBlocks.count {
-            let block = pageBlocks[n - 1]
+        for n in pageNumbers.prefix(5) where n >= 1 && n <= upper {
+            let block = n <= pageBlocks.count ? pageBlocks[n - 1] : ""
             let snippet = String(block.prefix(160))
             citations.append(.init(pageIndex: n - 1, snippet: snippet.isEmpty ? "第 \(n) 页" : snippet))
         }

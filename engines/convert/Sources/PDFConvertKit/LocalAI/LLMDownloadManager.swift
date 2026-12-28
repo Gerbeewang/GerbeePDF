@@ -109,9 +109,11 @@ public final class LLMDownloadTask: ObservableObject, Identifiable {
         verifier?.cancel()
         // resume data 由闭包交付（不在 error.userInfo 里）；此前用 `{ _ in }` 丢弃，
         // 导致用户点「取消」后下次下载必须从头开始，文件头声明的断点续传形同虚设。
-        request?.cancel(byProducingResumeData: { [weak self] data in
-            guard let self, let data else { return }
-            try? data.write(to: self.resumeURL, options: .atomic)
+        // 提前在 @MainActor 上捕获值，避免在 @Sendable 闭包内跨隔离域访问 self.resumeURL。
+        let resumeTarget = self.resumeURL
+        request?.cancel(byProducingResumeData: { data in
+            guard let data else { return }
+            try? data.write(to: resumeTarget, options: .atomic)
         })
     }
 

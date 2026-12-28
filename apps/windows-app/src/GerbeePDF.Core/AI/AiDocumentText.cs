@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 using System.IO;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace GerbeePDF.Core;
 
@@ -11,7 +13,8 @@ public sealed record AiDocumentText(
     IReadOnlyList<string> Pages,
     bool UsedOcr,
     IReadOnlyList<int> OcrPages,
-    IReadOnlyList<int> EmptyPages)
+    IReadOnlyList<int> EmptyPages,
+    bool SkippedOcr = false)
 {
     public int CharacterCount => FullText.Length;
 }
@@ -20,8 +23,8 @@ public sealed record AiDocumentText(
 public static class AiDocumentTextExtractor
 {
     /// <summary>
-    /// - `ocrPageProvider`: 传入 (pdf 路径, 页码, 密码) 返回 OCR 文本（可为 null 表示不启用 OCR）；
-    /// - 文本层有效字符少于 12 时视为扫描页，自动 OCR。
+    /// - `ocrPageProvider`: 传入页码返回 OCR 文本（null 表示跳过本地 OCR，如 API 模式下直传图片）；
+    /// - 文本层有效字符少于 12 时视为扫描页。
     /// </summary>
     public static AiDocumentText Extract(string pdfPath, string? password = null,
         IReadOnlyList<int>? pageIndices = null,
@@ -75,9 +78,11 @@ public static class AiDocumentTextExtractor
         progress?.Invoke(1.0);
 
         var ordered = indices.Where(i => textByIndex.ContainsKey(i)).ToList();
-        var pageList = ordered.Select(i => textByIndex[i]).ToList();
+        // 保持下标 = 页索引契约（空页用 "" 占位）
+        var pageList = Enumerable.Range(0, total).Select(i => textByIndex.TryGetValue(i, out var t) ? t : "").ToList();
         var full = string.Join("\n\n", ordered.Select(i => $"【第 {i + 1} 页】\n{textByIndex[i]}"));
-        return new AiDocumentText(full, total, pageList, ocrPages.Count > 0, ocrPages, emptyPages);
+        return new AiDocumentText(full, total, pageList, ocrPages.Count > 0, ocrPages, emptyPages,
+            SkippedOcr: ocrPageProvider is null && emptyPages.Count > 0);
     }
 
     public static bool NeedsOcr(string pageText)
@@ -85,5 +90,22 @@ public static class AiDocumentTextExtractor
         if (string.IsNullOrWhiteSpace(pageText)) return true;
         var compact = pageText.Count(c => !char.IsWhiteSpace(c));
         return compact < 12;
+    }
+
+    /// <summary>将指定页渲染为 JPEG 字节数组，供在线多模态视觉 API 直接看图（免本地 OCR）。</summary>
+    public static byte[]? RenderPageJpeg(string pdfPath, int pageIndex, string? password = null,
+        double dpi = 144, int maxDimension = 1600, int quality = 80)
+    {
+        try
+        {
+            var bmp = PdfRenderService.RenderPageBitmapSource(pdfPath, pageIndex, dpi, maxDimension, password);
+            if (bmp.PixelWidth <= 0 || bmp.PixelHeight <= 0) return null;
+            var encoder = new JpegBitmapEncoder { QualityLevel = Math.Clamp(quality, 40, 95) };
+            encoder.Frames.Add(BitmapFrame.Create(bmp));
+            using var ms = new MemoryStream();
+            encoder.Save(ms);
+            return ms.ToArray();
+        }
+        catch { return null; }
     }
 }

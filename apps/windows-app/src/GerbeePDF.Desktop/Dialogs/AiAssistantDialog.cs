@@ -44,13 +44,7 @@ internal static partial class V1FeatureDialogs
         }
         catch (Exception ex)
         {
-            try
-            {
-                var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GerbeePDF");
-                Directory.CreateDirectory(dir);
-                File.AppendAllText(Path.Combine(dir, "ai-error.log"), $"[{DateTime.Now:O}] {ex}{Environment.NewLine}");
-            }
-            catch { }
+            AiPaths.Log($"打开 AI 助手失败：{ex}");
             MessageBox.Show(owner, "打开 AI 助手失败：" + ex.Message, "AI 助手", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -85,6 +79,9 @@ internal static partial class V1FeatureDialogs
         // 若不屏蔽则每次窗口激活都误调用 service.Restart() 杀掉已加载的模型（数 GB 需重新加载）。
         bool suppressComboEvents = false;
 
+        // 记住用户在当前窗口临时选中的 API 配置，避免 win.Activated 重置回默认配置（R7-11）
+        Guid? selectedApiProviderId = store.DefaultProvider?.Id;
+
         void RefreshEngineUi()
         {
             var pref = engineCombo.SelectedIndex == 1 ? AiPreference.Api : AiPreference.Local;
@@ -108,11 +105,12 @@ internal static partial class V1FeatureDialogs
             apiCombo.Items.Clear();
             var provs = store.Providers;
             foreach (var p in provs) apiCombo.Items.Add($"{p.Name} · {p.ModelId}");
-            var def = store.DefaultProvider;
+            var targetId = selectedApiProviderId ?? store.DefaultProvider?.Id;
             if (provs.Count > 0)
             {
-                var idx = def is null ? 0 : provs.ToList().FindIndex(p => p.Id == def.Id);
+                var idx = targetId.HasValue ? provs.ToList().FindIndex(p => p.Id == targetId.Value) : 0;
                 apiCombo.SelectedIndex = Math.Max(0, idx);
+                selectedApiProviderId = provs[Math.Max(0, idx)].Id;
             }
             }
             finally { suppressComboEvents = false; }
@@ -133,7 +131,10 @@ internal static partial class V1FeatureDialogs
             if (suppressComboEvents) return;
             var provs = store.Providers;
             if (apiCombo.SelectedIndex >= 0 && apiCombo.SelectedIndex < provs.Count)
+            {
+                selectedApiProviderId = provs[apiCombo.SelectedIndex].Id;
                 store.SetDefaultProvider(provs[apiCombo.SelectedIndex].Id);
+            }
         };
 
         // 功能页签
@@ -145,37 +146,82 @@ internal static partial class V1FeatureDialogs
         tabs.Items.Add(new TabItem { Header = "长文档总结", Content = new ScrollViewer { Content = summaryPanel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto } });
         tabs.Items.Add(new TabItem { Header = "智能目录", Content = new ScrollViewer { Content = tocPanel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto } });
 
-        // 文档文字状态条
+        // 文档文字状态条（Issue #25：API 模式下跳过本地 OCR，直接秒读文本层 + 扫描页直传图片）
+        CancellationTokenSource? extractCts = null;
         var docInfoText = new TextBlock { Text = "正在提取文档文字…", Foreground = Brushes.DimGray, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
-        var reExtractBtn = DialogHelpers.MakeSecondaryButton("重新提取文档文字", (_, _) => ExtractDocText(force: true));
+        var sendImagesCk = new CheckBox { Content = "扫描页直传图片（免 OCR）", IsChecked = true, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
+        var reExtractBtn = DialogHelpers.MakeSecondaryButton("重新提取文字（含 OCR）", (_, _) => _ = ExtractDocTextAsync(force: true, forceOcr: true));
 
-        void ExtractDocText(bool force)
+        async Task ExtractDocTextAsync(bool force, bool forceOcr = false)
         {
             if (!force && docState.DocText is not null && docState.TextSourcePath == docState.PdfPath) return;
-            docInfoText.Text = "正在提取文档文字（扫描页会自动 OCR）…";
+            var pdfPath = docState.PdfPath;
+            var password = docState.Password;
+            var pref = engineCombo.SelectedIndex == 1 ? AiPreference.Api : AiPreference.Local;
+            var skipOcr = !forceOcr && pref == AiPreference.Api && sendImagesCk.IsChecked == true;
+            extractCts?.Cancel();
+            extractCts?.Dispose();
+            extractCts = new CancellationTokenSource();
+            var ct = extractCts.Token;
+            docInfoText.Text = skipOcr ? "正在秒读文本层（扫描页免 OCR 直传 API 看图）…" : "正在提取文档文字（扫描页会自动 OCR）…";
             try
             {
-                var extracted = AiDocumentTextExtractor.Extract(docState.PdfPath, docState.Password,
-                    ocrPageProvider: (idx) =>
+                var extracted = await Task.Run(() =>
+                {
+                    if (skipOcr)
+                    {
+                        return AiDocumentTextExtractor.Extract(pdfPath, password, ocrPageProvider: null);
+                    }
+                    var probe = AiDocumentTextExtractor.Extract(pdfPath, password, ocrPageProvider: _ => null);
+                    var needOcr = probe.EmptyPages.ToList();
+                    var ocrMap = new Dictionary<int, string>();
+                    if (needOcr.Count > 0)
                     {
                         try
                         {
-                            var results = WindowsOcrService.Recognize(docState.PdfPath, [idx], new OcrOptions(Dpi: 180), docState.Password);
-                            return results.FirstOrDefault()?.Text ?? "";
+                            var rs = WindowsOcrService.Recognize(pdfPath, needOcr,
+                                new OcrOptions(Dpi: 180), password);
+                            foreach (var r in rs) ocrMap[r.PageIndex] = r.Text ?? "";
                         }
-                        catch { return null; }
-                    });
+                        catch { }
+                    }
+                    return AiDocumentTextExtractor.Extract(pdfPath, password,
+                        ocrPageProvider: idx => ocrMap.TryGetValue(idx, out var t) ? t : null);
+                }, ct);
+                if (ct.IsCancellationRequested || docState.PdfPath != pdfPath) return;
                 docState.DocText = extracted;
-                docState.TextSourcePath = docState.PdfPath;
-                var ocrNote = extracted.UsedOcr ? $" · 其中 {extracted.OcrPages.Count} 页自动 OCR" : "";
-                var emptyNote = extracted.EmptyPages.Count > 0 ? $" · {extracted.EmptyPages.Count} 页无文字" : "";
-                docInfoText.Text = $"已提取 {extracted.CharacterCount} 字 · {extracted.PageCount} 页{ocrNote}{emptyNote}";
+                docState.TextSourcePath = pdfPath;
+                if (extracted.SkippedOcr && pref == AiPreference.Api && sendImagesCk.IsChecked == true)
+                {
+                    docInfoText.Text = $"已秒读 {extracted.CharacterCount} 字 · {extracted.PageCount} 页 · {extracted.EmptyPages.Count} 页扫描件将直传 API 看图（免 OCR）";
+                }
+                else
+                {
+                    var ocrNote = extracted.UsedOcr ? $" · 其中 {extracted.OcrPages.Count} 页自动 OCR" : "";
+                    var emptyNote = extracted.EmptyPages.Count > 0 ? $" · {extracted.EmptyPages.Count} 页无文字" : "";
+                    docInfoText.Text = $"已提取 {extracted.CharacterCount} 字 · {extracted.PageCount} 页{ocrNote}{emptyNote}";
+                }
             }
+            catch (OperationCanceledException) { }
             catch (Exception ex)
             {
                 docInfoText.Text = "提取文本失败：" + ex.Message;
             }
         }
+
+        void UpdateImageToggleVisibility()
+        {
+            sendImagesCk.Visibility = engineCombo.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+        }
+        engineCombo.SelectionChanged += (_, _) =>
+        {
+            UpdateImageToggleVisibility();
+            if (engineCombo.SelectedIndex == 0 && docState.DocText is { SkippedOcr: true })
+                _ = ExtractDocTextAsync(force: true, forceOcr: true);
+        };
+        sendImagesCk.Checked += (_, _) => _ = ExtractDocTextAsync(force: true, forceOcr: false);
+        sendImagesCk.Unchecked += (_, _) => { if (docState.DocText is { SkippedOcr: true }) _ = ExtractDocTextAsync(force: true, forceOcr: true); };
+        UpdateImageToggleVisibility();
 
         // AI 问答
         var qBox = DialogHelpers.MakeTextBox("");
@@ -193,21 +239,58 @@ internal static partial class V1FeatureDialogs
             var q = qBox.Text.Trim();
             if (q.Length == 0) return;
             var pref = engineCombo.SelectedIndex == 1 ? AiPreference.Api : AiPreference.Local;
-            if (pref == AiPreference.Api && !EnsureApiReady(win)) return;
-            ExtractDocText(force: false);
-            if (docState.DocText is null) return;
             var providerId = SelectedProviderId(apiCombo, store);
+            if (pref == AiPreference.Api && !EnsureApiReady(win, providerId)) return;
+            await ExtractDocTextAsync(force: false);
+            if (docState.DocText is null)
+            {
+                qaStatus.Text = "文档文字尚未提取成功，请重试。";
+                return;
+            }
             if (askBtn is not null) askBtn.IsEnabled = false;
-            qaStatus.Text = pref == AiPreference.Local ? "正在加载本地模型并生成回答…" : "正在生成回答…";
+            var useVision = pref == AiPreference.Api && sendImagesCk.IsChecked == true && docState.DocText.EmptyPages.Count > 0;
+            qaStatus.Text = useVision ? "正在渲染扫描页直传 API 看图…" : (pref == AiPreference.Local ? "正在加载本地模型并生成回答…" : "正在生成回答…");
             try
             {
                 var errors = new List<string>();
                 qaCts?.Cancel();
                 qaCts?.Dispose();
                 qaCts = new CancellationTokenSource();
+                var curCt = qaCts.Token;
+                List<(int PageIndex, byte[] Jpeg)> scanImgs = [];
+                if (useVision)
+                {
+                    var pPath = docState.PdfPath;
+                    var pw = docState.Password;
+                    var emptyPages = docState.DocText.EmptyPages.Take(8).ToList();
+                    scanImgs = await Task.Run(() =>
+                    {
+                        var list = new List<(int, byte[])>();
+                        foreach (var idx in emptyPages)
+                        {
+                            var jpeg = AiDocumentTextExtractor.RenderPageJpeg(pPath, idx, pw);
+                            if (jpeg is not null) list.Add((idx, jpeg));
+                        }
+                        return list;
+                    }, curCt);
+                }
+                var visionUnsupported = false;
                 var ans = await AiDocumentSummarizer.AnswerDocumentAsync(
                     q, docState.DocText.FullText, docState.Title, pref, providerId,
-                    onError: msg => errors.Add(msg), ct: qaCts.Token);
+                    onError: msg => errors.Add(msg), ct: curCt,
+                    totalPageCount: docState.DocText.PageCount, scanImages: scanImgs,
+                    onVisionUnsupported: () => visionUnsupported = true);
+                if (visionUnsupported && !curCt.IsCancellationRequested)
+                {
+                    qaStatus.Text = "API 不支持看图，正在自动回退本地 OCR 并重试…";
+                    await ExtractDocTextAsync(force: true, forceOcr: true);
+                    ans = await AiDocumentSummarizer.AnswerDocumentAsync(
+                        q, docState.DocText.FullText, docState.Title, pref, providerId,
+                        onError: msg => errors.Add(msg), ct: curCt,
+                        totalPageCount: docState.DocText.PageCount);
+                }
+                // R7-09：用户取消时不再追加「已取消」污染历史
+                if (curCt.IsCancellationRequested) return;
                 var sb = new StringBuilder();
                 sb.AppendLine($"问：{q}");
                 sb.AppendLine($"[{AiEngineRouter.EngineDisplayName(AiDocumentSummarizer.ToEngineKindWin(ans.Engine))}]");
@@ -218,7 +301,6 @@ internal static partial class V1FeatureDialogs
                 qaOut.AppendText(sb.ToString());
                 qaOut.ScrollToEnd();
 
-                // 出处引用：可点击跳转（与 macOS citationList 对齐）
                 citePanel.Children.Clear();
                 if (ans.Citations.Count > 0)
                 {
@@ -231,7 +313,8 @@ internal static partial class V1FeatureDialogs
                     });
                     foreach (var c in ans.Citations)
                     {
-                        var pageIdx = c.PageIndex;
+                        // R7-11：钳制越界页码
+                        var pageIdx = Math.Clamp(c.PageIndex, 0, Math.Max(0, docState.DocText.PageCount - 1));
                         var btn = new Button
                         {
                             Content = $"[第 {pageIdx + 1} 页] {c.Snippet}",
@@ -247,6 +330,7 @@ internal static partial class V1FeatureDialogs
                     }
                 }
             }
+            catch (OperationCanceledException) { }
             finally
             {
                 if (askBtn is not null) askBtn.IsEnabled = true;
@@ -257,13 +341,16 @@ internal static partial class V1FeatureDialogs
         {
             if (e.Key == System.Windows.Input.Key.Enter) { e.Handled = true; askBtn?.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); }
         };
+        // 长文档总结
+        var summaryOut = new TextBox { Height = 430, IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 6, 0, 0) };
+        var summaryStatus = new TextBlock { Foreground = Brushes.DimGray, Margin = new Thickness(0, 4, 0, 0) };
         var stopBtn = DialogHelpers.MakeSecondaryButton("停止", (_, _) =>
         {
-            // 取消在途推理（本地模型会终止 Helper 进程释放内存）。
             qaCts?.Cancel();
             sumCts?.Cancel();
             AiLocalLlmService.Shared.ReleaseMemory();
             qaStatus.Text = "已停止";
+            summaryStatus.Text = "已停止";
         });
         stopBtn.Margin = new Thickness(8, 0, 0, 0);
         var askRow = new StackPanel { Orientation = Orientation.Horizontal };
@@ -275,30 +362,66 @@ internal static partial class V1FeatureDialogs
         qaPanel.Children.Add(qaOut);
         qaPanel.Children.Add(citePanel);
 
-        // 长文档总结
-        var summaryOut = new TextBox { Height = 430, IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Margin = new Thickness(0, 6, 0, 0) };
-        var summaryStatus = new TextBlock { Foreground = Brushes.DimGray, Margin = new Thickness(0, 4, 0, 0) };
         var lastSummary = new AiSummaryResult("", [], AiEngineKind.Extractive);
         Button? sumBtn = null;
         sumBtn = DialogHelpers.MakePrimaryButton("生成总结", async (_, _) =>
         {
             var pref = engineCombo.SelectedIndex == 1 ? AiPreference.Api : AiPreference.Local;
-            if (pref == AiPreference.Api && !EnsureApiReady(win)) return;
-            ExtractDocText(force: false);
-            if (docState.DocText is null) return;
             var providerId = SelectedProviderId(apiCombo, store);
+            if (pref == AiPreference.Api && !EnsureApiReady(win, providerId)) return;
+            await ExtractDocTextAsync(force: false);
+            if (docState.DocText is null)
+            {
+                summaryStatus.Text = "文档文字尚未提取成功，请重试。";
+                return;
+            }
             if (sumBtn is not null) sumBtn.IsEnabled = false;
             var errors = new List<string>();
             sumCts?.Cancel();
             sumCts?.Dispose();
             sumCts = new CancellationTokenSource();
+            var curCt = sumCts.Token;
+            var useVision = pref == AiPreference.Api && sendImagesCk.IsChecked == true && docState.DocText.EmptyPages.Count > 0;
             try
             {
+                List<(int PageIndex, byte[] Jpeg)> scanImgs = [];
+                if (useVision)
+                {
+                    summaryStatus.Text = "正在渲染扫描页直传 API 看图…";
+                    var pPath = docState.PdfPath;
+                    var pw = docState.Password;
+                    var emptyPages = docState.DocText.EmptyPages.ToList();
+                    scanImgs = await Task.Run(() =>
+                    {
+                        var list = new List<(int, byte[])>();
+                        foreach (var idx in emptyPages)
+                        {
+                            var jpeg = AiDocumentTextExtractor.RenderPageJpeg(pPath, idx, pw);
+                            if (jpeg is not null) list.Add((idx, jpeg));
+                        }
+                        return list;
+                    }, curCt);
+                }
+                var visionUnsupported = false;
                 var s = await AiDocumentSummarizer.SummarizeDocumentAsync(
                     docState.DocText.FullText, docState.Title, docState.DocText.PageCount, pref, providerId,
                     onError: msg => { errors.Add(msg); },
-                    onProgress: msg => summaryStatus.Text = msg,
-                    ct: sumCts.Token);
+                    onProgress: msg => win.Dispatcher.BeginInvoke(() => summaryStatus.Text = msg),
+                    ct: curCt,
+                    scanImages: scanImgs,
+                    onVisionUnsupported: () => visionUnsupported = true);
+                if (visionUnsupported && !curCt.IsCancellationRequested)
+                {
+                    summaryStatus.Text = "API 不支持看图，正在自动回退本地 OCR 并重试…";
+                    await ExtractDocTextAsync(force: true, forceOcr: true);
+                    s = await AiDocumentSummarizer.SummarizeDocumentAsync(
+                        docState.DocText.FullText, docState.Title, docState.DocText.PageCount, pref, providerId,
+                        onError: msg => { errors.Add(msg); },
+                        onProgress: msg => win.Dispatcher.BeginInvoke(() => summaryStatus.Text = msg),
+                        ct: curCt);
+                }
+                // R7-09：已取消则不再用抽取式 baseline 覆盖当前界面
+                if (curCt.IsCancellationRequested) return;
                 lastSummary = s;
                 var sb = new StringBuilder();
                 sb.AppendLine(s.SummaryMarkdown);
@@ -306,6 +429,7 @@ internal static partial class V1FeatureDialogs
                 if (err.Length > 0) sb.AppendLine("\n提示：" + err);
                 summaryOut.Text = sb.ToString();
             }
+            catch (OperationCanceledException) { }
             finally
             {
                 if (sumBtn is not null) sumBtn.IsEnabled = true;
@@ -398,6 +522,7 @@ internal static partial class V1FeatureDialogs
         body.Children.Add(topRow);
         var docRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 2) };
         docRow.Children.Add(reExtractBtn);
+        docRow.Children.Add(sendImagesCk);
         docRow.Children.Add(docInfoText);
         docInfoText.Margin = new Thickness(10, 6, 0, 0);
         body.Children.Add(docRow);
@@ -424,7 +549,7 @@ internal static partial class V1FeatureDialogs
         {
             if (!store.OnboardingDone && hasEngine) store.OnboardingDone = true;
         }
-        win.Loaded += (_, _) => ExtractDocText(force: false);
+        win.Loaded += (_, _) => _ = ExtractDocTextAsync(force: false);
         win.Activated += (_, _) => RefreshEngineUi();
         win.ShowDialog();
     }
@@ -437,27 +562,28 @@ internal static partial class V1FeatureDialogs
         return store.DefaultProvider?.Id;
     }
 
-    /// <summary>首次启用在线 API 前弹窗确认（与 macOS 首次上传确认一致）。</summary>
-    private static bool EnsureApiReady(Window owner)
+    /// <summary>首次启用某在线 API 服务商前弹窗确认（按 provider.Id 隔离，与 macOS 一致）。</summary>
+    private static bool EnsureApiReady(Window owner, Guid? providerId = null)
     {
         var store = AiProviderStore.Shared;
-        if (store.DefaultProvider is null)
+        var provider = providerId.HasValue ? store.FindProvider(providerId.Value) : store.DefaultProvider;
+        if (provider is null)
         {
             MessageBox.Show(owner, "还没有 API 配置，请先点击「配置在线 API…」或「AI 设置」添加配置并填写 API Key。", "在线 API", MessageBoxButton.OK, MessageBoxImage.Information);
             return false;
         }
-        if (store.IsReady(store.DefaultProvider) == false)
+        if (!store.IsReady(provider))
         {
             MessageBox.Show(owner, "在线 API 配置未就绪（请检查 Base URL、模型和 API Key）。", "在线 API", MessageBoxButton.OK, MessageBoxImage.Warning);
             return false;
         }
-        if (!store.UploadConfirmed)
+        if (!store.IsUploadConfirmed(provider.Id))
         {
             var r = MessageBox.Show(owner,
-                "在线 API 默认关闭。开启后，AI 问答与长文档总结会把当前文档提取出的全部文字发送到您配置的外部服务（OpenAI 兼容端点）。不含原始 PDF 文件本身，也不含图片；扫描件会先在本机 OCR 成文字再上传。长文档会分块上传，单次最多约 2.8 万字符，合计可能包含整篇文档的全部文字。\n\nAPI Key 保存在本机加密存储中（主密钥由 Windows DPAPI 绑定当前登录用户），不会写入明文或仓库。如不同意上传，请保持关闭或改用本地模型；本地模型完全离线，不会上传任何内容。\n\n是否同意并启用在线 API？",
+                $"即将使用外部 API 服务商「{provider.Name}」（{provider.BaseUrl}）。\n\n开启后，AI 问答与长文档总结会把当前文档提取出的文字发送到该端点；对于无文字层的扫描页，默认会把页面渲染为 JPEG 图片直接发给视觉模型（免本地 OCR 等待，可随时取消勾选「扫描页直传图片」改走本地 OCR）。不含原始 PDF 文件本身；长文档会分块上传。\n\nAPI Key 保存在本机加密存储中（主密钥由 Windows DPAPI 绑定当前登录用户），不会写入明文或仓库。如不同意上传，请取消或改用本地模型。\n\n是否同意并启用该服务商？",
                 "确认启用在线 API", MessageBoxButton.YesNo, MessageBoxImage.Warning);
             if (r != MessageBoxResult.Yes) return false;
-            store.UploadConfirmed = true;
+            store.ConfirmUpload(provider.Id);
         }
         return true;
     }
@@ -614,17 +740,19 @@ internal static partial class V1FeatureDialogs
                 }
             }
         });
-        var importBtn = DialogHelpers.MakeSecondaryButton("导入 GGUF 模型文件…", (_, _) =>
+        var importBtn = DialogHelpers.MakeSecondaryButton("导入 GGUF 模型文件…", async (_, _) =>
         {
             var dlg = new OpenFileDialog { Filter = "GGUF 模型 (*.gguf)|*.gguf" };
             if (dlg.ShowDialog(win) != true) return;
+            var file = dlg.FileName;
+            statusText.Text = "正在导入模型文件（后台拷贝，请稍候）…";
             try
             {
-                var m = registry.Import(dlg.FileName);
+                var m = await Task.Run(() => registry.Import(file));
                 RefreshLocalList();
                 MessageBox.Show(win, $"已导入 {m.Name}", "导入成功");
             }
-            catch (Exception ex) { MessageBox.Show(win, ex.Message, "导入失败", MessageBoxButton.OK, MessageBoxImage.Error); }
+            catch (Exception ex) { RefreshLocalList(); MessageBox.Show(win, ex.Message, "导入失败", MessageBoxButton.OK, MessageBoxImage.Error); }
         });
         var rescanBtn = DialogHelpers.MakeSecondaryButton("重新扫描", (_, _) => { registry.ScanDisk(); RefreshLocalList(); });
         localBtns.Children.Add(useBtn); localBtns.Children.Add(delBtn); localBtns.Children.Add(importBtn); localBtns.Children.Add(rescanBtn);
@@ -647,12 +775,10 @@ internal static partial class V1FeatureDialogs
             }
             else
             {
-                // 进度条只创建一次并原地更新：修复前每 80KB 回调就新增一个 TextBlock，
-                // 3GB 模型会产生约 3.8 万个控件，把 WPF 布局拖垮且内存持续上涨。
-                var bar = new ProgressBar { Minimum = 0, Maximum = 100, Height = 6, Width = 120, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
-                var note = new TextBlock { Foreground = Brushes.DimGray, FontSize = 11, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
-                Grid.SetColumn(bar, 1); row.Children.Add(bar);
-                Grid.SetColumn(note, 1); row.Children.Add(note);
+                // R7-11：下载按钮 / 进度条 / 状态文字垂直堆叠在同一 StackPanel 中，避免在 Grid 同单元格重叠。
+                var dlStack = new StackPanel { Orientation = Orientation.Vertical, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
+                var bar = new ProgressBar { Minimum = 0, Maximum = 100, Height = 6, Width = 120, Margin = new Thickness(0, 4, 0, 0), Visibility = Visibility.Collapsed };
+                var note = new TextBlock { Foreground = Brushes.DimGray, FontSize = 11, HorizontalAlignment = HorizontalAlignment.Right };
                 Button? dl = null;
                 dl = DialogHelpers.MakeSecondaryButton("下载", async (_, _) =>
                 {
@@ -661,7 +787,6 @@ internal static partial class V1FeatureDialogs
                     try
                     {
                         var ok = await AiModelDownloadManager.Shared.DownloadAsync(model, t =>
-                            // BeginInvoke 异步封送，不阻塞下载线程（Invoke 是同步等待，会互相卡住）。
                             win.Dispatcher.BeginInvoke(() =>
                             {
                                 var pct = (int)Math.Round(t.Progress * 100);
@@ -686,7 +811,6 @@ internal static partial class V1FeatureDialogs
                     }
                     catch (Exception ex)
                     {
-                        // async void 事件处理器必须自己 catch，否则未处理异常会直接杀掉整个应用。
                         MessageBox.Show(win, "下载出错：" + ex.Message, "下载失败",
                             MessageBoxButton.OK, MessageBoxImage.Error);
                     }
@@ -696,7 +820,10 @@ internal static partial class V1FeatureDialogs
                         bar.Visibility = Visibility.Collapsed;
                     }
                 });
-                if (dl is not null) { Grid.SetColumn(dl, 1); row.Children.Add(dl); }
+                if (dl is not null) dlStack.Children.Add(dl);
+                dlStack.Children.Add(bar);
+                dlStack.Children.Add(note);
+                Grid.SetColumn(dlStack, 1); row.Children.Add(dlStack);
             }
             localPanel.Children.Add(row);
         }
@@ -743,9 +870,24 @@ internal static partial class V1FeatureDialogs
             var nameBox = DialogHelpers.MakeTextBox(p.Name);
             var urlBox = DialogHelpers.MakeTextBox(p.BaseUrl);
             var modelBox = DialogHelpers.MakeTextBox(p.ModelId);
+            var origEndpoint = existing?.Endpoint() ?? "";
             var keyBox = new PasswordBox { Padding = new Thickness(6, 4, 6, 4) };
-            if (existing is not null && store.HasApiKey(existing.Id)) keyBox.Password = store.GetApiKey(existing.Id);
-            var noteText = new TextBlock { Text = preset?.Note ?? "", Foreground = Brushes.DimGray, TextWrapping = TextWrapping.Wrap };
+            // R7-01：不再预填旧 Key 到密码框；留空代表保持原 Key（仅当服务地址未变时有效）。
+            bool hasSavedKey = existing is not null && store.HasApiKey(existing.Id);
+            bool IsEndpointChanged()
+            {
+                if (existing is null) return false;
+                var cur = new AiApiProvider { BaseUrl = urlBox.Text.Trim() }.Endpoint();
+                return !string.Equals(origEndpoint, cur, StringComparison.OrdinalIgnoreCase);
+            }
+            string ResolveKeyForPreview()
+            {
+                var typed = keyBox.Password.Trim();
+                if (typed.Length > 0) return typed;
+                if (hasSavedKey && !IsEndpointChanged()) return store.GetApiKey(existing!.Id);
+                return "";
+            }
+            var noteText = new TextBlock { Text = preset?.Note ?? (hasSavedKey ? "已保存 API Key（留空保持不变；更换 Base URL 必须重新填写）。" : ""), Foreground = Brushes.DimGray, TextWrapping = TextWrapping.Wrap };
             var suggestionList = new ListBox { Height = 80 };
             var suggestions = preset?.SuggestedModels ?? [];
             foreach (var s in suggestions) suggestionList.Items.Add(s);
@@ -755,18 +897,28 @@ internal static partial class V1FeatureDialogs
             };
             var fetchBtn = DialogHelpers.MakeSecondaryButton("获取模型列表", async (_, _) =>
             {
+                if (IsEndpointChanged() && string.IsNullOrWhiteSpace(keyBox.Password))
+                {
+                    noteText.Text = "服务地址已变更，请先填写新地址对应的 API Key 再获取列表（旧 Key 不会发往新地址）。";
+                    return;
+                }
                 var temp = new AiApiProvider { Name = nameBox.Text.Trim(), BaseUrl = urlBox.Text.Trim(), ModelId = modelBox.Text.Trim() };
-                var list = await AiEngineRouter.ListModelsAsync(temp, keyBox.Password);
+                var list = await AiEngineRouter.ListModelsAsync(temp, ResolveKeyForPreview());
                 suggestionList.Items.Clear();
                 foreach (var s in list) suggestionList.Items.Add(s);
                 if (list.Count == 0) noteText.Text = "未能获取模型列表（该服务端可能不支持 /models 接口），请手动填写 Model ID。";
             });
             var testBtn = DialogHelpers.MakeSecondaryButton("测试连接", async (_, _) =>
             {
+                if (IsEndpointChanged() && string.IsNullOrWhiteSpace(keyBox.Password))
+                {
+                    MessageBox.Show(ew, "服务地址已变更，请先填写新地址对应的 API Key 再测试连接（旧 Key 不会发往新地址）。", "需要重新填写 Key", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
                 var temp = new AiApiProvider { Name = nameBox.Text.Trim(), BaseUrl = urlBox.Text.Trim(), ModelId = modelBox.Text.Trim() };
                 try
                 {
-                    var reply = await AiEngineRouter.CallOpenAiCompatibleAsync(temp, keyBox.Password, "你是连接测试助手。", "请只回复 OK。", 0, 16);
+                    var reply = await AiEngineRouter.CallOpenAiCompatibleAsync(temp, ResolveKeyForPreview(), "你是连接测试助手。", "请只回复 OK。", 0, 16);
                     MessageBox.Show(ew, "连接成功：" + (reply.Length > 60 ? reply[..60] : reply), "连接成功");
                 }
                 catch (Exception ex) { MessageBox.Show(ew, "连接失败：" + ex.Message, "连接失败", MessageBoxButton.OK, MessageBoxImage.Error); }
@@ -777,9 +929,14 @@ internal static partial class V1FeatureDialogs
                 p.BaseUrl = urlBox.Text.Trim();
                 p.ModelId = modelBox.Text.Trim();
                 if (p.Name.Length == 0 || p.Endpoint().Length == 0 || p.ModelId.Length == 0) { MessageBox.Show(ew, "请填写 API 名称、有效 Base URL 和 Model ID。", "提示"); return; }
-                store.UpsertProvider(p, keyBox.Password);
-                // 不再强改引擎偏好：用户可能只是加一个备用配置，
-                // 无条件切到 API 会把本地模型引擎悄悄换掉。
+                var changed = IsEndpointChanged();
+                var typedKey = keyBox.Password.Trim();
+                if (typedKey.Length == 0 && !p.IsKeyOptional() && (!hasSavedKey || changed))
+                {
+                    MessageBox.Show(ew, changed ? "已更换服务地址，请重新填写该服务商的 API Key（旧 Key 将被清除）。" : "请填写 API Key。", "需要 API Key", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                store.UpsertProvider(p, typedKey);
                 providerList.SelectedIndex = store.Providers.ToList().FindIndex(x => x.Id == p.Id);
                 RefreshProviders();
                 ew.Close();
@@ -835,7 +992,7 @@ internal static partial class V1FeatureDialogs
             if (providerList.SelectedIndex >= 0 && providerList.SelectedIndex < provs.Count)
             {
                 store.SetDefaultProvider(provs[providerList.SelectedIndex].Id);
-                store.EnginePreference = "api";
+                // R7-11：设为默认 API 不再强改全局引擎偏好（尊重用户当前本地/API 选择）
                 RefreshProviders();
             }
         });

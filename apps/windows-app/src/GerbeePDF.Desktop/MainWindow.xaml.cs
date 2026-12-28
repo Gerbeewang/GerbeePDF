@@ -2076,6 +2076,8 @@ public partial class MainWindow : FluentWindow
     // MARK: - 主工具栏按钮（合并 / 拆分 / 导出图片 / 压缩 / 批注 / 打印 / 更多）
 
     private void OnMergeClick(object sender, RoutedEventArgs e) => ShowMergeWithInitialFiles(null);
+    private void OnRenameClick(object sender, RoutedEventArgs e) =>
+        V1FeatureDialogs.ShowRenameByContentDialog(this, _session.ActiveWorkingPath, _session.CurrentPassword);
 
     private void ShowMergeWithInitialFiles(IEnumerable<string>? initial)
     {
@@ -2298,8 +2300,8 @@ public partial class MainWindow : FluentWindow
         }
         catch (Exception ex)
         {
-            File.AppendAllText(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GerbeePDF", "ai-error.log"),
-                $"[{DateTime.Now:O}] {ex}{Environment.NewLine}");
+            // 统一走 AiPaths.Log（2MB 轮转），不再无限累积 ai-error.log
+            AiPaths.Log($"打开 AI 助手失败：{ex}");
             MessageBox.Show(this, "打开 AI 助手失败：" + ex.Message, "AI 助手", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
