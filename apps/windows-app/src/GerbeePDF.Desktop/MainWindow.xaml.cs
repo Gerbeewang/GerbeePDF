@@ -1407,7 +1407,6 @@ public partial class MainWindow : FluentWindow
 
         BtnZoomMenu.Content = $"{(int)Math.Round(_zoom * 100)}% ▾";
         TotalPagesText.Text = $"/ {_pageCount} 页";
-        BtnFullScreen.Content = _isFullScreen ? "退出全屏" : "全屏";
         UpdateReaderCursor();
     }
 
@@ -4422,8 +4421,6 @@ public partial class MainWindow : FluentWindow
     }
 
     // MARK: - 全屏 / 设置 / 关于 / 右键菜单
-
-    private void OnToggleFullScreenClick(object sender, RoutedEventArgs e) => ToggleFullScreen();
 
     private void ToggleFullScreen()
     {

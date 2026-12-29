@@ -74,8 +74,13 @@
                 BorderBrush="#E2E6EC"
                 BorderThickness="0,0,0,1"
                 Padding="10,6">
-            <DockPanel LastChildFill="False">
-                <WrapPanel DockPanel.Dock="Left" VerticalAlignment="Center">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <WrapPanel Grid.Column="0" VerticalAlignment="Center">
                     <Button Style="{StaticResource PrimaryToolbarBtn}" Content="打开" ToolTip="打开 PDF / 图片 / 文档（快捷键可在 设置 → 快捷键 自定义）" Click="OnOpenClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="合并" ToolTip="合并多个 PDF / 图片" Click="OnMergeClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="重命名" ToolTip="按 AI 或多行业预设批量重命名 PDF" Click="OnRenameClick" />
@@ -108,13 +113,11 @@
                     <Button x:Name="BtnSaveAs" Style="{StaticResource ToolbarBtn}" Content="另存为" ToolTip="另存为新 PDF（快捷键可自定义）" IsEnabled="False" Click="OnSaveAsClick" />
                 </WrapPanel>
 
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Button x:Name="BtnFullScreen" Style="{StaticResource ToolbarBtn}" Content="全屏" ToolTip="进入/退出全屏 (F11)" Click="OnToggleFullScreenClick" />
-                    <Button Style="{StaticResource ToolbarBtn}" Content="右键菜单" ToolTip="一键管理 Windows 资源管理器右键菜单" Click="OnExplorerMenuClick" />
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
                     <Button Style="{StaticResource ToolbarBtn}" Content="设置" Click="OnSettingsClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="关于" Click="OnAboutClick" />
                 </StackPanel>
-            </DockPanel>
+            </Grid>
         </Border>
 
         <!-- #30 多文档标签栏：切换 / 关闭 / 新建 / 新窗口（可拖拽重排与拖出） -->
