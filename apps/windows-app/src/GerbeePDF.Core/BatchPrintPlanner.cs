@@ -305,7 +305,8 @@ public sealed class BatchPrintPlan
 
         if (isImage)
         {
-            // 仅验证图片头可解码（不整张渲染）；图片固定 1 页。与 PdfDocumentOperations.AddImageAsPage 使用同一 WIC 解码器。
+            // 仅验证图片头可解码（不整张渲染）；多页 TIFF 展开全部帧，其余图片为 1 页。
+            var ext = System.IO.Path.GetExtension(path).ToLowerInvariant();
             try
             {
                 using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
@@ -317,11 +318,15 @@ public sealed class BatchPrintPlan
                 {
                     return new BatchPrintSource(path, name, true, 0, size, password, "无法读取图片：" + name);
                 }
-                return new BatchPrintSource(path, name, true, 1, size, password);
+                var pageCount = (ext is ".tif" or ".tiff" && decoder.Frames.Count > 1) ? decoder.Frames.Count : 1;
+                return new BatchPrintSource(path, name, true, pageCount, size, password);
             }
             catch (Exception ex)
             {
-                return new BatchPrintSource(path, name, true, 0, size, password, "无法读取图片：" + ex.Message);
+                var errMsg = ext is ".heic" or ".heif" or ".avif"
+                    ? $"系统缺少 {ext.ToUpperInvariant()} 解码器（请在 Microsoft Store 安装免费扩展）：{name}"
+                    : "无法读取图片：" + ex.Message;
+                return new BatchPrintSource(path, name, true, 0, size, password, errMsg);
             }
         }
 

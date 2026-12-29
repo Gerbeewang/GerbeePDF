@@ -61,7 +61,7 @@ internal static class MoreToolsCatalog
         [MoreToolAction.Ocr] = "Windows 原生识别 / 双层可搜索",
         [MoreToolAction.ExtractEmbeddedImages] = "解码导出 PDF 内原始插图",
         [MoreToolAction.ExportWord] = "可编辑 RTF / 可选 LibreOffice",
-        [MoreToolAction.ImportDocument] = "HTML/Word/RTF/TXT/Markdown",
+        [MoreToolAction.ImportDocument] = "Office/PPT/Excel/CSV/SVG/MD/HTML",
         [MoreToolAction.Compare] = "逐页像素 + 文本差异报告",
         [MoreToolAction.Repair] = "重写结构 / 重建 xref 表",
         [MoreToolAction.ColorConvert] = "灰度 / 反色 / 调色 / CMYK",

@@ -647,6 +647,7 @@ public static class PdfExtrasService
 
     private static List<TextBlock> ParseCsvBlocks(string raw)
     {
+        if (raw.Length > 0 && raw[0] == '\uFEFF') raw = raw[1..];
         var list = new List<TextBlock>();
         foreach (var line in raw.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
         {
@@ -1088,13 +1089,15 @@ public static class PdfExtrasService
     private static bool TryConvertWithLibreOffice(string sofficePath, string inputPath, string outputPath, string targetExt)
     {
         var tmpDir = Path.Combine(Path.GetTempPath(), $"gerbee-lo-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tmpDir);
+        var profileDir = Path.Combine(tmpDir, "lo-profile");
+        Directory.CreateDirectory(profileDir);
         try
         {
+            var profileUri = new Uri(profileDir + Path.DirectorySeparatorChar).AbsoluteUri;
             var psi = new ProcessStartInfo
             {
                 FileName = sofficePath,
-                Arguments = $"--headless --convert-to {targetExt} --outdir \"{tmpDir}\" \"{inputPath}\"",
+                Arguments = $"-env:UserInstallation={profileUri} --headless --norestore --convert-to {targetExt} --outdir \"{tmpDir}\" \"{inputPath}\"",
                 CreateNoWindow = true,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,

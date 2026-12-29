@@ -296,9 +296,13 @@ struct BatchPrintSheet: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = BatchPrintModel()
 
-    static let supportedContentTypes: [UTType] = [
-        .pdf, .png, .jpeg, .tiff, .bmp, .gif, .webP, .heic, .heif
-    ]
+    static let supportedContentTypes: [UTType] = {
+        var types: [UTType] = [.pdf, .png, .jpeg, .tiff, .bmp, .gif, .webP, .heic, .heif, .svg, .ico]
+        if let avif = UTType(filenameExtension: "avif"), !types.contains(avif) {
+            types.append(avif)
+        }
+        return types
+    }()
 
     private var invalidCount: Int {
         model.plan.sources.filter { !$0.isValid }.count

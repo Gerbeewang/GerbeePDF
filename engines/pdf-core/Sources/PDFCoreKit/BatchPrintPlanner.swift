@@ -79,12 +79,14 @@ public struct BatchPrintPlan: Equatable, Sendable {
     }
 
     /// 按列表顺序展开为可交给 `PDFDocumentService.compose` 的页面引用：
-    /// PDF 逐页展开并携带各自的打开密码；图片各成一页。
+    /// PDF 逐页展开并携带各自的打开密码；多页 TIFF 展开全部帧，其余图片各成一页。
     public func makePageRefs() -> [PDFPageRef] {
         var refs: [PDFPageRef] = []
         for source in validSources {
             if source.isImage {
-                refs.append(PDFPageRef(source: source.url, pageIndex: 0))
+                for i in 0..<max(1, source.pageCount) {
+                    refs.append(PDFPageRef(source: source.url, pageIndex: i))
+                }
             } else {
                 for i in 0..<source.pageCount {
                     refs.append(PDFPageRef(source: source.url, pageIndex: i, password: source.password))
@@ -229,12 +231,13 @@ public struct BatchPrintPlan: Equatable, Sendable {
         }
 
         if isImage {
-            // 仅读图片头信息验证可解码，不整张解码；图片固定 1 页。
-            guard ImageSupport.imagePixelSize(url) != nil else {
+            // 仅读图片头信息验证可解码，不整张解码；多页 TIFF 展开全部帧，其余图片为 1 页。
+            let count = ImageSupport.pageCount(of: url)
+            guard count > 0 else {
                 return BatchPrintSource(url: url, isImage: true, pageCount: 0, fileSizeBytes: size,
                                         password: password, errorMessage: "无法读取图片：\(url.lastPathComponent)")
             }
-            return BatchPrintSource(url: url, isImage: true, pageCount: 1, fileSizeBytes: size, password: password)
+            return BatchPrintSource(url: url, isImage: true, pageCount: count, fileSizeBytes: size, password: password)
         }
 
         guard url.pathExtension.lowercased() == "pdf" else {

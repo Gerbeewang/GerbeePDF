@@ -89,13 +89,17 @@ struct MergeSheet: View {
     }
 
     private func filePageCount(_ url: URL) -> Int {
-        if ImageSupport.isSupportedImage(url) { return 1 }
+        if ImageSupport.isSupportedImage(url) { return max(1, ImageSupport.pageCount(of: url)) }
         return (try? PDFDocumentService.summary(url: url, password: state.currentPassword).pageCount) ?? 0
     }
 
     private func addFiles() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.pdf, .png, .jpeg]
+        var types: [UTType] = [.pdf, .image]
+        for ext in ["heic", "heif", "webp", "tif", "tiff", "bmp", "gif", "ico", "avif", "svg"] {
+            if let t = UTType(filenameExtension: ext), !types.contains(t) { types.append(t) }
+        }
+        panel.allowedContentTypes = types
         panel.allowsMultipleSelection = true
         if panel.runModal() == .OK { files.append(contentsOf: panel.urls) }
     }

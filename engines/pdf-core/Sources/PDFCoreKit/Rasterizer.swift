@@ -125,10 +125,29 @@ public enum ImageSupport {
     /// 返回图片文件包含的帧/页数量（多页 TIFF 返回实际页数，SVG/失败返回 1 或 0）。
     public static func frameCount(of url: URL) -> Int {
         if url.pathExtension.lowercased() == "svg" {
-            return FileManager.default.fileExists(atPath: url.path) ? 1 : 0
+            guard FileManager.default.fileExists(atPath: url.path),
+                  let img = NSImage(contentsOf: url),
+                  img.size.width > 0 || img.size.height > 0 || !img.representations.isEmpty else {
+                return 0
+            }
+            return 1
         }
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return 0 }
         return CGImageSourceGetCount(src)
+    }
+
+    /// 返回图片导入/合并/批量打印时的逻辑页数：
+    /// 多页 TIFF 展开全部帧；其余支持的图片（含单页 TIFF、ICO 最大帧、GIF 首帧、SVG）可解码时返回 1，无法解码返回 0。
+    public static func pageCount(of url: URL) -> Int {
+        guard isSupportedImage(url) else { return 0 }
+        let ext = url.pathExtension.lowercased()
+        if ext == "svg" {
+            return frameCount(of: url)
+        }
+        if ext == "tif" || ext == "tiff" {
+            return frameCount(of: url)
+        }
+        return imagePixelSize(url) != nil ? 1 : 0
     }
 
     /// 加载 CGImage（未应用 EXIF 方向）。
@@ -167,11 +186,18 @@ public enum ImageSupport {
         if size.width <= 0 || size.height <= 0 {
             size = CGSize(width: 800, height: 600)
         }
-        // 小尺寸 SVG 放大到清晰分辨率（上限 4096）
+        // 小尺寸 SVG 放大到清晰分辨率，超大尺寸按比例缩放至上限 4096（保持宽高比不压扁）
         let maxSide = max(size.width, size.height)
-        let scale: CGFloat = maxSide < 800 ? min(4.0, 1200.0 / max(1, maxSide)) : 1.0
-        let pxW = max(1, Int(round(min(4096, size.width * scale))))
-        let pxH = max(1, Int(round(min(4096, size.height * scale))))
+        let scale: CGFloat
+        if maxSide > 4096 {
+            scale = 4096.0 / maxSide
+        } else if maxSide < 800 {
+            scale = min(4.0, 1200.0 / max(1, maxSide))
+        } else {
+            scale = 1.0
+        }
+        let pxW = max(1, min(4096, Int(round(size.width * scale))))
+        let pxH = max(1, min(4096, Int(round(size.height * scale))))
         let cs = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,

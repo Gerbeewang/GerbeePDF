@@ -129,18 +129,21 @@ public enum PDFImportService {
         }
         let ext = inputURL.pathExtension.lowercased()
         let k = kind(for: inputURL)
-        // 图片 → PDF（支持多页 TIFF、ICO 最大帧、GIF 首帧、SVG/HEIC/WebP/BMP/AVIF）
+        // 图片 → PDF（支持多页 TIFF 逐帧流式写出、ICO 最大帧、GIF 首帧、SVG/HEIC/WebP/BMP/AVIF）
         if k == .image {
-            let frames = ImageSupport.orientedCGImages(from: inputURL)
-            guard !frames.isEmpty else {
-                throw PDFEngineError.cannotOpen("无法解码图片（可能格式不受当前系统支持或文件已损坏）：\(inputURL.lastPathComponent)")
-            }
-            if frames.count > 1 {
+            if ImageSupport.isMultiPageTiff(inputURL) {
+                let count = ImageSupport.pageCount(of: inputURL)
+                guard count > 0 else {
+                    throw PDFEngineError.cannotOpen("无法解码图片（可能格式不受当前系统支持或文件已损坏）：\(inputURL.lastPathComponent)")
+                }
                 try PDFPageBuilder.writeImagePDF(images: [inputURL], outputURL: outputURL)
                 progress?(1.0)
-                return frames.count
+                return count
             }
-            try imageToPDF(image: frames[0], inputURL: inputURL, outputURL: outputURL, options: options)
+            guard let img = ImageSupport.orientedCGImage(from: inputURL) else {
+                throw PDFEngineError.cannotOpen("无法解码图片（可能格式不受当前系统支持或文件已损坏）：\(inputURL.lastPathComponent)")
+            }
+            try imageToPDF(image: img, inputURL: inputURL, outputURL: outputURL, options: options)
             progress?(1.0)
             return 1
         }
@@ -179,14 +182,19 @@ public enum PDFImportService {
         }
         // Office 文档（.doc/.docx/.odt/.ppt/.pptx/.xls/.xlsx）：检测到 LibreOffice 时优先无损静默转换
         let isLibreOfficeCandidate = ["doc", "docx", "odt", "ppt", "pptx", "xls", "xlsx"].contains(ext)
+        var libreOfficeAttempted = false
         if isLibreOfficeCandidate && options.useLibreOffice {
             if let lo = WordExporter.findLibreOffice() {
+                libreOfficeAttempted = true
                 try convertWithLibreOffice(inputURL: inputURL, outputURL: outputURL, libreOffice: lo, progress: progress)
                 if let d = PDFDocument(url: outputURL), d.pageCount > 0 { return d.pageCount }
             }
         }
-        // PPT/Excel 无法走 macOS NSAttributedString 原生排版：未安装 LibreOffice 时给出清晰引导
+        // PPT/Excel 无法走 macOS NSAttributedString 原生排版：区分未安装 LibreOffice 与转换空文档
         if ["ppt", "pptx", "xls", "xlsx"].contains(ext) {
+            if libreOfficeAttempted {
+                throw PDFEngineError.writeFailed("LibreOffice 转换 \(inputURL.lastPathComponent) 失败（未生成有效 PDF 页面），请确认文件未损坏且未加密。")
+            }
             throw PDFEngineError.unsupported(
                 "转换 .\(ext) 文档需要本机安装免费开源的 LibreOffice（https://www.libreoffice.org）。安装后直接拖入即可自动转 PDF。"
             )
@@ -258,27 +266,43 @@ public enum PDFImportService {
         _ = taskDone
     }
 
-    /// LibreOffice 高保真 Word → PDF。
+    /// LibreOffice 高保真 Office → PDF（使用独立 UserInstallation 配置目录，避免与已打开的 LibreOffice 冲突，且不阻塞管道）。
     private static func convertWithLibreOffice(inputURL: URL, outputURL: URL, libreOffice: URL,
                                                progress: ProgressHandler?) throws {
         let fm = FileManager.default
         let workDir = fm.temporaryDirectory.appendingPathComponent("gerbee-import-lo-\(UUID().uuidString)")
-        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        let profileDir = workDir.appendingPathComponent("lo-profile")
+        try fm.createDirectory(at: profileDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: workDir) }
         let process = Process()
         process.executableURL = libreOffice
-        process.arguments = ["--headless", "--convert-to", "pdf", "--outdir", workDir.path, inputURL.path]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
+        process.arguments = [
+            "-env:UserInstallation=\(profileDir.absoluteString)",
+            "--headless",
+            "--norestore",
+            "--convert-to", "pdf",
+            "--outdir", workDir.path,
+            inputURL.path
+        ]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         try process.run()
         process.waitUntilExit()
         progress?(0.8)
-        let produced = workDir.appendingPathComponent(inputURL.deletingPathExtension().lastPathComponent + ".pdf")
-        guard process.terminationStatus == 0, fm.fileExists(atPath: produced.path) else {
+        let expected = workDir.appendingPathComponent(inputURL.deletingPathExtension().lastPathComponent + ".pdf")
+        let produced: URL?
+        if fm.fileExists(atPath: expected.path) {
+            produced = expected
+        } else {
+            produced = (try? fm.contentsOfDirectory(at: workDir, includingPropertiesForKeys: nil))?
+                .first { $0.pathExtension.lowercased() == "pdf" }
+        }
+        guard process.terminationStatus == 0, let pdfURL = produced else {
             throw PDFEngineError.writeFailed("LibreOffice 转换失败（退出码 \(process.terminationStatus)）")
         }
         if fm.fileExists(atPath: outputURL.path) { try? fm.removeItem(at: outputURL) }
-        try fm.moveItem(at: produced, to: outputURL)
+        try fm.moveItem(at: pdfURL, to: outputURL)
     }
 
     // MARK: - 读取文档
@@ -325,8 +349,11 @@ public enum PDFImportService {
 
         case "csv":
             let encoding = detectEncoding(of: url)
-            guard let raw = try? String(contentsOf: url, encoding: encoding) else {
+            guard var raw = try? String(contentsOf: url, encoding: encoding) else {
                 throw PDFEngineError.cannotOpen(url.lastPathComponent)
+            }
+            if raw.unicodeScalars.first == "\u{FEFF}" {
+                raw = String(raw.unicodeScalars.dropFirst())
             }
             let lines = raw.replacingOccurrences(of: "\r\n", with: "\n")
                 .replacingOccurrences(of: "\r", with: "\n")

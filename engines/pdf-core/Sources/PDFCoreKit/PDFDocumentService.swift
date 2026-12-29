@@ -255,7 +255,8 @@ public final class PDFDocumentService: @unchecked Sendable {
         for (idx, ref) in refs.enumerated() {
             let page: PDFPage?
             if ImageSupport.isSupportedImage(ref.source) {
-                page = try? PDFPageBuilder.imagePage(url: ref.source)
+                let frameIndex: Int? = ImageSupport.isMultiPageTiff(ref.source) ? ref.pageIndex : nil
+                page = try? PDFPageBuilder.imagePage(url: ref.source, frameIndex: frameIndex)
             } else {
                 let doc: PDFDocument
                 if let existing = openedDocs[ref.source] {
@@ -314,7 +315,10 @@ public final class PDFDocumentService: @unchecked Sendable {
         var refs: [PDFPageRef] = []
         for input in inputs {
             if ImageSupport.isSupportedImage(input) {
-                refs.append(PDFPageRef(source: input, pageIndex: 0))
+                let count = max(1, ImageSupport.pageCount(of: input))
+                for i in 0..<count {
+                    refs.append(PDFPageRef(source: input, pageIndex: i))
+                }
             } else {
                 let doc = try open(url: input, password: password)
                 for i in 0..<doc.pageCount {
@@ -332,7 +336,9 @@ public final class PDFDocumentService: @unchecked Sendable {
         var refs: [PDFPageRef] = []
         for g in groups {
             if ImageSupport.isSupportedImage(g.url) {
-                refs.append(PDFPageRef(source: g.url, pageIndex: 0))
+                let count = max(1, ImageSupport.pageCount(of: g.url))
+                let pages = g.pages ?? Array(0..<count)
+                for p in pages { refs.append(PDFPageRef(source: g.url, pageIndex: p)) }
             } else {
                 let doc = try open(url: g.url, password: password)
                 let pages = g.pages ?? Array(0..<doc.pageCount)
@@ -472,7 +478,10 @@ public final class PDFDocumentService: @unchecked Sendable {
         var incoming: [PDFPageRef] = []
         for source in sources {
             if ImageSupport.isSupportedImage(source) {
-                incoming.append(PDFPageRef(source: source, pageIndex: 0))
+                let count = max(1, ImageSupport.pageCount(of: source))
+                for i in 0..<count {
+                    incoming.append(PDFPageRef(source: source, pageIndex: i))
+                }
             } else {
                 let srcDoc = try open(url: source)
                 for i in 0..<srcDoc.pageCount {

@@ -190,7 +190,7 @@
                     </Border>
                     <TextBlock Text="GerbeePDF" FontSize="13" FontWeight="SemiBold" Foreground="#0F172A" VerticalAlignment="Center" />
                     <Border Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="9" Padding="7,1" Margin="8,0,0,0" VerticalAlignment="Center">
-                        <TextBlock x:Name="TitleBarVersionText" Text="v1.3.2" FontSize="10.5" FontWeight="SemiBold" Foreground="#1D4ED8" />
+                        <TextBlock x:Name="TitleBarVersionText" Text="v1.4.0" FontSize="10.5" FontWeight="SemiBold" Foreground="#1D4ED8" />
                     </Border>
                     <TextBlock x:Name="TitleBarDocText"
                                Text=""
@@ -786,60 +786,63 @@
                 </Grid>
             </Grid>
 
-            <!-- 非遮挡式轻量反馈 Toast（底部居中，3 秒自动淡出，内置可点击「撤销」按钮） -->
-            <Border x:Name="ToastBanner"
-                    HorizontalAlignment="Center"
-                    VerticalAlignment="Bottom"
-                    Margin="16,0,16,18"
-                    Padding="14,9"
-                    CornerRadius="11"
-                    Background="#F00F172A"
-                    BorderBrush="#33FFFFFF"
-                    BorderThickness="1"
-                    Panel.ZIndex="850"
-                    Visibility="Collapsed"
-                    Opacity="0"
-                    MouseEnter="OnToastMouseEnter"
-                    MouseLeave="OnToastMouseLeave">
-                <Border.RenderTransform>
+            <!-- 非遮挡式轻量反馈 Toast（底部居中，3 秒自动淡出，独立兄弟阴影层避免文字模糊） -->
+            <Grid x:Name="ToastBanner"
+                  HorizontalAlignment="Center"
+                  VerticalAlignment="Bottom"
+                  Margin="16,0,16,18"
+                  Panel.ZIndex="850"
+                  Visibility="Collapsed"
+                  Opacity="0"
+                  MouseEnter="OnToastMouseEnter"
+                  MouseLeave="OnToastMouseLeave">
+                <Grid.RenderTransform>
                     <TranslateTransform x:Name="ToastTranslate" Y="10" />
-                </Border.RenderTransform>
-                <Border.Effect>
-                    <DropShadowEffect BlurRadius="18" ShadowDepth="4" Opacity="0.24" Color="#0F172A" />
-                </Border.Effect>
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <Ellipse x:Name="ToastDot" Width="7" Height="7" Fill="#10B981" Margin="0,0,8,0" VerticalAlignment="Center" />
-                    <TextBlock x:Name="ToastText"
-                               Text=""
-                               Foreground="White"
-                               FontSize="12.5"
-                               FontWeight="Medium"
-                               MaxWidth="460"
-                               TextTrimming="CharacterEllipsis"
-                               VerticalAlignment="Center" />
-                    <Button x:Name="ToastUndoBtn"
-                            Content="撤销"
-                            Margin="12,0,0,0"
-                            Padding="10,3"
-                            FontSize="12"
-                            FontWeight="SemiBold"
-                            Foreground="#93C5FD"
-                            Background="#263B82F6"
-                            BorderBrush="#6693C5FD"
-                            BorderThickness="1"
-                            Cursor="Hand"
-                            Visibility="Collapsed"
-                            Click="OnToastUndoClick">
-                        <Button.Template>
-                            <ControlTemplate TargetType="Button">
-                                <Border CornerRadius="6" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}">
-                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                </Border>
-                            </ControlTemplate>
-                        </Button.Template>
-                    </Button>
-                </StackPanel>
-            </Border>
+                </Grid.RenderTransform>
+                <Border CornerRadius="11" Background="#F00F172A" IsHitTestVisible="False">
+                    <Border.Effect>
+                        <DropShadowEffect BlurRadius="18" ShadowDepth="4" Opacity="0.24" Color="#0F172A" />
+                    </Border.Effect>
+                </Border>
+                <Border Padding="14,9"
+                        CornerRadius="11"
+                        Background="#F00F172A"
+                        BorderBrush="#33FFFFFF"
+                        BorderThickness="1">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Ellipse x:Name="ToastDot" Width="7" Height="7" Fill="#10B981" Margin="0,0,8,0" VerticalAlignment="Center" />
+                        <TextBlock x:Name="ToastText"
+                                   Text=""
+                                   Foreground="White"
+                                   FontSize="12.5"
+                                   FontWeight="Medium"
+                                   MaxWidth="460"
+                                   TextTrimming="CharacterEllipsis"
+                                   VerticalAlignment="Center" />
+                        <Button x:Name="ToastUndoBtn"
+                                Content="撤销"
+                                Margin="12,0,0,0"
+                                Padding="10,3"
+                                FontSize="12"
+                                FontWeight="SemiBold"
+                                Foreground="#93C5FD"
+                                Background="#263B82F6"
+                                BorderBrush="#6693C5FD"
+                                BorderThickness="1"
+                                Cursor="Hand"
+                                Visibility="Collapsed"
+                                Click="OnToastUndoClick">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Border CornerRadius="6" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}">
+                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                    </Border>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                    </StackPanel>
+                </Border>
+            </Grid>
         </Grid>
 
         <!-- 底部状态栏（顶部集成克制的 3px 细线进度条，取代阻塞整窗的模态遮罩） -->

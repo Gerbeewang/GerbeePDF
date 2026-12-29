@@ -104,6 +104,8 @@ final class WorkspaceWindowModel: ObservableObject, Identifiable {
     @Published var activeTabID: UUID?
     /// 后台拖入转换图片 / Office 文档时的轻量进度提示（Issue #34）。
     @Published var importProgressMessage: String?
+    /// 进行中的后台导入任务计数，防止连续多次拖入时先结束的任务过早清掉进度提示。
+    var activeImportCount: Int = 0
     weak var nsWindow: NSWindow?
     /// 主窗口标记（SwiftUI 单 `Window` 场景创建的那个窗口）
     let isMain: Bool
@@ -305,7 +307,13 @@ final class WorkspaceCoordinator: ObservableObject {
             guard let self else { return }
             var failures: [(String, String)] = []
             var firstOpened: DocumentTab?
-            defer { target.importProgressMessage = nil }
+            target.activeImportCount += 1
+            defer {
+                target.activeImportCount = max(0, target.activeImportCount - 1)
+                if target.activeImportCount == 0 {
+                    target.importProgressMessage = nil
+                }
+            }
 
             for (idx, url) in batch.enumerated() {
                 let name = url.lastPathComponent
@@ -385,7 +393,7 @@ final class WorkspaceCoordinator: ObservableObject {
                 } else if let active = target.activeTab {
                     active.state.toast = failures.count == 1
                         ? "未能打开 \(failures[0].0)：\(failures[0].1)"
-                        : "已跳过 \(failures.count) 个文件，点击查看原因"
+                        : "已跳过 \(failures.count) 个无法打开的文件"
                     active.state.errorMessage = "\(title)\n\n\(detail)"
                 }
             }

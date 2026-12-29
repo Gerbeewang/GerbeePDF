@@ -110,4 +110,48 @@ public sealed class FormatExpansionTests : IDisposable
         var ex = Assert.Throws<PdfEngineException>(() => PdfExtrasService.ImportToPdf(pptx, outPdf));
         Assert.Contains("LibreOffice", ex.Message);
     }
+
+    [Fact]
+    public void BatchPrintPlan_CountsAllFramesOfMultiPageTiff()
+    {
+        var tiffPath = Path.Combine(_tmpDir, "scan3p.tiff");
+        var enc = new TiffBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(MakeSolid(48, 64, Colors.Red)));
+        enc.Frames.Add(BitmapFrame.Create(MakeSolid(64, 48, Colors.Green)));
+        enc.Frames.Add(BitmapFrame.Create(MakeSolid(50, 50, Colors.Blue)));
+        using (var fs = File.Create(tiffPath)) enc.Save(fs);
+
+        var plan = BatchPrintPlan.Inspect([tiffPath]);
+        Assert.Equal(1, plan.ValidFileCount);
+        Assert.Equal(3, plan.TotalPages);
+
+        var merged = BatchPrintPlan.MergeToTemporaryPdf(plan);
+        try
+        {
+            Assert.Equal(3, PdfRenderService.GetPageCount(merged));
+        }
+        finally
+        {
+            BatchPrintPlan.TryDeleteTemporaryFile(merged);
+        }
+    }
+
+    [Fact]
+    public void CsvWithUtf8Bom_ImportsCleanly()
+    {
+        var csvPath = Path.Combine(_tmpDir, "bom.csv");
+        File.WriteAllBytes(csvPath, [0xEF, 0xBB, 0xBF, .. System.Text.Encoding.UTF8.GetBytes("ColA,ColB\nVal1,Val2\n")]);
+        var outPdf = Path.Combine(_tmpDir, "bom.pdf");
+        var pages = PdfExtrasService.ImportToPdf(csvPath, outPdf);
+        Assert.Equal(1, pages);
+        Assert.Equal(1, PdfRenderService.GetPageCount(outPdf));
+    }
+
+    [Fact]
+    public void CtrlK_IsReservedForMoreToolsOverlay()
+    {
+        var reason = ReservedKeys.ReservedReason(0x4B, ShortcutModifiers.Control);
+        Assert.NotNull(reason);
+        Assert.Contains("Ctrl+K", reason);
+    }
 }

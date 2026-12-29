@@ -174,6 +174,7 @@ public static class ReservedKeys
         new(0x09, ShortcutModifiers.Control | ShortcutModifiers.Shift, "是应用固定键位（Ctrl+Shift+Tab 上一个标签页）"),
         new(0x54, ShortcutModifiers.Control, "是应用固定键位（Ctrl+T 新建标签页）"),
         new(0x57, ShortcutModifiers.Control, "是应用固定键位（Ctrl+W 关闭标签页）"),
+        new(0x4B, ShortcutModifiers.Control, "是应用固定键位（Ctrl+K 打开全部 PDF 工具）"),
     };
 
     public static string? ReservedReason(int vk, ShortcutModifiers mods)

@@ -119,4 +119,60 @@ final class FormatExpansionTests: XCTestCase {
             XCTAssertTrue(err.localizedDescription.contains("LibreOffice"), "unexpected error: \(err.localizedDescription)")
         }
     }
+
+    func testMultiPageTiffMergeAndBatchPrintPreserveAllPages() throws {
+        let tiffURL = tmpDir.appendingPathComponent("scan3p.tiff")
+        guard let dest = CGImageDestinationCreateWithURL(tiffURL as CFURL, UTType.tiff.identifier as CFString, 3, nil) else {
+            return XCTFail("Failed to create TIFF destination")
+        }
+        CGImageDestinationAddImage(dest, makeSolidImage(width: 100, height: 140, color: .red), nil)
+        CGImageDestinationAddImage(dest, makeSolidImage(width: 140, height: 100, color: .green), nil)
+        CGImageDestinationAddImage(dest, makeSolidImage(width: 90, height: 90, color: .blue), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        let bmpURL = tmpDir.appendingPathComponent("cover.bmp")
+        let bmpDest = try XCTUnwrap(CGImageDestinationCreateWithURL(bmpURL as CFURL, UTType.bmp.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(bmpDest, makeSolidImage(width: 80, height: 80, color: .yellow), nil)
+        XCTAssertTrue(CGImageDestinationFinalize(bmpDest))
+
+        // 合并应展开全部 3 帧 + 1 页 BMP = 4 页
+        let mergedURL = tmpDir.appendingPathComponent("merged.pdf")
+        try PDFDocumentService.merge(inputs: [bmpURL, tiffURL], outputURL: mergedURL)
+        XCTAssertEqual(PDFDocument(url: mergedURL)?.pageCount, 4)
+
+        // 批量打印统计与展开应为 1 + 3 = 4 页
+        let plan = BatchPrintPlan.inspect(urls: [bmpURL, tiffURL])
+        XCTAssertEqual(plan.totalPages, 4)
+        let batchOut = tmpDir.appendingPathComponent("batch.pdf")
+        try PDFDocumentService.compose(pages: plan.makePageRefs(), options: MergeOptions(outputURL: batchOut))
+        XCTAssertEqual(PDFDocument(url: batchOut)?.pageCount, 4)
+    }
+
+    func testOversizedSvgPreservesAspectRatio() throws {
+        let svgURL = tmpDir.appendingPathComponent("wide.svg")
+        let svg = """
+        <svg xmlns="http://www.w3.org/2000/svg" width="8000" height="4000" viewBox="0 0 8000 4000">
+          <rect width="8000" height="4000" fill="#2563EB"/>
+        </svg>
+        """
+        try svg.write(to: svgURL, atomically: true, encoding: .utf8)
+        let cg = try XCTUnwrap(ImageSupport.loadCGImage(from: svgURL))
+        XCTAssertLessThanOrEqual(max(cg.width, cg.height), 4096)
+        let ratio = Double(cg.width) / Double(cg.height)
+        XCTAssertEqual(ratio, 2.0, accuracy: 0.05)
+    }
+
+    func testUtf8BomCsvStripsLeadingBom() throws {
+        let csvURL = tmpDir.appendingPathComponent("bom.csv")
+        var bytes = Data([0xEF, 0xBB, 0xBF])
+        bytes.append("名称,分类\n苹果,水果\n".data(using: .utf8)!)
+        try bytes.write(to: csvURL)
+        let out = tmpDir.appendingPathComponent("bom.pdf")
+        let pages = try PDFImportService.importToPDF(inputURL: csvURL, outputURL: out)
+        XCTAssertEqual(pages, 1)
+        let text = try XCTUnwrap(PDFDocument(url: out)?.string)
+        XCTAssertFalse(text.unicodeScalars.contains("\u{FEFF}"), "BOM should be stripped: \(text)")
+        XCTAssertTrue(text.contains("名称"), "extracted text: \(text)")
+        XCTAssertTrue(text.contains("苹果"), "extracted text: \(text)")
+    }
 }

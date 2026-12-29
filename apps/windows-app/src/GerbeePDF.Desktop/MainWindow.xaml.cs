@@ -185,10 +185,12 @@ public partial class MainWindow : FluentWindow
     private readonly SolidColorBrush _dropDashBrush = new(Color.FromRgb(0xCB, 0xD5, 0xE1));
     private readonly SolidColorBrush _statusDotBrush = new(WinUiTokens.StatusReady);
 
-    // 底部非遮挡 Toast 提示条
+    // 底部非遮挡 Toast 提示条与文件打开串行队列
     private readonly DispatcherTimer _toastHideTimer;
     private bool _toastVisible;
     private readonly List<Button> _welcomeCardButtons = new();
+    private readonly Queue<string> _pendingOpenQueue = new();
+    private bool _drainingOpenQueue;
 
     // 全屏恢复状态
     private bool _isFullScreen;
@@ -439,6 +441,11 @@ public partial class MainWindow : FluentWindow
     /// <summary>关闭标签：未保存确认；取消保留；关闭后清理会话/临时目录。</summary>
     private bool CloseTabWithConfirm(DocumentTab tab)
     {
+        if (_isBusy)
+        {
+            ShowToast("当前有后台任务正在处理，请稍候完成后再关闭标签", showUndo: false, isError: false);
+            return false;
+        }
         if (!ConfirmDiscardTab(tab)) return false;
         var wasActive = ReferenceEquals(tab, ActiveTab);
         // 仅当关闭的是当前活动标签时才重置共享的 TextEditorControl（W-10）
@@ -1050,6 +1057,12 @@ public partial class MainWindow : FluentWindow
 
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
+        if (_isBusy)
+        {
+            e.Cancel = true;
+            ShowToast("当前有后台任务正在处理，请稍候完成后再关闭窗口", showUndo: false, isError: false);
+            return;
+        }
         // 关闭窗口：逐个标签确认（取消任一则中止关闭）
         foreach (var tab in Workspace.Tabs.ToList())
         {
@@ -1109,40 +1122,59 @@ public partial class MainWindow : FluentWindow
         HandleDroppedOrPickedFiles(dlg.FileNames);
     }
 
-    /// <summary>#30：多文件打开 → 每个文件各开一个标签（不再自动进入合并面板）。</summary>
+    /// <summary>#30：多文件打开 → 串行排队，每个文件各开一个标签（不再并发争抢忙碌槽位或 N 连弹窗）。</summary>
     private void HandleDroppedOrPickedFiles(string[] paths)
     {
         var valid = paths.Where(p => !string.IsNullOrWhiteSpace(p) && File.Exists(p)).ToList();
         if (valid.Count == 0) return;
-        if (valid.Count == 1)
-        {
-            OpenPathAsync(valid[0]);
-            return;
-        }
-        _ = OpenPathsAsTabsAsync(valid);
+        foreach (var p in valid) _pendingOpenQueue.Enqueue(p);
+        if (!_drainingOpenQueue) _ = DrainPendingOpenQueueAsync();
     }
 
-    /// <summary>依次把多个文件打开为标签；不支持/打开失败的文件跳过并提示。</summary>
-    private async Task OpenPathsAsTabsAsync(IReadOnlyList<string> paths)
+    private async Task DrainPendingOpenQueueAsync()
     {
-        var skipped = new List<string>();
-        foreach (var path in paths)
+        if (_drainingOpenQueue) return;
+        _drainingOpenQueue = true;
+        var failures = new List<(string Name, string Reason)>();
+        try
         {
-            if (!await OpenPathAsNewTabAsync(path))
+            while (_pendingOpenQueue.Count > 0)
             {
-                skipped.Add(Path.GetFileName(path));
+                // 若此时正好有其他后台任务在运行，短暂等待释放后再继续打开队列
+                while (_isBusy && !_isClosing)
+                {
+                    await Task.Delay(120);
+                }
+                if (_isClosing) break;
+                var path = _pendingOpenQueue.Dequeue();
+                var (ok, reason) = await OpenPathAsNewTabAsync(path);
+                if (!ok && !string.IsNullOrWhiteSpace(reason))
+                {
+                    failures.Add((Path.GetFileName(path), reason));
+                }
             }
         }
-        if (skipped.Count > 0)
+        finally
         {
-            SetStatus($"已跳过无法打开的文件：{string.Join("、", skipped)}");
+            _drainingOpenQueue = false;
+        }
+
+        if (failures.Count > 0 && !_isClosing)
+        {
+            var summary = failures.Count == 1
+                ? $"未能打开 {failures[0].Name}：{failures[0].Reason}"
+                : $"有 {failures.Count} 个文件未能打开：\n" + string.Join("\n", failures.Take(8).Select(f => $"• {f.Name}：{f.Reason}"))
+                    + (failures.Count > 8 ? $"\n…其余 {failures.Count - 8} 个已省略" : "");
+            SetStatus(failures.Count == 1 ? $"未能打开：{failures[0].Name}" : $"已跳过 {failures.Count} 个无法打开的文件", AppStatusKind.Error);
+            ShowToast(failures.Count == 1 ? $"未能打开：{failures[0].Name}" : $"已跳过 {failures.Count} 个无法打开的文件", showUndo: false, isError: true);
+            MessageBox.Show(this, summary, "部分文件未能打开", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
-    /// <summary>以新标签打开单个文件（图片/导入文档先转临时 PDF 并用后清理）；失败返回 false（W-12）。</summary>
-    private async Task<bool> OpenPathAsNewTabAsync(string filePath)
+    /// <summary>以新标签打开单个文件（图片/导入文档先转临时 PDF 并用后清理）；失败返回原因以便批次汇总提示（W-12/R12-W01）。</summary>
+    private async Task<(bool Ok, string? Reason)> OpenPathAsNewTabAsync(string filePath)
     {
-        if (!File.Exists(filePath)) return false;
+        if (!File.Exists(filePath)) return (false, "文件不存在");
         string? tempConvertedPdf = null;
         try
         {
@@ -1157,12 +1189,21 @@ public partial class MainWindow : FluentWindow
             {
                 var tmpPdf = Path.Combine(Path.GetTempPath(), $"gerbee-img-{Guid.NewGuid():N}.pdf");
                 tempConvertedPdf = tmpPdf;
-                var t = await RunBusyTaskAsync<bool?>($"正在将图片转换为 PDF…", async _ =>
+                string? convertErr = null;
+                var t = await RunBusyTaskAsync<bool?>($"正在转换图片：{displayName}…", async _ =>
                 {
-                    await Task.Run(() => PdfDocumentOperations.ConvertImageToPdf(filePath, tmpPdf));
-                    return true;
+                    try
+                    {
+                        await Task.Run(() => PdfDocumentOperations.ConvertImageToPdf(filePath, tmpPdf));
+                        return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        convertErr = ex.Message;
+                        return false;
+                    }
                 });
-                if (t != true) return false;
+                if (t != true) return (false, convertErr ?? "图片转换失败");
                 workingPath = tmpPdf;
                 displayName = Path.GetFileNameWithoutExtension(filePath) + ".pdf";
                 allowDirectSave = false;
@@ -1171,12 +1212,21 @@ public partial class MainWindow : FluentWindow
             {
                 var tmpPdf = Path.Combine(Path.GetTempPath(), $"gerbee-import-{Guid.NewGuid():N}.pdf");
                 tempConvertedPdf = tmpPdf;
-                var t = await RunBusyTaskAsync<bool?>($"正在导入并转换 {Path.GetFileName(filePath)}…", async progress =>
+                string? convertErr = null;
+                var t = await RunBusyTaskAsync<bool?>($"正在转换文档：{displayName}…", async progress =>
                 {
-                    await Task.Run(() => PdfExtrasService.ImportToPdf(filePath, tmpPdf, new ImportDocumentOptions(), progress));
-                    return true;
+                    try
+                    {
+                        await Task.Run(() => PdfExtrasService.ImportToPdf(filePath, tmpPdf, new ImportDocumentOptions(), progress));
+                        return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        convertErr = ex.Message;
+                        return false;
+                    }
                 });
-                if (t != true) return false;
+                if (t != true) return (false, convertErr ?? "文档转换失败");
                 workingPath = tmpPdf;
                 displayName = Path.GetFileNameWithoutExtension(filePath) + ".pdf";
                 allowDirectSave = false;
@@ -1193,7 +1243,7 @@ public partial class MainWindow : FluentWindow
                     while (true)
                     {
                         var input = CoreToolDialogs.ShowPasswordDialog(this, Path.GetFileName(filePath), retryWrong: wrong);
-                        if (input is null) return false;
+                        if (input is null) return (false, null); // 用户取消密码输入，不作为错误弹窗
                         try
                         {
                             _ = PdfRenderService.GetPageCount(filePath, input);
@@ -1206,8 +1256,7 @@ public partial class MainWindow : FluentWindow
                         }
                         catch (Exception ex)
                         {
-                            MessageBox.Show(this, $"无法打开文档：{ex.Message}", "打开失败", MessageBoxButton.OK, MessageBoxImage.Error);
-                            return false;
+                            return (false, $"无法打开文档：{ex.Message}");
                         }
                     }
                 }
@@ -1215,20 +1264,15 @@ public partial class MainWindow : FluentWindow
             else
             {
                 var ext = Path.GetExtension(filePath);
-                var msg = $"不支持的文件格式：{displayName}（{(string.IsNullOrEmpty(ext) ? "无扩展名" : ext)}）。\n支持 PDF、常见图片（JPG/PNG/HEIC/HEIF/WebP/TIFF/BMP/GIF/ICO/AVIF/SVG）及 Office/CSV/RTF/MD/TXT/HTML 文档。";
-                SetStatus($"不支持的格式：{displayName}", AppStatusKind.Error);
-                ShowToast($"不支持的格式：{displayName}", showUndo: false, isError: true);
-                MessageBox.Show(this, msg, "不支持的文件格式", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return false;
+                return (false, $"不支持的文件格式（{(string.IsNullOrEmpty(ext) ? "无扩展名" : ext)}），支持 PDF、常见图片（JPG/PNG/HEIC/WebP/TIFF/BMP/GIF/ICO/AVIF/SVG）及 Office/CSV/RTF/MD/TXT/HTML");
             }
 
             LoadPdfIntoNewTab(workingPath!, password, sourceWasEncrypted, displayName, anchor, allowDirectSave);
-            return true;
+            return (true, null);
         }
         catch (Exception ex)
         {
-            MessageBox.Show(this, $"打开失败：{ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
-            return false;
+            return (false, ex.Message);
         }
         finally
         {
@@ -1240,7 +1284,7 @@ public partial class MainWindow : FluentWindow
     }
 
     /// <summary>以新标签打开（兼容单文件入口）。保留工作区已有标签，不再替换当前文档。</summary>
-    private void OpenPathAsync(string filePath) => _ = OpenPathAsNewTabAsync(filePath);
+    private void OpenPathAsync(string filePath) => HandleDroppedOrPickedFiles([filePath]);
 
     private void LoadPdfIntoNewTab(
         string workingPath,
@@ -5089,7 +5133,7 @@ public partial class MainWindow : FluentWindow
             ("合并多个文件", "多文档合成一份", WinIcons.Layers, false, OnMergeClick),
             ("批量重命名", "按规则快速命名", WinIcons.EditPen, false, OnRenameClick),
             ("批量打印", "队列一键输出", WinIcons.Printer, false, OnBatchPrintClick),
-            ("导入文档转 PDF", "Word / MD / HTML", WinIcons.ImportDoc, false, OnImportDocumentClick),
+            ("导入文档转 PDF", "Office / CSV / MD / HTML", WinIcons.ImportDoc, false, OnImportDocumentClick),
             ("修复损坏 PDF", "尝试恢复异常文档", WinIcons.Wrench, false, OnRepairClick),
         };
 
@@ -5312,7 +5356,11 @@ public partial class MainWindow : FluentWindow
 
     private async Task RunBusyTaskCoreAsync<T>(string title, Func<Action<double>, Task<T>> work, Action<T> onSuccess)
     {
-        if (_isBusy) return;
+        if (_isBusy)
+        {
+            ShowToast("已有任务正在后台处理，请稍候完成后再操作", showUndo: false, isError: false);
+            return;
+        }
         _isBusy = true;
         SlimProgressBar.Value = 0;
         SlimProgressBar.IsIndeterminate = true;

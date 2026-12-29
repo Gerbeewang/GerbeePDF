@@ -1585,7 +1585,12 @@ enum PageOrganizer {
         var insertedCount = 0
         for f in sources {
             if ImageSupport.isSupportedImage(f) {
-                insertedCount += 1
+                let pc = ImageSupport.pageCount(of: f)
+                guard pc > 0 else {
+                    state.errorMessage = "无法解码要插入的图片：\(f.lastPathComponent)"
+                    return
+                }
+                insertedCount += pc
             } else if let sum = try? PDFDocumentService.summary(url: f), sum.pageCount > 0 {
                 insertedCount += sum.pageCount
             } else {

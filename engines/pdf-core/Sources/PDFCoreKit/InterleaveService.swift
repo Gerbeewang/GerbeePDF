@@ -209,10 +209,12 @@ public enum InterleaveService {
                                              password: String?, evenPassword: String?, progress: ProgressHandler?) throws -> Result {
         func loadDocs(_ url: URL, _ pw: String?) throws -> (doc: PDFDocument, pages: Int) {
             if ImageSupport.isSupportedImage(url) {
-                let page = try PDFPageBuilder.imagePage(url: url)
+                let pages = try PDFPageBuilder.imagePages(url: url)
                 let d = PDFDocument()
-                d.insert(page, at: 0)
-                return (d, 1)
+                for (idx, p) in pages.enumerated() {
+                    d.insert(p, at: idx)
+                }
+                return (d, pages.count)
             }
             let d = try PDFDocumentService.open(url: url, password: pw)
             return (d, d.pageCount)

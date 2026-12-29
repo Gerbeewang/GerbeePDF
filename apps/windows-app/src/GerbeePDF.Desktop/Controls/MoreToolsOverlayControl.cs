@@ -29,11 +29,12 @@ internal sealed class MoreToolsOverlayControl : Grid
     private readonly List<Button> _visibleCards = [];
 
     private readonly Border _backdrop;
-    private readonly Border _panel;
+    private readonly Grid _panel;
     private readonly ScaleTransform _panelScale = new(1, 1);
     private readonly TranslateTransform _panelTranslate = new(0, 0);
     private readonly TextBox _searchBox;
     private readonly TextBlock _searchPlaceholder;
+    private readonly SolidColorBrush _searchBorderBrush = new(Color.FromRgb(0xE2, 0xE8, 0xF0));
     private readonly Grid _pillsHost;
     private readonly Canvas _pillSliderLayer;
     private readonly Border _pillSlider;
@@ -64,25 +65,29 @@ internal sealed class MoreToolsOverlayControl : Grid
         _backdrop.MouseLeftButtonDown += (_, _) => CloseAnimated();
         Children.Add(_backdrop);
 
-        // 居中圆角面板
+        // 居中圆角面板（独立兄弟阴影层 + 内容层，避免 DropShadowEffect 离屏缓存模糊文字）
         var transformGroup = new TransformGroup();
         transformGroup.Children.Add(_panelScale);
         transformGroup.Children.Add(_panelTranslate);
 
-        _panel = new Border
+        _panel = new Grid
         {
             MaxWidth = 1040,
             MaxHeight = 760,
             Margin = new Thickness(28, 22, 28, 22),
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch,
-            CornerRadius = new CornerRadius(18),
-            Background = Brushes.White,
-            BorderBrush = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0))),
-            BorderThickness = new Thickness(1),
             RenderTransformOrigin = new Point(0.5, 0.5),
             RenderTransform = transformGroup,
-            Opacity = 0,
+            Opacity = 0
+        };
+        _panel.SizeChanged += (_, _) => OnPanelSizeChanged();
+
+        var panelShadowLayer = new Border
+        {
+            CornerRadius = new CornerRadius(18),
+            Background = Brushes.White,
+            IsHitTestVisible = false,
             Effect = WinUiTokens.Freeze(new DropShadowEffect
             {
                 BlurRadius = 32,
@@ -91,7 +96,15 @@ internal sealed class MoreToolsOverlayControl : Grid
                 Color = Color.FromRgb(0x0F, 0x17, 0x2A)
             })
         };
-        _panel.SizeChanged += (_, _) => OnPanelSizeChanged();
+        var panelSurface = new Border
+        {
+            CornerRadius = new CornerRadius(18),
+            Background = Brushes.White,
+            BorderBrush = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0))),
+            BorderThickness = new Thickness(1)
+        };
+        _panel.Children.Add(panelShadowLayer);
+        _panel.Children.Add(panelSurface);
 
         var root = new Grid();
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Header
@@ -163,7 +176,7 @@ internal sealed class MoreToolsOverlayControl : Grid
             Height = 36,
             CornerRadius = new CornerRadius(10),
             Background = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0xFA, 0xFC))),
-            BorderBrush = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0))),
+            BorderBrush = _searchBorderBrush,
             BorderThickness = new Thickness(1),
             Padding = new Thickness(10, 0, 6, 0),
             Margin = new Thickness(0, 0, 10, 0)
@@ -204,8 +217,8 @@ internal sealed class MoreToolsOverlayControl : Grid
             _searchPlaceholder.Visibility = string.IsNullOrEmpty(_searchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
             RebuildContent(animate: false, scrollToTop: true);
         };
-        _searchBox.GotFocus += (_, _) => WinMotion.AnimateColor((SolidColorBrush)(searchShell.BorderBrush = new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0))), WinUiTokens.BrandBlueFocus, WinUiTokens.MicroMs);
-        _searchBox.LostFocus += (_, _) => WinMotion.AnimateColor((SolidColorBrush)(searchShell.BorderBrush = new SolidColorBrush(Color.FromRgb(0x3B, 0x82, 0xF6))), Color.FromRgb(0xE2, 0xE8, 0xF0), WinUiTokens.MicroMs);
+        _searchBox.GotFocus += (_, _) => WinMotion.AnimateColor(_searchBorderBrush, WinUiTokens.BrandBlueFocus, WinUiTokens.MicroMs);
+        _searchBox.LostFocus += (_, _) => WinMotion.AnimateColor(_searchBorderBrush, Color.FromRgb(0xE2, 0xE8, 0xF0), WinUiTokens.MicroMs);
         inputHost.Children.Add(_searchPlaceholder);
         inputHost.Children.Add(_searchBox);
         Grid.SetColumn(inputHost, 1);
@@ -263,6 +276,7 @@ internal sealed class MoreToolsOverlayControl : Grid
         };
 
         _pillsHost = new Grid();
+        _pillsHost.SizeChanged += (_, _) => { if (_isOpen) UpdatePillVisuals(animate: false); };
         _pillSliderLayer = new Canvas { IsHitTestVisible = false };
         _pillSlider = new Border
         {
@@ -389,7 +403,7 @@ internal sealed class MoreToolsOverlayControl : Grid
         Grid.SetRow(footer, 3);
         root.Children.Add(footer);
 
-        _panel.Child = root;
+        panelSurface.Child = root;
         Children.Add(_panel);
 
         // 键盘支持：Esc 清空筛选或关闭，方向键在卡片网格内移动
@@ -430,8 +444,9 @@ internal sealed class MoreToolsOverlayControl : Grid
             WinMotion.AnimateDouble(_panelTranslate, TranslateTransform.YProperty, 0.0, WinUiTokens.OverlayInMs);
         }
 
-        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
+        Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
         {
+            if (!_isOpen) return;
             _searchBox.Focus();
             Keyboard.Focus(_searchBox);
             UpdatePillVisuals(animate: false);
@@ -660,7 +675,7 @@ internal sealed class MoreToolsOverlayControl : Grid
             });
             _sectionsHost.Children.Add(secHeader);
 
-            var grid = new UniformGrid { Columns = _currentCols };
+            var grid = new UniformGrid { Columns = _currentCols, Margin = new Thickness(0, 0, -10, 0) };
             foreach (var item in groupItems)
             {
                 var card = BuildToolCard(item, cat);
@@ -787,7 +802,7 @@ internal sealed class MoreToolsOverlayControl : Grid
 
         if (enabled)
         {
-            var hoverBg = Color.FromRgb(0xFF, 0xFF, 0xFF);
+            var hoverBg = Color.FromRgb(0xF8, 0xFB, 0xFF);
             var lift = new TranslateTransform(0, 0);
             btn.RenderTransform = lift;
             btn.MouseEnter += (_, _) =>
@@ -801,6 +816,7 @@ internal sealed class MoreToolsOverlayControl : Grid
             btn.MouseLeave += (_, _) =>
             {
                 WinMotion.AnimateColor(borderBrush, Color.FromRgb(0xE5, 0xEA, 0xF2), WinUiTokens.MicroMs);
+                WinMotion.AnimateColor(bgBrush, Colors.White, WinUiTokens.MicroMs);
                 WinMotion.AnimateColor(shortcutBg, Color.FromRgb(0xF1, 0xF5, 0xF9), WinUiTokens.MicroMs);
                 WinMotion.AnimateColor(shortcutFg, Color.FromRgb(0x47, 0x55, 0x69), WinUiTokens.MicroMs);
                 WinMotion.AnimateDouble(lift, TranslateTransform.YProperty, 0.0, WinUiTokens.MicroMs);

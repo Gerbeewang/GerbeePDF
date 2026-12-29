@@ -2,6 +2,32 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.4.0 — 2026-12-29
+
+### 中文（`[双端]` · Issue #34 扩展图片与 Office 拖入转换 + Windows 视觉与动效重构 + 第十二轮审计修复）
+- **Issue #34 扩展支持的图片格式与 Office 拖入转 PDF（双端）**：
+  - 支持直接拖入、打开、合并与批量打印更多图片格式：**JPG / PNG / HEIC / HEIF / WebP / 多页 TIFF / BMP / GIF / ICO / AVIF / SVG**（多页 TIFF 自动展开全部页、ICO 自动选取最高分辨率帧、GIF 取首帧；Windows 缺少 HEIC/AVIF 解码器时给出 Microsoft Store 免费扩展安装引导）。
+  - 支持直接拖入与打开 **Office 及常见文档（DOC / DOCX / PPT / PPTX / XLS / XLSX / CSV / RTF / ODT / MD / TXT / HTML）** 自动转为 PDF：优先检测本机 LibreOffice 进行高保真静默转换（带独立 `UserInstallation` 配置目录隔离，不与已运行的 LibreOffice 冲突），未安装时 CSV / RTF / MD / TXT / HTML / DOCX / ODT 走内置离线排版，PPT / Excel 等给出清晰引导。
+- **Windows 端界面重构与动效系统（仅 Windows）**：
+  - 全新浅色冷灰蓝视觉语言与统一矢量线框图标，主工具栏改为单行自适应布局（窄屏自动收入 `»` 溢出菜单，移除重复按钮，右上角收敛为统一「关于」窗口集成关于 / 通用设置 / 右键与默认应用 / 检查更新 / 快捷键）。
+  - 新增窗内动画二级「全部 PDF 工具」覆盖层（`Ctrl+K` 一键呼出、自动聚焦搜索、分类胶囊滑块、4/3/2/1 列响应式网格与方向键导航）。
+  - 重构欢迎页（品牌图标、拖拽区高亮动效、2×3 快捷入口卡片），并用底部非遮挡 Toast（3 秒淡出、内置「撤销」）与状态栏 3px 细线进度条 + 彩色状态点取代阻塞整窗的模态遮罩，自动遵循系统「减少动态效果」与高对比度设置。
+- **第十二轮源码审计与回归修复（15 项）**：
+  - **macOS（7 项）**：修复多页 TIFF 在合并、批量打印、拖入插页、奇偶合并中丢失第 2..N 页与页数统计错误的问题；修复超宽/超高 SVG（>4096px）被压扁变形的问题；重构 `writeImagePDF` 与 `importToPDF` 实现多页 TIFF 逐帧流式释放（消除重复全量解码与内存峰值）；修复并发拖入文件进度提示竞态；修复 CSV UTF-8 BOM 剥离与 LibreOffice 管道死锁/配置隔离；补齐合并与批量打印文件选择器的新格式类型。
+  - **Windows（8 项）**：修复去遮罩后后台任务进行中关闭标签/窗口可能引发的会话释放竞态与二次触发静默失败，改用串行打开队列并汇总批量失败提示（避免连环弹窗）；修复 `BatchPrintPlanner` 对多页 TIFF 页数永远按 1 页统计的问题；将 `Ctrl+K` 加入 `ReservedKeys.WinReserved` 防止快捷键冲突；将 `MoreToolsOverlayControl` 与 `ToastBanner` 拆分为独立兄弟阴影层避免文字模糊；修复搜索框焦点画刷重复创建、胶囊滑块首帧布局同步、卡片悬停动画回退、LibreOffice 配置隔离与 CSV UTF-8 BOM 处理。
+
+### English (`[Dual-Platform]` · Issue #34 expanded image & Office drag-in conversion + Windows UI/motion redesign + Round 12 audit fixes)
+- **Issue #34 expanded image formats & Office drag-in conversion (both platforms)**:
+  - Open, drag-in, merge, and batch-print a wider set of image formats: **JPG / PNG / HEIC / HEIF / WebP / multi-page TIFF / BMP / GIF / ICO / AVIF / SVG** (multi-page TIFF expands every frame into separate pages, ICO picks the highest-resolution frame, GIF uses the first frame; Windows shows clear Microsoft Store codec guidance when HEIC/AVIF extensions are missing).
+  - Drag in or open **Office & text documents (DOC / DOCX / PPT / PPTX / XLS / XLSX / CSV / RTF / ODT / MD / TXT / HTML)** to auto-convert to PDF: detects a local LibreOffice installation for high-fidelity headless conversion (using an isolated `UserInstallation` profile so it never conflicts with an open LibreOffice window), falls back to built-in offline layout for CSV / RTF / MD / TXT / HTML / DOCX / ODT, and shows clear guidance for PPT / Excel when LibreOffice is absent.
+- **Windows UI & motion system redesign (Windows only)**:
+  - Unified light cool-slate visual system and vector line icons; single-row responsive main toolbar with automatic `»` overflow menu on narrow windows and a consolidated About dialog (About / General Settings / Context Menu & Default Apps / Check for Updates / Shortcuts).
+  - New in-window animated "All PDF Tools" overlay (`Ctrl+K` shortcut, auto-focused search, sliding category pills, 4/3/2/1-column responsive card grid, and arrow-key navigation).
+  - Redesigned welcome screen (brand badge, animated drop zone, 2×3 quick-action cards), non-blocking bottom Toast (3s auto-dismiss with inline Undo), and a 3px hairline status-bar progress indicator with animated status dot replacing the blocking modal overlay — honoring OS reduced-motion and high-contrast settings.
+- **Round 12 source audit & regression fixes (15 fixes)**:
+  - **macOS (7 fixes)**: fixed multi-page TIFF dropping frames 2..N and miscounting pages across Merge, Batch Print, Insert Pages, and Interleave; fixed oversized SVG (>4096px) aspect-ratio distortion; switched `writeImagePDF` / `importToPDF` to per-frame `autoreleasepool` streaming to eliminate duplicate full decoding; fixed concurrent drag-in progress race; fixed UTF-8 BOM stripping for CSV and isolated LibreOffice profile / null pipes to avoid pipe deadlocks; updated Merge & Batch Print open-panel content types.
+  - **Windows (8 fixes)**: guarded tab/window close while background tasks are running, serialized multi-file opening with aggregated failure reporting (no stacked modal popups); fixed `BatchPrintPlanner` counting multi-page TIFF as 1 page; added `Ctrl+K` to `ReservedKeys.WinReserved`; moved `DropShadowEffect` onto sibling background layers in `MoreToolsOverlayControl` and `ToastBanner` to avoid blurred text; reused search border brush, synced category pill slider on load, fixed card hover color revert, isolated LibreOffice user profile, and stripped UTF-8 BOM in CSV import.
+
 ## v1.3.2 — 2026-12-29
 
 ### 中文（`[双端]` · Issue #32/#33：默认快捷键预设 + Windows 默认打开方式自动设置与每周巡查）
