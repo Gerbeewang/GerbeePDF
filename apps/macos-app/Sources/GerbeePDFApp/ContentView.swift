@@ -323,7 +323,6 @@ struct ContentView: View {
                 .shadow(radius: 20)
             }
         }
-        .toolbar { toolbarContent }
         .sheet(isPresented: $state.showMetadataSheet) { MetadataSheet() }
         .sheet(isPresented: $state.showMergeSheet) { MergeSheet() }
         .sheet(isPresented: $state.showSplitSheet) { SplitSheet() }
@@ -381,43 +380,6 @@ struct ContentView: View {
                         if state.toast == toast { state.toast = nil }
                     }
             }
-        }
-    }
-
-    @ToolbarContentBuilder
-    var toolbarContent: some ToolbarContent {
-        ToolbarItemGroup(placement: .navigation) {
-            Button { ShortcutCenter.shared.perform(.fileOpen) } label: { Label("打开", systemImage: "folder") }
-                .help("打开 PDF / 图片" + ShortcutCenter.shared.keyHint(for: .fileOpen))
-            Button { ShortcutCenter.shared.perform(.editUndo) } label: { Label("撤销", systemImage: "arrow.uturn.backward") }
-                .disabled(!state.canUndo)
-                .help(state.undoMenuTitle + ShortcutCenter.shared.keyHint(for: .editUndo))
-            Button { ShortcutCenter.shared.perform(.editRedo) } label: { Label("重做", systemImage: "arrow.uturn.forward") }
-                .disabled(!state.canRedo)
-                .help(state.redoMenuTitle + ShortcutCenter.shared.keyHint(for: .editRedo))
-            Button { ShortcutCenter.shared.perform(.fileSave) } label: { Label("保存", systemImage: "square.and.arrow.down") }
-                .disabled(state.document == nil || state.needsPassword)
-                .help((state.hasUnsavedChanges ? "保存未保存的修改" : "保存当前文档") + ShortcutCenter.shared.keyHint(for: .fileSave))
-        }
-        ToolbarItemGroup(placement: .primaryAction) {
-            Button { ShortcutCenter.shared.perform(.fileMerge) } label: { Label("合并", systemImage: "square.stack.3d.up") }
-                .help("合并多个 PDF/图片" + ShortcutCenter.shared.keyHint(for: .fileMerge))
-            Button { ShortcutCenter.shared.perform(.fileRename) } label: { Label("重命名", systemImage: "character.cursor.ibeam") }
-                .help("按 AI 或多行业预设批量重命名 PDF" + ShortcutCenter.shared.keyHint(for: .fileRename))
-            Button { ShortcutCenter.shared.perform(.fileSplit) } label: { Label("拆分", systemImage: "scissors") }
-                .disabled(state.document == nil).help("拆分 PDF" + ShortcutCenter.shared.keyHint(for: .fileSplit))
-            Button { ShortcutCenter.shared.perform(.fileExportImages) } label: { Label("导出图片", systemImage: "photo.on.rectangle") }
-                .disabled(state.document == nil).help("导出页面为 PNG/JPG" + ShortcutCenter.shared.keyHint(for: .fileExportImages))
-            Button { ShortcutCenter.shared.perform(.fileCompress) } label: { Label("压缩", systemImage: "arrow.down.right.and.arrow.up.left") }
-                .disabled(state.document == nil).help("压缩 PDF 体积" + ShortcutCenter.shared.keyHint(for: .fileCompress))
-            Button { ShortcutCenter.shared.perform(.filePrint) } label: { Label("打印", systemImage: "printer") }
-                .disabled(state.document == nil).help("打印当前 PDF" + ShortcutCenter.shared.keyHint(for: .filePrint))
-            Button { ShortcutCenter.shared.perform(.fileBatchPrint) } label: { Label("批量打印", systemImage: "printer.filled.and.paper") }
-                .help("批量打印多个 PDF / 图片（不占当前文档）" + ShortcutCenter.shared.keyHint(for: .fileBatchPrint))
-            Button { ShortcutCenter.shared.perform(.appFinderMenu) } label: { Label("右键菜单", systemImage: "contextualmenu.and.cursorarrow") }
-                .help("Finder 右键菜单与系统扩展" + ShortcutCenter.shared.keyHint(for: .appFinderMenu))
-            Spacer()
-            Button { ShortcutCenter.shared.perform(.appAbout) } label: { Label("关于", systemImage: "info.circle") }
         }
     }
 }

@@ -704,8 +704,10 @@ struct WorkspaceShellView: View {
     var body: some View {
         ZStack {
             VStack(spacing: 0) {
-                DocumentTabBar(windowModel: windowModel)
-                Divider()
+                if !windowModel.tabs.isEmpty {
+                    DocumentTabBar(windowModel: windowModel)
+                    Divider()
+                }
                 if let tab = windowModel.activeTab {
                     ContentView()
                         .environmentObject(tab.state)
@@ -736,6 +738,7 @@ struct WorkspaceShellView: View {
         }
         .frame(minWidth: 900, minHeight: 620)
         .modifier(EnableFullScreenModifier())
+        .toolbar { workspaceToolbar }
         .onAppear {
             fallbackState.windowModel = windowModel
             FinderRequestBridge.start()
@@ -810,9 +813,47 @@ struct WorkspaceShellView: View {
             }
         })
     }
+
+    @ToolbarContentBuilder
+    private var workspaceToolbar: some ToolbarContent {
+        let st = windowModel.activeState
+        ToolbarItemGroup(placement: .navigation) {
+            Button { ShortcutCenter.shared.perform(.fileOpen) } label: { Label("打开", systemImage: "folder") }
+                .help("打开 PDF / 图片" + ShortcutCenter.shared.keyHint(for: .fileOpen))
+            Button { ShortcutCenter.shared.perform(.editUndo) } label: { Label("撤销", systemImage: "arrow.uturn.backward") }
+                .disabled(!(st?.canUndo ?? false))
+                .help((st?.undoMenuTitle ?? "撤销") + ShortcutCenter.shared.keyHint(for: .editUndo))
+            Button { ShortcutCenter.shared.perform(.editRedo) } label: { Label("重做", systemImage: "arrow.uturn.forward") }
+                .disabled(!(st?.canRedo ?? false))
+                .help((st?.redoMenuTitle ?? "重做") + ShortcutCenter.shared.keyHint(for: .editRedo))
+            Button { ShortcutCenter.shared.perform(.fileSave) } label: { Label("保存", systemImage: "square.and.arrow.down") }
+                .disabled(st?.document == nil || st?.needsPassword == true)
+                .help(((st?.hasUnsavedChanges ?? false) ? "保存未保存的修改" : "保存当前文档") + ShortcutCenter.shared.keyHint(for: .fileSave))
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button { ShortcutCenter.shared.perform(.fileMerge) } label: { Label("合并", systemImage: "square.stack.3d.up") }
+                .help("合并多个 PDF/图片" + ShortcutCenter.shared.keyHint(for: .fileMerge))
+            Button { ShortcutCenter.shared.perform(.fileRename) } label: { Label("重命名", systemImage: "character.cursor.ibeam") }
+                .help("按 AI 或多行业预设批量重命名 PDF" + ShortcutCenter.shared.keyHint(for: .fileRename))
+            Button { ShortcutCenter.shared.perform(.fileSplit) } label: { Label("拆分", systemImage: "scissors") }
+                .disabled(st?.document == nil).help("拆分 PDF" + ShortcutCenter.shared.keyHint(for: .fileSplit))
+            Button { ShortcutCenter.shared.perform(.fileExportImages) } label: { Label("导出图片", systemImage: "photo.on.rectangle") }
+                .disabled(st?.document == nil).help("导出页面为 PNG/JPG" + ShortcutCenter.shared.keyHint(for: .fileExportImages))
+            Button { ShortcutCenter.shared.perform(.fileCompress) } label: { Label("压缩", systemImage: "arrow.down.right.and.arrow.up.left") }
+                .disabled(st?.document == nil).help("压缩 PDF 体积" + ShortcutCenter.shared.keyHint(for: .fileCompress))
+            Button { ShortcutCenter.shared.perform(.filePrint) } label: { Label("打印", systemImage: "printer") }
+                .disabled(st?.document == nil).help("打印当前 PDF" + ShortcutCenter.shared.keyHint(for: .filePrint))
+            Button { ShortcutCenter.shared.perform(.fileBatchPrint) } label: { Label("批量打印", systemImage: "printer.filled.and.paper") }
+                .help("批量打印多个 PDF / 图片（不占当前文档）" + ShortcutCenter.shared.keyHint(for: .fileBatchPrint))
+            Button { ShortcutCenter.shared.perform(.appFinderMenu) } label: { Label("右键菜单", systemImage: "contextualmenu.and.cursorarrow") }
+                .help("Finder 右键菜单与系统扩展" + ShortcutCenter.shared.keyHint(for: .appFinderMenu))
+            Spacer()
+            Button { ShortcutCenter.shared.perform(.appAbout) } label: { Label("关于", systemImage: "info.circle") }
+        }
+    }
 }
 
-/// 无标签时的窗口空态。
+/// 无标签时的窗口空态（保留全部核心无文档入口：打开 / 合并 / 批量重命名 / 批量打印）。
 struct ShellEmptyStateView: View {
     @EnvironmentObject var coordinator: WorkspaceCoordinator
     @EnvironmentObject var env: AppEnvironment
@@ -826,9 +867,12 @@ struct ShellEmptyStateView: View {
             HStack(spacing: 12) {
                 Button("打开 PDF 或图片…") { OpenPanel.openDocuments(for: nil) }
                     .buttonStyle(.borderedProminent)
+                Button("合并多个文件…") { env.present(\.showMergeSheet) }
+                Button("批量重命名…") { env.present(\.showRenameSheet) }
                 Button("批量打印…") { env.present(\.showBatchPrintSheet) }
             }
-            Text("也可以把 PDF / JPG / PNG 拖到这里").font(.footnote).foregroundStyle(.tertiary)
+            Text("也可以把 PDF / JPG / PNG 拖到这里，或从访达右键菜单选择 GerbeePDF")
+                .font(.footnote).foregroundStyle(.tertiary)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
