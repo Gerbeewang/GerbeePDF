@@ -122,6 +122,13 @@ struct UpdateStatusSectionView: View {
                     HStack {
                         Image(systemName: "arrow.down.circle.fill").foregroundStyle(.blue)
                         Text("发现新版本 v\(info.version)").font(.headline)
+                        if info.source == .mirror {
+                            Text("国内镜像站")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.12), in: Capsule())
+                                .foregroundStyle(.blue)
+                        }
                         if let asset = UpdateChecker.preferredAsset(from: info), asset.size > 0 {
                             Text(ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file))
                                 .font(.caption).foregroundStyle(.secondary)
@@ -141,11 +148,11 @@ struct UpdateStatusSectionView: View {
                         Button("稍后再说") { updater.showUpdateSheet = false }
                     }
                 }
-            case .downloading(let info, let progress):
+            case .downloading(let info, let progress, let note):
                 VStack(alignment: .leading, spacing: 6) {
                     Text("正在下载 v\(info.version)…").font(.headline)
                     ProgressView(value: progress).progressViewStyle(.linear)
-                    Text("\(Int(progress * 100))%（下载并校验完成后将自动覆盖更新并重启）").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                    Text("\(Int(progress * 100))% · \(note)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     HStack {
                         Spacer()
                         Button("取消下载") { updater.cancelDownload() }
@@ -174,11 +181,12 @@ struct UpdateStatusSectionView: View {
                 }
             case .failed(let message, let manualURL):
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("检查更新失败：\(message)").foregroundStyle(.red).font(.callout)
-                    Text("可能是网络不可用或被阻断。可手动打开 GitHub Releases 页面下载最新版本：")
+                    Text("更新失败：\(message)").foregroundStyle(.red).font(.callout)
+                    Text("可能是网络不可用或被阻断。可手动打开国内镜像站或 GitHub Releases 下载最新版本：")
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
-                        Button("打开 Releases 页面") { updater.openManualURL(manualURL) }
+                        Button("打开国内镜像站") { updater.openManualURL(GerbeePDFInfo.mirrorPageURL) }
+                        Button("打开 GitHub") { updater.openManualURL(manualURL == GerbeePDFInfo.mirrorPageURL ? GerbeePDFInfo.releasesURL : manualURL) }
                         Button("重试") { updater.check() }
                     }
                 }

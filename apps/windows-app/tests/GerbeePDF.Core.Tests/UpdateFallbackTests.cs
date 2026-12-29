@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using GerbeePDF.Core;
+using Xunit;
+
+namespace GerbeePDF.Core.Tests;
+
+public sealed class UpdateFallbackTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), $"gerbee-upd-test-{Guid.NewGuid():N}");
+
+    public UpdateFallbackTests()
+    {
+        Directory.CreateDirectory(_dir);
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch { }
+    }
+
+    private sealed class StubHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => handler(request, cancellationToken);
+    }
+
+    [Fact]
+    public async Task CheckForUpdate_UsesGitHubAndPopulatesMirrorFallbackUrls()
+    {
+        var payload = """
+            {
+              "tag_name": "v9.9.0",
+              "body": "release notes",
+              "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v9.9.0",
+              "assets": [
+                {
+                  "name": "GerbeePDF-Windows-x64-Setup.exe",
+                  "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v9.9.0/GerbeePDF-Windows-x64-Setup.exe",
+                  "size": 1024
+                },
+                {
+                  "name": "SHA256SUMS.txt",
+                  "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v9.9.0/SHA256SUMS.txt",
+                  "size": 194
+                }
+              ]
+            }
+            """;
+
+        var seen = new List<string>();
+        using var client = new HttpClient(new StubHttpHandler((req, _) =>
+        {
+            seen.Add(req.RequestUri!.ToString());
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            });
+        }));
+
+        var res = await UpdateCheckerService.CheckForUpdateAsync(httpClient: client);
+        Assert.Equal([GerbeeAppInfo.ReleasesApiUrl], seen);
+        Assert.Equal(UpdateReleaseSource.GitHub, res.Source);
+        Assert.True(res.HasUpdate);
+        Assert.Equal("9.9.0", res.LatestVersion);
+        Assert.NotNull(res.RecommendedAsset);
+        Assert.Equal(
+            "http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeePDF/releases/v9.9.0/GerbeePDF-Windows-x64-Setup.exe",
+            res.RecommendedAsset!.FallbackDownloadUrl);
+    }
+
+    [Fact]
+    public async Task CheckForUpdate_FallsBackToMirrorWhenGitHubTimesOut()
+    {
+        var mirrorPayload = """
+            {
+              "tag_name": "v9.9.0",
+              "body": "mirror notes",
+              "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v9.9.0",
+              "assets": [
+                {
+                  "name": "GerbeePDF-Windows-x64-Setup.exe",
+                  "browser_download_url": "http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeePDF/releases/v9.9.0/GerbeePDF-Windows-x64-Setup.exe",
+                  "size": 1024
+                }
+              ]
+            }
+            """;
+
+        var seen = new List<string>();
+        using var client = new HttpClient(new StubHttpHandler(async (req, ct) =>
+        {
+            var url = req.RequestUri!.ToString();
+            seen.Add(url);
+            if (url == GerbeeAppInfo.ReleasesApiUrl)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(mirrorPayload, Encoding.UTF8, "application/json")
+            };
+        }));
+
+        var res = await UpdateCheckerService.CheckForUpdateAsync(
+            httpClient: client,
+            primaryTimeout: TimeSpan.FromMilliseconds(150),
+            mirrorTimeout: TimeSpan.FromSeconds(5));
+
+        Assert.Equal([GerbeeAppInfo.ReleasesApiUrl, GerbeeAppInfo.MirrorReleasesApiUrl], seen);
+        Assert.Equal(UpdateReleaseSource.Mirror, res.Source);
+        Assert.Equal("9.9.0", res.LatestVersion);
+        var candidates = UpdateCheckerService.BuildDownloadCandidates(res.RecommendedAsset!, res.Source);
+        Assert.Single(candidates);
+        Assert.Equal(UpdateReleaseSource.Mirror, candidates[0].Source);
+    }
+
+    [Fact]
+    public async Task DownloadWithFallback_SwitchesToMirrorAndVerifiesSha256()
+    {
+        var binary = Encoding.UTF8.GetBytes("mock-windows-setup-exe-payload");
+        var sha = Convert.ToHexString(SHA256.HashData(binary)).ToLowerInvariant();
+        var sumsText = $"{sha}  GerbeePDF-Windows-x64-Setup.exe\n";
+
+        var ghAssetUrl = "https://github.com/Gerbeewang/GerbeePDF/releases/download/v9.9.0/GerbeePDF-Windows-x64-Setup.exe";
+        var mirrorAssetUrl = "http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeePDF/releases/v9.9.0/GerbeePDF-Windows-x64-Setup.exe";
+        var ghSumsUrl = "https://github.com/Gerbeewang/GerbeePDF/releases/download/v9.9.0/SHA256SUMS.txt";
+        var mirrorSumsUrl = "http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeePDF/releases/v9.9.0/SHA256SUMS.txt";
+
+        var asset = new ReleaseAssetInfo("GerbeePDF-Windows-x64-Setup.exe", ghAssetUrl, binary.Length, mirrorAssetUrl);
+        var sumsAsset = new ReleaseAssetInfo("SHA256SUMS.txt", ghSumsUrl, sumsText.Length, mirrorSumsUrl);
+        var check = new UpdateCheckResult(
+            true, "1.4.1", "9.9.0", "", GerbeeAppInfo.ReleasesUrl, asset, false, [asset, sumsAsset], UpdateReleaseSource.GitHub, "v9.9.0");
+
+        var seen = new List<string>();
+        var statusMessages = new List<string>();
+        using var client = new HttpClient(new StubHttpHandler((req, _) =>
+        {
+            var url = req.RequestUri!.ToString();
+            seen.Add(url);
+            if (url == ghAssetUrl || url == ghSumsUrl)
+            {
+                throw new HttpRequestException("simulated GitHub network failure");
+            }
+            if (url == mirrorAssetUrl)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(binary)
+                });
+            }
+            if (url == mirrorSumsUrl)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(sumsText, Encoding.UTF8, "text/plain")
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }));
+
+        var dl = await UpdateCheckerService.DownloadAssetWithFallbackAsync(
+            check, asset, _dir, statusCallback: m => statusMessages.Add(m), httpClient: client);
+        Assert.Equal(UpdateReleaseSource.Mirror, dl.Source);
+        Assert.True(File.Exists(dl.FilePath));
+        Assert.Contains(statusMessages, m => m.Contains("国内镜像站", StringComparison.Ordinal));
+        Assert.Equal([ghAssetUrl, mirrorAssetUrl], seen);
+
+        // SHA-256 verification succeeds via mirror fallback
+        await UpdateCheckerService.VerifySha256IfAvailableAsync(check, asset, dl.FilePath, dl.Source, httpClient: client);
+        Assert.True(File.Exists(dl.FilePath));
+
+        // Tampered file is rejected and deleted
+        await File.WriteAllBytesAsync(dl.FilePath, Encoding.UTF8.GetBytes("corrupted"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            UpdateCheckerService.VerifySha256IfAvailableAsync(check, asset, dl.FilePath, UpdateReleaseSource.Mirror, httpClient: client));
+        Assert.False(File.Exists(dl.FilePath));
+
+        // Mirror download without reachable SHA256SUMS is rejected and deleted
+        var unverifiedFile = Path.Combine(_dir, "unverified.exe");
+        await File.WriteAllBytesAsync(unverifiedFile, binary);
+        using var failingClient = new HttpClient(new StubHttpHandler((_, _) =>
+            throw new HttpRequestException("offline")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            UpdateCheckerService.VerifySha256IfAvailableAsync(check, asset, unverifiedFile, UpdateReleaseSource.Mirror, httpClient: failingClient));
+        Assert.False(File.Exists(unverifiedFile));
+    }
+}

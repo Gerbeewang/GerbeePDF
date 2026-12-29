@@ -15,5 +15,8 @@ public enum GerbeePDFInfo {
     public static let githubURL = URL(string: "https://github.com/Gerbeewang/GerbeePDF")!
     public static let releasesURL = URL(string: "https://github.com/Gerbeewang/GerbeePDF/releases")!
     public static let releasesAPIURL = URL(string: "https://api.github.com/repos/Gerbeewang/GerbeePDF/releases/latest")!
+    public static let mirrorBaseURL = URL(string: "http://www.gerbee.top:18888/mirror")!
+    public static let mirrorPageURL = URL(string: "http://www.gerbee.top:18888/mirror/")!
+    public static let mirrorReleasesAPIURL = URL(string: "http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeePDF/latest.json")!
     public static let donateAssetPath = "assets/donate-qr-placeholder"
 }

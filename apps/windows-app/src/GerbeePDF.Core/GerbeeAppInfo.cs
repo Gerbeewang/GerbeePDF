@@ -16,6 +16,9 @@ public static class GerbeeAppInfo
     public const string GithubUrl = "https://github.com/Gerbeewang/GerbeePDF";
     public const string ReleasesUrl = "https://github.com/Gerbeewang/GerbeePDF/releases";
     public const string ReleasesApiUrl = "https://api.github.com/repos/Gerbeewang/GerbeePDF/releases/latest";
+    public const string MirrorBaseUrl = "http://www.gerbee.top:18888/mirror";
+    public const string MirrorPageUrl = "http://www.gerbee.top:18888/mirror/";
+    public const string MirrorReleasesApiUrl = "http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeePDF/latest.json";
     public const string PortableMarkerFileName = ".portable";
 
     public static string Version

@@ -6,21 +6,37 @@ import CryptoKit
 import AppKit
 import PDFCoreKit
 
-/// 检查更新（Issue #27 增强版）：
-/// - 检查后先弹出更新内容窗口，由用户决定是否下载；
-/// - 下载完成后自动校验 SHA-256（若 Release 含 SHA256SUMS.txt）与 codesign 签名；
+/// 检查更新（Issue #27 增强版 + 白名单镜像自动回退）：
+/// - 优先连接 GitHub Releases API（10 秒超时）；超时或失败自动切换至国内镜像站；
+/// - 下载安装包时优先从 GitHub 下载（10 秒无响应或下载失败自动切换镜像站）；
+/// - 下载完成后校验 SHA-256（镜像源强制要求 SHA-256 校验通过）与 codesign 签名；
 /// - 挂载 DMG 并后台脚本原子替换当前运行中的 `.app`、自动重启（无需手动拖拽覆盖）；
 /// - 若运行在开发目录或只读卷无法自动替换，则平滑回退为「在访达中显示」。
 @MainActor
 final class UpdateChecker: ObservableObject {
     static let shared = UpdateChecker()
 
+    nonisolated static let primaryTimeoutSeconds: TimeInterval = 10
+    nonisolated static let mirrorTimeoutSeconds: TimeInterval = 10
+
+    enum ReleaseSource: String, Equatable, Sendable {
+        case github
+        case mirror
+
+        var displayName: String {
+            switch self {
+            case .github: return "GitHub"
+            case .mirror: return "国内镜像站"
+            }
+        }
+    }
+
     enum State: Equatable {
         case idle
         case checking
         case upToDate(current: String, latest: String)
         case available(UpdateInfo)
-        case downloading(UpdateInfo, progress: Double)
+        case downloading(UpdateInfo, progress: Double, note: String)
         case installing(UpdateInfo, message: String)
         case downloaded(UpdateInfo, fileURL: URL, note: String)
         case failed(message: String, manualURL: URL)
@@ -28,16 +44,46 @@ final class UpdateChecker: ObservableObject {
 
     struct UpdateInfo: Equatable, Sendable {
         var version: String
+        var tagName: String
         var name: String
         var notes: String
         var htmlURL: URL
         var publishedAt: Date?
         var assets: [Asset]
+        var source: ReleaseSource
 
         struct Asset: Equatable, Sendable {
             var name: String
             var downloadURL: URL
             var size: Int64
+            var fallbackURL: URL?
+
+            init(name: String, downloadURL: URL, size: Int64, fallbackURL: URL? = nil) {
+                self.name = name
+                self.downloadURL = downloadURL
+                self.size = size
+                self.fallbackURL = fallbackURL
+            }
+        }
+
+        init(
+            version: String,
+            tagName: String? = nil,
+            name: String,
+            notes: String,
+            htmlURL: URL,
+            publishedAt: Date?,
+            assets: [Asset],
+            source: ReleaseSource = .github
+        ) {
+            self.version = version
+            self.tagName = tagName ?? "v\(version)"
+            self.name = name
+            self.notes = notes
+            self.htmlURL = htmlURL
+            self.publishedAt = publishedAt
+            self.assets = assets
+            self.source = source
         }
     }
 
@@ -47,9 +93,9 @@ final class UpdateChecker: ObservableObject {
 
     private static let skippedVersionKey = "GerbeePDF.update.skippedVersion"
 
-    private var downloadTask: URLSessionDownloadTask?
-    private var session: URLSession?
-    private let downloadDelegate = DownloadDelegate()
+    private var downloadWorkTask: Task<Void, Never>?
+    private var activeDownloadTask: URLSessionDownloadTask?
+    private var activeSession: URLSession?
 
     private struct ReleaseDTO: Decodable {
         struct AssetDTO: Decodable {
@@ -67,7 +113,7 @@ final class UpdateChecker: ObservableObject {
 
     /// 跳过此版本（仅对后台自动检查生效；用户手动点「检查更新」仍会弹出）。
     func skipVersion(_ version: String) {
-        UserDefaults.standard.set(normalize(version), forKey: Self.skippedVersionKey)
+        UserDefaults.standard.set(Self.normalize(version), forKey: Self.skippedVersionKey)
         showUpdateSheet = false
         state = .idle
     }
@@ -79,54 +125,133 @@ final class UpdateChecker: ObservableObject {
         Task { await fetchLatest(userInitiated: userInitiated) }
     }
 
-    private func fetchLatest(userInitiated: Bool) async {
-        var request = URLRequest(url: GerbeePDFInfo.releasesAPIURL)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("GerbeePDF/\(GerbeePDFInfo.version)", forHTTPHeaderField: "User-Agent")
-        request.timeoutInterval = 15
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+    /// 构造国内镜像站的指定 Release 资产 URL。
+    nonisolated static func mirrorAssetURL(
+        tag: String,
+        assetName: String,
+        owner: String = GerbeePDFInfo.githubOwner,
+        repo: String = GerbeePDFInfo.githubRepo,
+        mirrorBase: URL = GerbeePDFInfo.mirrorBaseURL
+    ) -> URL? {
+        let base = mirrorBase.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        guard let encodedTag = tag.addingPercentEncoding(withAllowedCharacters: allowed),
+              let encodedAsset = assetName.addingPercentEncoding(withAllowedCharacters: allowed) else {
+            return nil
+        }
+        return URL(string: "\(base)/\(owner)/\(repo)/releases/\(encodedTag)/\(encodedAsset)")
+    }
+
+    /// 使用硬超时会话加载请求（默认用于 GitHub 10 秒超时与镜像站 10 秒超时）。
+    nonisolated private static func performDataRequest(_ request: URLRequest, timeout: TimeInterval) async throws -> (Data, URLResponse) {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        return try await session.data(for: request)
+    }
+
+    /// 拉取最新 Release 元数据：优先 GitHub（10 秒超时），超时或异常自动切到国内镜像站。
+    nonisolated static func fetchLatestRelease(
+        primaryURL: URL = GerbeePDFInfo.releasesAPIURL,
+        mirrorURL: URL = GerbeePDFInfo.mirrorReleasesAPIURL,
+        mirrorBaseURL: URL = GerbeePDFInfo.mirrorBaseURL,
+        primaryTimeout: TimeInterval = primaryTimeoutSeconds,
+        mirrorTimeout: TimeInterval = mirrorTimeoutSeconds,
+        dataLoader: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil
+    ) async throws -> UpdateInfo {
+        func requestRelease(from url: URL, source: ReleaseSource, timeout: TimeInterval) async throws -> UpdateInfo {
+            var request = URLRequest(url: url)
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("GerbeePDF/\(GerbeePDFInfo.version)", forHTTPHeaderField: "User-Agent")
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.timeoutInterval = timeout
+
+            let (data, response): (Data, URLResponse)
+            if let dataLoader {
+                (data, response) = try await dataLoader(request)
+            } else {
+                (data, response) = try await performDataRequest(request, timeout: timeout)
+            }
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-                state = .failed(message: "GitHub Releases API 返回状态码 \(code)", manualURL: GerbeePDFInfo.releasesURL)
-                if userInitiated { showUpdateSheet = true }
-                return
+                throw NSError(
+                    domain: "GerbeePDFUpdate",
+                    code: code,
+                    userInfo: [NSLocalizedDescriptionKey: "\(source.displayName) 返回状态码 HTTP \(code)"]
+                )
             }
             let dto = try JSONDecoder().decode(ReleaseDTO.self, from: data)
             let latest = normalize(dto.tag_name)
-            let current = normalize(GerbeePDFInfo.version)
-            if compareVersions(latest, current) > 0 {
+            let assets: [UpdateInfo.Asset] = (dto.assets ?? []).compactMap { a in
+                guard let primaryAssetURL = URL(string: a.browser_download_url) else { return nil }
+                let fallback: URL?
+                if source == .github {
+                    let candidate = mirrorAssetURL(tag: dto.tag_name, assetName: a.name, mirrorBase: mirrorBaseURL)
+                    fallback = (candidate == primaryAssetURL) ? nil : candidate
+                } else {
+                    fallback = nil
+                }
+                return UpdateInfo.Asset(name: a.name, downloadURL: primaryAssetURL, size: a.size, fallbackURL: fallback)
+            }
+            return UpdateInfo(
+                version: latest,
+                tagName: dto.tag_name,
+                name: dto.name ?? "v\(latest)",
+                notes: dto.body ?? "",
+                htmlURL: URL(string: dto.html_url) ?? (source == .mirror ? GerbeePDFInfo.mirrorPageURL : GerbeePDFInfo.releasesURL),
+                publishedAt: ISO8601DateFormatter().date(from: dto.published_at ?? ""),
+                assets: assets,
+                source: source
+            )
+        }
+
+        let primaryError: Error
+        do {
+            return try await requestRelease(from: primaryURL, source: .github, timeout: primaryTimeout)
+        } catch {
+            primaryError = error
+        }
+
+        do {
+            return try await requestRelease(from: mirrorURL, source: .mirror, timeout: mirrorTimeout)
+        } catch let mirrorError {
+            throw NSError(
+                domain: "GerbeePDFUpdate",
+                code: -1,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "GitHub 连接失败（\(primaryError.localizedDescription)），备用国内镜像站也无法访问（\(mirrorError.localizedDescription)）"
+                ]
+            )
+        }
+    }
+
+    private func fetchLatest(userInitiated: Bool) async {
+        do {
+            let info = try await Self.fetchLatestRelease()
+            let current = Self.normalize(GerbeePDFInfo.version)
+            if Self.compareVersions(info.version, current) > 0 {
                 let skipped = UserDefaults.standard.string(forKey: Self.skippedVersionKey)
-                let info = UpdateInfo(
-                    version: latest,
-                    name: dto.name ?? "v\(latest)",
-                    notes: dto.body ?? "",
-                    htmlURL: URL(string: dto.html_url) ?? GerbeePDFInfo.releasesURL,
-                    publishedAt: ISO8601DateFormatter().date(from: dto.published_at ?? ""),
-                    assets: (dto.assets ?? []).compactMap { a in
-                        guard let u = URL(string: a.browser_download_url) else { return nil }
-                        return UpdateInfo.Asset(name: a.name, downloadURL: u, size: a.size)
-                    }
-                )
                 state = .available(info)
-                if userInitiated || skipped != latest {
+                if userInitiated || skipped != info.version {
                     showUpdateSheet = true
                 }
             } else {
-                state = .upToDate(current: GerbeePDFInfo.version, latest: latest)
+                state = .upToDate(current: GerbeePDFInfo.version, latest: info.version)
                 if userInitiated { showUpdateSheet = true }
             }
         } catch {
-            state = .failed(message: error.localizedDescription, manualURL: GerbeePDFInfo.releasesURL)
+            state = .failed(message: error.localizedDescription, manualURL: GerbeePDFInfo.mirrorPageURL)
             if userInitiated { showUpdateSheet = true }
         }
     }
 
-    private func normalize(_ v: String) -> String {
+    nonisolated static func normalize(_ v: String) -> String {
         v.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
     }
 
-    private func compareVersions(_ a: String, _ b: String) -> Int {
+    nonisolated static func compareVersions(_ a: String, _ b: String) -> Int {
         let pa = a.split(separator: ".").map { Int($0) ?? 0 }
         let pb = b.split(separator: ".").map { Int($0) ?? 0 }
         let n = max(pa.count, pb.count)
@@ -138,6 +263,126 @@ final class UpdateChecker: ObservableObject {
         return 0
     }
 
+    /// 生成下载候选列表：GitHub 源优先 GitHub、失败切镜像；镜像源直接走镜像。
+    nonisolated static func downloadCandidateList(for asset: UpdateInfo.Asset, releaseSource: ReleaseSource) -> [(url: URL, source: ReleaseSource)] {
+        if releaseSource == .mirror {
+            return [(asset.downloadURL, .mirror)]
+        }
+        var list: [(url: URL, source: ReleaseSource)] = [(asset.downloadURL, .github)]
+        if let fallback = asset.fallbackURL, fallback != asset.downloadURL {
+            list.append((fallback, .mirror))
+        }
+        return list
+    }
+
+    /// 按候选顺序执行下载，首个源失败时自动切换至下一个备用源（如国内镜像站）。
+    nonisolated static func downloadWithFallback(
+        candidates: [(url: URL, source: ReleaseSource)],
+        downloader: @Sendable (URL, ReleaseSource) async throws -> URL,
+        onFallback: (@Sendable (ReleaseSource, Error) -> Void)? = nil
+    ) async throws -> (fileURL: URL, source: ReleaseSource) {
+        guard !candidates.isEmpty else {
+            throw NSError(domain: "GerbeePDFUpdate", code: -1, userInfo: [NSLocalizedDescriptionKey: "没有可用的下载地址"])
+        }
+        var lastError: Error?
+        for (idx, candidate) in candidates.enumerated() {
+            do {
+                let fileURL = try await downloader(candidate.url, candidate.source)
+                return (fileURL, candidate.source)
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    throw error
+                }
+                lastError = error
+                if idx + 1 < candidates.count {
+                    onFallback?(candidates[idx + 1].source, error)
+                }
+            }
+        }
+        throw lastError ?? NSError(domain: "GerbeePDFUpdate", code: -1, userInfo: [NSLocalizedDescriptionKey: "所有下载源均失败"])
+    }
+
+    /// 拉取期望的 SHA-256（支持 GitHub → 国内镜像站回退）。
+    nonisolated static func resolveExpectedSHA256(
+        for asset: UpdateInfo.Asset,
+        in info: UpdateInfo,
+        downloadedFrom: ReleaseSource,
+        dataLoader: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil
+    ) async -> String? {
+        guard let sumsAsset = info.assets.first(where: { $0.name.lowercased() == "sha256sums.txt" }) else {
+            return nil
+        }
+        var urls: [(URL, TimeInterval)] = []
+        if info.source == .github {
+            // 优先从 GitHub 获取官方校验文件（即使安装包来自镜像站，也优先拿 GitHub 校验值以增强可信度），失败则切镜像站
+            urls.append((sumsAsset.downloadURL, downloadedFrom == .mirror ? 5 : primaryTimeoutSeconds))
+            if let fb = sumsAsset.fallbackURL, fb != sumsAsset.downloadURL {
+                urls.append((fb, mirrorTimeoutSeconds))
+            }
+        } else {
+            urls.append((sumsAsset.downloadURL, mirrorTimeoutSeconds))
+        }
+
+        for (url, timeout) in urls {
+            var req = URLRequest(url: url)
+            req.setValue("GerbeePDF/\(GerbeePDFInfo.version)", forHTTPHeaderField: "User-Agent")
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.timeoutInterval = timeout
+            do {
+                let (data, resp): (Data, URLResponse)
+                if let dataLoader {
+                    (data, resp) = try await dataLoader(req)
+                } else {
+                    (data, resp) = try await performDataRequest(req, timeout: timeout)
+                }
+                if let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                   let text = String(data: data, encoding: .utf8),
+                   let expected = parseExpectedSHA256(from: text, assetName: asset.name) {
+                    return expected
+                }
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
+
+    /// 校验已下载文件的 SHA-256；镜像源强制要求校验值存在且匹配。
+    nonisolated static func verifyDownloadedFileSHA256(
+        fileURL: URL,
+        asset: UpdateInfo.Asset,
+        info: UpdateInfo,
+        downloadedFrom: ReleaseSource,
+        dataLoader: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil
+    ) async throws {
+        let expected = await resolveExpectedSHA256(
+            for: asset,
+            in: info,
+            downloadedFrom: downloadedFrom,
+            dataLoader: dataLoader
+        )
+        if let expected {
+            let actual = try await Task.detached(priority: .utility) {
+                try Self.fileSHA256(fileURL)
+            }.value
+            if actual != expected {
+                try? FileManager.default.removeItem(at: fileURL)
+                throw NSError(
+                    domain: "GerbeePDFUpdate",
+                    code: 1001,
+                    userInfo: [NSLocalizedDescriptionKey: "安装包 SHA-256 校验不匹配（文件可能损坏或被篡改），已取消安装。"]
+                )
+            }
+        } else if downloadedFrom == .mirror {
+            try? FileManager.default.removeItem(at: fileURL)
+            throw NSError(
+                domain: "GerbeePDFUpdate",
+                code: 1002,
+                userInfo: [NSLocalizedDescriptionKey: "无法获取镜像站安装包的 SHA-256 校验值，为保证安全已取消自动安装。"]
+            )
+        }
+    }
+
     /// 当前平台可用的 DMG 资产（优先 Universal）。
     static func preferredAsset(from info: UpdateInfo) -> UpdateInfo.Asset? {
         if let universal = info.assets.first(where: { $0.name.lowercased().contains("universal") && $0.name.lowercased().hasSuffix(".dmg") }) {
@@ -147,7 +392,7 @@ final class UpdateChecker: ObservableObject {
     }
 
     /// 从 SHA256SUMS.txt 文本中提取指定资产名的期望 SHA-256。
-    static func parseExpectedSHA256(from sumsText: String, assetName: String) -> String? {
+    nonisolated static func parseExpectedSHA256(from sumsText: String, assetName: String) -> String? {
         for rawLine in sumsText.split(whereSeparator: \.isNewline) {
             let parts = rawLine.trimmingCharacters(in: .whitespaces).split(whereSeparator: \.isWhitespace)
             guard parts.count >= 2 else { continue }
@@ -172,85 +417,130 @@ final class UpdateChecker: ObservableObject {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    /// 下载并自动覆盖安装更新包（带进度 + SHA-256 校验 + 签名校验 + 原子替换重启）。
+    private func downloadSingleURL(_ url: URL, source: ReleaseSource, info: UpdateInfo) async throws -> URL {
+        let timeout: TimeInterval = (source == .github) ? Self.primaryTimeoutSeconds : 30
+        let delegate = DownloadDelegate()
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = timeout
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        self.activeSession = session
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let gate = ContinuationGate()
+                delegate.onProgress = { [weak self] p in
+                    Task { @MainActor in
+                        if case .downloading(let i, _, let note) = self?.state {
+                            self?.state = .downloading(i, progress: p, note: note)
+                        }
+                    }
+                }
+                delegate.onFinish = { [weak self] result in
+                    guard gate.tryFinish() else {
+                        if case .success(let tmp) = result { try? FileManager.default.removeItem(at: tmp) }
+                        return
+                    }
+                    Task { @MainActor in
+                        if self?.activeSession === session {
+                            self?.activeSession = nil
+                            self?.activeDownloadTask = nil
+                        }
+                    }
+                    session.finishTasksAndInvalidate()
+                    switch result {
+                    case .success(let tmpURL):
+                        continuation.resume(returning: tmpURL)
+                    case .failure(let error):
+                        continuation.resume(throwing: error)
+                    }
+                }
+                var req = URLRequest(url: url)
+                req.setValue("GerbeePDF/\(GerbeePDFInfo.version)", forHTTPHeaderField: "User-Agent")
+                req.timeoutInterval = timeout
+                let task = session.downloadTask(with: req)
+                self.activeDownloadTask = task
+                task.resume()
+            }
+        } onCancel: {
+            Task { @MainActor in
+                self.activeDownloadTask?.cancel()
+                self.activeSession?.invalidateAndCancel()
+            }
+        }
+    }
+
+    /// 下载并自动覆盖安装更新包（GitHub 优先 + 10 秒超时/失败切国内镜像 + SHA-256 + 签名校验 + 原子替换重启）。
     func download(_ info: UpdateInfo) {
         guard let asset = Self.preferredAsset(from: info) else {
             state = .failed(message: "该 Release 没有可下载的安装包", manualURL: info.htmlURL)
             return
         }
-        downloadTask?.cancel()
-        session?.invalidateAndCancel()
-        state = .downloading(info, progress: 0)
+        cancelDownload()
+        let initialNote = info.source == .mirror
+            ? "正通过国内镜像站下载（下载并校验完成后将自动覆盖更新并重启）"
+            : "正从 GitHub 下载（10 秒超时或失败将自动切换至国内镜像站）"
+        state = .downloading(info, progress: 0, note: initialNote)
         // 关于页与设置页已内嵌 UpdateStatusSectionView，避免同窗口叠放兄弟 .sheet 造成 SwiftUI 弹窗冲突
         if !AppEnvironment.shared.showAbout && !AppEnvironment.shared.showSettings {
             showUpdateSheet = true
         }
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 60
-        let session = URLSession(configuration: config, delegate: downloadDelegate, delegateQueue: nil)
-        self.session = session
-        downloadDelegate.onProgress = { [weak self] p in
-            Task { @MainActor in
-                if case .downloading(let i, _) = self?.state {
-                    self?.state = .downloading(i, progress: p)
-                }
-            }
-        }
-        downloadDelegate.onFinish = { [weak self] result in
-            Task { @MainActor in
-                guard let self else { return }
-                self.session?.finishTasksAndInvalidate()
-                self.session = nil
-                self.downloadTask = nil
-                guard case .downloading = self.state else {
-                    if case .success(let tmp) = result { try? FileManager.default.removeItem(at: tmp) }
+
+        let candidates = Self.downloadCandidateList(for: asset, releaseSource: info.source)
+        downloadWorkTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let (tmpURL, downloadedFrom) = try await Self.downloadWithFallback(
+                    candidates: candidates,
+                    downloader: { url, source in
+                        try await self.downloadSingleURL(url, source: source, info: info)
+                    },
+                    onFallback: { nextSource, _ in
+                        Task { @MainActor in
+                            if case .downloading(let i, _, _) = self.state {
+                                self.state = .downloading(
+                                    i,
+                                    progress: 0,
+                                    note: "GitHub 下载超时或失败，已自动切换至\(nextSource.displayName)重新下载…"
+                                )
+                            }
+                        }
+                    }
+                )
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: tmpURL)
                     return
                 }
-                switch result {
-                case .success(let tmpURL):
-                    let dest = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?
-                        .appendingPathComponent("GerbeePDF-\(info.version).dmg") ?? tmpURL
-                    try? FileManager.default.removeItem(at: dest)
-                    let dmgURL: URL
-                    do {
-                        try FileManager.default.moveItem(at: tmpURL, to: dest)
-                        dmgURL = dest
-                    } catch {
-                        dmgURL = tmpURL
-                    }
-                    await self.verifyAndInstall(info: info, asset: asset, dmgURL: dmgURL)
-                case .failure(let error):
-                    if (error as? URLError)?.code == .cancelled { return }
-                    self.state = .failed(message: "下载失败：\(error.localizedDescription)", manualURL: info.htmlURL)
+                let dest = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?
+                    .appendingPathComponent("GerbeePDF-\(info.version).dmg") ?? tmpURL
+                try? FileManager.default.removeItem(at: dest)
+                let dmgURL: URL
+                do {
+                    try FileManager.default.moveItem(at: tmpURL, to: dest)
+                    dmgURL = dest
+                } catch {
+                    dmgURL = tmpURL
                 }
+                await self.verifyAndInstall(info: info, asset: asset, dmgURL: dmgURL, downloadedFrom: downloadedFrom)
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+                self.state = .failed(message: "下载失败：\(error.localizedDescription)", manualURL: GerbeePDFInfo.mirrorPageURL)
             }
         }
-        downloadDelegate.assetName = asset.name
-        downloadTask = session.downloadTask(with: asset.downloadURL)
-        downloadTask?.resume()
     }
 
-    private func verifyAndInstall(info: UpdateInfo, asset: UpdateInfo.Asset, dmgURL: URL) async {
-        // 1) 若存在 SHA256SUMS.txt 则先做完整性校验
-        state = .installing(info, message: "正在校验安装包完整性…")
-        if let sumsAsset = info.assets.first(where: { $0.name.lowercased() == "sha256sums.txt" }) {
-            do {
-                let (data, resp) = try await URLSession.shared.data(from: sumsAsset.downloadURL)
-                if let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                   let text = String(data: data, encoding: .utf8),
-                   let expected = Self.parseExpectedSHA256(from: text, assetName: asset.name) {
-                    let actual = try await Task.detached(priority: .utility) {
-                        try Self.fileSHA256(dmgURL)
-                    }.value
-                    if actual != expected {
-                        try? FileManager.default.removeItem(at: dmgURL)
-                        state = .failed(message: "安装包 SHA-256 校验不匹配（文件可能损坏或被篡改），已取消安装。", manualURL: info.htmlURL)
-                        return
-                    }
-                }
-            } catch {
-                // SHA256SUMS 拉取失败时不强行阻塞，但继续做签名校验
-            }
+    private func verifyAndInstall(info: UpdateInfo, asset: UpdateInfo.Asset, dmgURL: URL, downloadedFrom: ReleaseSource) async {
+        // 1) SHA-256 完整性校验（镜像源强制要求通过）
+        state = .installing(info, message: "正在校验安装包完整性（SHA-256）…")
+        do {
+            try await Self.verifyDownloadedFileSHA256(
+                fileURL: dmgURL,
+                asset: asset,
+                info: info,
+                downloadedFrom: downloadedFrom
+            )
+        } catch {
+            state = .failed(message: error.localizedDescription, manualURL: GerbeePDFInfo.mirrorPageURL)
+            return
         }
 
         // 2) 判断当前是否适合自动覆盖安装（必须是 .app bundle 且非 AppTranslocation / 非只读路径）
@@ -464,16 +754,31 @@ final class UpdateChecker: ObservableObject {
     }
 
     func cancelDownload() {
-        downloadTask?.cancel()
-        downloadTask = nil
-        session?.invalidateAndCancel()
-        session = nil
+        downloadWorkTask?.cancel()
+        downloadWorkTask = nil
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+        activeSession?.invalidateAndCancel()
+        activeSession = nil
         state = .idle
     }
 
     /// 打开手动下载地址。
     func openManualURL(_ url: URL) {
         NSWorkspace.shared.open(url)
+    }
+}
+
+private final class ContinuationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+
+    func tryFinish() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if finished { return false }
+        finished = true
+        return true
     }
 }
 

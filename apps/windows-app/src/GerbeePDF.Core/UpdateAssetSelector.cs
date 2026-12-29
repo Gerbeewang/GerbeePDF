@@ -2,7 +2,7 @@
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 namespace GerbeePDF.Core;
 
-public sealed record ReleaseAssetInfo(string Name, string DownloadUrl, long Size);
+public sealed record ReleaseAssetInfo(string Name, string DownloadUrl, long Size, string? FallbackDownloadUrl = null);
 
 /// <summary>
 /// Windows 端更新资产筛选与版本比较器：

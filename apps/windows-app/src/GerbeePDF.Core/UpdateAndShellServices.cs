@@ -12,6 +12,12 @@ using Microsoft.Win32;
 
 namespace GerbeePDF.Core;
 
+public enum UpdateReleaseSource
+{
+    GitHub,
+    Mirror
+}
+
 public sealed record UpdateCheckResult(
     bool HasUpdate,
     string CurrentVersion,
@@ -20,16 +26,24 @@ public sealed record UpdateCheckResult(
     string ReleasePageUrl,
     ReleaseAssetInfo? RecommendedAsset,
     bool IsPortableMode,
-    IReadOnlyList<ReleaseAssetInfo>? AllAssets = null);
+    IReadOnlyList<ReleaseAssetInfo>? AllAssets = null,
+    UpdateReleaseSource Source = UpdateReleaseSource.GitHub,
+    string? TagName = null);
+
+public sealed record DownloadAssetResult(string FilePath, UpdateReleaseSource Source);
 
 /// <summary>
-/// GitHub Releases 更新检查、下载校验与自动覆盖更新器（Issue #27）：
-/// - 检查后先弹出更新说明由用户决定是否下载；
-/// - 若 Release 含 SHA256SUMS.txt，下载后先校验 SHA-256；
+/// GitHub Releases 更新检查、下载校验与自动覆盖更新器（Issue #27 + 白名单镜像自动回退）：
+/// - 优先连接 GitHub Releases API（10 秒超时）；超时或失败自动切至国内镜像站；
+/// - 下载安装包优先 GitHub（10 秒连接/首包超时或失败自动切至国内镜像站）；
+/// - 下载后校验 SHA-256（镜像源强制要求 SHA-256 校验通过）；
 /// - 安装版静默运行 Setup.exe 自动覆盖并重启；便携版解压后通过独立 PowerShell 脚本替换并重启（保留 .portable 与配置）。
 /// </summary>
 public static class UpdateCheckerService
 {
+    public static readonly TimeSpan PrimaryTimeout = TimeSpan.FromSeconds(10);
+    public static readonly TimeSpan MirrorTimeout = TimeSpan.FromSeconds(10);
+
     private static readonly HttpClient Http = CreateHttpClient();
 
     private static HttpClient CreateHttpClient()
@@ -40,11 +54,101 @@ public static class UpdateCheckerService
         return c;
     }
 
-    public static async Task<UpdateCheckResult> CheckForUpdateAsync(CancellationToken ct = default)
+    public static string BuildMirrorAssetUrl(
+        string tagName,
+        string assetName,
+        string mirrorBaseUrl = GerbeeAppInfo.MirrorBaseUrl,
+        string owner = GerbeeAppInfo.GithubOwner,
+        string repo = GerbeeAppInfo.GithubRepo)
+    {
+        var trimmed = mirrorBaseUrl.TrimEnd('/');
+        var encodedTag = Uri.EscapeDataString(tagName);
+        var encodedAsset = Uri.EscapeDataString(assetName);
+        return $"{trimmed}/{owner}/{repo}/releases/{encodedTag}/{encodedAsset}";
+    }
+
+    public static IReadOnlyList<(string Url, UpdateReleaseSource Source)> BuildDownloadCandidates(
+        ReleaseAssetInfo asset,
+        UpdateReleaseSource releaseSource)
+    {
+        if (releaseSource == UpdateReleaseSource.Mirror)
+        {
+            return [(asset.DownloadUrl, UpdateReleaseSource.Mirror)];
+        }
+
+        var list = new List<(string Url, UpdateReleaseSource Source)>
+        {
+            (asset.DownloadUrl, UpdateReleaseSource.GitHub)
+        };
+        if (!string.IsNullOrWhiteSpace(asset.FallbackDownloadUrl) &&
+            !string.Equals(asset.FallbackDownloadUrl, asset.DownloadUrl, StringComparison.OrdinalIgnoreCase))
+        {
+            list.Add((asset.FallbackDownloadUrl, UpdateReleaseSource.Mirror));
+        }
+
+        return list;
+    }
+
+    public static async Task<UpdateCheckResult> CheckForUpdateAsync(
+        CancellationToken ct = default,
+        HttpClient? httpClient = null,
+        string? primaryApiUrl = null,
+        string? mirrorApiUrl = null,
+        string? mirrorBaseUrl = null,
+        TimeSpan? primaryTimeout = null,
+        TimeSpan? mirrorTimeout = null)
+    {
+        var client = httpClient ?? Http;
+        var primary = string.IsNullOrWhiteSpace(primaryApiUrl) ? GerbeeAppInfo.ReleasesApiUrl : primaryApiUrl;
+        var mirror = string.IsNullOrWhiteSpace(mirrorApiUrl) ? GerbeeAppInfo.MirrorReleasesApiUrl : mirrorApiUrl;
+        var mBase = string.IsNullOrWhiteSpace(mirrorBaseUrl) ? GerbeeAppInfo.MirrorBaseUrl : mirrorBaseUrl;
+        var ghTimeout = primaryTimeout ?? PrimaryTimeout;
+        var mTimeout = mirrorTimeout ?? MirrorTimeout;
+
+        Exception? primaryError = null;
+        try
+        {
+            return await FetchReleaseFromUrlAsync(client, primary, UpdateReleaseSource.GitHub, mBase, ghTimeout, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            primaryError = ex;
+        }
+
+        try
+        {
+            return await FetchReleaseFromUrlAsync(client, mirror, UpdateReleaseSource.Mirror, mBase, mTimeout, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception mirrorError)
+        {
+            throw new InvalidOperationException(
+                $"GitHub 连接失败（{primaryError?.Message}），备用国内镜像站也无法访问（{mirrorError.Message}）",
+                mirrorError);
+        }
+    }
+
+    private static async Task<UpdateCheckResult> FetchReleaseFromUrlAsync(
+        HttpClient client,
+        string apiUrl,
+        UpdateReleaseSource source,
+        string mirrorBaseUrl,
+        TimeSpan timeout,
+        CancellationToken ct)
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(TimeSpan.FromSeconds(25));
-        using var resp = await Http.GetAsync(GerbeeAppInfo.ReleasesApiUrl, cts.Token);
+        cts.CancelAfter(timeout);
+        using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+        req.Headers.UserAgent.TryParseAdd($"GerbeePDF-Windows/{GerbeeAppInfo.Version}");
+        req.Headers.Accept.TryParseAdd("application/vnd.github+json");
+        using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
         resp.EnsureSuccessStatusCode();
         await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token);
         using var json = await JsonDocument.ParseAsync(stream, cancellationToken: cts.Token);
@@ -52,7 +156,8 @@ public static class UpdateCheckerService
         var root = json.RootElement;
         var tag = root.TryGetProperty("tag_name", out var t) ? t.GetString() ?? "" : "";
         var body = root.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
-        var htmlUrl = root.TryGetProperty("html_url", out var h) ? h.GetString() ?? GerbeeAppInfo.ReleasesUrl : GerbeeAppInfo.ReleasesUrl;
+        var defaultPage = source == UpdateReleaseSource.Mirror ? GerbeeAppInfo.MirrorPageUrl : GerbeeAppInfo.ReleasesUrl;
+        var htmlUrl = root.TryGetProperty("html_url", out var h) ? h.GetString() ?? defaultPage : defaultPage;
 
         var assets = new List<ReleaseAssetInfo>();
         if (root.TryGetProperty("assets", out var arr) && arr.ValueKind == JsonValueKind.Array)
@@ -64,7 +169,17 @@ public static class UpdateCheckerService
                 var size = item.TryGetProperty("size", out var s) && s.TryGetInt64(out var sz) ? sz : 0L;
                 if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(url))
                 {
-                    assets.Add(new ReleaseAssetInfo(name, url, size));
+                    string? fallback = null;
+                    if (source == UpdateReleaseSource.GitHub && !string.IsNullOrWhiteSpace(tag))
+                    {
+                        var candidate = BuildMirrorAssetUrl(tag, name, mirrorBaseUrl);
+                        if (!string.Equals(candidate, url, StringComparison.OrdinalIgnoreCase))
+                        {
+                            fallback = candidate;
+                        }
+                    }
+
+                    assets.Add(new ReleaseAssetInfo(name, url, size, fallback));
                 }
             }
         }
@@ -75,7 +190,7 @@ public static class UpdateCheckerService
         var isPortable = GerbeeAppInfo.IsPortableMode();
         var preferred = UpdateAssetSelector.SelectPreferredWindowsAsset(assets, isPortable);
 
-        return new UpdateCheckResult(hasUpdate, current, latest, body, htmlUrl, preferred, isPortable, assets);
+        return new UpdateCheckResult(hasUpdate, current, latest, body, htmlUrl, preferred, isPortable, assets, source, tag);
     }
 
     public static string? ParseExpectedSha256(string sumsText, string assetName)
@@ -96,21 +211,70 @@ public static class UpdateCheckerService
         return null;
     }
 
-    public static async Task VerifySha256IfAvailableAsync(UpdateCheckResult check, ReleaseAssetInfo asset, string filePath, CancellationToken ct = default)
+    public static async Task VerifySha256IfAvailableAsync(
+        UpdateCheckResult check,
+        ReleaseAssetInfo asset,
+        string filePath,
+        UpdateReleaseSource downloadedFrom = UpdateReleaseSource.GitHub,
+        CancellationToken ct = default,
+        HttpClient? httpClient = null)
     {
+        var client = httpClient ?? Http;
         var sumsAsset = check.AllAssets?.FirstOrDefault(a => a.Name.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase));
-        if (sumsAsset is null) return;
-        string sumsText;
-        try
-        {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(20));
-            sumsText = await Http.GetStringAsync(sumsAsset.DownloadUrl, cts.Token);
-        }
-        catch { return; }
+        string? expected = null;
 
-        var expected = ParseExpectedSha256(sumsText, asset.Name);
-        if (expected is null) return;
+        if (sumsAsset is not null)
+        {
+            var sumsUrls = new List<(string Url, TimeSpan Timeout)>();
+            if (check.Source == UpdateReleaseSource.GitHub)
+            {
+                sumsUrls.Add((sumsAsset.DownloadUrl, downloadedFrom == UpdateReleaseSource.Mirror ? TimeSpan.FromSeconds(5) : PrimaryTimeout));
+                if (!string.IsNullOrWhiteSpace(sumsAsset.FallbackDownloadUrl) &&
+                    !string.Equals(sumsAsset.FallbackDownloadUrl, sumsAsset.DownloadUrl, StringComparison.OrdinalIgnoreCase))
+                {
+                    sumsUrls.Add((sumsAsset.FallbackDownloadUrl, MirrorTimeout));
+                }
+            }
+            else
+            {
+                sumsUrls.Add((sumsAsset.DownloadUrl, MirrorTimeout));
+            }
+
+            foreach (var (url, timeout) in sumsUrls)
+            {
+                try
+                {
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    cts.CancelAfter(timeout);
+                    var sumsText = await client.GetStringAsync(url, cts.Token);
+                    var parsed = ParseExpectedSha256(sumsText, asset.Name);
+                    if (!string.IsNullOrEmpty(parsed))
+                    {
+                        expected = parsed;
+                        break;
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // Try next candidate
+                }
+            }
+        }
+
+        if (expected is null)
+        {
+            if (downloadedFrom == UpdateReleaseSource.Mirror)
+            {
+                try { File.Delete(filePath); } catch { }
+                throw new InvalidOperationException("无法获取镜像站安装包的 SHA-256 校验值，为保证安全已取消自动更新。");
+            }
+            return;
+        }
+
         await using var fs = File.OpenRead(filePath);
         var actual = Convert.ToHexString(await SHA256.HashDataAsync(fs, ct)).ToLowerInvariant();
         if (!string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
@@ -120,35 +284,115 @@ public static class UpdateCheckerService
         }
     }
 
+    public static async Task<DownloadAssetResult> DownloadAssetWithFallbackAsync(
+        UpdateCheckResult check,
+        ReleaseAssetInfo asset,
+        string destinationDirectory,
+        Action<double>? progress = null,
+        Action<string>? statusCallback = null,
+        CancellationToken ct = default,
+        HttpClient? httpClient = null,
+        TimeSpan? githubTimeout = null,
+        TimeSpan? mirrorTimeout = null)
+    {
+        var client = httpClient ?? Http;
+        var candidates = BuildDownloadCandidates(asset, check.Source);
+        var ghWait = githubTimeout ?? PrimaryTimeout;
+        var mirrorWait = mirrorTimeout ?? TimeSpan.FromSeconds(30);
+
+        Exception? lastError = null;
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            var (url, source) = candidates[i];
+            var wait = source == UpdateReleaseSource.GitHub ? ghWait : mirrorWait;
+            try
+            {
+                if (i == 0 && source == UpdateReleaseSource.Mirror)
+                {
+                    statusCallback?.Invoke($"正在通过国内镜像站下载 {asset.Name}…");
+                }
+                var saved = await DownloadSingleUrlAsync(client, url, asset.Name, asset.Size, destinationDirectory, wait, progress, ct);
+                return new DownloadAssetResult(saved, source);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                if (i + 1 < candidates.Count)
+                {
+                    progress?.Invoke(0.0);
+                    statusCallback?.Invoke($"GitHub 下载超时或失败，已自动切换至国内镜像站重新下载 {asset.Name}…");
+                }
+            }
+        }
+
+        throw new InvalidOperationException($"下载安装包失败：{lastError?.Message}", lastError);
+    }
+
     public static async Task<string> DownloadAssetAsync(
         ReleaseAssetInfo asset,
         string destinationDirectory,
         Action<double>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        HttpClient? httpClient = null)
+    {
+        var client = httpClient ?? Http;
+        return await DownloadSingleUrlAsync(client, asset.DownloadUrl, asset.Name, asset.Size, destinationDirectory, TimeSpan.FromSeconds(30), progress, ct);
+    }
+
+    private static async Task<string> DownloadSingleUrlAsync(
+        HttpClient client,
+        string url,
+        string assetName,
+        long fallbackSize,
+        string destinationDirectory,
+        TimeSpan idleTimeout,
+        Action<double>? progress,
+        CancellationToken ct)
     {
         Directory.CreateDirectory(destinationDirectory);
-        var target = Path.Combine(destinationDirectory, asset.Name);
-        using var resp = await Http.GetAsync(asset.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct);
-        resp.EnsureSuccessStatusCode();
-
-        var total = resp.Content.Headers.ContentLength ?? asset.Size;
-        await using var input = await resp.Content.ReadAsStreamAsync(ct);
-        await using var output = File.Create(target);
-        var buffer = new byte[81920];
-        long readTotal = 0;
-        int read;
-        while ((read = await input.ReadAsync(buffer, ct)) > 0)
+        var target = Path.Combine(destinationDirectory, assetName);
+        var tempPath = target + $".part-{Guid.NewGuid():N}";
+        try
         {
-            await output.WriteAsync(buffer.AsMemory(0, read), ct);
-            readTotal += read;
-            if (total > 0)
-            {
-                progress?.Invoke(Math.Clamp((double)readTotal / total, 0.0, 1.0));
-            }
-        }
+            using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            headerCts.CancelAfter(idleTimeout);
+            using var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, headerCts.Token);
+            resp.EnsureSuccessStatusCode();
 
-        progress?.Invoke(1.0);
-        return target;
+            var total = resp.Content.Headers.ContentLength ?? fallbackSize;
+            await using (var input = await resp.Content.ReadAsStreamAsync(headerCts.Token))
+            await using (var output = File.Create(tempPath))
+            {
+                var buffer = new byte[81920];
+                long readTotal = 0;
+                while (true)
+                {
+                    using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    readCts.CancelAfter(idleTimeout);
+                    var read = await input.ReadAsync(buffer, readCts.Token);
+                    if (read <= 0) break;
+                    await output.WriteAsync(buffer.AsMemory(0, read), ct);
+                    readTotal += read;
+                    if (total > 0)
+                    {
+                        progress?.Invoke(Math.Clamp((double)readTotal / total, 0.0, 1.0));
+                    }
+                }
+            }
+
+            File.Move(tempPath, target, overwrite: true);
+            progress?.Invoke(1.0);
+            return target;
+        }
+        catch
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            throw;
+        }
     }
 
     /// <summary>启动自动覆盖更新（安装版：静默运行 Inno Setup；便携版：后台 PowerShell 脚本替换并重启）。</summary>

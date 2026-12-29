@@ -811,24 +811,25 @@ internal static class SettingsAndAboutDialogs
 
         var checkBtn = WinUiControls.MakeSecondaryButton("检查更新", async (_, _) =>
         {
-            updStatus.Text = "正在连接 GitHub Releases 检查最新版本…";
+            updStatus.Text = "正在检查最新版本（优先 GitHub，10 秒超时自动切国内镜像站）…";
             downloadBtn.IsEnabled = false;
             try
             {
                 lastCheck = await UpdateCheckerService.CheckForUpdateAsync();
+                var sourceTag = lastCheck.Source == UpdateReleaseSource.Mirror ? "（来自国内镜像站）" : "";
                 if (lastCheck.HasUpdate)
                 {
                     var assetText = lastCheck.RecommendedAsset is not null
                         ? $"{lastCheck.RecommendedAsset.Name} ({ByteSizeFormatter.Format(lastCheck.RecommendedAsset.Size)})"
                         : "请前往 Releases 页面手动下载";
-                    updStatus.Text = $"发现新版本 v{lastCheck.LatestVersion}！（推荐资产：{assetText}）";
+                    updStatus.Text = $"发现新版本 v{lastCheck.LatestVersion}{sourceTag}！（推荐资产：{assetText}）";
                     updNotes.Text = string.IsNullOrWhiteSpace(lastCheck.ReleaseNotes) ? "(无更新说明)" : lastCheck.ReleaseNotes;
                     downloadBtn.IsEnabled = true;
                     ShowUpdateNotesDialog(win, lastCheck);
                 }
                 else
                 {
-                    updStatus.Text = $"当前已是最新版本 v{lastCheck.CurrentVersion}（线上最新 v{lastCheck.LatestVersion}）。";
+                    updStatus.Text = $"当前已是最新版本 v{lastCheck.CurrentVersion}（线上最新 v{lastCheck.LatestVersion}{sourceTag}）。";
                     updNotes.Text = string.IsNullOrWhiteSpace(lastCheck.ReleaseNotes) ? "(无更新说明)" : lastCheck.ReleaseNotes;
                 }
             }
@@ -1413,20 +1414,32 @@ v1.3.2 — v0.1.0
         var asset = check.RecommendedAsset;
         progress.Visibility = Visibility.Visible;
         progress.Value = 0;
-        statusText.Text = $"正在下载 {asset.Name}…";
+        var sourceLabel = check.Source == UpdateReleaseSource.Mirror ? "国内镜像站" : "GitHub";
+        statusText.Text = $"正在从 {sourceLabel} 下载 {asset.Name}…";
         try
         {
             var dlDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "GerbeePDF-Updates");
-            var saved = await UpdateCheckerService.DownloadAssetAsync(asset, dlDir, p =>
-                win.Dispatcher.BeginInvoke(() =>
+            var activePrefix = $"正在从 {sourceLabel} 下载 {asset.Name}";
+            var downloaded = await UpdateCheckerService.DownloadAssetWithFallbackAsync(
+                check,
+                asset,
+                dlDir,
+                progress: p => win.Dispatcher.BeginInvoke(() =>
                 {
                     progress.Value = p * 100;
-                    statusText.Text = $"正在下载 {asset.Name}… {(int)Math.Round(p * 100)}%";
+                    statusText.Text = $"{activePrefix}… {(int)Math.Round(p * 100)}%";
+                }),
+                statusCallback: msg => win.Dispatcher.BeginInvoke(() =>
+                {
+                    activePrefix = msg.Contains("国内镜像站", StringComparison.Ordinal)
+                        ? $"正在通过国内镜像站下载 {asset.Name}"
+                        : activePrefix;
+                    statusText.Text = msg;
                 }));
             statusText.Text = "正在校验安装包完整性（SHA-256）…";
-            await UpdateCheckerService.VerifySha256IfAvailableAsync(check, asset, saved);
+            await UpdateCheckerService.VerifySha256IfAvailableAsync(check, asset, downloaded.FilePath, downloaded.Source);
             statusText.Text = "校验通过，即将重启并自动覆盖更新…";
-            UpdateCheckerService.LaunchAutoInstall(saved, check.IsPortableMode);
+            UpdateCheckerService.LaunchAutoInstall(downloaded.FilePath, check.IsPortableMode);
             await Task.Delay(300);
             Application.Current.Shutdown();
             return true;
