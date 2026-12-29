@@ -243,6 +243,87 @@ public sealed class AIDocumentAndRouterTests : IDisposable
         Assert.Equal(0, cites[0].PageIndex);
     }
 
+    [Fact]
+    public async Task DirectPdfUpload_And_NoExtractiveFallbackOnApiFailure()
+    {
+        // 1) 错误识别与内容块解析
+        Assert.True(AiEngineRouter.LooksLikeFileUnsupported(400, "{\"error\":{\"message\":\"unknown variant `file`, expected `text`\"}}"));
+        Assert.True(AiEngineRouter.LooksLikeFileUnsupported(422, "messages[1].content must be a string"));
+        Assert.False(AiEngineRouter.LooksLikeFileUnsupported(401, "Invalid API key"));
+        Assert.False(AiEngineRouter.LooksLikeFileUnsupported(429, "Rate limit exceeded for file upload"));
+        Assert.True(AiEngineRouter.IsReasoningModel("gpt-5"));
+        Assert.Equal("段落一\n段落二", AiEngineRouter.ParseChatContent("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"段落一\"},{\"type\":\"text\",\"text\":\"段落二\"}]}}]}"));
+        Assert.Equal("思考结论", AiEngineRouter.ParseChatContent("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"思考结论\"}}]}"));
+        Assert.Equal("余额不足", AiEngineRouter.ExtractErrorMessage("{\"error\":{\"message\":\"余额不足\"}}"));
+
+        // 2) 在线 API 失败绝不静默退回本地抽取式兜底
+        var store = AiProviderStore.Shared;
+        var bad = new AiApiProvider { Name = "BrokenApiTest", BaseUrl = "http://127.0.0.1:1/v1", ModelId = "m" };
+        store.UpsertProvider(bad, "sk-bad");
+        store.ConfirmUpload(bad.Id);
+        try
+        {
+            var badAns = await AiDocumentSummarizer.AnswerDocumentAsync("营收多少？", "【第 1 页】\n2026 年营收 1234 万元。", "年报", AiPreference.Api, bad.Id);
+            Assert.True(badAns.IsError);
+            Assert.Equal(AiEngineKind.ExternalApi, badAns.Engine);
+            Assert.False(badAns.Grounded);
+
+            var badSum = await AiDocumentSummarizer.SummarizeDocumentAsync("【第 1 页】\n2026 年营收 1234 万元。", "年报", 1, AiPreference.Api, bad.Id);
+            Assert.False(string.IsNullOrWhiteSpace(badSum.ErrorMessage));
+            Assert.Equal(AiEngineKind.ExternalApi, badSum.Engine);
+        }
+        finally
+        {
+            store.DeleteProvider(bad.Id);
+        }
+
+        // 3) 直传 PDF 原件端到端测试（不提取文本、不 OCR）
+        var port = GetFreePort();
+        using var listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        var serverTask = Task.Run(async () =>
+        {
+            var ctx = await listener.GetContextAsync();
+            var body = new StreamReader(ctx.Request.InputStream, Encoding.UTF8).ReadToEnd();
+            using var doc = JsonDocument.Parse(body);
+            var msgs = doc.RootElement.GetProperty("messages");
+            var lastContent = msgs[msgs.GetArrayLength() - 1].GetProperty("content");
+            string fname = "", prompt = "";
+            foreach (var part in lastContent.EnumerateArray())
+            {
+                var t = part.GetProperty("type").GetString();
+                if (t == "file") fname = part.GetProperty("file").GetProperty("filename").GetString() ?? "";
+                else if (t == "text") prompt = part.GetProperty("text").GetString() ?? "";
+            }
+            var reply = JsonSerializer.Serialize(new { choices = new[] { new { message = new { role = "assistant", content = $"PDF_OK:{fname} PROMPT:{prompt} [第1页]" } } } });
+            var bytes = Encoding.UTF8.GetBytes(reply);
+            ctx.Response.ContentType = "application/json";
+            ctx.Response.ContentLength64 = bytes.Length;
+            await ctx.Response.OutputStream.WriteAsync(bytes);
+            ctx.Response.Close();
+        });
+
+        var okProv = new AiApiProvider { Name = "PdfMockWin", BaseUrl = $"http://127.0.0.1:{port}/v1", ModelId = "gpt-4.1" };
+        store.UpsertProvider(okProv, "sk-ok");
+        store.ConfirmUpload(okProv.Id);
+        try
+        {
+            var pdf = new AiPdfAttachment("report.pdf", Encoding.UTF8.GetBytes("%PDF-1.4\nfake"));
+            var ans = await AiDocumentSummarizer.AnswerDocumentAsync("请分析这份PDF", "", "report",
+                AiPreference.Api, okProv.Id, totalPageCount: 2, pdfAttachment: pdf);
+            Assert.False(ans.IsError, ans.Answer);
+            Assert.Equal(AiEngineKind.ExternalApi, ans.Engine);
+            Assert.Contains("PDF_OK:report.pdf", ans.Answer);
+            Assert.Contains("PROMPT:请分析这份PDF", ans.Answer);
+        }
+        finally
+        {
+            store.DeleteProvider(okProv.Id);
+        }
+        await serverTask;
+    }
+
     private static int GetFreePort()
     {
         var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);

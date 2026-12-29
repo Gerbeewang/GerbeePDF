@@ -8,20 +8,36 @@ using System.Text.RegularExpressions;
 
 namespace GerbeePDF.Core;
 
-/// <summary>统一生成请求 / 结果（与 macOS AIEngineRouter 对齐，支持多模态 JPEG 图片直传视觉 API）。</summary>
+/// <summary>直接上传给在线 API 的 PDF 原件附件（base64 内联 type: "file"）。</summary>
+public sealed record AiPdfAttachment(string FileName, byte[] Data)
+{
+    public const int MaxDirectUploadBytes = 20 * 1024 * 1024;
+}
+
+/// <summary>多轮对话消息。</summary>
+public sealed record AiChatMessage(string Role, string Content);
+
+/// <summary>统一生成请求 / 结果（与 macOS AIEngineRouter 对齐，支持 PDF 原件直传与多模态 JPEG 图片直传）。</summary>
 public sealed record AiGenerateRequest(
     string System,
     string User,
     double Temperature = 0.2,
     int MaxTokens = 2048,
     Guid? ProviderId = null,
-    IReadOnlyList<byte[]>? Images = null);
+    IReadOnlyList<byte[]>? Images = null,
+    AiPdfAttachment? PdfAttachment = null,
+    IReadOnlyList<AiChatMessage>? History = null);
 
 public sealed record AiGenerateResult(string Text, AiEngineKindWin Engine);
 
 public class AiEngineException : PdfEngineException
 {
     public AiEngineException(string message) : base(message) { }
+}
+
+public sealed class AiFileUploadUnsupportedException : AiEngineException
+{
+    public AiFileUploadUnsupportedException(string message) : base(message) { }
 }
 
 public sealed class AiVisionUnsupportedException : AiEngineException
@@ -89,6 +105,11 @@ public static class AiEngineRouter
                     return new AiGenerateResult(text, AiEngineKindWin.ExternalApi);
                 }
             }
+            catch (AiFileUploadUnsupportedException fe)
+            {
+                onError?.Invoke(fe.Message);
+                throw;
+            }
             catch (AiVisionUnsupportedException ve)
             {
                 onError?.Invoke(ve.Message);
@@ -127,7 +148,46 @@ public static class AiEngineRouter
         _ => "extractive"
     };
 
-    /// <summary>OpenAI 推理系列模型（o1 / o3 / o4）要求 max_completion_tokens 且通常不支持自定义 temperature。</summary>
+    /// <summary>从常见 OpenAI 兼容错误 JSON 中提取人类可读错误消息。</summary>
+    public static string ExtractErrorMessage(string body)
+    {
+        if (!string.IsNullOrWhiteSpace(body))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("error", out var err))
+                {
+                    if (err.ValueKind == JsonValueKind.Object && err.TryGetProperty("message", out var em) && em.ValueKind == JsonValueKind.String)
+                    {
+                        var s = em.GetString() ?? "";
+                        if (s.Length > 0) return s.Length > 300 ? s[..300] : s;
+                    }
+                    if (err.ValueKind == JsonValueKind.String)
+                    {
+                        var s = err.GetString() ?? "";
+                        if (s.Length > 0) return s.Length > 300 ? s[..300] : s;
+                    }
+                }
+                if (root.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String)
+                {
+                    var s = m.GetString() ?? "";
+                    if (s.Length > 0) return s.Length > 300 ? s[..300] : s;
+                }
+                if (root.TryGetProperty("detail", out var d) && d.ValueKind == JsonValueKind.String)
+                {
+                    var s = d.GetString() ?? "";
+                    if (s.Length > 0) return s.Length > 300 ? s[..300] : s;
+                }
+            }
+            catch { }
+        }
+        var trimmed = (body ?? "").Trim();
+        return trimmed.Length == 0 ? "无详细信息" : (trimmed.Length > 240 ? trimmed[..240] : trimmed);
+    }
+
+    /// <summary>OpenAI 推理系列模型（o1 / o3 / o4 / gpt-5）要求 max_completion_tokens 且通常不支持自定义 temperature。</summary>
     public static bool IsReasoningModel(string model)
     {
         var lower = (model ?? "").Trim().ToLowerInvariant();
@@ -135,7 +195,41 @@ public static class AiEngineRouter
         var name = slash >= 0 ? lower[(slash + 1)..] : lower;
         return name.StartsWith("o1", StringComparison.Ordinal)
             || name.StartsWith("o3", StringComparison.Ordinal)
-            || name.StartsWith("o4", StringComparison.Ordinal);
+            || name.StartsWith("o4", StringComparison.Ordinal)
+            || name.StartsWith("gpt-5", StringComparison.Ordinal);
+    }
+
+    /// <summary>判断 HTTP 错误体是否表明当前服务商/模型不支持直接传 type: "file" PDF 原件。</summary>
+    public static bool LooksLikeFileUnsupported(int statusCode, string body)
+    {
+        if (statusCode is not (400 or 415 or 422 or 500)) return false;
+        var lower = (body ?? "").ToLowerInvariant();
+        if (lower.Contains("api key") || lower.Contains("unauthorized") || lower.Contains("insufficient")
+            || lower.Contains("quota") || lower.Contains("rate limit") || lower.Contains("balance"))
+            return false;
+        var hasFile = lower.Contains("file") || lower.Contains("pdf") || lower.Contains("file_data")
+            || lower.Contains("content must be a string") || lower.Contains("expected a string")
+            || lower.Contains("expected string") || lower.Contains("unknown variant")
+            || lower.Contains("content part") || lower.Contains("content_type")
+            || lower.Contains("messages[") || lower.Contains("messages.")
+            || lower.Contains("deserialize") || lower.Contains("unmarshal")
+            || lower.Contains("multimodal") || lower.Contains("text-only");
+        var hasReject = lower.Contains("not support") || lower.Contains("unsupported")
+            || lower.Contains("invalid") || lower.Contains("unknown") || lower.Contains("unrecognized")
+            || lower.Contains("expected string") || lower.Contains("expected a string")
+            || lower.Contains("must be a string") || lower.Contains("not allowed")
+            || lower.Contains("does not support") || lower.Contains("cannot process")
+            || lower.Contains("only support") || lower.Contains("text-only")
+            || lower.Contains("failed to parse") || lower.Contains("deserialize")
+            || lower.Contains("unmarshal") || lower.Contains("not implemented")
+            || lower.Contains("bad request");
+        if (statusCode == 500)
+        {
+            return (lower.Contains("file") || lower.Contains("pdf") || lower.Contains("unknown variant")
+                    || lower.Contains("content must be a string") || lower.Contains("expected string"))
+                && hasReject;
+        }
+        return hasFile && hasReject;
     }
 
     public static bool LooksLikeVisionUnsupported(int statusCode, string body)
@@ -143,10 +237,12 @@ public static class AiEngineRouter
         if (statusCode is not (400 or 422)) return false;
         var lower = (body ?? "").ToLowerInvariant();
         var hasImage = lower.Contains("image") || lower.Contains("vision") || lower.Contains("multimodal")
-            || lower.Contains("image_url") || lower.Contains("content must be a string");
+            || lower.Contains("image_url") || lower.Contains("content must be a string")
+            || lower.Contains("expected string") || lower.Contains("unknown variant");
         var hasReject = lower.Contains("not support") || lower.Contains("unsupported") || lower.Contains("invalid")
             || lower.Contains("expected string") || lower.Contains("not allowed") || lower.Contains("cannot process")
-            || lower.Contains("only support") || lower.Contains("text-only") || lower.Contains("multi_modal");
+            || lower.Contains("only support") || lower.Contains("text-only") || lower.Contains("multi_modal")
+            || lower.Contains("unknown variant") || lower.Contains("must be a string");
         return hasImage && hasReject;
     }
 
@@ -159,28 +255,47 @@ public static class AiEngineRouter
         var key = store.GetApiKey(provider.Id);
         if (string.IsNullOrEmpty(key) && !provider.IsKeyOptional()) throw new AiEngineException("尚未配置 API Key");
         // R7-02：尊重 API 配置中用户设定的温度与最大 tokens（请求值仅作上限）。
-        var maxTokens = provider.MaxTokens > 0 ? Math.Min(request.MaxTokens, provider.MaxTokens) : request.MaxTokens;
+        var maxTokens = provider.MaxTokens > 0 ? Math.Min(request.MaxTokens, Math.Max(64, provider.MaxTokens)) : request.MaxTokens;
         return await CallOpenAiCompatibleAsync(provider, key, request.System, request.User,
-            provider.Temperature, maxTokens, ct, images: request.Images);
+            provider.Temperature, maxTokens, ct, images: request.Images,
+            pdfAttachment: request.PdfAttachment, history: request.History);
     }
 
     public static async Task<string> CallOpenAiCompatibleAsync(AiApiProvider cfg, string apiKey,
         string systemPrompt, string userPrompt, double temperature = 0.2, int maxTokens = 2048,
-        CancellationToken ct = default, string? baseUrlOverride = null, IReadOnlyList<byte[]>? images = null)
+        CancellationToken ct = default, string? baseUrlOverride = null, IReadOnlyList<byte[]>? images = null,
+        AiPdfAttachment? pdfAttachment = null, IReadOnlyList<AiChatMessage>? history = null)
     {
         var endpoint = (baseUrlOverride ?? cfg.Endpoint()).Trim();
         if (endpoint.Length == 0) throw new AiEngineException("API 地址无效");
         object userContent;
-        if (images is { Count: > 0 })
+        if (pdfAttachment is not null || images is { Count: > 0 })
         {
-            var parts = new List<object> { new { type = "text", text = userPrompt } };
-            foreach (var img in images)
+            var parts = new List<object>();
+            if (pdfAttachment is not null)
             {
+                var safeName = string.IsNullOrWhiteSpace(pdfAttachment.FileName) ? "document.pdf" : pdfAttachment.FileName.Trim();
                 parts.Add(new
                 {
-                    type = "image_url",
-                    image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(img) }
+                    type = "file",
+                    file = new
+                    {
+                        filename = safeName,
+                        file_data = "data:application/pdf;base64," + Convert.ToBase64String(pdfAttachment.Data)
+                    }
                 });
+            }
+            parts.Add(new { type = "text", text = userPrompt });
+            if (images is { Count: > 0 })
+            {
+                foreach (var img in images)
+                {
+                    parts.Add(new
+                    {
+                        type = "image_url",
+                        image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(img) }
+                    });
+                }
             }
             userContent = parts;
         }
@@ -189,15 +304,27 @@ public static class AiEngineRouter
             userContent = userPrompt;
         }
 
+        var messages = new List<object>
+        {
+            new { role = "system", content = systemPrompt }
+        };
+        if (history is { Count: > 0 })
+        {
+            foreach (var h in history)
+            {
+                var c = (h.Content ?? "").Trim();
+                if (c.Length == 0) continue;
+                var role = string.Equals(h.Role, "assistant", StringComparison.OrdinalIgnoreCase) ? "assistant" : "user";
+                messages.Add(new { role, content = c });
+            }
+        }
+        messages.Add(new { role = "user", content = userContent });
+
         var payload = new Dictionary<string, object>
         {
             ["model"] = cfg.ModelId,
             ["stream"] = false,
-            ["messages"] = new object[]
-            {
-                new { role = "system", content = systemPrompt },
-                new { role = "user", content = userContent }
-            }
+            ["messages"] = messages
         };
         if (IsReasoningModel(cfg.ModelId))
         {
@@ -210,7 +337,8 @@ public static class AiEngineRouter
         }
 
         var imageCount = images?.Count ?? 0;
-        var timeoutSeconds = Math.Clamp(60 + (systemPrompt.Length + userPrompt.Length) / 200.0 + maxTokens / 4.0 + imageCount * 10.0, 60, 600);
+        var pdfBonus = pdfAttachment is not null ? Math.Max(30.0, pdfAttachment.Data.Length / (1024.0 * 1024.0) * 15.0) : 0.0;
+        var timeoutSeconds = Math.Clamp(60 + (systemPrompt.Length + userPrompt.Length) / 200.0 + maxTokens / 4.0 + imageCount * 10.0 + pdfBonus, 60, 600);
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
 
@@ -222,12 +350,15 @@ public static class AiEngineRouter
         var body = await resp.Content.ReadAsStringAsync(timeoutCts.Token);
         if (!resp.IsSuccessStatusCode)
         {
+            var readable = ExtractErrorMessage(body);
+            if (pdfAttachment is not null && LooksLikeFileUnsupported((int)resp.StatusCode, body))
+                throw new AiFileUploadUnsupportedException($"当前 API 模型不支持直接上传 PDF 原件（HTTP {(int)resp.StatusCode}: {readable}），将自动改为发送完整文档内容。");
             if (imageCount > 0 && LooksLikeVisionUnsupported((int)resp.StatusCode, body))
-                throw new AiVisionUnsupportedException($"当前 API 模型不支持直接看图（HTTP {(int)resp.StatusCode}），将尝试本地 OCR 后重试。");
-            throw new AiEngineException($"HTTP {(int)resp.StatusCode}: {(body.Length > 200 ? body[..200] : body)}");
+                throw new AiVisionUnsupportedException($"当前 API 模型不支持直接看图（HTTP {(int)resp.StatusCode}: {readable}），将尝试本地 OCR 后重试。");
+            throw new AiEngineException($"HTTP {(int)resp.StatusCode}: {readable}");
         }
         var text = ParseChatContent(body);
-        if (string.IsNullOrWhiteSpace(text)) throw new AiEngineException("API 返回了空内容");
+        if (string.IsNullOrWhiteSpace(text)) throw new AiEngineException("API 返回了空内容（若使用深度思考模型，请尝试调大最大 tokens）");
         return text.Trim();
     }
 
@@ -240,18 +371,75 @@ public static class AiEngineRouter
             if (root.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0)
             {
                 var first = choices[0];
-                if (first.TryGetProperty("message", out var msg) && msg.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String)
-                    return c.GetString();
-                if (first.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String)
-                    return t.GetString();
+                if (first.TryGetProperty("message", out var msg) && msg.ValueKind == JsonValueKind.Object)
+                {
+                    if (msg.TryGetProperty("content", out var c))
+                    {
+                        var extracted = ExtractJsonContentField(c);
+                        if (!string.IsNullOrWhiteSpace(extracted)) return extracted;
+                    }
+                    if (msg.TryGetProperty("reasoning_content", out var rc))
+                    {
+                        var extracted = ExtractJsonContentField(rc);
+                        if (!string.IsNullOrWhiteSpace(extracted)) return extracted;
+                    }
+                    if (msg.TryGetProperty("reasoning", out var r))
+                    {
+                        var extracted = ExtractJsonContentField(r);
+                        if (!string.IsNullOrWhiteSpace(extracted)) return extracted;
+                    }
+                }
+                if (first.TryGetProperty("text", out var t))
+                {
+                    var extracted = ExtractJsonContentField(t);
+                    if (!string.IsNullOrWhiteSpace(extracted)) return extracted;
+                }
             }
             // Ollama 风格
-            if (root.TryGetProperty("message", out var om) && om.TryGetProperty("content", out var oc) && oc.ValueKind == JsonValueKind.String)
-                return oc.GetString();
-            if (root.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String)
-                return content.GetString();
+            if (root.TryGetProperty("message", out var om) && om.ValueKind == JsonValueKind.Object && om.TryGetProperty("content", out var oc))
+            {
+                var extracted = ExtractJsonContentField(oc);
+                if (!string.IsNullOrWhiteSpace(extracted)) return extracted;
+            }
+            if (root.TryGetProperty("content", out var content))
+            {
+                var extracted = ExtractJsonContentField(content);
+                if (!string.IsNullOrWhiteSpace(extracted)) return extracted;
+            }
         }
         catch { }
+        return null;
+    }
+
+    private static string? ExtractJsonContentField(JsonElement el)
+    {
+        if (el.ValueKind == JsonValueKind.String)
+        {
+            var s = el.GetString()?.Trim();
+            return string.IsNullOrEmpty(s) ? null : s;
+        }
+        if (el.ValueKind == JsonValueKind.Array)
+        {
+            var sb = new StringBuilder();
+            foreach (var item in el.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.Object)
+                {
+                    if (item.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String)
+                    {
+                        var s = t.GetString();
+                        if (!string.IsNullOrEmpty(s)) { if (sb.Length > 0) sb.Append('\n'); sb.Append(s); }
+                    }
+                    else if (item.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String)
+                    {
+                        var s = c.GetString();
+                        if (!string.IsNullOrEmpty(s)) { if (sb.Length > 0) sb.Append('\n'); sb.Append(s); }
+                    }
+                }
+            }
+            var joined = sb.ToString().Trim();
+            return joined.Length == 0 ? null : joined;
+        }
         return null;
     }
 
@@ -324,12 +512,24 @@ public static class AiLlmPrompts
         $"文档内容：\n{fullText}";
 
     public static string QaSystemPrompt() =>
-        "你是文档问答助手。请完全基于用户提供的文档内容回答，不要使用文档之外的知识。\n" +
-        "回答要点：\n1. 先直接给出结论，再给必要的依据；\n2. 尽量标注依据所在的页码（格式如 [第2页]）；\n" +
-        "3. 如果文档中没有答案，明确说明「文档中未找到相关内容」，不要猜测；\n4. 使用与问题相同的语言，简洁清楚。";
+        "你是专业的 PDF 文档助手。请完全基于用户提供的文档内容（包括正文、表格、图表和图片），严格按照用户的提示词和要求作答（支持问答、总结、翻译、改写、提取信息、对比分析等任意指令）。\n" +
+        "要求：\n1. 忠实于文档内容，不编造原文没有的事实或数据；\n2. 引用具体文档依据时尽量标注页码（格式如 [第2页]）；\n" +
+        "3. 若用户询问的内容在文档中确实不存在，直接说明「文档中未找到相关内容」；\n4. 使用与用户提示词一致的语言清晰作答。";
+
+    public static string PdfDirectQaSystemPrompt() =>
+        "你是专业的 PDF 文档助手。用户已将 PDF 原件直接随消息附带给你，请直接阅读这份 PDF 中的全部内容（包括正文、表格、图表与扫描图片），严格按照用户的提示词和要求作答。\n" +
+        "要求：\n1. 忠实于 PDF 文档内容，不编造原文没有的事实或数据；\n2. 引用具体文档依据时尽量标注页码（格式如 [第2页]）；\n" +
+        "3. 若文档中没有相关信息，直接说明；\n4. 使用与用户提示词一致的语言清晰作答。";
+
+    public static string PdfDirectSummaryPrompt(string title, int pageCount) =>
+        $"请直接阅读随消息附带的 PDF 文档《{title}》（共 {pageCount} 页），生成完整准确的总结，严格按以下 Markdown 结构输出：\n\n" +
+        "## 一句话总结\n（一句话概括整份文档）\n\n" +
+        "## 核心要点\n- （3~6 条要点，保留关键数据与结论）\n\n" +
+        "## 分章概述\n### 章节标题（第N页）\n（1~2 句话概述；标题末尾尽量用（第N页）标注该章起始页码）\n\n" +
+        "## 结论 / 建议\n（没有则写「文档未提供明确结论」）";
 
     public static string QaPrompt(string question, string context) =>
-        $"文档内容（按页标注）：\n{context}\n\n用户问题：{question}";
+        $"文档内容（按页标注）：\n{context}\n\n用户要求 / 问题：{question}";
 
     /// <summary>把任意长文本按长度切块（优先在换行处切）。</summary>
     public static List<string> SplitIntoChunks(string text, int maxChars)

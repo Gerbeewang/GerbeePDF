@@ -72,7 +72,7 @@ public sealed class AiApiProvider
     public string BaseUrl { get; set; } = "";
     public string ModelId { get; set; } = "";
     public double Temperature { get; set; } = 0.2;
-    public int MaxTokens { get; set; } = 2048;
+    public int MaxTokens { get; set; } = 4096;
 
     public string Endpoint()
     {
@@ -122,6 +122,8 @@ public sealed class AiProviderStore
         public Dictionary<string, string> EncryptedKeys { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public bool OnboardingDone { get; set; }
         public string EnginePreference { get; set; } = "local";
+        /// <summary>在线 API 模式下默认直接上传 PDF 原件给服务商阅读（无需本地 OCR）。</summary>
+        public bool UploadRawPdfToApi { get; set; } = true;
     }
 
     private readonly string _path;
@@ -149,7 +151,8 @@ public sealed class AiProviderStore
         ConfirmedProviderIds = (s.ConfirmedProviderIds ?? []).ToList(),
         EncryptedKeys = new Dictionary<string, string>(s.EncryptedKeys, StringComparer.OrdinalIgnoreCase),
         OnboardingDone = s.OnboardingDone,
-        EnginePreference = s.EnginePreference
+        EnginePreference = s.EnginePreference,
+        UploadRawPdfToApi = s.UploadRawPdfToApi
     };
 
     private static AiApiProvider CloneProvider(AiApiProvider p) => new()
@@ -389,6 +392,12 @@ public sealed class AiProviderStore
     {
         get => State.EnginePreference;
         set { lock (_lock) { _state.EnginePreference = value == "api" ? "api" : "local"; SaveLocked(); } }
+    }
+
+    public bool UploadRawPdfToApi
+    {
+        get => State.UploadRawPdfToApi;
+        set { lock (_lock) { _state.UploadRawPdfToApi = value; SaveLocked(); } }
     }
 }
 

@@ -2,6 +2,26 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.4.1 — 2026-12-29
+
+### 中文（`[双端]` · 重大 Bug 修复：AI 助手在线 API 直传 PDF 原件 & 彻底移除静默抽取式兜底）
+- **彻底移除 AI 助手的静默「本地抽取式兜底」**：修复 macOS 与 Windows 双端在 AI 问答和长文档总结调用在线 API（或本地模型）失败、未确认上传或未切换引擎时，静默退回「本地抽取式兜底」并输出答非所问摘录的问题；现在失败时直接清晰展示具体错误原因（自动提取服务端 `error.message`）与「AI 设置」入口，绝不伪造抽取式假回答。
+- **在线 API 优先直接上传 PDF 原件（免本地 OCR）**：双端在线 API 模式默认勾选「直接上传 PDF 原件给 API」，打开文档无需等待本地 OCR 或提取，直接通过 OpenAI 兼容 `type: "file"` 内联附件把 PDF 原件和用户提示词/多轮对话历史发送给 API 服务商直接阅读；若所选服务商或模型不支持 PDF 原件（返回 400/415/422），再自动改为发送完整文档内容（上下文窗口由 12,000 字扩大至 80,000 字，不再截碎成 180 字片段；扫描页直传图片，仅在模型既不支持 PDF 原件也不支持看图时才按需 OCR）。
+- **修复「填好 Key、测试连接通过但仍用本地模型/无法生效」的状态同步 Bug（双端）**：
+  - 本机未安装本地模型时，保存可用在线 API 或测试连接成功后自动将默认引擎切换为「在线 API」并持久化；
+  - macOS：修复关闭「AI 设置」弹窗后 AI 助手页面未同步引擎偏好、新增/切换服务商未刷新上传确认状态，以及点击发送/总结时未弹窗引导上传确认的问题；
+  - Windows：修复引擎下拉框切换未持久化到 `ai-providers.json`、从「AI 设置」返回后未自动切换为「在线 API」的问题；
+  - 增强 OpenAI 兼容响应解析：支持 `message.content` 内容块数组、深度思考模型 `reasoning_content` 与 `gpt-5` 推理参数，并将连接测试 `max_tokens` 由 16 放宽至 64。
+
+### English (`[Dual-Platform]` · Critical Bug Fix: Direct PDF Upload for Online AI APIs & Removal of Silent Extractive Fallback)
+- **Eliminated silent local extractive fallback in AI Assistant**: fixed a critical bug on both macOS and Windows where failed API calls, unconfirmed providers, or unswitched engine preferences silently fell back to the local extractive matcher and produced irrelevant snippet answers. Errors are now surfaced clearly with parsed server `error.message` and quick access to AI Settings.
+- **Direct PDF upload to Online APIs (no local OCR required)**: Online API mode now defaults to "Upload original PDF directly to API", sending the PDF via OpenAI-compatible `type: "file"` inline attachment along with the user's prompt and multi-turn chat history without running local OCR first. If a provider/model does not support direct PDF files (HTTP 400/415/422), it transparently falls back to sending full extracted document content to the same API (with the text window raised from 12,000 to 80,000 characters, and page images for scans).
+- **Fixed engine preference & upload-confirmation sync bugs after passing Test Connection (both platforms)**:
+  - Automatically switches default engine to Online API when a ready API config is saved or passes Test Connection while no local GGUF model is installed;
+  - macOS: synced `enginePreference` when dismissing AI Settings, added reactive `confirmedProviderIDs` updates, and prompted for upload confirmation inline before sending;
+  - Windows: persisted `engineCombo` changes to `ai-providers.json` and synced back when closing AI Settings;
+  - Improved OpenAI-compatible parsing for structured content arrays, `reasoning_content`, `gpt-5` reasoning parameters, and increased test-connection `max_tokens` from 16 to 64.
+
 ## v1.4.0 — 2026-12-29
 
 ### 中文（`[双端]` · Issue #34 扩展图片与 Office 拖入转换 + Windows 视觉与动效重构 + 第十二轮审计修复）

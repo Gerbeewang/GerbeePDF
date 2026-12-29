@@ -151,6 +151,8 @@ public final class AIProviderStore: ObservableObject {
     /// 各配置是否已保存 API Key 的缓存。
     /// SwiftUI body 重算时直接读它，避免每次都同步调用 SecItemCopyMatching 阻塞主线程。
     @Published public private(set) var keyPresence: [UUID: Bool] = [:]
+    /// 各配置是否已确认上传的响应缓存，确保 SwiftUI 界面即时刷新。
+    @Published public private(set) var confirmedProviderIDs: Set<UUID> = []
 
     private let defaults: UserDefaults
     private let keychainService: String
@@ -186,6 +188,7 @@ public final class AIProviderStore: ObservableObject {
             defaultID = configs.first?.id
         }
         refreshKeyPresence()
+        refreshConfirmedStates()
     }
 
     /// 重新查询钥匙串并刷新缓存（只在配置或 Key 变化时调用，不在 body 重算时调用）。
@@ -193,6 +196,14 @@ public final class AIProviderStore: ObservableObject {
         var map: [UUID: Bool] = [:]
         for c in configs { map[c.id] = store(for: c).exists() }
         keyPresence = map
+    }
+
+    private func refreshConfirmedStates() {
+        var set = Set<UUID>()
+        for c in configs where defaults.bool(forKey: Self.confirmKey(for: c.id)) {
+            set.insert(c.id)
+        }
+        confirmedProviderIDs = set
     }
 
     /// 缓存版本的 hasAPIKey（供 UI 使用，不触发钥匙串 IPC）。
@@ -216,6 +227,7 @@ public final class AIProviderStore: ObservableObject {
             }
         }
         refreshKeyPresence()
+        refreshConfirmedStates()
     }
 
     // MARK: Keychain 管理
@@ -228,6 +240,7 @@ public final class AIProviderStore: ObservableObject {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             store(for: provider).delete()
+            refreshKeyPresence()
             return
         }
         guard store(for: provider).setString(trimmed) else {
@@ -273,6 +286,9 @@ public final class AIProviderStore: ObservableObject {
             defaultID = provider.id
         }
         save(updated)
+        if endpointChanged {
+            resetUploadConfirmation(for: provider)
+        }
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             if endpointChanged { deleteAPIKey(for: provider) }
@@ -290,6 +306,7 @@ public final class AIProviderStore: ObservableObject {
             return false
         }
         let updated = configs.filter { $0.id != provider.id }
+        resetUploadConfirmation(for: provider)
         if defaultID == provider.id { defaultID = updated.first?.id }
         save(updated)
         return true
@@ -317,21 +334,29 @@ public final class AIProviderStore: ObservableObject {
 
     /// 该服务商是否已确认上传（严格按 provider.id 隔离，不再被旧版全局标记绕过）。
     public func uploadConfirmed(for provider: AIAPIProvider) -> Bool {
-        defaults.bool(forKey: Self.confirmKey(for: provider.id))
+        confirmedProviderIDs.contains(provider.id) || defaults.bool(forKey: Self.confirmKey(for: provider.id))
     }
 
     public func confirmUpload(for provider: AIAPIProvider) {
         defaults.set(true, forKey: Self.confirmKey(for: provider.id))
+        confirmedProviderIDs.insert(provider.id)
     }
 
     public func confirmUpload() {
         uploadConfirmed = true
         if let cur = defaultConfig { confirmUpload(for: cur) }
     }
-    public func resetUploadConfirmation() { uploadConfirmed = false }
+    public func resetUploadConfirmation() {
+        uploadConfirmed = false
+        for c in configs {
+            defaults.removeObject(forKey: Self.confirmKey(for: c.id))
+        }
+        confirmedProviderIDs.removeAll()
+    }
 
     public func resetUploadConfirmation(for provider: AIAPIProvider) {
         defaults.removeObject(forKey: Self.confirmKey(for: provider.id))
+        confirmedProviderIDs.remove(provider.id)
     }
 
     /// 配置齐全 + 已保存 Key 才算就绪（本地 Ollama 等免 Key 服务除外）

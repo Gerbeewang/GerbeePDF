@@ -122,12 +122,13 @@ public enum ExternalAIUploadGate {
     }
 
     /// 首次开启确认时的告知文案。
-    /// 必须与实际外发内容一致：在线 API 走「整份文档提取文字喂给模型」路线（长文档分块上传），
-    /// 扫描页默认直接渲染为图片发给视觉 API（免本地 OCR）。
+    /// 必须与实际外发内容一致：在线 API 优先直接上传当前 PDF 文件给外部模型阅读（若该服务商不支持直接传 PDF 文件，
+    /// 则自动改为发送文档提取出的文字或扫描页 JPEG 图片）。
     public static let confirmationMessage = """
-    外部 API 默认关闭。开启后，AI 问答与长文档总结会把**当前文档提取出的文字**发送到您配置的外部服务\
-    （OpenAI 兼容端点）；对于无文字层的扫描页，默认会把页面渲染为 JPEG 图片直接发给视觉模型（免本地 OCR 等待，可在 AI 助手中关闭改走本地 OCR）。\
-    不含原始 PDF 文件本身；长文档会分块上传。API Key 仅保存在本机系统钥匙串中，不会写入偏好设置或仓库。\
+    外部 API 默认关闭。开启后，AI 问答与长文档总结会优先将当前 PDF 文件直接发送到您配置的外部服务\
+    （OpenAI 兼容端点）由模型直接阅读；若该服务商或模型不支持直接接收 PDF 文件，则自动改为发送文档提取出的文字\
+    （无文字层的扫描页默认发送页面 JPEG 图片，可在 AI 助手中关闭改走本地 OCR）。\
+    API Key 仅保存在本机系统钥匙串中，不会写入偏好设置或仓库。\
     如不同意上传，请保持此功能关闭或改用本地模型；本地模型完全离线，不会上传任何内容。
     """
 }
@@ -206,10 +207,25 @@ public enum ExternalAIConfigStore {
 
 // MARK: - OpenAI 兼容 Chat Completions 客户端
 
+/// 直接上传给在线 API 的 PDF 原件附件（base64 内联 `type: "file"`）。
+public struct AIPDFAttachment: Sendable, Equatable {
+    public var filename: String
+    public var data: Data
+
+    public init(filename: String, data: Data) {
+        self.filename = filename
+        self.data = data
+    }
+
+    /// 默认单次直传体积上限（20 MB 原始 PDF ≈ 27 MB base64，适配绝大多数在线 API 请求体上限）。
+    public static let maxDirectUploadBytes: Int = 20 * 1024 * 1024
+}
+
 public enum ExternalAIError: LocalizedError {
     case notConfigured
     case invalidURL(String)
     case httpStatus(Int, String)
+    case fileUploadUnsupported(String)
     case visionUnsupported(String)
     case emptyResponse
     case transport(String)
@@ -218,9 +234,12 @@ public enum ExternalAIError: LocalizedError {
         switch self {
         case .notConfigured: return "外部 API 未就绪（需开启、确认上传并配置端点 / 模型 / Key）"
         case .invalidURL(let s): return "外部 API 地址无效：\(s)"
-        case .httpStatus(let code, let body): return "外部 API 返回 HTTP \(code)：\(body.prefix(200))"
+        case .httpStatus(let code, let body):
+            let readable = ExternalAIClient.extractErrorMessage(from: body)
+            return "外部 API 返回 HTTP \(code)：\(readable)"
+        case .fileUploadUnsupported(let msg): return "当前 API 模型不支持直接上传 PDF 原件（\(msg)），将自动改为发送完整文档内容。"
         case .visionUnsupported(let msg): return "当前 API 模型不支持直接看图（\(msg)），将尝试本地 OCR 后重试。"
-        case .emptyResponse: return "外部 API 返回空内容"
+        case .emptyResponse: return "外部 API 返回空内容（若使用深度思考模型，请尝试调大最大 tokens）"
         case .transport(let msg): return "外部 API 请求失败：\(msg)"
         }
     }
@@ -233,11 +252,67 @@ public enum ExternalAIClient {
         public init(role: String, content: String) { self.role = role; self.content = content }
     }
 
-    /// 推理系列模型（o1 / o3 / o4）要求 `max_completion_tokens` 且通常不支持自定义 temperature。
+    /// 从常见 OpenAI 兼容错误 JSON 中提取人类可读错误消息。
+    public static func extractErrorMessage(from body: String) -> String {
+        if let data = body.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let err = obj["error"] as? [String: Any], let msg = err["message"] as? String, !msg.isEmpty {
+                return String(msg.prefix(300))
+            }
+            if let err = obj["error"] as? String, !err.isEmpty {
+                return String(err.prefix(300))
+            }
+            if let msg = obj["message"] as? String, !msg.isEmpty {
+                return String(msg.prefix(300))
+            }
+            if let detail = obj["detail"] as? String, !detail.isEmpty {
+                return String(detail.prefix(300))
+            }
+        }
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "无详细信息" : String(trimmed.prefix(240))
+    }
+
+    /// 推理系列模型（o1 / o3 / o4 / gpt-5）要求 `max_completion_tokens` 且通常不支持自定义 temperature。
     public static func isReasoningModel(_ model: String) -> Bool {
         let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let base = lower.split(separator: "/").last.map(String.init) ?? lower
-        return base.hasPrefix("o1") || base.hasPrefix("o3") || base.hasPrefix("o4")
+        return base.hasPrefix("o1") || base.hasPrefix("o3") || base.hasPrefix("o4") || base.hasPrefix("gpt-5")
+    }
+
+    /// 判断 HTTP 错误体是否表明当前服务商/模型不支持在 `/chat/completions` 中直接传 `type: "file"` PDF 原件。
+    /// 注意：401/402/403/404/429 等鉴权、额度、限流、路径错误绝不误判为不支持 PDF。
+    public static func looksLikeFileUnsupported(statusCode: Int, body: String) -> Bool {
+        guard statusCode == 400 || statusCode == 415 || statusCode == 422 || statusCode == 500 else { return false }
+        let lower = body.lowercased()
+        // 鉴权/配额/上下文超长等不是「不支持 file 类型」
+        if lower.contains("api key") || lower.contains("unauthorized") || lower.contains("insufficient")
+            || lower.contains("quota") || lower.contains("rate limit") || lower.contains("balance") {
+            return false
+        }
+        let hasFileWord = lower.contains("file") || lower.contains("pdf") || lower.contains("file_data")
+            || lower.contains("content must be a string") || lower.contains("expected a string")
+            || lower.contains("expected string") || lower.contains("unknown variant")
+            || lower.contains("content part") || lower.contains("content_type")
+            || lower.contains("messages[") || lower.contains("messages.")
+            || lower.contains("deserialize") || lower.contains("unmarshal")
+            || lower.contains("multimodal") || lower.contains("text-only")
+        let hasRejectWord = lower.contains("not support") || lower.contains("unsupported")
+            || lower.contains("invalid") || lower.contains("unknown") || lower.contains("unrecognized")
+            || lower.contains("expected string") || lower.contains("expected a string")
+            || lower.contains("must be a string") || lower.contains("not allowed")
+            || lower.contains("does not support") || lower.contains("cannot process")
+            || lower.contains("only support") || lower.contains("text-only")
+            || lower.contains("failed to parse") || lower.contains("deserialize")
+            || lower.contains("unmarshal") || lower.contains("not implemented")
+            || lower.contains("bad request")
+        if statusCode == 500 {
+            // 500 仅在明确提到 file/pdf/unknown variant/content 类型不匹配时才判为不支持
+            return (lower.contains("file") || lower.contains("pdf") || lower.contains("unknown variant")
+                    || lower.contains("content must be a string") || lower.contains("expected string"))
+                && hasRejectWord
+        }
+        return hasFileWord && hasRejectWord
     }
 
     /// 判断 HTTP 错误体是否表明当前模型不支持多模态图片输入。
@@ -246,10 +321,12 @@ public enum ExternalAIClient {
         let lower = body.lowercased()
         let hasImageWord = lower.contains("image") || lower.contains("vision") || lower.contains("multimodal")
             || lower.contains("image_url") || lower.contains("content must be a string")
+            || lower.contains("expected string") || lower.contains("unknown variant")
         let hasRejectWord = lower.contains("not support") || lower.contains("unsupported")
             || lower.contains("invalid") || lower.contains("expected string") || lower.contains("not allowed")
             || lower.contains("does not support") || lower.contains("cannot process")
             || lower.contains("only support") || lower.contains("text-only") || lower.contains("multi_modal")
+            || lower.contains("unknown variant") || lower.contains("must be a string")
         return hasImageWord && hasRejectWord
     }
 
@@ -262,10 +339,12 @@ public enum ExternalAIClient {
         var choices: [Choice]?
     }
 
-    /// 组装 OpenAI 兼容 `/chat/completions` POST 请求（纯函数，支持纯文本与多模态 JPEG 图片）。
+    /// 组装 OpenAI 兼容 `/chat/completions` POST 请求（纯函数，支持纯文本、PDF 原件直传与多模态 JPEG 图片）。
     public static func makeRequest(config: ExternalAIConfig, apiKey: String,
                                    system: String, user: String,
                                    images: [Data] = [],
+                                   pdfAttachment: AIPDFAttachment? = nil,
+                                   history: [ChatMessage] = [],
                                    temperature: Double = 0.2,
                                    maxTokens: Int = 1024,
                                    timeout: TimeInterval = 30) throws -> URLRequest {
@@ -292,10 +371,21 @@ public enum ExternalAIClient {
             req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
         }
         let userContent: Any
-        if images.isEmpty {
+        if images.isEmpty && pdfAttachment == nil {
             userContent = user
         } else {
-            var parts: [[String: Any]] = [["type": "text", "text": user]]
+            var parts: [[String: Any]] = []
+            if let pdf = pdfAttachment {
+                let safeName = pdf.filename.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "document.pdf" : pdf.filename
+                parts.append([
+                    "type": "file",
+                    "file": [
+                        "filename": safeName,
+                        "file_data": "data:application/pdf;base64,\(pdf.data.base64EncodedString())"
+                    ]
+                ])
+            }
+            parts.append(["type": "text", "text": user])
             for imgData in images {
                 let b64 = imgData.base64EncodedString()
                 parts.append([
@@ -305,12 +395,20 @@ public enum ExternalAIClient {
             }
             userContent = parts
         }
+        var messages: [[String: Any]] = [
+            ["role": "system", "content": system]
+        ]
+        for h in history {
+            let role = h.role == "assistant" ? "assistant" : "user"
+            let content = h.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !content.isEmpty {
+                messages.append(["role": role, "content": content])
+            }
+        }
+        messages.append(["role": "user", "content": userContent])
         var payload: [String: Any] = [
             "model": config.model,
-            "messages": [
-                ["role": "system", "content": system],
-                ["role": "user", "content": userContent]
-            ],
+            "messages": messages,
             "stream": false
         ]
         if isReasoningModel(config.model) {
@@ -324,30 +422,50 @@ public enum ExternalAIClient {
     }
 
     /// 解析 OpenAI 兼容响应中的首条回复内容（纯函数，便于单元测试）。
-    /// 兼容 OpenAI choices[].message.content / choices[].text，以及 Ollama 风格 message.content / content。
+    /// 兼容 OpenAI choices[].message.content（字符串或内容块数组）/ choices[].text，
+    /// 以及 Ollama 风格 message.content / content，并兼容思考模型的 reasoning_content。
     public static func parseContent(from data: Data) throws -> String {
         if let decoded = try? JSONDecoder().decode(ChatResponse.self, from: data) {
             let text = decoded.choices?.first?.message?.content ?? decoded.choices?.first?.text ?? ""
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { return trimmed }
         }
-        // 兼容 Ollama 风格：{"message":{"role":"assistant","content":"..."}} 或 {"content":"..."}
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if let msg = obj["message"] as? [String: Any], let c = msg["content"] as? String {
-                let trimmed = c.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
+            if let choices = obj["choices"] as? [[String: Any]], let first = choices.first {
+                if let msg = first["message"] as? [String: Any] {
+                    if let c = extractContentField(msg["content"]) { return c }
+                    // 部分深度思考模型（如 DeepSeek R1 / Qwen3 thinking）在 max_tokens 偏小时仅输出 reasoning_content
+                    if let r = extractContentField(msg["reasoning_content"]) ?? extractContentField(msg["reasoning"]) {
+                        return r
+                    }
+                }
+                if let t = extractContentField(first["text"]) { return t }
             }
-            if let c = obj["content"] as? String {
-                let trimmed = c.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
+            // 兼容 Ollama 风格：{"message":{"role":"assistant","content":"..."}} 或 {"content":"..."}
+            if let msg = obj["message"] as? [String: Any], let c = extractContentField(msg["content"]) {
+                return c
             }
-            if let choices = obj["choices"] as? [[String: Any]], let first = choices.first,
-               let msg = first["message"] as? [String: Any], let c = msg["content"] as? String {
-                let trimmed = c.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return trimmed }
+            if let c = extractContentField(obj["content"]) {
+                return c
             }
         }
         throw ExternalAIError.emptyResponse
+    }
+
+    private static func extractContentField(_ value: Any?) -> String? {
+        if let s = value as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let arr = value as? [[String: Any]] {
+            let joined = arr.compactMap { part -> String? in
+                if let t = part["text"] as? String { return t }
+                if let t = part["content"] as? String { return t }
+                return nil
+            }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return joined.isEmpty ? nil : joined
+        }
+        return nil
     }
 
     /// 获取 OpenAI 兼容服务端的模型列表（GET /models）。服务端不支持时返回空数组。
@@ -381,26 +499,33 @@ public enum ExternalAIClient {
         return out.url
     }
 
-    /// 发起请求并返回模型文本（支持附带 JPEG 页面图片直传多模态视觉模型）。仅在调用方已确认上传且配置就绪时使用。
+    /// 发起请求并返回模型文本（支持直接附带 PDF 原件或 JPEG 页面图片直传多模态模型）。仅在调用方已确认上传且配置就绪时使用。
     public static func chat(config: ExternalAIConfig, apiKey: String,
                             system: String, user: String,
                             images: [Data] = [],
+                            pdfAttachment: AIPDFAttachment? = nil,
+                            history: [ChatMessage] = [],
                             temperature: Double = 0.2,
                             maxTokens: Int = 1024,
                             timeout: TimeInterval? = nil) async throws -> String {
-        // 按请求规模与图片数量放宽超时：长文档或视觉请求常需 30~120 秒。
+        // 按请求规模、PDF 文件大小与图片数量放宽超时：上传 PDF 或长文档常需 60~180 秒。
         let textBonus = Double(system.count + user.count) / 200.0
         let tokenBonus = Double(maxTokens) / 4.0
         let imageBonus = Double(images.count) * 10.0
-        let estimated = timeout ?? min(600.0, max(60.0, 60.0 + textBonus + tokenBonus + imageBonus))
+        let pdfBonus = pdfAttachment.map { max(30.0, Double($0.data.count) / (1024.0 * 1024.0) * 15.0) } ?? 0.0
+        let estimated = timeout ?? min(600.0, max(60.0, 60.0 + textBonus + tokenBonus + imageBonus + pdfBonus))
         let req = try makeRequest(config: config, apiKey: apiKey, system: system, user: user,
-                                  images: images, temperature: temperature, maxTokens: maxTokens, timeout: estimated)
+                                  images: images, pdfAttachment: pdfAttachment, history: history,
+                                  temperature: temperature, maxTokens: maxTokens, timeout: estimated)
         do {
             let (data, response) = try await URLSession.shared.data(for: req)
             if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                 let body = String(data: data, encoding: .utf8) ?? ""
+                if pdfAttachment != nil && looksLikeFileUnsupported(statusCode: http.statusCode, body: body) {
+                    throw ExternalAIError.fileUploadUnsupported("HTTP \(http.statusCode): \(extractErrorMessage(from: body))")
+                }
                 if !images.isEmpty && looksLikeVisionUnsupported(statusCode: http.statusCode, body: body) {
-                    throw ExternalAIError.visionUnsupported("HTTP \(http.statusCode): \(body.prefix(160))")
+                    throw ExternalAIError.visionUnsupported("HTTP \(http.statusCode): \(extractErrorMessage(from: body))")
                 }
                 throw ExternalAIError.httpStatus(http.statusCode, body)
             }

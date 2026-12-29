@@ -24,12 +24,14 @@ public sealed record AiAnswerResult(
     string Answer,
     List<AiCitation> Citations,
     bool Grounded,
-    AiEngineKind Engine);
+    AiEngineKind Engine,
+    bool IsError = false);
 
 public sealed record AiSummaryResult(
     string SummaryMarkdown,
     List<string> KeyPoints,
-    AiEngineKind Engine);
+    AiEngineKind Engine,
+    string? ErrorMessage = null);
 
 public sealed class ExternalAiConfig
 {

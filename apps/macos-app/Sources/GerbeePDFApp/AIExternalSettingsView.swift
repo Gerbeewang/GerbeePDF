@@ -52,6 +52,12 @@ struct AIExternalSettingsView: View {
                                  isNew: !providerStore.configs.contains(where: { $0.id == provider.id })) { updated, key in
                 try providerStore.store(updated, apiKey: key)
                 testResults[updated.id] = nil
+                // 本机未安装本地模型时，保存可用在线 API 后自动将默认引擎切换为「在线 API」，
+                // 避免用户填好 Key 回去使用却因默认仍停在「本地模型」而报错。
+                if registry.selectedModel == nil && providerStore.isReady(updated) {
+                    enginePreference = .api
+                    enginePreference.savePreference()
+                }
                 editingProvider = nil
                 editingPreset = nil
             } onCancel: {
@@ -125,7 +131,7 @@ struct AIExternalSettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                Text("「本地模型」使用已安装的 GGUF 模型（离线）；「在线 API」把文档文本发送到您配置的在线大模型服务。")
+                Text("「本地模型」使用已安装的 GGUF 模型（离线）；「在线 API」优先直接把 PDF 原件上传给您配置的在线大模型（不支持原件的接口自动改为发送提取文本/扫描图）。")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 14) {
                     statusPill(ok: registry.selectedModel != nil,
@@ -305,7 +311,7 @@ struct AIExternalSettingsView: View {
                     Menu {
                         ForEach(AIProviderPresets.all) { preset in
                             Button {
-                                editingProvider = AIAPIProvider(name: preset.name, baseURL: preset.baseURL, modelID: preset.defaultModel)
+                                editingProvider = AIAPIProvider(name: preset.name, baseURL: preset.baseURL, modelID: preset.defaultModel, maxTokens: 4096)
                                 editingPreset = preset
                             } label: {
                                 VStack(alignment: .leading) {
@@ -316,7 +322,7 @@ struct AIExternalSettingsView: View {
                         }
                         Divider()
                         Button("自定义 OpenAI 兼容接口…") {
-                            editingProvider = AIAPIProvider(name: "自定义 API", baseURL: "https://api.example.com/v1", modelID: "")
+                            editingProvider = AIAPIProvider(name: "自定义 API", baseURL: "https://api.example.com/v1", modelID: "", maxTokens: 4096)
                             editingPreset = nil
                         }
                     } label: {
@@ -550,10 +556,16 @@ struct AIExternalSettingsView: View {
             do {
                 let reply = try await ExternalAIClient.chat(config: config, apiKey: key,
                                                             system: "你是连接测试助手。", user: "请只回复 OK。",
-                                                            temperature: 0, maxTokens: 16)
+                                                            temperature: 0, maxTokens: 64)
                 await MainActor.run {
                     testingID = nil
                     testResults[provider.id] = "连接成功：" + String(reply.prefix(40))
+                    // 测试连接通过后，若本机未安装本地模型则自动切换默认引擎为在线 API
+                    if registry.selectedModel == nil {
+                        providerStore.setDefault(provider)
+                        enginePreference = .api
+                        enginePreference.savePreference()
+                    }
                 }
             } catch {
                 await MainActor.run {

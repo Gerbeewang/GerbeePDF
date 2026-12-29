@@ -50,19 +50,26 @@ public enum AIEngineKind: String, Codable, Sendable {
     }
 }
 
-/// 引擎调用统一接口：每次 AI 请求由 Router 决定用哪个引擎、失败如何降级。
+/// 引擎调用统一接口：每次 AI 请求由 Router 决定用哪个引擎。
 public struct AIGenerateRequest: Sendable {
     public var system: String
     public var user: String
     /// 附带给视觉 API 的 JPEG 页面图片（仅 `.externalAPI` 路径发送；本地 GGUF 忽略）。
     public var images: [Data]
+    /// 直接上传给在线 API 的 PDF 原件（仅 `.externalAPI` 路径发送；本地 GGUF 忽略）。
+    public var pdfAttachment: AIPDFAttachment?
+    /// 多轮对话历史（仅在问答场景传入）。
+    public var history: [ExternalAIClient.ChatMessage]
     public var temperature: Double
     public var maxTokens: Int
     public var providerID: UUID?
 
     public init(system: String, user: String, images: [Data] = [],
+                pdfAttachment: AIPDFAttachment? = nil,
+                history: [ExternalAIClient.ChatMessage] = [],
                 temperature: Double = 0.2, maxTokens: Int = 2048, providerID: UUID? = nil) {
         self.system = system; self.user = user; self.images = images
+        self.pdfAttachment = pdfAttachment; self.history = history
         self.temperature = temperature; self.maxTokens = maxTokens; self.providerID = providerID
     }
 }
@@ -102,6 +109,7 @@ public enum AIEngineError: LocalizedError {
     case localModelFailed(String)
     case apiNotConfigured
     case apiNeedsUploadConfirmation
+    case apiFileUploadUnsupported(String)
     case apiVisionUnsupported(String)
     case apiFailed(String)
     case emptyResponse
@@ -114,7 +122,8 @@ public enum AIEngineError: LocalizedError {
         case .apiNotConfigured:
             return "尚未配置在线 API。请在设置 → AI 助手中添加 API 配置（Base URL / 模型 / API Key）。"
         case .apiNeedsUploadConfirmation:
-            return "首次使用在线 API 需要确认：文档文本或扫描页图片会发送到外部服务。请在设置 → AI 助手中确认后再试。"
+            return "首次使用该在线 API 服务商需要确认：PDF 文档或文档内容会发送到您配置的外部服务。请确认后再试。"
+        case .apiFileUploadUnsupported(let m): return m
         case .apiVisionUnsupported(let m): return m
         case .apiFailed(let m): return "在线 API 调用失败：\(m)"
         case .emptyResponse: return "模型返回了空内容"
@@ -199,9 +208,15 @@ public enum AIEngineRouter {
                 }
             } catch {
                 if error is CancellationError { throw error }
-                if let visionErr = error as? AIEngineError, case .apiVisionUnsupported = visionErr {
-                    onError?(visionErr.localizedDescription)
-                    throw visionErr
+                if let engineErr = error as? AIEngineError {
+                    if case .apiFileUploadUnsupported = engineErr {
+                        onError?(engineErr.localizedDescription)
+                        throw engineErr
+                    }
+                    if case .apiVisionUnsupported = engineErr {
+                        onError?(engineErr.localizedDescription)
+                        throw engineErr
+                    }
                 }
                 let msg = "\(engine.displayName)：\(error.localizedDescription)"
                 errors.append(msg)
@@ -255,9 +270,14 @@ public enum AIEngineRouter {
                 config: config, apiKey: key,
                 system: request.system, user: request.user,
                 images: request.images,
+                pdfAttachment: request.pdfAttachment,
+                history: request.history,
                 temperature: provider.temperature,
-                maxTokens: min(request.maxTokens, provider.maxTokens))
+                maxTokens: min(request.maxTokens, max(64, provider.maxTokens)))
         } catch let e as ExternalAIError {
+            if case .fileUploadUnsupported = e {
+                throw AIEngineError.apiFileUploadUnsupported(e.localizedDescription)
+            }
             if case .visionUnsupported = e {
                 throw AIEngineError.apiVisionUnsupported(e.localizedDescription)
             }

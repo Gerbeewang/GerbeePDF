@@ -225,11 +225,35 @@ public struct AIAnswer: Codable, Sendable, Equatable {
     public var citations: [Citation]
     public var engine: AIEngineKind
     public var grounded: Bool
+    /// 是否为调用失败返回的错误消息（非正常模型回答）。
+    public var isError: Bool
 
     public struct Citation: Codable, Sendable, Equatable {
         public var pageIndex: Int
         public var snippet: String
         public init(pageIndex: Int, snippet: String) { self.pageIndex = pageIndex; self.snippet = snippet }
+    }
+
+    public init(question: String, answer: String, citations: [Citation],
+                engine: AIEngineKind, grounded: Bool, isError: Bool = false) {
+        self.question = question
+        self.answer = answer
+        self.citations = citations
+        self.engine = engine
+        self.grounded = grounded
+        self.isError = isError
+    }
+
+    enum CodingKeys: String, CodingKey { case question, answer, citations, engine, grounded, isError }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        question = try c.decode(String.self, forKey: .question)
+        answer = try c.decode(String.self, forKey: .answer)
+        citations = try c.decode([Citation].self, forKey: .citations)
+        engine = try c.decode(AIEngineKind.self, forKey: .engine)
+        grounded = try c.decode(Bool.self, forKey: .grounded)
+        isError = try c.decodeIfPresent(Bool.self, forKey: .isError) ?? false
     }
 }
 
@@ -241,6 +265,8 @@ public struct AISummary: Codable, Sendable, Equatable {
     public var engine: AIEngineKind
     /// 要点列表（大模型总结时生成；抽取式兜底时为空，UI 可回退到章节要点）
     public var keyPoints: [String] = []
+    /// 总结调用失败时的明确错误原因（非空时表示本次调用失败，绝不用抽取式冒充）。
+    public var errorMessage: String? = nil
     public struct SectionSummary: Codable, Sendable, Equatable {
         public var heading: String
         public var pageIndex: Int
@@ -256,6 +282,28 @@ public struct AISummary: Codable, Sendable, Equatable {
             self.keyPoints = keyPoints
             self.hasExplicitPage = hasExplicitPage ?? (pageIndex > 0)
         }
+    }
+
+    public init(title: String, abstract: String, sections: [SectionSummary],
+                engine: AIEngineKind, keyPoints: [String] = [], errorMessage: String? = nil) {
+        self.title = title
+        self.abstract = abstract
+        self.sections = sections
+        self.engine = engine
+        self.keyPoints = keyPoints
+        self.errorMessage = errorMessage
+    }
+
+    enum CodingKeys: String, CodingKey { case title, abstract, sections, engine, keyPoints, errorMessage }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = try c.decode(String.self, forKey: .title)
+        abstract = try c.decode(String.self, forKey: .abstract)
+        sections = try c.decode([SectionSummary].self, forKey: .sections)
+        engine = try c.decode(AIEngineKind.self, forKey: .engine)
+        keyPoints = try c.decodeIfPresent([String].self, forKey: .keyPoints) ?? []
+        errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
     }
 }
 
@@ -832,12 +880,42 @@ public extension AIAssistantService {
 
         public static func qaSystemPrompt() -> String {
             """
-            你是文档问答助手。请完全基于用户提供的文档内容回答，不要使用文档之外的知识。
-            回答要点：
-            1. 先直接给出结论，再给必要的依据；
-            2. 尽量标注依据所在的页码（格式如 [第2页]）；
-            3. 如果文档中没有答案，明确说明「文档中未找到相关内容」，不要猜测；
-            4. 使用与问题相同的语言，简洁清楚。
+            你是专业的 PDF 文档助手。请完全基于用户提供的文档内容（包括正文、表格、图表和图片），严格按照用户的提示词和要求作答（支持问答、总结、翻译、改写、提取信息、对比分析等任意指令）。
+            要求：
+            1. 忠实于文档内容，不编造原文没有的事实或数据；
+            2. 引用具体文档依据时尽量标注页码（格式如 [第2页]）；
+            3. 若用户询问的内容在文档中确实不存在，直接说明「文档中未找到相关内容」；
+            4. 使用与用户提示词一致的语言清晰作答。
+            """
+        }
+
+        public static func pdfDirectQASystemPrompt() -> String {
+            """
+            你是专业的 PDF 文档助手。用户已将 PDF 原件直接随消息附带给你，请直接阅读这份 PDF 中的全部内容（包括正文、表格、图表与扫描图片），严格按照用户的提示词和要求作答。
+            要求：
+            1. 忠实于 PDF 文档内容，不编造原文没有的事实或数据；
+            2. 引用具体文档依据时尽量标注页码（格式如 [第2页]）；
+            3. 若文档中没有相关信息，直接说明；
+            4. 使用与用户提示词一致的语言清晰作答。
+            """
+        }
+
+        public static func pdfDirectSummaryPrompt(title: String, pageCount: Int) -> String {
+            """
+            请直接阅读随消息附带的 PDF 文档《\(title)》（共 \(pageCount) 页），生成完整准确的总结，严格按以下 Markdown 结构输出：
+
+            ## 一句话总结
+            （一句话概括整份文档）
+
+            ## 核心要点
+            - （3~6 条要点，保留关键数据与结论）
+
+            ## 分章概述
+            ### 章节标题（第N页）
+            （1~2 句话概述；标题末尾尽量用（第N页）标注该章起始页码）
+
+            ## 结论 / 建议
+            （没有则写「文档未提供明确结论」）
             """
         }
 
@@ -846,31 +924,66 @@ public extension AIAssistantService {
             文档内容（按页标注）：
             \(context)
             
-            用户问题：\(question)
+            用户要求 / 问题：\(question)
             """
         }
     }
 
-    /// 新的全文总结：优先把全文喂给真实大模型（本地 GGUF / 在线 API）；
-    /// API 模式下对于扫描页可直接传入 JPEG 图片列表（免本地 OCR）；若服务端不支持看图，抛出 `.apiVisionUnsupported` 供上层自动回退 OCR。
+    /// 新的全文总结：把 PDF 原件（在线 API 优先）或文档全文喂给真实大模型（本地 GGUF / 在线 API）；
+    /// 调用失败时明确返回错误（`errorMessage`），不再静默降级为本地抽取式兜底。
     static func summarizeDocumentAsync(text: String, title: String, pageCount: Int,
                                        preference: AIEnginePreference,
                                        providerID: UUID? = nil,
+                                       pdfAttachment: AIPDFAttachment? = nil,
                                        scanImages: [(pageIndex: Int, jpeg: Data)] = [],
                                        onError: (@Sendable (String) -> Void)? = nil,
                                        onProgress: (@Sendable (String) -> Void)? = nil,
+                                       onFileUploadUnsupported: (@Sendable () -> Void)? = nil,
                                        onVisionUnsupported: (@Sendable () -> Void)? = nil) async -> AISummary {
+        let targetEngine: AIEngineKind = preference == .api ? .externalAPI : .localLLM
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usePDFDirect = preference == .api && pdfAttachment != nil
         let useImages = preference == .api && !scanImages.isEmpty
-        guard !normalized.isEmpty || useImages else {
-            onError?("文档没有可用的文字内容")
-            return AISummary(title: title, abstract: "", sections: [], engine: .extractive, keyPoints: [])
+        guard usePDFDirect || !normalized.isEmpty || useImages else {
+            let msg = "文档没有可用的文字内容"
+            onError?(msg)
+            return AISummary(title: title, abstract: "", sections: [], engine: targetEngine, keyPoints: [], errorMessage: msg)
         }
-        // 抽取式基线（只有大模型全部失败时使用）
-        let baselineChunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: pageCount))
-        let baseline = summarize(chunks: baselineChunks)
+        let emptyFallback = AISummary(title: title, abstract: "", sections: [], engine: targetEngine, keyPoints: [])
 
-        // 纯扫描 / 含扫描页 + 在线 API 直传图片（免本地 OCR）
+        // 1) 在线 API 优先直接上传 PDF 原件让服务商模型直接阅读
+        if usePDFDirect, let pdf = pdfAttachment {
+            do {
+                onProgress?("正在上传 PDF 原件给在线 API 生成总结…")
+                let r = try await AIEngineRouter.generate(
+                    AIGenerateRequest(system: LLMPrompts.system,
+                                      user: LLMPrompts.pdfDirectSummaryPrompt(title: title, pageCount: pageCount),
+                                      pdfAttachment: pdf,
+                                      temperature: 0.2, maxTokens: 4096, providerID: providerID),
+                    preference: .api, providerID: providerID, onError: onError)
+                return parseModelSummary(r.text, title: title, pageCount: pageCount, engine: r.engine, fallback: emptyFallback)
+            } catch let e as AIEngineError {
+                if case .apiFileUploadUnsupported = e {
+                    onFileUploadUnsupported?()
+                    // 若调用方已提供提取文本/扫描图，直接继续走下面的文本/图片 API 路径；否则返回让上层补提文字后重试
+                    if normalized.isEmpty && !useImages {
+                        return AISummary(title: title, abstract: "", sections: [], engine: .externalAPI, keyPoints: [], errorMessage: e.localizedDescription)
+                    }
+                    onProgress?("该 API 不支持直接上传 PDF 原件，已自动改为发送完整文档内容…")
+                } else {
+                    onError?(e.localizedDescription)
+                    return AISummary(title: title, abstract: "", sections: [], engine: .externalAPI, keyPoints: [], errorMessage: e.localizedDescription)
+                }
+            } catch {
+                if error is CancellationError {
+                    return AISummary(title: title, abstract: "", sections: [], engine: .externalAPI, keyPoints: [], errorMessage: "已取消")
+                }
+                onError?(error.localizedDescription)
+                return AISummary(title: title, abstract: "", sections: [], engine: .externalAPI, keyPoints: [], errorMessage: error.localizedDescription)
+            }
+        }
+
+        // 2) 纯扫描 / 含扫描页 + 在线 API 直传图片（免本地 OCR）
         if useImages {
             do {
                 let batchSize = 6
@@ -884,19 +997,19 @@ public extension AIAssistantService {
                     let r = try await AIEngineRouter.generate(
                         AIGenerateRequest(system: LLMPrompts.system, user: userPrompt,
                                           images: sortedImgs.map(\.jpeg),
-                                          temperature: 0.2, maxTokens: 1800, providerID: providerID),
+                                          temperature: 0.2, maxTokens: 4096, providerID: providerID),
                         preference: .api, providerID: providerID, onError: onError)
-                    return parseModelSummary(r.text, title: title, pageCount: pageCount, engine: r.engine, fallback: baseline)
+                    return parseModelSummary(r.text, title: title, pageCount: pageCount, engine: r.engine, fallback: emptyFallback)
                 }
                 if !normalized.isEmpty {
-                    let textChunks = splitIntoChunks(normalized, maxChars: 14000)
+                    let textChunks = splitIntoChunks(normalized, maxChars: 24000)
                     for (i, ch) in textChunks.enumerated() {
                         try Task.checkCancellation()
                         onProgress?("正在总结文本部分 \(i + 1)/\(textChunks.count)…")
                         let r = try await AIEngineRouter.generate(
                             AIGenerateRequest(system: LLMPrompts.system,
                                               user: LLMPrompts.chunkSummaryPrompt(heading: "\(title)（文本第 \(i + 1) 部分）", text: ch),
-                                              temperature: 0.2, maxTokens: 900, providerID: providerID),
+                                              temperature: 0.2, maxTokens: 1200, providerID: providerID),
                             preference: .api, providerID: providerID)
                         partials.append("【文本第 \(i + 1) 部分】\n" + r.text)
                         usedEngine = r.engine
@@ -913,14 +1026,14 @@ public extension AIAssistantService {
                     let r = try await AIEngineRouter.generate(
                         AIGenerateRequest(system: LLMPrompts.system, user: prompt,
                                           images: batch.map(\.jpeg),
-                                          temperature: 0.2, maxTokens: 1200, providerID: providerID),
+                                          temperature: 0.2, maxTokens: 1600, providerID: providerID),
                         preference: .api, providerID: providerID)
                     partials.append("【扫描页 \(pageLabel)】\n" + r.text)
                     usedEngine = r.engine
                 }
                 guard !partials.isEmpty else { throw AIEngineError.emptyResponse }
                 let reduced = try await reducePartials(
-                    partials, maxChars: 14000, maxTokensPerRound: 900, providerID: providerID,
+                    partials, maxChars: 24000, maxTokensPerRound: 1200, providerID: providerID,
                     generate: { req in
                         try await AIEngineRouter.generate(req, preference: .api, providerID: providerID)
                     }, onProgress: onProgress)
@@ -930,30 +1043,32 @@ public extension AIAssistantService {
                                       user: LLMPrompts.finalSummaryPrompt(title: title, pageCount: pageCount,
                                                                           partialSummaries: reduced,
                                                                           totalChars: max(normalized.count, sortedImgs.count * 800)),
-                                      temperature: 0.2, maxTokens: 2000, providerID: providerID),
+                                      temperature: 0.2, maxTokens: 4096, providerID: providerID),
                     preference: .api, providerID: providerID, onError: onError)
                 usedEngine = final.engine
-                return parseModelSummary(final.text, title: title, pageCount: pageCount, engine: usedEngine, fallback: baseline)
+                return parseModelSummary(final.text, title: title, pageCount: pageCount, engine: usedEngine, fallback: emptyFallback)
             } catch let e as AIEngineError {
                 if case .apiVisionUnsupported = e {
                     onVisionUnsupported?()
                     onError?(e.localizedDescription)
-                    return baseline
+                    return AISummary(title: title, abstract: "", sections: [], engine: .externalAPI, keyPoints: [], errorMessage: e.localizedDescription)
                 }
                 onError?(e.localizedDescription)
-                return baseline
+                return AISummary(title: title, abstract: "", sections: [], engine: .externalAPI, keyPoints: [], errorMessage: e.localizedDescription)
             } catch {
-                if error is CancellationError { return baseline }
+                if error is CancellationError {
+                    return AISummary(title: title, abstract: "", sections: [], engine: .externalAPI, keyPoints: [], errorMessage: "已取消")
+                }
                 onError?(error.localizedDescription)
-                return baseline
+                return AISummary(title: title, abstract: "", sections: [], engine: .externalAPI, keyPoints: [], errorMessage: error.localizedDescription)
             }
         }
 
-        // 模型上下文预算：本地模型按设置上下文，在线 API 给较大的单次文本量
-        var singleShotBudget = 14000
-        var chunkBudget = 6000
+        // 模型上下文预算：本地模型按设置上下文，在线 API 给更大的单次文本窗口（减少不必要分块）
+        var singleShotBudget = 60000
+        var chunkBudget = 30000
         // 最终汇总输入预算（分段摘要拼接后的上限）。必须小于单次预算，否则长文档汇总会被模型拒绝。
-        var finalAggregateBudget = 14000
+        var finalAggregateBudget = 30000
         if preference == .local {
             let ctx = await MainActor.run { LocalLLMService.shared.contextLength }
             // 留出输出 token 与提示词开销（中文约 1.5~2 字符/token，保守按 2 字节估计）
@@ -962,10 +1077,10 @@ public extension AIAssistantService {
             // 汇总轮还要给 2000 输出 token 留位置，预算取单次预算的一半。
             finalAggregateBudget = max(1000, singleShotBudget / 2)
         } else {
-            finalAggregateBudget = max(4000, singleShotBudget)
+            finalAggregateBudget = max(8000, singleShotBudget / 2)
         }
 
-        let chunks = splitIntoChunks(normalized, maxChars: preference == .local ? chunkBudget : singleShotBudget * 2)
+        let chunks = splitIntoChunks(normalized, maxChars: chunkBudget)
         var usedEngine: AIEngineKind?
         do {
             var partials: [String] = []
@@ -975,10 +1090,10 @@ public extension AIAssistantService {
                 let result = try await AIEngineRouter.generate(
                     AIGenerateRequest(system: LLMPrompts.system,
                                       user: LLMPrompts.summaryPrompt(fullText: normalized),
-                                      temperature: 0.2, maxTokens: 1800, providerID: providerID),
+                                      temperature: 0.2, maxTokens: preference == .api ? 4096 : 1800, providerID: providerID),
                     preference: preference, providerID: providerID, onError: onError)
                 usedEngine = result.engine
-                return parseModelSummary(result.text, title: title, pageCount: pageCount, engine: result.engine, fallback: baseline)
+                return parseModelSummary(result.text, title: title, pageCount: pageCount, engine: result.engine, fallback: emptyFallback)
             }
             // 长文档：先分块提炼，再汇总
             var failedChunks: [Int] = []
@@ -989,7 +1104,7 @@ public extension AIAssistantService {
                     let r = try await AIEngineRouter.generate(
                         AIGenerateRequest(system: LLMPrompts.system,
                                           user: LLMPrompts.chunkSummaryPrompt(heading: "\(title)（第 \(i + 1) 部分）", text: chunk),
-                                          temperature: 0.2, maxTokens: 900, providerID: providerID),
+                                          temperature: 0.2, maxTokens: preference == .api ? 1200 : 900, providerID: providerID),
                         preference: preference, providerID: providerID)
                     partials.append("【第 \(i + 1) 部分】\n" + r.text)
                     usedEngine = r.engine
@@ -1004,8 +1119,8 @@ public extension AIAssistantService {
             guard !partials.isEmpty else { throw lastError ?? AIEngineError.emptyResponse }
             // 失败块过半时放弃：宁可不输出，也不把残缺内容伪装成「全文总结」。
             guard failedChunks.count * 2 <= chunks.count else {
-                throw AIEngineError.localModelFailed(
-                    "分块总结失败 \(failedChunks.count)/\(chunks.count) 块（第 \(failedChunks.map(String.init).joined(separator: "、")) 部分），已放弃生成全文总结")
+                let errMsg = "分块总结失败 \(failedChunks.count)/\(chunks.count) 块（第 \(failedChunks.map(String.init).joined(separator: "、")) 部分），已放弃生成全文总结"
+                throw preference == .api ? AIEngineError.apiFailed(errMsg) : AIEngineError.localModelFailed(errMsg)
             }
             if !failedChunks.isEmpty {
                 onError?("注意：第 \(failedChunks.map(String.init).joined(separator: "、")) 部分总结失败，以下总结未覆盖全文")
@@ -1023,17 +1138,16 @@ public extension AIAssistantService {
                                   user: LLMPrompts.finalSummaryPrompt(title: title, pageCount: pageCount,
                                                                       partialSummaries: reduced, totalChars: normalized.count,
                                                                       incompleteParts: failedChunks),
-                                  temperature: 0.2, maxTokens: 2000, providerID: providerID),
+                                  temperature: 0.2, maxTokens: preference == .api ? 4096 : 2000, providerID: providerID),
                 preference: preference, providerID: providerID, onError: onError)
             usedEngine = final.engine
-            return parseModelSummary(final.text, title: title, pageCount: pageCount, engine: final.engine, fallback: baseline)
+            return parseModelSummary(final.text, title: title, pageCount: pageCount, engine: final.engine, fallback: emptyFallback)
         } catch {
             if error is CancellationError {
-                return AISummary(title: baseline.title, abstract: baseline.abstract, sections: baseline.sections,
-                                 engine: .extractive, keyPoints: baseline.keyPoints)
+                return AISummary(title: title, abstract: "", sections: [], engine: targetEngine, keyPoints: [], errorMessage: "已取消")
             }
             if usedEngine == nil { onError?(error.localizedDescription) }
-            return baseline
+            return AISummary(title: title, abstract: "", sections: [], engine: targetEngine, keyPoints: [], errorMessage: error.localizedDescription)
         }
     }
 
@@ -1145,25 +1259,70 @@ public extension AIAssistantService {
         return AISummary(title: title, abstract: abstract, sections: sections, engine: engine, keyPoints: keyPoints)
     }
 
-    /// 面向大模型的全文问答：把完整文档文本（或 API 模式下的扫描页 JPEG 图片）直接喂给真实大模型。
+    /// 面向大模型的全文问答：在线 API 优先直接上传 PDF 原件，若服务商不支持则发送完整文档文本或扫描页图片；
+    /// 调用失败时直接返回明确错误（`isError = true`），绝不静默退回本地抽取式兜底。
     static func answerDocumentAsync(question: String, text: String, title: String,
                                     preference: AIEnginePreference,
                                     providerID: UUID? = nil,
                                     pageCount: Int = 1,
+                                    pdfAttachment: AIPDFAttachment? = nil,
+                                    history: [ExternalAIClient.ChatMessage] = [],
                                     scanImages: [(pageIndex: Int, jpeg: Data)] = [],
                                     onError: (@Sendable (String) -> Void)? = nil,
+                                    onFileUploadUnsupported: (@Sendable () -> Void)? = nil,
                                     onVisionUnsupported: (@Sendable () -> Void)? = nil) async -> AIAnswer {
+        let targetEngine: AIEngineKind = preference == .api ? .externalAPI : .localLLM
         let q = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else {
-            return AIAnswer(question: question, answer: "请输入问题。", citations: [], engine: .extractive, grounded: false)
+            return AIAnswer(question: question, answer: "请输入问题或提示词。", citations: [], engine: targetEngine, grounded: false, isError: true)
         }
         let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usePDFDirect = preference == .api && pdfAttachment != nil
         let useImages = preference == .api && !scanImages.isEmpty
-        guard !normalized.isEmpty || useImages else {
-            return AIAnswer(question: question, answer: "文档中没有可用的文字内容。", citations: [], engine: .extractive, grounded: false)
+        guard usePDFDirect || !normalized.isEmpty || useImages else {
+            let msg = "文档中没有可用的文字内容。"
+            onError?(msg)
+            return AIAnswer(question: q, answer: msg, citations: [], engine: targetEngine, grounded: false, isError: true)
         }
-        // 构建上下文：本地模型按上下文长度截断；在线 API 给更大窗口
-        var budget = 12000
+
+        // 1) 在线 API 优先直接上传 PDF 原件让服务商模型直接查看整份 PDF 并按用户提示词回答
+        if usePDFDirect, let pdf = pdfAttachment {
+            do {
+                let result = try await AIEngineRouter.generate(
+                    AIGenerateRequest(system: LLMPrompts.pdfDirectQASystemPrompt(),
+                                      user: q,
+                                      pdfAttachment: pdf,
+                                      history: history,
+                                      temperature: 0.2, maxTokens: 4096, providerID: providerID),
+                    preference: .api, providerID: providerID, onError: onError)
+                let citations = extractPageCitations(from: result.text, text: normalized, totalPageCount: max(1, pageCount))
+                return AIAnswer(question: q, answer: result.text, citations: citations,
+                                engine: result.engine, grounded: true, isError: false)
+            } catch let e as AIEngineError {
+                if case .apiFileUploadUnsupported = e {
+                    onFileUploadUnsupported?()
+                    // 若未提取文本/扫描图，交给上层提取后再发给同一在线 API；若已有文本/图则直接走下方文本路径
+                    if normalized.isEmpty && !useImages {
+                        return AIAnswer(question: q, answer: e.localizedDescription, citations: [],
+                                        engine: .externalAPI, grounded: false, isError: true)
+                    }
+                } else {
+                    onError?(e.localizedDescription)
+                    return AIAnswer(question: q, answer: e.localizedDescription, citations: [],
+                                    engine: .externalAPI, grounded: false, isError: true)
+                }
+            } catch {
+                if error is CancellationError {
+                    return AIAnswer(question: q, answer: "已取消", citations: [], engine: .externalAPI, grounded: false, isError: true)
+                }
+                onError?(error.localizedDescription)
+                return AIAnswer(question: q, answer: error.localizedDescription, citations: [],
+                                engine: .externalAPI, grounded: false, isError: true)
+            }
+        }
+
+        // 2) 构建完整文档上下文：本地模型按上下文长度截断；在线 API 提供充足大窗口（80,000 字）避免把文档截碎
+        var budget = 80000
         if preference == .local {
             let ctx = await MainActor.run { LocalLLMService.shared.contextLength }
             budget = max(2000, min(10000, ctx * 2 - 3500))
@@ -1175,13 +1334,24 @@ public extension AIAssistantService {
         } else if normalized.count <= budget {
             context = normalized
         } else {
-            // 超长文档：用本地检索挑出最相关的片段（按页），再截断到预算
+            // 超长文档：优先保留检索命中的完整相关页，再按预算补充前部概览
             let chunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: max(1, pageCount)))
-            let hits = DocumentIndexer.semanticSearch(query: q, in: chunks, topK: 10)
-            let picked = hits.isEmpty ? Array(chunks.prefix(8)) : hits.map { $0.chunk }
+            let hits = DocumentIndexer.semanticSearch(query: q, in: chunks, topK: 20)
+            let pageBlocks = parsePageBlocks(normalized)
+            var pickedPages: [Int] = []
+            var seen = Set<Int>()
+            for h in hits where seen.insert(h.chunk.pageIndex).inserted {
+                pickedPages.append(h.chunk.pageIndex)
+            }
+            for idx in 0..<pageBlocks.count where seen.insert(idx).inserted {
+                pickedPages.append(idx)
+            }
             var joined = ""
-            for c in picked {
-                let piece = "【第 \(c.pageIndex + 1) 页】\(c.text)\n"
+            for idx in pickedPages {
+                guard idx >= 0 && idx < pageBlocks.count else { continue }
+                let body = pageBlocks[idx]
+                if body.isEmpty { continue }
+                let piece = "【第 \(idx + 1) 页】\n\(body)\n\n"
                 if joined.count + piece.count > budget { break }
                 joined += piece
             }
@@ -1198,27 +1368,27 @@ public extension AIAssistantService {
                 AIGenerateRequest(system: LLMPrompts.qaSystemPrompt(),
                                   user: LLMPrompts.qaPrompt(question: q, context: finalContext),
                                   images: imagesToSend.map(\.jpeg),
-                                  temperature: 0.2, maxTokens: 1200, providerID: providerID),
+                                  history: history,
+                                  temperature: 0.2, maxTokens: preference == .api ? 4096 : 1200, providerID: providerID),
                 preference: preference, providerID: providerID, onError: onError)
             // 从回答里提取页码引用（[第N页] / [pN] / 第 N 页）
             let citations = extractPageCitations(from: result.text, text: normalized, totalPageCount: max(pageCount, (imagesToSend.map(\.pageIndex).max() ?? 0) + 1))
             return AIAnswer(question: q, answer: result.text, citations: citations,
-                            engine: result.engine, grounded: true)
+                            engine: result.engine, grounded: true, isError: false)
         } catch let e as AIEngineError {
             if case .apiVisionUnsupported = e {
                 onVisionUnsupported?()
                 onError?(e.localizedDescription)
-                return AIAnswer(question: q, answer: e.localizedDescription, citations: [], engine: .extractive, grounded: false)
+                return AIAnswer(question: q, answer: e.localizedDescription, citations: [], engine: .externalAPI, grounded: false, isError: true)
             }
             onError?(e.localizedDescription)
-            let chunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: max(1, pageCount)))
-            return answer(question: q, chunks: chunks)
+            return AIAnswer(question: q, answer: e.localizedDescription, citations: [], engine: targetEngine, grounded: false, isError: true)
         } catch {
-            if error is CancellationError { return AIAnswer(question: q, answer: "已取消", citations: [], engine: .extractive, grounded: false) }
+            if error is CancellationError {
+                return AIAnswer(question: q, answer: "已取消", citations: [], engine: targetEngine, grounded: false, isError: true)
+            }
             onError?(error.localizedDescription)
-            // 大模型不可用时，退回本地抽取式回答
-            let chunks = DocumentIndexer.chunk(layout: AIDocumentTextToLayoutAdapter.layout(text: normalized, title: title, pageCount: max(1, pageCount)))
-            return answer(question: q, chunks: chunks)
+            return AIAnswer(question: q, answer: error.localizedDescription, citations: [], engine: targetEngine, grounded: false, isError: true)
         }
     }
 

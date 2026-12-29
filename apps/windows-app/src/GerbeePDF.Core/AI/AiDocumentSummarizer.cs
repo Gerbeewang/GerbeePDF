@@ -87,16 +87,57 @@ public static class AiDocumentSummarizer
         Action<string>? onProgress = null,
         CancellationToken ct = default,
         IReadOnlyList<(int PageIndex, byte[] Jpeg)>? scanImages = null,
-        Action? onVisionUnsupported = null)
+        Action? onVisionUnsupported = null,
+        AiPdfAttachment? pdfAttachment = null,
+        Action? onFileUploadUnsupported = null)
     {
-        var normalized = documentText.Trim();
+        var targetEngine = preference == AiPreference.Api ? AiEngineKind.ExternalApi : AiEngineKind.LocalLlm;
+        var normalized = (documentText ?? "").Trim();
+        var usePdfDirect = preference == AiPreference.Api && pdfAttachment is not null;
         var useImages = preference == AiPreference.Api && scanImages is { Count: > 0 };
-        var pagesForFallback = ParsePageBlocks(normalized);
-        var baseline = PdfAIAssistantService.SummarizeLocal(pagesForFallback);
-        if (normalized.Length == 0 && !useImages)
+        var emptyFallback = new AiSummaryResult("", [], targetEngine);
+        if (!usePdfDirect && normalized.Length == 0 && !useImages)
         {
-            onError?.Invoke("文档没有可用的文字内容");
-            return baseline;
+            const string msg = "文档没有可用的文字内容";
+            onError?.Invoke(msg);
+            return new AiSummaryResult("", [], targetEngine, msg);
+        }
+
+        // 1) 在线 API 优先直接上传 PDF 原件让服务商模型阅读（无需本地 OCR）
+        if (usePdfDirect && pdfAttachment is not null)
+        {
+            try
+            {
+                onProgress?.Invoke("正在上传 PDF 原件给在线 API 生成总结…");
+                var r = await AiEngineRouter.GenerateAsync(
+                    new AiGenerateRequest(AiLlmPrompts.System,
+                        AiLlmPrompts.PdfDirectSummaryPrompt(title, pageCount),
+                        0.2, 4096, providerId, PdfAttachment: pdfAttachment),
+                    AiPreference.Api, providerId, onError, ct);
+                return ParseModelSummary(r.Text, ToEngineKind(r.Engine), emptyFallback);
+            }
+            catch (AiFileUploadUnsupportedException fe)
+            {
+                onFileUploadUnsupported?.Invoke();
+                if (normalized.Length == 0 && !useImages)
+                    return new AiSummaryResult("", [], AiEngineKind.ExternalApi, fe.Message);
+                onProgress?.Invoke("该 API 不支持直接上传 PDF 原件，已自动改为发送完整文档内容…");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return new AiSummaryResult("", [], AiEngineKind.ExternalApi, "已取消");
+            }
+            catch (OperationCanceledException oce)
+            {
+                var msg = $"请求超时：{oce.Message}";
+                onError?.Invoke(msg);
+                return new AiSummaryResult("", [], AiEngineKind.ExternalApi, msg);
+            }
+            catch (Exception ex)
+            {
+                onError?.Invoke(ex.Message);
+                return new AiSummaryResult("", [], AiEngineKind.ExternalApi, ex.Message);
+            }
         }
 
         if (useImages)
@@ -111,15 +152,15 @@ public static class AiDocumentSummarizer
                     var labels = string.Join("、", sortedImgs.Select(x => $"第 {x.PageIndex + 1} 页"));
                     var prompt = AiLlmPrompts.SummaryPrompt(normalized + $"\n\n（另附以下扫描页图片，请直接阅读图片内容并合并入总结：{labels}）");
                     var r = await AiEngineRouter.GenerateAsync(
-                        new AiGenerateRequest(AiLlmPrompts.System, prompt, 0.2, 1800, providerId, sortedImgs.Select(x => x.Jpeg).ToList()),
+                        new AiGenerateRequest(AiLlmPrompts.System, prompt, 0.2, 4096, providerId, sortedImgs.Select(x => x.Jpeg).ToList()),
                         AiPreference.Api, providerId, onError, ct);
-                    return ParseModelSummary(r.Text, ToEngineKind(r.Engine), baseline);
+                    return ParseModelSummary(r.Text, ToEngineKind(r.Engine), emptyFallback);
                 }
 
                 var partials = new List<string>();
                 if (normalized.Length > 0)
                 {
-                    var textChunks = AiLlmPrompts.SplitIntoChunks(normalized, 14000);
+                    var textChunks = AiLlmPrompts.SplitIntoChunks(normalized, 24000);
                     for (var i = 0; i < textChunks.Count; i++)
                     {
                         ct.ThrowIfCancellationRequested();
@@ -127,7 +168,7 @@ public static class AiDocumentSummarizer
                         var r = await AiEngineRouter.GenerateAsync(
                             new AiGenerateRequest(AiLlmPrompts.System,
                                 AiLlmPrompts.ChunkSummaryPrompt($"{title}（文本第 {i + 1} 部分）", textChunks[i]),
-                                0.2, 900, providerId),
+                                0.2, 1200, providerId),
                             AiPreference.Api, providerId, null, ct);
                         partials.Add($"【文本第 {i + 1} 部分】\n{r.Text}");
                     }
@@ -141,62 +182,69 @@ public static class AiDocumentSummarizer
                     onProgress?.Invoke($"正在直传图片给 API 总结 {bi + 1}/{batches.Count}（{labels}）…");
                     var prompt = $"以下是文档《{title}》的扫描页图片（按顺序对应：{labels}）。请直接阅读图片中的全部文字与表格，提炼核心信息并保留关键数字、结论与页码标记【第 N 页】：";
                     var r = await AiEngineRouter.GenerateAsync(
-                        new AiGenerateRequest(AiLlmPrompts.System, prompt, 0.2, 1200, providerId, batch.Select(x => x.Jpeg).ToList()),
+                        new AiGenerateRequest(AiLlmPrompts.System, prompt, 0.2, 1600, providerId, batch.Select(x => x.Jpeg).ToList()),
                         AiPreference.Api, providerId, null, ct);
                     partials.Add($"【扫描页 {labels}】\n{r.Text}");
                 }
                 var reduced = await AiLlmPrompts.ReducePartialsAsync(
-                    partials, 14000, 900, providerId,
+                    partials, 24000, 1200, providerId,
                     (req, token) => AiEngineRouter.GenerateAsync(req, AiPreference.Api, providerId, null, token),
                     onProgress, ct);
                 onProgress?.Invoke("正在汇总全文…");
                 var final = await AiEngineRouter.GenerateAsync(
                     new AiGenerateRequest(AiLlmPrompts.System,
                         AiLlmPrompts.FinalSummaryPrompt(title, pageCount, reduced, Math.Max(normalized.Length, sortedImgs.Count * 800)),
-                        0.2, 2000, providerId),
+                        0.2, 4096, providerId),
                     AiPreference.Api, providerId, onError, ct);
-                return ParseModelSummary(final.Text, ToEngineKind(final.Engine), baseline);
+                return ParseModelSummary(final.Text, ToEngineKind(final.Engine), emptyFallback);
             }
             catch (AiVisionUnsupportedException ve)
             {
                 onVisionUnsupported?.Invoke();
                 onError?.Invoke(ve.Message);
-                return baseline;
+                return new AiSummaryResult("", [], AiEngineKind.ExternalApi, ve.Message);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                return baseline;
+                return new AiSummaryResult("", [], AiEngineKind.ExternalApi, "已取消");
+            }
+            catch (OperationCanceledException oce)
+            {
+                var msg = $"请求超时：{oce.Message}";
+                onError?.Invoke(msg);
+                return new AiSummaryResult("", [], AiEngineKind.ExternalApi, msg);
             }
             catch (Exception ex)
             {
                 onError?.Invoke(ex.Message);
-                return baseline;
+                return new AiSummaryResult("", [], AiEngineKind.ExternalApi, ex.Message);
             }
         }
 
         var settings = AiLocalLlmService.Shared.CurrentSettings;
         var singleShotBudget = preference == AiPreference.Local
             ? Math.Max(2000, Math.Min(12000, settings.ContextLength * 2 - 3000))
-            : 14000;
+            : 60000;
         var chunkBudget = preference == AiPreference.Local
             ? Math.Max(1500, Math.Min(4500, singleShotBudget / 3))
-            : singleShotBudget * 2;
+            : 30000;
         // 最终汇总输入预算（分段摘要拼接后的上限）。必须小于单次预算，否则长文档汇总会被模型拒绝。
         var finalAggregateBudget = preference == AiPreference.Local
             ? Math.Max(1000, singleShotBudget / 2)
-            : Math.Max(4000, singleShotBudget);
+            : Math.Max(8000, singleShotBudget / 2);
         var chunks = AiLlmPrompts.SplitIntoChunks(normalized, chunkBudget);
-        AiEngineKind engine = AiEngineKind.Extractive;
+        AiEngineKind engine = targetEngine;
         try
         {
             if (normalized.Length <= singleShotBudget || chunks.Count == 1)
             {
                 onProgress?.Invoke("正在生成总结…");
                 var result = await AiEngineRouter.GenerateAsync(
-                    new AiGenerateRequest(AiLlmPrompts.System, AiLlmPrompts.SummaryPrompt(normalized), 0.2, 1800, providerId),
+                    new AiGenerateRequest(AiLlmPrompts.System, AiLlmPrompts.SummaryPrompt(normalized), 0.2,
+                        preference == AiPreference.Api ? 4096 : 1800, providerId),
                     preference, providerId, onError, ct);
                 engine = ToEngineKind(result.Engine);
-                return ParseModelSummary(result.Text, engine, baseline);
+                return ParseModelSummary(result.Text, engine, emptyFallback);
             }
             var partials = new List<string>();
             var failedChunks = new List<int>();
@@ -210,7 +258,7 @@ public static class AiDocumentSummarizer
                     var r = await AiEngineRouter.GenerateAsync(
                         new AiGenerateRequest(AiLlmPrompts.System,
                             AiLlmPrompts.ChunkSummaryPrompt($"{title}（第 {i + 1} 部分）", chunks[i]),
-                            0.2, 900, providerId),
+                            0.2, preference == AiPreference.Api ? 1200 : 900, providerId),
                         preference, providerId, null, ct);
                     partials.Add($"【第 {i + 1} 部分】\n{r.Text}");
                     engine = ToEngineKind(r.Engine);
@@ -244,26 +292,26 @@ public static class AiDocumentSummarizer
             var final = await AiEngineRouter.GenerateAsync(
                 new AiGenerateRequest(AiLlmPrompts.System,
                     AiLlmPrompts.FinalSummaryPrompt(title, pageCount, reduced, normalized.Length, failedChunks),
-                    0.2, 2000, providerId),
+                    0.2, preference == AiPreference.Api ? 4096 : 2000, providerId),
                 preference, providerId, onError, ct);
             engine = ToEngineKind(final.Engine);
-            return ParseModelSummary(final.Text, engine, baseline);
+            return ParseModelSummary(final.Text, engine, emptyFallback);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            return baseline;
+            return new AiSummaryResult("", [], targetEngine, "已取消");
         }
         catch (OperationCanceledException oce)
         {
-            // HttpClient 超时也会抛 OperationCanceledException，不能当成用户取消。
-            onError?.Invoke($"请求超时：{oce.Message}");
-            return baseline;
+            var msg = $"请求超时：{oce.Message}";
+            onError?.Invoke(msg);
+            return new AiSummaryResult("", [], targetEngine, msg);
         }
         catch (Exception ex)
         {
-            // 汇总阶段失败必须报错，否则用户会静默拿到抽取式兜底却以为是大模型总结。
+            // 汇总阶段失败必须直接报错，绝不静默退回抽取式兜底。
             onError?.Invoke(ex.Message);
-            return baseline;
+            return new AiSummaryResult("", [], targetEngine, ex.Message);
         }
     }
 
@@ -278,19 +326,63 @@ public static class AiDocumentSummarizer
         CancellationToken ct = default,
         int totalPageCount = 0,
         IReadOnlyList<(int PageIndex, byte[] Jpeg)>? scanImages = null,
-        Action? onVisionUnsupported = null)
+        Action? onVisionUnsupported = null,
+        AiPdfAttachment? pdfAttachment = null,
+        IReadOnlyList<AiChatMessage>? history = null,
+        Action? onFileUploadUnsupported = null)
     {
-        var q = question.Trim();
-        if (q.Length == 0) return new AiAnswerResult(question, "请输入问题。", [], false, AiEngineKind.Extractive);
-        var normalized = documentText.Trim();
+        var targetEngine = preference == AiPreference.Api ? AiEngineKind.ExternalApi : AiEngineKind.LocalLlm;
+        var q = (question ?? "").Trim();
+        if (q.Length == 0) return new AiAnswerResult(question ?? "", "请输入问题或提示词。", [], false, targetEngine, IsError: true);
+        var normalized = (documentText ?? "").Trim();
+        var usePdfDirect = preference == AiPreference.Api && pdfAttachment is not null;
         var useImages = preference == AiPreference.Api && scanImages is { Count: > 0 };
-        if (normalized.Length == 0 && !useImages)
-            return new AiAnswerResult(question, "文档中没有可用的文字内容。", [], false, AiEngineKind.Extractive);
+        if (!usePdfDirect && normalized.Length == 0 && !useImages)
+        {
+            const string msg = "文档中没有可用的文字内容。";
+            onError?.Invoke(msg);
+            return new AiAnswerResult(q, msg, [], false, targetEngine, IsError: true);
+        }
+
+        // 1) 在线 API 优先直接上传 PDF 原件让服务商模型阅读并按用户提示词作答
+        if (usePdfDirect && pdfAttachment is not null)
+        {
+            try
+            {
+                var result = await AiEngineRouter.GenerateAsync(
+                    new AiGenerateRequest(AiLlmPrompts.PdfDirectQaSystemPrompt(), q,
+                        0.2, 4096, providerId, PdfAttachment: pdfAttachment, History: history),
+                    AiPreference.Api, providerId, onError, ct);
+                var citations = ExtractPageCitations(result.Text, normalized, Math.Max(1, totalPageCount));
+                return new AiAnswerResult(q, result.Text, citations, grounded, ToEngineKind(result.Engine), IsError: false);
+            }
+            catch (AiFileUploadUnsupportedException fe)
+            {
+                onFileUploadUnsupported?.Invoke();
+                if (normalized.Length == 0 && !useImages)
+                    return new AiAnswerResult(q, fe.Message, [], false, AiEngineKind.ExternalApi, IsError: true);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return new AiAnswerResult(q, "已取消", [], false, AiEngineKind.ExternalApi, IsError: true);
+            }
+            catch (OperationCanceledException oce)
+            {
+                var msg = $"请求超时：{oce.Message}";
+                onError?.Invoke(msg);
+                return new AiAnswerResult(q, msg, [], false, AiEngineKind.ExternalApi, IsError: true);
+            }
+            catch (Exception ex)
+            {
+                onError?.Invoke(ex.Message);
+                return new AiAnswerResult(q, ex.Message, [], false, AiEngineKind.ExternalApi, IsError: true);
+            }
+        }
 
         var settings = AiLocalLlmService.Shared.CurrentSettings;
         var budget = preference == AiPreference.Local
             ? Math.Max(2000, Math.Min(10000, settings.ContextLength * 2 - 3500))
-            : 12000;
+            : 80000;
         var imagesToSend = useImages ? scanImages!.OrderBy(x => x.PageIndex).Take(8).ToList() : [];
         string context;
         if (normalized.Length == 0)
@@ -304,12 +396,25 @@ public static class AiDocumentSummarizer
         }
         else
         {
+            // 超长文档：按完整页优先保留最相关页，绝不退化成 180 字碎片
             var pages = ParsePageBlocks(normalized);
-            var hits = PdfAIAssistantService.RetrieveTopChunks(pages, q, 10);
-            var sb = new StringBuilder();
+            var hits = PdfAIAssistantService.RetrieveTopChunks(pages, q, 20);
+            var pickedPages = new List<int>();
+            var seen = new HashSet<int>();
             foreach (var h in hits)
             {
-                var piece = $"【第 {h.PageIndex + 1} 页】{h.Snippet}\n";
+                if (seen.Add(h.PageIndex)) pickedPages.Add(h.PageIndex);
+            }
+            for (var idx = 0; idx < pages.Count; idx++)
+            {
+                if (seen.Add(pages[idx].PageIndex)) pickedPages.Add(pages[idx].PageIndex);
+            }
+            var pageMap = pages.ToDictionary(p => p.PageIndex, p => p.Text);
+            var sb = new StringBuilder();
+            foreach (var pi in pickedPages)
+            {
+                if (!pageMap.TryGetValue(pi, out var body) || string.IsNullOrWhiteSpace(body)) continue;
+                var piece = $"【第 {pi + 1} 页】\n{body}\n\n";
                 if (sb.Length + piece.Length > budget) break;
                 sb.Append(piece);
             }
@@ -324,33 +429,33 @@ public static class AiDocumentSummarizer
         {
             var result = await AiEngineRouter.GenerateAsync(
                 new AiGenerateRequest(AiLlmPrompts.QaSystemPrompt(), AiLlmPrompts.QaPrompt(q, context),
-                    0.2, 1200, providerId, imagesToSend.Select(x => x.Jpeg).ToList()),
+                    0.2, preference == AiPreference.Api ? 4096 : 1200, providerId,
+                    imagesToSend.Select(x => x.Jpeg).ToList(), History: history),
                 preference, providerId, onError, ct);
             var maxPages = Math.Max(totalPageCount, imagesToSend.Count > 0 ? imagesToSend.Max(x => x.PageIndex) + 1 : 0);
             var citations = ExtractPageCitations(result.Text, normalized, maxPages);
-            return new AiAnswerResult(q, result.Text, citations, grounded, ToEngineKind(result.Engine));
+            return new AiAnswerResult(q, result.Text, citations, grounded, ToEngineKind(result.Engine), IsError: false);
         }
         catch (AiVisionUnsupportedException ve)
         {
             onVisionUnsupported?.Invoke();
             onError?.Invoke(ve.Message);
-            return new AiAnswerResult(q, ve.Message, [], false, AiEngineKind.Extractive);
+            return new AiAnswerResult(q, ve.Message, [], false, AiEngineKind.ExternalApi, IsError: true);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            return new AiAnswerResult(q, "已取消", [], false, AiEngineKind.Extractive);
+            return new AiAnswerResult(q, "已取消", [], false, targetEngine, IsError: true);
         }
         catch (OperationCanceledException oce)
         {
-            onError?.Invoke($"请求超时：{oce.Message}");
-            var fallbackPages = ParsePageBlocks(normalized);
-            return PdfAIAssistantService.AnswerLocal(fallbackPages, q, 4);
+            var msg = $"请求超时：{oce.Message}";
+            onError?.Invoke(msg);
+            return new AiAnswerResult(q, msg, [], false, targetEngine, IsError: true);
         }
         catch (Exception ex)
         {
             onError?.Invoke(ex.Message);
-            var pages = ParsePageBlocks(normalized);
-            return PdfAIAssistantService.AnswerLocal(pages, q, 4);
+            return new AiAnswerResult(q, ex.Message, [], false, targetEngine, IsError: true);
         }
     }
 

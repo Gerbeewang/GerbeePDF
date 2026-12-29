@@ -37,14 +37,24 @@ struct AIAssistantSheet: View {
     @State private var showOnboardingSheet = false
     @State private var showSettings = false
     @State private var showUploadConfirm = false
-    @State private var pendingSwitchToAPI = false
+    @State private var pendingActionAfterConfirm: PendingAPIAction = .switchOnly
     /// 在途的问答 / 总结任务句柄，供「停止」按钮真正取消（否则停止后答案仍会被追加）。
     @State private var askTask: Task<Void, Never>?
     @State private var summaryTask: Task<Void, Never>?
     /// 在途的文档文字提取任务；切换文档时必须取消，避免旧文档结果覆盖新文档。
     @State private var extractTask: Task<Void, Never>?
+    /// 在线 API 模式下优先直接上传 PDF 原文件给模型阅读（不支持 PDF 文件的接口会自动改为发完整文档内容）
+    @AppStorage("GerbeePDF.ai.uploadRawPDFToAPI") private var uploadRawPDFToAPI = true
     /// API 模式下扫描页是否直接发图给视觉模型（免本地 OCR 等待）
     @AppStorage("GerbeePDF.ai.sendScanImagesToAPI") private var sendScanImagesToAPI = true
+    /// 本次会话记录已知不支持 PDF 原件直传的服务商 ID，避免每次重复试错
+    @State private var pdfUploadUnsupportedProviders: Set<UUID> = []
+
+    private enum PendingAPIAction {
+        case switchOnly
+        case ask
+        case summary
+    }
 
     private let onboardingDoneKey = "GerbeePDF.ai.onboardingDone"
 
@@ -63,7 +73,14 @@ struct AIAssistantSheet: View {
             .frame(width: 340)
             .labelsHidden()
             if !lastAIError.isEmpty {
-                Text(lastAIError).font(.caption2).foregroundStyle(.orange).lineLimit(2)
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.caption)
+                    Text(lastAIError).font(.caption).foregroundStyle(.orange).lineLimit(3)
+                    Spacer()
+                    Button("AI 设置") { showSettings = true }.controlSize(.mini)
+                }
+                .padding(.horizontal, 8).padding(.vertical, 5)
+                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
             }
             Divider()
             switch tab {
@@ -100,22 +117,31 @@ struct AIAssistantSheet: View {
         }
         .alert("确认使用在线 API？", isPresented: $showUploadConfirm) {
             Button("取消", role: .cancel) {
-                pendingSwitchToAPI = false
+                pendingActionAfterConfirm = .switchOnly
             }
             Button("同意并启用") {
                 // 只确认当前选中的服务商；新增其他服务商仍需重新确认。
-                if let cur = providerID.flatMap({ providerStore.config(id: $0) }) ?? providerStore.defaultConfig {
+                if let cur = currentProvider {
                     providerStore.confirmUpload(for: cur)
                 } else {
                     providerStore.confirmUpload()
                 }
-                pendingSwitchToAPI = false
+                let action = pendingActionAfterConfirm
+                pendingActionAfterConfirm = .switchOnly
                 applyEngineSwitch(to: .api)
+                switch action {
+                case .ask: ask()
+                case .summary: generateSummary()
+                case .switchOnly: break
+                }
             }
         } message: {
             Text(ExternalAIUploadGate.confirmationMessage)
         }
         .onAppear { prepare() }
+        .onChange(of: showSettings) { _, isShown in
+            if !isShown { syncEngineStateAfterSettings() }
+        }
         .onChange(of: state.documentURL) { _, _ in resetForNewDocument() }
     }
 
@@ -202,7 +228,13 @@ struct AIAssistantSheet: View {
                 if !providerStore.configs.isEmpty {
                     Picker("API", selection: Binding(
                         get: { providerID ?? providerStore.defaultConfig?.id ?? UUID() },
-                        set: { providerID = $0 }
+                        set: { newID in
+                            providerID = newID
+                            if let p = providerStore.config(id: newID) {
+                                providerStore.setDefault(p)
+                            }
+                            lastAIError = ""
+                        }
                     )) {
                         ForEach(providerStore.configs) { p in
                             Text("\(p.name) · \(p.modelID)").tag(p.id)
@@ -225,13 +257,12 @@ struct AIAssistantSheet: View {
 
     private func switchEngine(to newValue: AIEnginePreference) {
         // 按当前选中的服务商判断是否已确认上传（新增服务商必须重新确认）。
-        let currentProvider = providerID.flatMap { providerStore.config(id: $0) } ?? providerStore.defaultConfig
         if newValue == .api && !(currentProvider.map { providerStore.uploadConfirmed(for: $0) } ?? false) {
             if providerStore.defaultConfig == nil {
                 lastAIError = "还没有 API 配置，请先在「AI 设置」中添加并填写 API Key。"
                 return
             }
-            pendingSwitchToAPI = true
+            pendingActionAfterConfirm = .switchOnly
             showUploadConfirm = true
             return
         }
@@ -240,43 +271,92 @@ struct AIAssistantSheet: View {
 
     private func applyEngineSwitch(to newValue: AIEnginePreference) {
         if newValue == .local && registry.selectedModel == nil {
-            lastAIError = "尚未安装本地模型，可在上方点击「下载本地模型…」或到 AI 设置中安装。"
+            lastAIError = "尚未安装本地模型，可在上方点击「下载本地模型…」或切换到「在线 API」。"
         } else {
             lastAIError = ""
         }
         enginePreference = newValue
         enginePreference.savePreference()
         if newValue == .local && registry.selectedModel != nil { localService.restart() }
-        // 切换引擎时若文档尚未做 OCR（或需要补做 OCR），自动按当前引擎策略重新提取
-        if newValue == .local, let t = text, t.skippedOCR {
-            extractText(force: true, forceOCR: true)
-        } else if newValue == .api, sendScanImagesToAPI, text == nil {
+        // 切换引擎时按策略决定是否需要提取本地文字
+        if newValue == .local {
+            if text == nil || text?.skippedOCR == true {
+                extractText(force: true, forceOCR: true)
+            }
+        } else if newValue == .api && !canDirectUploadPDF && text == nil {
             extractText(force: false)
         }
+    }
+
+    /// 设置页关闭后同步引擎与默认服务商，防止「配置好并测试通过了 API，但 AI 助手仍停留在本地模型」的脱节问题。
+    private func syncEngineStateAfterSettings() {
+        var pref = AIEnginePreference.loadPreference()
+        let hasLocal = registry.selectedModel != nil
+        let readyAPI = providerStore.defaultConfig.map { providerStore.isReady($0) } ?? false
+        if !hasLocal && readyAPI && pref == .local {
+            pref = .api
+            pref.savePreference()
+        }
+        enginePreference = pref
+        if let pid = providerID, providerStore.config(id: pid) == nil {
+            providerID = providerStore.defaultConfig?.id
+        } else if providerID == nil {
+            providerID = providerStore.defaultConfig?.id
+        }
+        if (pref == .api && readyAPI) || (pref == .local && hasLocal) {
+            lastAIError = ""
+        }
+        prepareDocumentIfNeeded()
+    }
+
+    /// 当前文档是否满足直接上传 PDF 原件给在线 API 的条件（开启直传、未加密、体积 ≤ 20MB、该服务商未标记不支持）。
+    private var canDirectUploadPDF: Bool {
+        guard enginePreference == .api, uploadRawPDFToAPI, let url = state.documentURL else { return false }
+        if let pw = state.currentPassword, !pw.isEmpty { return false }
+        if let pid = currentProvider?.id, pdfUploadUnsupportedProviders.contains(pid) { return false }
+        guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue,
+              size > 0, size <= AIPDFAttachment.maxDirectUploadBytes else { return false }
+        return true
     }
 
     // MARK: 文档内容条
 
     private var documentBar: some View {
         HStack(spacing: 8) {
-            Button("重新提取文字") {
-                extractText(force: true, forceOCR: true)
-            }
-            .controlSize(.small)
-            .disabled(state.documentURL == nil || loadingText)
             if enginePreference == .api {
-                Toggle("扫描页直传图片（免 OCR）", isOn: $sendScanImagesToAPI)
+                Toggle("直接上传 PDF 原件给 API", isOn: $uploadRawPDFToAPI)
                     .toggleStyle(.checkbox)
                     .font(.caption)
-                    .onChange(of: sendScanImagesToAPI) { _, on in
-                        if !on, let t = text, t.skippedOCR {
-                            extractText(force: true, forceOCR: true)
-                        } else if on {
-                            extractText(force: true, forceOCR: false)
-                        }
+                    .onChange(of: uploadRawPDFToAPI) { _, on in
+                        if !on && text == nil { extractText(force: false) }
                     }
+                if !canDirectUploadPDF {
+                    Toggle("扫描页直传图片", isOn: $sendScanImagesToAPI)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                        .onChange(of: sendScanImagesToAPI) { _, on in
+                            if !on, let t = text, t.skippedOCR {
+                                extractText(force: true, forceOCR: true)
+                            } else if on {
+                                extractText(force: true, forceOCR: false)
+                            }
+                        }
+                }
             }
-            if loadingText {
+            if !canDirectUploadPDF {
+                Button("重新提取文字") {
+                    extractText(force: true, forceOCR: true)
+                }
+                .controlSize(.small)
+                .disabled(state.documentURL == nil || loadingText)
+            }
+            if canDirectUploadPDF, let url = state.documentURL {
+                let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+                let sizeStr = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+                let pages = state.document?.pageCount ?? 0
+                Text("将直接上传 \(url.lastPathComponent)（\(pages) 页 · \(sizeStr)）给 API 阅读，无需等待本地提取")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            } else if loadingText {
                 ProgressView(value: loadingProgress).frame(width: 100).controlSize(.small)
                 Text("正在读取文档 \(Int(loadingProgress * 100))%…").font(.caption).foregroundStyle(.secondary)
             } else if let t = text {
@@ -291,7 +371,7 @@ struct AIAssistantSheet: View {
                     }
                 }
             } else {
-                Text(enginePreference == .api ? "打开 PDF 后直接秒读文本层；扫描页免 OCR 直传 API 看图" : "打开 PDF 后会自动提取文字（文本层优先，扫描页自动 OCR）")
+                Text(enginePreference == .api ? "在线 API 模式：将把文档发送给您配置的在线大模型回答" : "打开 PDF 后会自动提取文字（文本层优先，扫描页自动 OCR）")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
@@ -305,7 +385,9 @@ struct AIAssistantSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     if history.isEmpty {
-                        Text("输入问题（例如「这份文档的核心结论是什么？」）。回答由当前引擎基于全文内容生成，扫描件也会自动 OCR 后交给模型；标注的页码可点击跳转。")
+                        Text(enginePreference == .api
+                             ? "在线 API 模式：直接把当前 PDF 上传给您配置的 API 模型，按您的提示词作答（无需本地 OCR）。"
+                             : "本地模型模式：输入提示词或问题，由本机 GGUF 模型基于文档内容作答；标注的页码可点击跳转。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     ForEach(Array(history.enumerated()), id: \.offset) { _, a in
@@ -320,11 +402,14 @@ struct AIAssistantSheet: View {
                 }
             }.frame(maxHeight: .infinity)
             HStack {
-                TextField("针对当前文档提问…", text: $question)
+                TextField("输入提示词或问题（例如「总结核心内容」「提取所有表格数据」「翻译成英文」）…", text: $question)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { ask() }
                 Button("发送") { ask() }.buttonStyle(.borderedProminent)
-                    .disabled(question.trimmingCharacters(in: .whitespaces).isEmpty || generating || loadingText)
+                    .disabled(question.trimmingCharacters(in: .whitespaces).isEmpty || generating || (loadingText && !canDirectUploadPDF))
+                if !history.isEmpty && !generating {
+                    Button("清空") { history = []; lastAIError = "" }.controlSize(.small)
+                }
                 if generating {
                     Button("停止") { stopGenerating() }.controlSize(.small)
                 }
@@ -337,15 +422,28 @@ struct AIAssistantSheet: View {
             HStack {
                 Text("问：" + a.question).font(.callout.bold())
                 Spacer()
-                Text(a.engine.displayName).font(.caption2).foregroundStyle(.secondary)
+                Text(a.isError ? "\(a.engine.displayName) · 失败" : a.engine.displayName)
+                    .font(.caption2)
+                    .foregroundStyle(a.isError ? .red : .secondary)
             }
-            Text(a.answer).font(.callout).textSelection(.enabled)
-            if !a.citations.isEmpty {
-                citationList(a.citations)
+            if a.isError {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
+                    Text(a.answer).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                }
+                HStack(spacing: 8) {
+                    Button("打开 AI 设置") { showSettings = true }.controlSize(.small)
+                }.padding(.top, 2)
+            } else {
+                Text(a.answer).font(.callout).textSelection(.enabled)
+                if !a.citations.isEmpty {
+                    citationList(a.citations)
+                }
             }
         }
         .padding(8).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor)).clipShape(RoundedRectangle(cornerRadius: 6))
+        .background(a.isError ? Color.red.opacity(0.06) : Color(nsColor: .controlBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
     private func citationList(_ citations: [AIAnswer.Citation]) -> some View {
@@ -375,13 +473,13 @@ struct AIAssistantSheet: View {
             HStack {
                 Button("生成总结") { generateSummary() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(state.documentURL == nil || loadingText || generating)
+                    .disabled(state.documentURL == nil || (loadingText && !canDirectUploadPDF) || generating)
                 if generating {
                     ProgressView().controlSize(.small)
                     Text(progressNote.isEmpty ? "正在生成总结…" : progressNote).font(.caption).foregroundStyle(.secondary)
                     Button("停止") { stopGenerating() }.controlSize(.small)
                 }
-                if let s = summary {
+                if let s = summary, s.errorMessage == nil {
                     Button("导出 Markdown…") { exportSummary(s) }.controlSize(.small)
                     Text("引擎：\(s.engine.displayName)").font(.caption).foregroundStyle(.secondary)
                 }
@@ -391,9 +489,19 @@ struct AIAssistantSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         Text(s.title).font(.headline)
-                        if s.engine == .extractive {
-                            Text("当前为内部抽取式兜底（未成功调用本地模型或在线 API），请检查模型是否已安装、API 是否已配置并确认上传。")
-                                .font(.caption).foregroundStyle(.orange)
+                        if let err = s.errorMessage, !err.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
+                                    Text("生成总结失败：\(err)").font(.callout).foregroundStyle(.red).textSelection(.enabled)
+                                }
+                                HStack(spacing: 8) {
+                                    Button("打开 AI 设置") { showSettings = true }.controlSize(.small)
+                                    Button("重试") { generateSummary() }.controlSize(.small)
+                                }
+                            }
+                            .padding(10)
+                            .background(Color.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
                         }
                         if !s.abstract.isEmpty {
                             Text("全文摘要").font(.callout.bold())
@@ -422,9 +530,13 @@ struct AIAssistantSheet: View {
                 }.frame(maxHeight: .infinity)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("点击「生成总结」，把所有页面文字交给大模型生成：一句话总结、核心要点、分章概述与结论。")
+                    Text(enginePreference == .api
+                         ? "点击「生成总结」，直接把当前 PDF 上传给在线 API 生成：一句话总结、核心要点、分章概述与结论（无需本地 OCR）。"
+                         : "点击「生成总结」，把所有页面文字交给本地大模型生成：一句话总结、核心要点、分章概述与结论。")
                         .font(.caption).foregroundStyle(.secondary)
-                    Text("已自动提取文本（含扫描件 OCR）；长文档先分块总结再汇总。").font(.caption2).foregroundStyle(.tertiary)
+                    if enginePreference == .local {
+                        Text("已自动提取文本（含扫描件 OCR）；长文档先分块总结再汇总。").font(.caption2).foregroundStyle(.tertiary)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
@@ -521,19 +633,26 @@ struct AIAssistantSheet: View {
 
     private func prepare() {
         providerStore.migrateLegacyIfNeeded()
-        enginePreference = AIEnginePreference.loadPreference()
+        var pref = AIEnginePreference.loadPreference()
+        let hasLocal = registry.selectedModel != nil
+        let readyAPI = providerStore.defaultConfig.map { providerStore.isReady($0) } ?? false
+        // 若未安装本地模型、但已配置好在线 API，自动切到「在线 API」，防止用户以为配好 API 却在跑本地模型。
+        if pref == .local && !hasLocal && readyAPI {
+            pref = .api
+            pref.savePreference()
+        }
+        enginePreference = pref
+        providerID = providerStore.defaultConfig?.id
         let done = UserDefaults.standard.bool(forKey: onboardingDoneKey)
-        let hasEngine = registry.selectedModel != nil || (providerStore.defaultConfig.map { providerStore.isReady($0) } ?? false)
+        let hasEngine = hasLocal || readyAPI
         if !done && !hasEngine {
             showOnboardingSheet = true
         } else if !done && hasEngine {
             // 已有引擎（例如本地模型已安装或配置过 API）直接进入主界面并标记完成
             UserDefaults.standard.set(true, forKey: onboardingDoneKey)
         }
-        if enginePreference == .local && registry.selectedModel == nil {
-            if !hasEngine {
-                showOnboardingSheet = true
-            }
+        if enginePreference == .local && !hasLocal && !hasEngine {
+            showOnboardingSheet = true
         }
         prepareDocumentIfNeeded()
     }
@@ -550,6 +669,8 @@ struct AIAssistantSheet: View {
 
     private func prepareDocumentIfNeeded() {
         guard state.documentURL != nil else { return }
+        // 在线 API 开启直接上传 PDF 原件时，无需先耗时提取本地文字
+        if canDirectUploadPDF { return }
         extractText(force: false)
     }
 
@@ -616,61 +737,166 @@ struct AIAssistantSheet: View {
         }
     }
 
+    /// 执行提问/总结前的前置门禁校验：确保引擎就绪且在线 API 已通过当前服务商的上传确认。
+    /// 若尚未确认上传，弹窗引导确认并在同意后自动继续执行原动作（绝不默默失败回退抽取式）。
+    private func ensureEngineReady(for action: PendingAPIAction) -> Bool {
+        if enginePreference == .local {
+            if registry.selectedModel == nil {
+                // 如果用户已经配好了在线 API 但忘了切引擎，帮他自动切过去并走确认流程
+                if let def = providerStore.defaultConfig, providerStore.isReady(def) {
+                    enginePreference = .api
+                    enginePreference.savePreference()
+                    providerID = providerID ?? def.id
+                    return ensureEngineReady(for: action)
+                }
+                lastAIError = "尚未安装本地模型，也没有配置在线 API。请先在「AI 设置」中配置在线 API 或下载本地模型。"
+                return false
+            }
+            return true
+        }
+        // 在线 API 检查
+        guard let provider = currentProvider else {
+            lastAIError = "尚未配置在线 API，请先点击「AI 设置」添加服务商并填写 API Key。"
+            return false
+        }
+        guard providerStore.isReady(provider) else {
+            lastAIError = "在线 API「\(provider.name)」配置未就绪（请检查 Base URL、模型和 API Key）。"
+            return false
+        }
+        if !providerStore.uploadConfirmed(for: provider) {
+            pendingActionAfterConfirm = action
+            showUploadConfirm = true
+            return false
+        }
+        return true
+    }
+
+    private func buildPDFAttachmentIfEligible() -> AIPDFAttachment? {
+        guard canDirectUploadPDF, let url = state.documentURL else { return nil }
+        guard let data = try? Data(contentsOf: url), !data.isEmpty,
+              data.count <= AIPDFAttachment.maxDirectUploadBytes else { return nil }
+        return AIPDFAttachment(filename: url.lastPathComponent, data: data)
+    }
+
+    private func recentChatHistory() -> [ExternalAIClient.ChatMessage] {
+        var msgs: [ExternalAIClient.ChatMessage] = []
+        for item in history.filter({ !$0.isError }).suffix(6) {
+            msgs.append(.init(role: "user", content: item.question))
+            msgs.append(.init(role: "assistant", content: item.answer))
+        }
+        return msgs
+    }
+
     private func ask() {
         let q = question
         guard !q.trimmingCharacters(in: .whitespaces).isEmpty, !generating else { return }
+        guard ensureEngineReady(for: .ask) else { return }
         generating = true
-        progressNote = enginePreference == .local ? "正在加载本地模型并生成回答…" : "正在生成回答…"
         lastAIError = ""
         let pref = enginePreference
-        let pid = providerID
-        let currentDocText = text
-        let docText = currentDocText?.fullText ?? ""
-        let pageCount = currentDocText?.pageCount ?? (state.document?.pageCount ?? 1)
+        let pid = currentProvider?.id
+        let pdfAttachment = buildPDFAttachmentIfEligible()
+        let chatHistory = recentChatHistory()
+        progressNote = pdfAttachment != nil
+            ? "正在上传 PDF 原件给在线 API 分析…"
+            : (pref == .local ? "正在加载本地模型并生成回答…" : "正在发送文档给在线 API 生成回答…")
+        let initialDocText = text
+        let pageCount = initialDocText?.pageCount ?? (state.document?.pageCount ?? 1)
         let title = documentTitle
         let docURL = state.documentURL
         let password = state.currentPassword
-        let useVision = pref == .api && sendScanImagesToAPI && !(currentDocText?.emptyPages.isEmpty ?? true)
+        let allowScanImages = sendScanImagesToAPI
         askTask = Task {
             let errorBox = AIErrorBox()
-            var scanImgs: [(pageIndex: Int, jpeg: Data)] = []
-            if useVision {
-                await MainActor.run { progressNote = "正在渲染扫描页直传 API 看图…" }
-                scanImgs = await Task.detached(priority: .userInitiated) {
-                    guard let url = docURL, let empty = currentDocText?.emptyPages else { return [(Int, Data)]() }
-                    return empty.prefix(8).compactMap { idx in
-                        AIDocumentTextExtractor.renderPageJPEG(url: url, pageIndex: idx, password: password).map { (idx, $0) }
+            var a: AIAnswer?
+
+            // 1) 优先尝试直接上传 PDF 原件给在线 API
+            if let pdf = pdfAttachment {
+                let fileUnsupported = AIBoolBox()
+                let res = await AIAssistantService.answerDocumentAsync(
+                    question: q, text: initialDocText?.fullText ?? "", title: title,
+                    preference: .api, providerID: pid, pageCount: pageCount,
+                    pdfAttachment: pdf, history: chatHistory,
+                    onError: { msg in errorBox.append(msg) },
+                    onFileUploadUnsupported: { fileUnsupported.value = true })
+                if fileUnsupported.value && !Task.isCancelled {
+                    if let pid {
+                        await MainActor.run { _ = pdfUploadUnsupportedProviders.insert(pid) }
                     }
-                }.value
-            }
-            let visionFailed = AIBoolBox()
-            var a = await AIAssistantService.answerDocumentAsync(
-                question: q, text: docText, title: title,
-                preference: pref, providerID: pid, pageCount: pageCount, scanImages: scanImgs,
-                onError: { msg in errorBox.append(msg) },
-                onVisionUnsupported: { visionFailed.value = true })
-            // 若 API 不支持看图，自动回退本地 OCR + 重试一次
-            if visionFailed.value, let url = docURL, !Task.isCancelled {
-                await MainActor.run { progressNote = "API 不支持看图，正在自动回退本地 OCR 并重试…" }
-                if let ocrResult = try? await Task.detached(priority: .userInitiated, operation: {
-                    try AIDocumentTextExtractor.extract(url: url, password: password, allowOCR: true)
-                }).value {
                     await MainActor.run {
-                        if state.documentURL == url { text = ocrResult; textSourceURL = url }
+                        progressNote = "该 API 不支持直接上传 PDF 原件，正在提取文档内容发送给该 API…"
                     }
-                    a = await AIAssistantService.answerDocumentAsync(
-                        question: q, text: ocrResult.fullText, title: title,
-                        preference: pref, providerID: pid, pageCount: ocrResult.pageCount,
-                        onError: { msg in errorBox.append(msg) })
+                } else {
+                    a = res
                 }
             }
+
+            // 2) 本地模型路径，或不支持 PDF 原件直传时的在线 API 完整文本/视觉图片路径
+            if a == nil && !Task.isCancelled {
+                var currentDocText = initialDocText
+                if currentDocText == nil, let url = docURL {
+                    let allowOCR = pref == .local || !allowScanImages
+                    currentDocText = try? await Task.detached(priority: .userInitiated, operation: {
+                        try AIDocumentTextExtractor.extract(url: url, password: password, allowOCR: allowOCR)
+                    }).value
+                    if let extracted = currentDocText {
+                        await MainActor.run {
+                            if state.documentURL == url { text = extracted; textSourceURL = url }
+                        }
+                    }
+                }
+                let docText = currentDocText?.fullText ?? ""
+                let actualPages = currentDocText?.pageCount ?? pageCount
+                let useVision = pref == .api && allowScanImages && !(currentDocText?.emptyPages.isEmpty ?? true)
+                var scanImgs: [(pageIndex: Int, jpeg: Data)] = []
+                if useVision {
+                    await MainActor.run { progressNote = "正在渲染扫描页直传 API 看图…" }
+                    scanImgs = await Task.detached(priority: .userInitiated) {
+                        guard let url = docURL, let empty = currentDocText?.emptyPages else { return [(Int, Data)]() }
+                        return empty.prefix(8).compactMap { idx in
+                            AIDocumentTextExtractor.renderPageJPEG(url: url, pageIndex: idx, password: password).map { (idx, $0) }
+                        }
+                    }.value
+                }
+                let visionFailed = AIBoolBox()
+                var res = await AIAssistantService.answerDocumentAsync(
+                    question: q, text: docText, title: title,
+                    preference: pref, providerID: pid, pageCount: actualPages,
+                    history: chatHistory, scanImages: scanImgs,
+                    onError: { msg in errorBox.append(msg) },
+                    onVisionUnsupported: { visionFailed.value = true })
+                // 若 API 不支持看图，自动回退本地 OCR 后仍发给同一在线 API 重试一次
+                if visionFailed.value, let url = docURL, !Task.isCancelled {
+                    await MainActor.run { progressNote = "API 不支持看图，正在自动本地 OCR 并重试发送给该 API…" }
+                    if let ocrResult = try? await Task.detached(priority: .userInitiated, operation: {
+                        try AIDocumentTextExtractor.extract(url: url, password: password, allowOCR: true)
+                    }).value {
+                        await MainActor.run {
+                            if state.documentURL == url { text = ocrResult; textSourceURL = url }
+                        }
+                        res = await AIAssistantService.answerDocumentAsync(
+                            question: q, text: ocrResult.fullText, title: title,
+                            preference: pref, providerID: pid, pageCount: ocrResult.pageCount,
+                            history: chatHistory,
+                            onError: { msg in errorBox.append(msg) })
+                    }
+                }
+                a = res
+            }
+
             await MainActor.run {
                 // 用户已点「停止」时丢弃结果，避免答案在停止后仍被追加。
-                if !Task.isCancelled && a.answer != "已取消" { history.append(a) }
-                question = ""
+                if !Task.isCancelled, let finalAns = a, finalAns.answer != "已取消" {
+                    history.append(finalAns)
+                    if !finalAns.isError { question = "" }
+                }
                 generating = false
                 progressNote = ""
-                lastAIError = errorBox.text
+                if a?.isError == true {
+                    lastAIError = errorBox.text.isEmpty ? (a?.answer ?? "") : errorBox.text
+                } else {
+                    lastAIError = ""
+                }
                 askTask = nil
             }
         }
@@ -678,62 +904,112 @@ struct AIAssistantSheet: View {
 
     private func generateSummary() {
         guard !generating else { return }
+        guard ensureEngineReady(for: .summary) else { return }
         let pref = enginePreference
-        let pid = providerID
-        let currentDocText = text
-        let docText = currentDocText?.fullText ?? ""
-        let pageCount = currentDocText?.pageCount ?? (state.document?.pageCount ?? 1)
+        let pid = currentProvider?.id
+        let pdfAttachment = buildPDFAttachmentIfEligible()
+        let initialDocText = text
+        let pageCount = initialDocText?.pageCount ?? (state.document?.pageCount ?? 1)
         let title = state.summary?.title ?? state.documentURL?.deletingPathExtension().lastPathComponent ?? "文档"
         let docURL = state.documentURL
         let password = state.currentPassword
-        let useVision = pref == .api && sendScanImagesToAPI && !(currentDocText?.emptyPages.isEmpty ?? true)
-        guard !docText.isEmpty || useVision else {
-            lastAIError = "文档文字尚未提取完成或没有可提取的文字。"
+        let allowScanImages = sendScanImagesToAPI
+        guard docURL != nil else {
+            lastAIError = "请先打开一个 PDF 文档。"
             return
         }
         generating = true
         lastAIError = ""
-        progressNote = ""
+        progressNote = pdfAttachment != nil ? "正在上传 PDF 原件给在线 API 生成总结…" : "正在准备文档…"
         summaryTask = Task {
             let errorBox = AIErrorBox()
-            var scanImgs: [(pageIndex: Int, jpeg: Data)] = []
-            if useVision {
-                await MainActor.run { progressNote = "正在渲染扫描页直传 API 看图…" }
-                scanImgs = await Task.detached(priority: .userInitiated) {
-                    guard let url = docURL, let empty = currentDocText?.emptyPages else { return [(Int, Data)]() }
-                    return empty.compactMap { idx in
-                        AIDocumentTextExtractor.renderPageJPEG(url: url, pageIndex: idx, password: password).map { (idx, $0) }
+            var s: AISummary?
+
+            // 1) 优先直接上传 PDF 原件给在线 API 总结
+            if let pdf = pdfAttachment {
+                let fileUnsupported = AIBoolBox()
+                let res = await AIAssistantService.summarizeDocumentAsync(
+                    text: initialDocText?.fullText ?? "", title: title, pageCount: pageCount,
+                    preference: .api, providerID: pid, pdfAttachment: pdf,
+                    onError: { msg in errorBox.append(msg) },
+                    onProgress: { msg in Task { @MainActor in progressNote = msg } },
+                    onFileUploadUnsupported: { fileUnsupported.value = true })
+                if fileUnsupported.value && !Task.isCancelled {
+                    if let pid {
+                        await MainActor.run { _ = pdfUploadUnsupportedProviders.insert(pid) }
                     }
-                }.value
-            }
-            let visionFailed = AIBoolBox()
-            var s = await AIAssistantService.summarizeDocumentAsync(
-                text: docText, title: title, pageCount: pageCount,
-                preference: pref, providerID: pid, scanImages: scanImgs,
-                onError: { msg in errorBox.append(msg) },
-                onProgress: { msg in Task { @MainActor in progressNote = msg } },
-                onVisionUnsupported: { visionFailed.value = true })
-            if visionFailed.value, let url = docURL, !Task.isCancelled {
-                await MainActor.run { progressNote = "API 不支持看图，正在自动回退本地 OCR 并重试…" }
-                if let ocrResult = try? await Task.detached(priority: .userInitiated, operation: {
-                    try AIDocumentTextExtractor.extract(url: url, password: password, allowOCR: true)
-                }).value {
                     await MainActor.run {
-                        if state.documentURL == url { text = ocrResult; textSourceURL = url }
+                        progressNote = "该 API 不支持直接上传 PDF 原件，正在提取文档内容发送给该 API…"
                     }
-                    s = await AIAssistantService.summarizeDocumentAsync(
-                        text: ocrResult.fullText, title: title, pageCount: ocrResult.pageCount,
-                        preference: pref, providerID: pid,
-                        onError: { msg in errorBox.append(msg) },
-                        onProgress: { msg in Task { @MainActor in progressNote = msg } })
+                } else {
+                    s = res
                 }
             }
+
+            // 2) 本地模型路径，或不支持 PDF 原件直传时的在线 API 完整文本/视觉图片路径
+            if s == nil && !Task.isCancelled {
+                var currentDocText = initialDocText
+                if currentDocText == nil, let url = docURL {
+                    let allowOCR = pref == .local || !allowScanImages
+                    currentDocText = try? await Task.detached(priority: .userInitiated, operation: {
+                        try AIDocumentTextExtractor.extract(url: url, password: password, allowOCR: allowOCR)
+                    }).value
+                    if let extracted = currentDocText {
+                        await MainActor.run {
+                            if state.documentURL == url { text = extracted; textSourceURL = url }
+                        }
+                    }
+                }
+                let docText = currentDocText?.fullText ?? ""
+                let actualPages = currentDocText?.pageCount ?? pageCount
+                let useVision = pref == .api && allowScanImages && !(currentDocText?.emptyPages.isEmpty ?? true)
+                var scanImgs: [(pageIndex: Int, jpeg: Data)] = []
+                if useVision {
+                    await MainActor.run { progressNote = "正在渲染扫描页直传 API 看图…" }
+                    scanImgs = await Task.detached(priority: .userInitiated) {
+                        guard let url = docURL, let empty = currentDocText?.emptyPages else { return [(Int, Data)]() }
+                        return empty.compactMap { idx in
+                            AIDocumentTextExtractor.renderPageJPEG(url: url, pageIndex: idx, password: password).map { (idx, $0) }
+                        }
+                    }.value
+                }
+                let visionFailed = AIBoolBox()
+                var res = await AIAssistantService.summarizeDocumentAsync(
+                    text: docText, title: title, pageCount: actualPages,
+                    preference: pref, providerID: pid, scanImages: scanImgs,
+                    onError: { msg in errorBox.append(msg) },
+                    onProgress: { msg in Task { @MainActor in progressNote = msg } },
+                    onVisionUnsupported: { visionFailed.value = true })
+                if visionFailed.value, let url = docURL, !Task.isCancelled {
+                    await MainActor.run { progressNote = "API 不支持看图，正在自动本地 OCR 并重试发送给该 API…" }
+                    if let ocrResult = try? await Task.detached(priority: .userInitiated, operation: {
+                        try AIDocumentTextExtractor.extract(url: url, password: password, allowOCR: true)
+                    }).value {
+                        await MainActor.run {
+                            if state.documentURL == url { text = ocrResult; textSourceURL = url }
+                        }
+                        res = await AIAssistantService.summarizeDocumentAsync(
+                            text: ocrResult.fullText, title: title, pageCount: ocrResult.pageCount,
+                            preference: pref, providerID: pid,
+                            onError: { msg in errorBox.append(msg) },
+                            onProgress: { msg in Task { @MainActor in progressNote = msg } })
+                    }
+                }
+                s = res
+            }
+
             await MainActor.run {
                 // 用户已点「停止」时丢弃结果，避免残缺总结覆盖界面。
-                if !Task.isCancelled { summary = s }
+                if !Task.isCancelled, let finalSummary = s {
+                    summary = finalSummary
+                    if let err = finalSummary.errorMessage, !err.isEmpty {
+                        lastAIError = err
+                    } else {
+                        lastAIError = ""
+                    }
+                }
                 generating = false
                 progressNote = ""
-                lastAIError = errorBox.text
                 summaryTask = nil
             }
         }
