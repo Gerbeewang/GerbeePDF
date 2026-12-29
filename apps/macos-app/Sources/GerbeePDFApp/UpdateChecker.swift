@@ -181,7 +181,10 @@ final class UpdateChecker: ObservableObject {
         downloadTask?.cancel()
         session?.invalidateAndCancel()
         state = .downloading(info, progress: 0)
-        showUpdateSheet = true
+        // 关于页与设置页已内嵌 UpdateStatusSectionView，避免同窗口叠放兄弟 .sheet 造成 SwiftUI 弹窗冲突
+        if !AppEnvironment.shared.showAbout && !AppEnvironment.shared.showSettings {
+            showUpdateSheet = true
+        }
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
         let session = URLSession(configuration: config, delegate: downloadDelegate, delegateQueue: nil)
@@ -305,17 +308,60 @@ final class UpdateChecker: ObservableObject {
         case .failure(let error):
             state = .downloaded(info, fileURL: dmgURL, note: "自动安装预检失败：\(error.localizedDescription)。已保存到下载目录，请手动替换。")
         case .success(let sourceApp):
-            // 4) 拉起独立更新脚本：等待当前进程退出 → 原子替换 .app → 卸载 DMG → 启动新版本
+            // 4) 先在退出前确认未保存修改（避免取消退出后后台脚本仍超时覆盖运行中的 .app）
+            guard WorkspaceCoordinator.shared.confirmAllBeforeTerminate() else {
+                Self.detach(mountPoint)
+                state = .downloaded(info, fileURL: dmgURL, note: "已取消自动重启更新（存在未保存的修改）。请先保存或关闭文档后再重新安装。")
+                return
+            }
+            WorkspaceCoordinator.shared.markTerminateConfirmed()
+
+            // 5) 拉起独立更新脚本：等待当前进程完全退出 → 原子替换 .app → 卸载 DMG → 启动新版本
             state = .installing(info, message: "即将重启并自动完成覆盖更新…")
             do {
                 try Self.launchMacUpdater(sourceApp: sourceApp, targetApp: appURL, mountPoint: mountPoint, dmgURL: dmgURL)
-                try? await Task.sleep(nanoseconds: 350_000_000)
+                // AppKit 坑：当窗口仍挂载任意 sheet（如 UpdatePromptSheet / AboutView / SettingsView）时，
+                // 调用 NSApp.terminate(nil) 会静默返回、永不触发 applicationShouldTerminate，导致应用卡死！
+                // 必须在 terminate 前关闭全部更新/关于/设置弹窗并递归 endSheet，等待全部 attachedSheet 清空。
+                await Self.dismissAllSheetsBeforeTerminate()
                 NSApp.terminate(nil)
             } catch {
+                _ = WorkspaceCoordinator.shared.consumeTerminateConfirmed()
                 Self.detach(mountPoint)
                 state = .downloaded(info, fileURL: dmgURL, note: "无法启动自动覆盖脚本：\(error.localizedDescription)。已保存到下载目录，请手动替换。")
             }
         }
+    }
+
+    private static func endAttachedSheets(on window: NSWindow) {
+        for sheet in window.sheets.reversed() {
+            endAttachedSheets(on: sheet)
+            window.endSheet(sheet)
+        }
+        if let attached = window.attachedSheet {
+            endAttachedSheets(on: attached)
+            window.endSheet(attached)
+        }
+    }
+
+    private static func dismissAllSheetsBeforeTerminate() async {
+        UpdateChecker.shared.showUpdateSheet = false
+        AppEnvironment.shared.showAbout = false
+        AppEnvironment.shared.showSettings = false
+        // 给 SwiftUI 一个 RunLoop 周期收起绑定弹窗，再兜底结束仍挂载的 AppKit sheet
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        for window in NSApp.windows {
+            endAttachedSheets(on: window)
+        }
+        for _ in 0..<24 {
+            let hasSheet = NSApp.windows.contains { $0.attachedSheet != nil || !$0.sheets.isEmpty }
+            if !hasSheet { break }
+            for window in NSApp.windows {
+                endAttachedSheets(on: window)
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
     }
 
     private nonisolated static func detach(_ mountPoint: URL) {
@@ -327,12 +373,16 @@ final class UpdateChecker: ObservableObject {
         try? FileManager.default.removeItem(at: mountPoint)
     }
 
-    private nonisolated static func launchMacUpdater(sourceApp: URL, targetApp: URL, mountPoint: URL, dmgURL: URL) throws {
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let scriptURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("gerbee-updater-\(UUID().uuidString).sh")
-        let parentDir = targetApp.deletingLastPathComponent().path
-        let needAdmin = !FileManager.default.isWritableFile(atPath: parentDir)
+    /// 生成独立更新脚本（供单测校验语法与超时保护行为）。
+    nonisolated static func buildMacUpdaterScript(
+        pid: Int32,
+        sourceApp: URL,
+        targetApp: URL,
+        mountPoint: URL,
+        dmgURL: URL,
+        needAdmin: Bool,
+        maxWaitTicks: Int = 240
+    ) -> String {
         let esc = { (s: String) -> String in
             "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
         }
@@ -358,15 +408,24 @@ final class UpdateChecker: ObservableObject {
             fi
             """
         }
-        let script = """
+        let ticks = max(1, maxWaitTicks)
+        return """
         #!/bin/sh
         PID=\(pid)
-        for i in $(seq 1 120); do
+        EXITED=0
+        for i in $(seq 1 \(ticks)); do
             if ! kill -0 "$PID" 2>/dev/null; then
+                EXITED=1
                 break
             fi
             sleep 0.25
         done
+        if [ "$EXITED" -ne 1 ]; then
+            /usr/bin/hdiutil detach -quiet -force \(esc(mountPoint.path)) >/dev/null 2>&1 || true
+            rmdir \(esc(mountPoint.path)) >/dev/null 2>&1 || true
+            rm -f "$0" >/dev/null 2>&1 || true
+            exit 1
+        fi
         \(replaceCmd)
         STATUS=$?
         /usr/bin/hdiutil detach -quiet -force \(esc(mountPoint.path)) >/dev/null 2>&1 || true
@@ -377,11 +436,28 @@ final class UpdateChecker: ObservableObject {
         fi
         rm -f "$0" >/dev/null 2>&1 || true
         """
+    }
+
+    private nonisolated static func launchMacUpdater(sourceApp: URL, targetApp: URL, mountPoint: URL, dmgURL: URL) throws {
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gerbee-updater-\(UUID().uuidString).sh")
+        let parentDir = targetApp.deletingLastPathComponent().path
+        let needAdmin = !FileManager.default.isWritableFile(atPath: parentDir)
+        let script = buildMacUpdaterScript(
+            pid: pid,
+            sourceApp: sourceApp,
+            targetApp: targetApp,
+            mountPoint: mountPoint,
+            dmgURL: dmgURL,
+            needAdmin: needAdmin
+        )
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc.arguments = [scriptURL.path]
+        proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         try proc.run()

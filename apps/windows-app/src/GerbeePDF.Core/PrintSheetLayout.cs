@@ -463,13 +463,10 @@ public static class PrintSheetLayout
         IReadOnlyList<int>? selectedPages = null,
         IReadOnlySet<int>? excludedSheetIndices = null)
     {
-        var pageCount = PdfRenderService.GetPageCount(pdfBytes, password);
+        var dims = PdfRenderService.GetAllPageDimensions(pdfBytes, password);
+        var pageCount = dims.Count;
         if (pageCount <= 0)
             throw new PdfEngineException("文档没有任何页面。");
-
-        var dims = new List<PageDimensionInfo>(pageCount);
-        for (var i = 0; i < pageCount; i++)
-            dims.Add(PdfRenderService.GetPageDimensions(pdfBytes, i, password));
 
         var baseSheets = BuildSheets(dims, options, selectedPages, excludedSheetIndices, includeExcluded: false);
         var finalSheets = ExpandCopies(baseSheets, options.Copies, options.Collate);

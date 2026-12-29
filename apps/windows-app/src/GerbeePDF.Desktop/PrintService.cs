@@ -28,15 +28,11 @@ public static class PrintService
         Action<string>? onSavedPdf = null)
     {
         var pdfBytes = File.ReadAllBytes(pdfPath);
-        var total = PdfRenderService.GetPageCount(pdfBytes, password);
-        if (total <= 0)
+        var dims = PdfRenderService.GetAllPageDimensions(pdfBytes, password);
+        if (dims.Count <= 0)
         {
             return false;
         }
-
-        var dims = new List<PageDimensionInfo>(total);
-        for (var i = 0; i < total; i++)
-            dims.Add(PdfRenderService.GetPageDimensions(pdfBytes, i, password));
 
         var previewOwner = owner ?? ResolveOwnerWindow();
         var effectiveTitle = string.IsNullOrWhiteSpace(jobTitle) ? "GerbeePDF 文档" : jobTitle;
@@ -46,7 +42,8 @@ public static class PrintService
             effectiveTitle,
             password,
             pageIndices,
-            defaultAnchor ?? pdfPath);
+            defaultAnchor ?? pdfPath,
+            dims);
         if (choice is null)
         {
             return false;
@@ -158,7 +155,8 @@ public static class PrintService
         PrintSheetOptions options,
         Size targetSize,
         IReadOnlyList<PageDimensionInfo> pageDimensions,
-        Func<int, BitmapSource?> resolvePageBitmap)
+        Func<int, BitmapSource?> resolvePageBitmap,
+        Func<int, string?>? resolvePlaceholderText = null)
     {
         var sw = Math.Max(1.0, sheet.SheetWidthPt);
         var sh = Math.Max(1.0, sheet.SheetHeightPt);
@@ -215,6 +213,28 @@ public static class PrintService
             else
             {
                 dc.DrawRectangle(placeholderBrush, null, new Rect(cell.X, cell.Y, cell.Width, cell.Height));
+                var placeholder = resolvePlaceholderText?.Invoke(cell.SourcePageIndex);
+                if (!string.IsNullOrWhiteSpace(placeholder))
+                {
+                    var fontSize = Math.Clamp(Math.Min(cell.Width, cell.Height) * 0.045, 9.0, 26.0);
+                    var textBrush = new SolidColorBrush(Color.FromRgb(120, 126, 138));
+                    textBrush.Freeze();
+                    var ft = new FormattedText(
+                        placeholder,
+                        System.Globalization.CultureInfo.CurrentUICulture,
+                        FlowDirection.LeftToRight,
+                        new Typeface("Microsoft YaHei UI"),
+                        fontSize,
+                        textBrush,
+                        1.0)
+                    {
+                        MaxTextWidth = Math.Max(20.0, cell.Width * 0.86),
+                        TextAlignment = TextAlignment.Center
+                    };
+                    var tx = cell.X + (cell.Width - ft.MaxTextWidth) / 2.0;
+                    var ty = cell.Y + (cell.Height - ft.Height) / 2.0;
+                    dc.DrawText(ft, new Point(tx, ty));
+                }
             }
             dc.Pop();
 

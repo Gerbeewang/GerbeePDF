@@ -169,6 +169,16 @@ public sealed class ShortcutTests
     }
 
     [Fact]
+    public void CorruptConfigIsNotOverwrittenByDefaults()
+    {
+        var storage = new MemoryStorage { Content = "{not-valid-json" };
+        var svc = new CommandShortcutService(storage, applyDefaults: true);
+        Assert.Empty(svc.LocalBindings);
+        Assert.Null(svc.BossKey);
+        Assert.Equal("{not-valid-json", storage.Content);
+    }
+
+    [Fact]
     public void RecommendedBindingsOnlyAppliedOnExplicitCall()
     {
         Assert.True(CommandShortcutService.RecommendedBindings.Count >= 30);

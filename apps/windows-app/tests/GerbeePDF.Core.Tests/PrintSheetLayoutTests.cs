@@ -152,4 +152,30 @@ public sealed class PrintSheetLayoutTests
             if (Directory.Exists(dir)) Directory.Delete(dir, true);
         }
     }
+
+    [Fact]
+    public void GetAllPageDimensionsFromBytesMatchesPerPageDimensions()
+    {
+        using var ms = new MemoryStream();
+        using (var doc = new PdfDocument())
+        {
+            var p1 = doc.AddPage();
+            p1.Width = XUnit.FromPoint(595.28);
+            p1.Height = XUnit.FromPoint(841.89);
+            var p2 = doc.AddPage();
+            p2.Width = XUnit.FromPoint(841.89);
+            p2.Height = XUnit.FromPoint(595.28);
+            doc.Save(ms, closeStream: false);
+        }
+
+        var bytes = ms.ToArray();
+        var all = PdfRenderService.GetAllPageDimensions(bytes);
+        Assert.Equal(2, all.Count);
+        for (var i = 0; i < all.Count; i++)
+        {
+            var single = PdfRenderService.GetPageDimensions(bytes, i);
+            Assert.Equal(single.WidthPt, all[i].WidthPt, precision: 2);
+            Assert.Equal(single.HeightPt, all[i].HeightPt, precision: 2);
+        }
+    }
 }

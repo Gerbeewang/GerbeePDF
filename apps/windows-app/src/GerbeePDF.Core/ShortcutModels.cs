@@ -424,7 +424,7 @@ public sealed record ShortcutMutationResult(ShortcutMutationStatus Status, strin
     public static ShortcutMutationResult Invalid(string reason) => new(ShortcutMutationStatus.Invalid, Reason: reason);
 }
 
-/// <summary>快捷键绑定服务（纯逻辑，可单测；首次使用自动写入推荐预设；JSON 持久化带版本、损坏回退推荐预设）。</summary>
+/// <summary>快捷键绑定服务（纯逻辑，可单测；首次使用自动写入推荐预设；JSON 持久化带版本、损坏回退空表）。</summary>
 public sealed class CommandShortcutService
 {
     public static string DefaultSettingsPath => System.IO.Path.Combine(
@@ -439,8 +439,8 @@ public sealed class CommandShortcutService
     public CommandShortcutService(IShortcutFileStorage? storage = null, bool applyDefaults = false)
     {
         _storage = storage ?? new DefaultShortcutFileStorage();
-        Load(applyDefaults);
-        if (applyDefaults && _local.Count == 0 && _bossKey is null && string.IsNullOrWhiteSpace(_storage.ReadAllText()))
+        var missingOrEmpty = Load();
+        if (applyDefaults && missingOrEmpty)
         {
             // Issue #32：首次使用（尚无任何配置文件）自动写入推荐快捷键预设并落盘。
             _ = SeedIfFirstRun();
@@ -550,9 +550,7 @@ public sealed class CommandShortcutService
 
     private static CommandShortcutService CreateDefaultService()
     {
-        var svc = new CommandShortcutService(applyDefaults: false);
-        svc.SeedIfFirstRun();
-        return svc;
+        return new CommandShortcutService(applyDefaults: true);
     }
 
     private static Dictionary<CommandId, KeyChord> BuildRecommended()
@@ -643,14 +641,14 @@ public sealed class CommandShortcutService
         Load();
     }
 
-    private void Load(bool applyDefaults = false)
+    private bool Load()
     {
         var text = _storage.ReadAllText();
-        if (string.IsNullOrWhiteSpace(text)) return;
+        if (string.IsNullOrWhiteSpace(text)) return true;
         try
         {
             var file = JsonSerializer.Deserialize<ShortcutConfigFile>(text);
-            if (file is null || file.Version != ShortcutConfigFile.CurrentVersion) return;
+            if (file is null || file.Version != ShortcutConfigFile.CurrentVersion) return false;
             var seen = new HashSet<string>(StringComparer.Ordinal);
             // 按注册表顺序遍历，保证重复键位解析确定
             foreach (var def in CommandRegistry.All)
@@ -670,12 +668,14 @@ public sealed class CommandShortcutService
             {
                 _bossKey = boss with { Key = bossInfo.Token };
             }
+            return false;
         }
         catch
         {
             // 损坏文件：回退空表
             _local.Clear();
             _bossKey = null;
+            return false;
         }
     }
 

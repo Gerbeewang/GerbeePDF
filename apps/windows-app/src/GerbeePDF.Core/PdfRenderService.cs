@@ -181,7 +181,12 @@ public static class PdfRenderService
     public static IReadOnlyList<PageDimensionInfo> GetAllPageDimensions(string filePath, string? password = null)
     {
         var bytes = File.ReadAllBytes(filePath);
-        return WithPdfiumDocument(bytes, password, doc =>
+        return GetAllPageDimensions(bytes, password);
+    }
+
+    public static IReadOnlyList<PageDimensionInfo> GetAllPageDimensions(byte[] pdfBytes, string? password = null)
+    {
+        return WithPdfiumDocument(pdfBytes, password, doc =>
         {
             var count = fpdfview.FPDF_GetPageCount(doc);
             var list = new List<PageDimensionInfo>(count);

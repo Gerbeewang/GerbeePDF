@@ -27,6 +27,7 @@ public partial class App : Application
         base.OnStartup(e);
         WindowsCjkFontResolver.EnsureRegistered();
         PdfRenderService.EnsureInitialized();
+        var isGuardMode = e.Args.Any(a => a.Equals(DefaultAppGuardService.GuardArgument, StringComparison.OrdinalIgnoreCase));
         // 自动向当前用户注册 Windows「默认应用 / 打开方式」能力（仅 HKCU），并按 Issue #33 自动设为默认 PDF 打开方式
         try
         {
@@ -34,11 +35,14 @@ public partial class App : Application
             if (!string.IsNullOrWhiteSpace(exe) && exe.EndsWith("GerbeePDF.exe", StringComparison.OrdinalIgnoreCase))
             {
                 ExplorerContextMenuService.EnsureDefaultAppRegistered(exe);
-                // Issue #33：每周巡查模式（默认开启）；设置页关闭后不再改回默认关联
-                var guardSettings = DefaultAppGuardService.LoadSettings();
-                if (guardSettings.Enabled)
+                // Issue #33：每周巡查模式（默认开启）；巡查模式参数本身会在下方同步执行一次后退出，避免并发双跑
+                if (!isGuardMode)
                 {
-                    _ = Task.Run(() => DefaultAppGuardService.RunGuard(exe));
+                    var guardSettings = DefaultAppGuardService.LoadSettings();
+                    if (guardSettings.Enabled)
+                    {
+                        _ = Task.Run(() => DefaultAppGuardService.RunGuard(exe));
+                    }
                 }
             }
         }
@@ -48,7 +52,7 @@ public partial class App : Application
 
         // Issue #33：每周定时巡查入口（由 Windows 计划任务以 --guard-default-app 参数拉起）：
         // 检查并改回默认打开方式，完成后直接退出，不显示主窗口。
-        if (e.Args.Any(a => a.Equals(DefaultAppGuardService.GuardArgument, StringComparison.OrdinalIgnoreCase)))
+        if (isGuardMode)
         {
             try
             {

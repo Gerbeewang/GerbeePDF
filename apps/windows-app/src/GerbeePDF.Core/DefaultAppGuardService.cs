@@ -187,12 +187,8 @@ public static class DefaultAppGuardService
             // 经典 UserChoice
             bool legacyOk = WriteChoiceKey(UserChoiceRelative, progId, hash);
             // Windows 11 24H2+ 的 UserChoiceLatest
-            try
-            {
-                WriteLatestChoiceKey(UserChoiceLatestRelative, progId, hash);
-            }
-            catch { }
-            return legacyOk;
+            bool latestOk = WriteLatestChoiceKey(UserChoiceLatestRelative, progId, hash);
+            return legacyOk || latestOk;
         }
         catch (Exception ex)
         {
@@ -326,21 +322,35 @@ public static class DefaultAppGuardService
 
     public static string BuildQueryTaskArguments() => $"/Query /TN \"{TaskName}\"";
 
+    private static (bool Ok, string StdErr) RunSchtasks(string arguments, int timeoutMs)
+    {
+        var psi = new ProcessStartInfo("schtasks.exe", arguments)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        using var p = Process.Start(psi);
+        if (p is null) return (false, "无法启动 schtasks.exe");
+        // 先异步消费两个管道，避免 stderr/stdout 填满缓冲区导致 WaitForExit 死锁
+        var outTask = p.StandardOutput.ReadToEndAsync();
+        var errTask = p.StandardError.ReadToEndAsync();
+        if (!p.WaitForExit(timeoutMs))
+        {
+            try { p.Kill(entireProcessTree: true); } catch { }
+            return (false, "schtasks.exe 执行超时");
+        }
+        try { Task.WaitAll([outTask, errTask], 500); } catch { }
+        var err = errTask.IsCompletedSuccessfully ? errTask.Result : "";
+        return (p.ExitCode == 0, err);
+    }
+
     public static bool IsWeeklyTaskInstalled()
     {
         try
         {
-            var psi = new ProcessStartInfo("schtasks.exe", BuildQueryTaskArguments())
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            using var p = Process.Start(psi);
-            if (p is null) return false;
-            p.WaitForExit(4000);
-            return p.HasExited && p.ExitCode == 0;
+            return RunSchtasks(BuildQueryTaskArguments(), 4000).Ok;
         }
         catch { return false; }
     }
@@ -349,18 +359,8 @@ public static class DefaultAppGuardService
     {
         try
         {
-            var psi = new ProcessStartInfo("schtasks.exe", BuildCreateTaskArguments(exePath))
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            using var p = Process.Start(psi);
-            if (p is null) return false;
-            p.WaitForExit(6000);
-            bool ok = p.HasExited && p.ExitCode == 0;
-            if (!ok) Log("创建每周巡查任务失败: " + p.StandardError.ReadToEnd());
+            var (ok, err) = RunSchtasks(BuildCreateTaskArguments(exePath), 6000);
+            if (!ok) Log("创建每周巡查任务失败: " + err);
             return ok;
         }
         catch (Exception ex)
@@ -374,17 +374,7 @@ public static class DefaultAppGuardService
     {
         try
         {
-            var psi = new ProcessStartInfo("schtasks.exe", BuildDeleteTaskArguments())
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-            };
-            using var p = Process.Start(psi);
-            if (p is null) return false;
-            p.WaitForExit(4000);
-            return p.HasExited && p.ExitCode == 0;
+            return RunSchtasks(BuildDeleteTaskArguments(), 4000).Ok;
         }
         catch { return false; }
     }

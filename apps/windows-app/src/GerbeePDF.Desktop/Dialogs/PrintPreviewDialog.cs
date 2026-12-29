@@ -209,7 +209,8 @@ internal static class PrintPreviewDialog
         private readonly byte[] _pdfBytes;
         private readonly string? _password;
         private readonly Dictionary<int, BitmapSource> _bitmaps = [];
-        private readonly HashSet<int> _inFlight = [];
+        private readonly Dictionary<int, string> _errors = [];
+        private readonly Dictionary<int, List<Action>> _inFlight = [];
         private readonly LinkedList<int> _lru = new();
         private readonly object _sync = new();
         private const int MaxCachedPages = 64;
@@ -219,6 +220,16 @@ internal static class PrintPreviewDialog
         {
             _pdfBytes = pdfBytes;
             _password = password;
+        }
+
+        public string? GetStatusText(int pageIndex)
+        {
+            lock (_sync)
+            {
+                if (_errors.ContainsKey(pageIndex))
+                    return $"第 {pageIndex + 1} 页预览渲染失败";
+                return $"正在渲染第 {pageIndex + 1} 页…";
+            }
         }
 
         public BitmapSource? TryGetOrRequest(int pageIndex, Action onReady)
@@ -232,15 +243,25 @@ internal static class PrintPreviewDialog
                     _lru.AddFirst(pageIndex);
                     return cached;
                 }
-                if (!_inFlight.Add(pageIndex))
+                if (_errors.ContainsKey(pageIndex))
                 {
                     return null;
                 }
+                if (_inFlight.TryGetValue(pageIndex, out var waiters))
+                {
+                    // 关键修复：若 RebuildPreview 或 ListBox 虚拟化重建了可视元素，
+                    // 必须把新元素回调一并挂到等待列表，避免回调丢失导致页面永久空白。
+                    if (!waiters.Contains(onReady))
+                        waiters.Add(onReady);
+                    return null;
+                }
+                _inFlight[pageIndex] = [onReady];
             }
 
             _ = Task.Run(() =>
             {
                 BitmapSource? rendered = null;
+                string? errorMessage = null;
                 try
                 {
                     var data = PdfRenderService.RenderPageToBgra(
@@ -249,29 +270,62 @@ internal static class PrintPreviewDialog
                         maxPixelDimension: 1200, password: _password, renderAnnotations: true);
                     rendered = PdfRenderService.ToFrozenBitmapSource(data, 96.0);
                 }
-                catch
+                catch (Exception ex)
                 {
-                    rendered = null;
-                }
-
-                bool notify = false;
-                lock (_sync)
-                {
-                    _inFlight.Remove(pageIndex);
-                    if (!_disposed && rendered is not null)
+                    // 若批注渲染触发异常，回退不含批注模式重试一次，仍失败则记录日志并提示
+                    try
                     {
-                        _bitmaps[pageIndex] = rendered;
-                        _lru.AddFirst(pageIndex);
-                        while (_lru.Count > MaxCachedPages && _lru.Last is { } last)
-                        {
-                            _lru.RemoveLast();
-                            _bitmaps.Remove(last.Value);
-                        }
-                        notify = true;
+                        var fallback = PdfRenderService.RenderPageToBgra(
+                            _pdfBytes, pageIndex, dpi: 110,
+                            transparentBackground: false, grayscale: false,
+                            maxPixelDimension: 1200, password: _password, renderAnnotations: false);
+                        rendered = PdfRenderService.ToFrozenBitmapSource(fallback, 96.0);
+                        AiPaths.Log($"打印预览第 {pageIndex + 1} 页批注渲染失败，已回退无批注模式: {ex.Message}");
+                    }
+                    catch (Exception ex2)
+                    {
+                        rendered = null;
+                        errorMessage = ex2.Message;
+                        AiPaths.Log($"打印预览第 {pageIndex + 1} 页渲染失败: {ex2}");
                     }
                 }
 
-                if (notify) onReady();
+                List<Action>? callbacks = null;
+                lock (_sync)
+                {
+                    if (_inFlight.Remove(pageIndex, out var list))
+                        callbacks = list;
+                    if (!_disposed)
+                    {
+                        if (rendered is not null)
+                        {
+                            _errors.Remove(pageIndex);
+                            _bitmaps[pageIndex] = rendered;
+                            _lru.AddFirst(pageIndex);
+                            while (_lru.Count > MaxCachedPages && _lru.Last is { } last)
+                            {
+                                _lru.RemoveLast();
+                                _bitmaps.Remove(last.Value);
+                            }
+                        }
+                        else if (errorMessage is not null)
+                        {
+                            _errors[pageIndex] = errorMessage;
+                        }
+                    }
+                    else
+                    {
+                        callbacks = null;
+                    }
+                }
+
+                if (callbacks is not null)
+                {
+                    foreach (var cb in callbacks)
+                    {
+                        try { cb(); } catch { }
+                    }
+                }
             });
 
             return null;
@@ -283,6 +337,7 @@ internal static class PrintPreviewDialog
             {
                 _disposed = true;
                 _bitmaps.Clear();
+                _errors.Clear();
                 _lru.Clear();
                 _inFlight.Clear();
             }
@@ -341,6 +396,22 @@ internal static class PrintPreviewDialog
             set => SetValue(RenderVersionProperty, value);
         }
 
+        private readonly Action _invalidateCallback;
+
+        public SheetPreviewSurface()
+        {
+            _invalidateCallback = () =>
+            {
+                if (!Dispatcher.HasShutdownStarted)
+                    Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Render, InvalidateVisual);
+            };
+            Loaded += (_, _) => InvalidateVisual();
+            IsVisibleChanged += (_, e) =>
+            {
+                if (e.NewValue is true) InvalidateVisual();
+            };
+        }
+
         protected override void OnRender(DrawingContext dc)
         {
             base.OnRender(dc);
@@ -360,11 +431,8 @@ internal static class PrintPreviewDialog
                 opts,
                 targetSize,
                 dims,
-                pageIndex => cache?.TryGetOrRequest(pageIndex, () =>
-                {
-                    if (!Dispatcher.HasShutdownStarted)
-                        Dispatcher.BeginInvoke(InvalidateVisual);
-                }));
+                pageIndex => cache?.TryGetOrRequest(pageIndex, _invalidateCallback),
+                pageIndex => cache?.GetStatusText(pageIndex));
         }
     }
 
@@ -374,14 +442,14 @@ internal static class PrintPreviewDialog
         string jobTitle,
         string? password = null,
         IReadOnlyList<int>? selectedPages = null,
-        string? defaultAnchor = null)
+        string? defaultAnchor = null,
+        IReadOnlyList<PageDimensionInfo>? preloadedDimensions = null)
     {
-        var totalPages = PdfRenderService.GetPageCount(pdfBytes, password);
+        var dims = preloadedDimensions is { Count: > 0 }
+            ? preloadedDimensions
+            : PdfRenderService.GetAllPageDimensions(pdfBytes, password);
+        var totalPages = dims.Count;
         if (totalPages <= 0) return null;
-
-        var dims = new List<PageDimensionInfo>(totalPages);
-        for (var i = 0; i < totalPages; i++)
-            dims.Add(PdfRenderService.GetPageDimensions(pdfBytes, i, password));
 
         var palette = ThemePalette.Current();
         var cache = new PreviewPageCache(pdfBytes, password);
@@ -1167,25 +1235,36 @@ internal static class PrintPreviewDialog
         var outerStack = new FrameworkElementFactory(typeof(StackPanel));
         outerStack.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
 
-        var paperBorder = new FrameworkElementFactory(typeof(Border));
-        paperBorder.SetValue(Border.BackgroundProperty, Brushes.White);
-        paperBorder.SetValue(Border.BorderBrushProperty, new SolidColorBrush(Color.FromArgb(40, 0, 0, 0)));
-        paperBorder.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-        paperBorder.SetValue(FrameworkElement.EffectProperty, new DropShadowEffect
+        // 将阴影放在独立的背景兄弟层，避免 DropShadowEffect 离屏缓存包裹 SheetPreviewSurface
+        // （部分 Windows 显卡驱动/缩放比例下包裹 Effect 的子元素异步 InvalidateVisual 会出现空白预览）
+        var paperHost = new FrameworkElementFactory(typeof(Grid));
+        paperHost.SetBinding(FrameworkElement.WidthProperty, new Binding(nameof(SheetPreviewItem.DisplayWidth)));
+        paperHost.SetBinding(FrameworkElement.HeightProperty, new Binding(nameof(SheetPreviewItem.DisplayHeight)));
+        var opacityBinding = new Binding(nameof(SheetPreviewItem.IsIncluded))
+        {
+            Converter = IncludedOpacityConverter.Instance
+        };
+        paperHost.SetBinding(UIElement.OpacityProperty, opacityBinding);
+
+        var shadowEffect = new DropShadowEffect
         {
             BlurRadius = 14,
             ShadowDepth = 3,
             Opacity = palette.IsDark ? 0.45 : 0.18,
             Color = Colors.Black
-        });
-        paperBorder.SetBinding(FrameworkElement.WidthProperty, new Binding(nameof(SheetPreviewItem.DisplayWidth)));
-        paperBorder.SetBinding(FrameworkElement.HeightProperty, new Binding(nameof(SheetPreviewItem.DisplayHeight)));
-
-        var opacityBinding = new Binding(nameof(SheetPreviewItem.IsIncluded))
-        {
-            Converter = IncludedOpacityConverter.Instance
         };
-        paperBorder.SetBinding(UIElement.OpacityProperty, opacityBinding);
+        shadowEffect.Freeze();
+        var shadowLayer = new FrameworkElementFactory(typeof(Border));
+        shadowLayer.SetValue(Border.BackgroundProperty, Brushes.White);
+        shadowLayer.SetValue(UIElement.IsHitTestVisibleProperty, false);
+        shadowLayer.SetValue(FrameworkElement.EffectProperty, shadowEffect);
+
+        var paperBorderBrush = new SolidColorBrush(Color.FromArgb(40, 0, 0, 0));
+        paperBorderBrush.Freeze();
+        var paperBorder = new FrameworkElementFactory(typeof(Border));
+        paperBorder.SetValue(Border.BackgroundProperty, Brushes.White);
+        paperBorder.SetValue(Border.BorderBrushProperty, paperBorderBrush);
+        paperBorder.SetValue(Border.BorderThicknessProperty, new Thickness(1));
 
         var surface = new FrameworkElementFactory(typeof(SheetPreviewSurface));
         surface.SetValue(SheetPreviewSurface.PageCacheProperty, cache);
@@ -1194,6 +1273,8 @@ internal static class PrintPreviewDialog
         surface.SetBinding(SheetPreviewSurface.OptionsProperty, new Binding(nameof(SheetPreviewItem.Options)));
         surface.SetBinding(SheetPreviewSurface.RenderVersionProperty, new Binding(nameof(SheetPreviewItem.RenderVersion)));
         paperBorder.AppendChild(surface);
+        paperHost.AppendChild(shadowLayer);
+        paperHost.AppendChild(paperBorder);
 
         // 页码勾选胶囊放在纸张正下方居中，避免遮挡 N 合 1 底部单元格文字
         var pillBtn = new FrameworkElementFactory(typeof(Button));
@@ -1207,7 +1288,7 @@ internal static class PrintPreviewDialog
                 onToggleInclude(item);
         }));
 
-        outerStack.AppendChild(paperBorder);
+        outerStack.AppendChild(paperHost);
         outerStack.AppendChild(pillBtn);
         template.VisualTree = outerStack;
         return template;
@@ -1222,13 +1303,15 @@ internal static class PrintPreviewDialog
         border.SetValue(Border.BorderBrushProperty, palette.PillBorder);
         border.SetValue(Border.BorderThicknessProperty, new Thickness(1));
         border.SetValue(Border.PaddingProperty, new Thickness(6, 4, 12, 4));
-        border.SetValue(UIElement.EffectProperty, new DropShadowEffect
+        var pillShadow = new DropShadowEffect
         {
             BlurRadius = 10,
             ShadowDepth = 2,
             Opacity = 0.22,
             Color = Colors.Black
-        });
+        };
+        pillShadow.Freeze();
+        border.SetValue(UIElement.EffectProperty, pillShadow);
 
         var stack = new FrameworkElementFactory(typeof(StackPanel));
         stack.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
@@ -1493,7 +1576,9 @@ internal static class PrintPreviewDialog
         thumb.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Left);
         thumb.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
         thumb.SetValue(FrameworkElement.MarginProperty, new Thickness(2, 0, 2, 0));
-        thumb.SetValue(UIElement.EffectProperty, new DropShadowEffect { BlurRadius = 3, ShadowDepth = 1, Opacity = 0.25, Color = Colors.Black });
+        var thumbShadow = new DropShadowEffect { BlurRadius = 3, ShadowDepth = 1, Opacity = 0.25, Color = Colors.Black };
+        thumbShadow.Freeze();
+        thumb.SetValue(UIElement.EffectProperty, thumbShadow);
 
         track.AppendChild(thumb);
         template.VisualTree = track;
