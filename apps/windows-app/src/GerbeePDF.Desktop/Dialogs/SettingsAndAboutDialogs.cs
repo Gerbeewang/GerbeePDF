@@ -68,36 +68,76 @@ internal static class SettingsAndAboutDialogs
         // Tab 2: 资源管理器右键菜单与默认打开方式
         var shellPanel = new StackPanel { Margin = new Thickness(16) };
         var statusBadge = new TextBlock { FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap };
+        var guardStatusText = new TextBlock { Foreground = Brushes.DimGray, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4) };
         void RefreshShellStatus()
         {
             var ok = ExplorerContextMenuService.IsRegistered();
             var defOk = ExplorerContextMenuService.IsDefaultAppRegistered();
+            var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
+            var isDefaultPdf = DefaultAppGuardService.IsGerbeeDefault(exe);
+            var guard = DefaultAppGuardService.LoadSettings();
+            var taskExists = DefaultAppGuardService.IsWeeklyTaskInstalled();
+            var current = DefaultAppGuardService.GetCurrentDefaultPdfExe() ?? "（未检测到）";
             var menuLine = ok
                 ? $"右键菜单：已启用（HKCU 免管理员）\n命令：{ExplorerContextMenuService.GetRegisteredExePath()}"
                 : "右键菜单：未启用（点击下方按钮可一键注册 4 项右键菜单）";
             var defLine = defOk
                 ? "默认打开方式：已向 Windows 注册（可在「设置 → 默认应用」与「打开方式」中找到 GerbeePDF）"
                 : "默认打开方式：未注册（点击下方按钮注册，即可在 Windows「默认应用」中找到 GerbeePDF）";
-            statusBadge.Text = menuLine + "\n" + defLine;
-            statusBadge.Foreground = (ok && defOk) ? new SolidColorBrush(Color.FromRgb(20, 120, 50)) : Brushes.DarkOrange;
+            var pdfLine = isDefaultPdf
+                ? "当前 .pdf 默认打开方式：GerbeePDF ✓"
+                : $"当前 .pdf 默认打开方式：{Path.GetFileName(current)}（点击上方按钮可改为 GerbeePDF）";
+            statusBadge.Text = menuLine + "\n" + defLine + "\n" + pdfLine;
+            statusBadge.Foreground = (ok && defOk && isDefaultPdf) ? new SolidColorBrush(Color.FromRgb(20, 120, 50)) : Brushes.DarkOrange;
+            guardStatusText.Text = (guard.Enabled
+                ? "每周巡查：已开启（每周日 09:00 自动检查 .pdf 默认打开方式，被改掉会改回 GerbeePDF）"
+                : "每周巡查：已关闭（不会自动检查/改回默认打开方式）")
+                + (guard.Enabled && !taskExists ? "\n提示：计划任务尚未创建，点击「立即设为默认并巡查」可重新创建。" : "")
+                + (guard.LastCheckUtc.HasValue ? $"\n上次巡查：{guard.LastCheckUtc.Value.ToLocalTime():yyyy-MM-dd HH:mm}" : "");
         }
         RefreshShellStatus();
 
-        var regBtn = DialogHelpers.MakePrimaryButton("一键启用 / 更新右键与默认打开方式", (_, _) =>
+        var regBtn = DialogHelpers.MakePrimaryButton("立即设为默认并巡查", (_, _) =>
         {
             try
             {
                 var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
                 ExplorerContextMenuService.Register(exe);
+                var result = DefaultAppGuardService.RunGuard(exe);
                 RefreshShellStatus();
-                MessageBox.Show(win, "已注册 4 项资源管理器右键菜单与 Windows 默认应用（.pdf 打开方式），现在可在系统「默认应用」或右键「打开方式」中选择 GerbeePDF。", "成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                var detail = result.IsDefault || result.SetSucceeded
+                    ? "GerbeePDF 已设为 .pdf 默认打开方式，并已创建每周巡查计划任务。"
+                    : "未能直接改写系统默认关联（Windows 系统保护）。已打开「默认应用」设置页，请手动选择 GerbeePDF。";
+                MessageBox.Show(win, detail + "\n\n" + result.Message, "默认打开方式", MessageBoxButton.OK, MessageBoxImage.Information);
+                if (!result.IsDefault && !result.SetSucceeded)
+                    DefaultAppGuardService.OpenDefaultAppsSettings();
             }
             catch (Exception ex)
             {
-                MessageBox.Show(win, $"注册失败：{ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(win, $"设置失败：{ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         });
         regBtn.Margin = new Thickness(0, 8, 8, 8);
+
+        var guardToggle = new CheckBox
+        {
+            Content = "开启每周巡查（每周自动检查 .pdf 默认打开方式，被改掉则改回 GerbeePDF；关闭后不再自动改回）",
+            IsChecked = DefaultAppGuardService.LoadSettings().Enabled,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 8, 0, 2)
+        };
+        guardToggle.Checked += (_, _) =>
+        {
+            var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
+            DefaultAppGuardService.SetEnabled(true, exe);
+            RefreshShellStatus();
+        };
+        guardToggle.Unchecked += (_, _) =>
+        {
+            var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
+            DefaultAppGuardService.SetEnabled(false, exe);
+            RefreshShellStatus();
+        };
 
         var openDefaultAppsBtn = DialogHelpers.MakeSecondaryButton("打开 Windows 默认应用设置…", (_, _) =>
         {
@@ -106,7 +146,7 @@ internal static class SettingsAndAboutDialogs
                 var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
                 ExplorerContextMenuService.EnsureDefaultAppRegistered(exe);
                 RefreshShellStatus();
-                Process.Start(new ProcessStartInfo("ms-settings:defaultapps") { UseShellExecute = true });
+                DefaultAppGuardService.OpenDefaultAppsSettings();
             }
             catch (Exception ex)
             {
@@ -136,9 +176,11 @@ internal static class SettingsAndAboutDialogs
         shellBtns.Children.Add(unregBtn);
 
         shellPanel.Children.Add(statusBadge);
+        shellPanel.Children.Add(guardToggle);
+        shellPanel.Children.Add(guardStatusText);
         shellPanel.Children.Add(new TextBlock
         {
-            Text = "启用后：\n• 可在 Windows「设置 → 默认应用 → .pdf」或右键「打开方式」中选择 GerbeePDF 为默认 PDF 阅读器\n• 文件资源管理器右键 PDF / 图片可直接使用：用 GerbeePDF 打开、快速合并为 PDF、压缩 PDF、导出为图片",
+            Text = "启用后：\n• 自动把 GerbeePDF 设为 .pdf 默认打开方式（若被系统或其它软件改掉，每周巡查会自动改回，可在上方关闭巡查）\n• 可在 Windows「设置 → 默认应用 → .pdf」或右键「打开方式」中手动选择 GerbeePDF 为默认 PDF 阅读器\n• 文件资源管理器右键 PDF / 图片可直接使用：用 GerbeePDF 打开、快速合并为 PDF、压缩 PDF、导出为图片",
             TextWrapping = TextWrapping.Wrap,
             Foreground = Brushes.DimGray,
             LineHeight = 20,
@@ -220,7 +262,7 @@ internal static class SettingsAndAboutDialogs
         updPanel.Children.Add(updBtnRow);
         tabs.Items.Add(new TabItem { Header = "检查更新", Content = updPanel });
 
-        // Tab 4: 快捷键（老板键 + 全功能自定义快捷键，默认全部为空）
+        // Tab 4: 快捷键（老板键 + 全功能自定义快捷键，首次使用自动写入推荐预设）
         var shortcutsTab = BuildShortcutsTab(win);
 
         tabs.Items.Add(new TabItem { Header = "快捷键", Content = shortcutsTab });
@@ -325,7 +367,7 @@ internal static class SettingsAndAboutDialogs
         var resetRecBtn = DialogHelpers.MakeSecondaryButton("恢复推荐键位…", (_, _) =>
         {
             var choice = MessageBox.Show(owner,
-                "恢复推荐键位只写入常规推荐键位（如 Ctrl+O / Ctrl+S / Ctrl+Z / Ctrl+P 等），不会预设老板键。\n\n是：覆盖当前全部动作绑定；否：仅补充尚未设置的项。",
+                "恢复推荐键位写入常规通用快捷键（如 Ctrl+O / Ctrl+S / Ctrl+Z / Ctrl+P / Ctrl+Shift+P 等），不会预设老板键。\n\n是：覆盖当前全部动作绑定；否：仅补充尚未设置的项。",
                 "恢复推荐键位", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
             if (choice == MessageBoxResult.Cancel) return;
             if (choice == MessageBoxResult.Yes)

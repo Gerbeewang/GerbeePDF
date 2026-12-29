@@ -2,6 +2,18 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.3.2 — 2026-12-29
+
+### 中文（`[双端]` · Issue #32/#33：默认快捷键预设 + Windows 默认打开方式自动设置与每周巡查）
+- **Issue #32 快捷键默认预设（双端）**：快捷键不再全部留空——首次启动自动预置 40+ 项通用快捷键（macOS：`⌘O` 打开、`⌘S` 保存、`⇧⌘S` 另存为、`⌘Z` 撤销、`⇧⌘Z` 重做、`⌘P` 打印、`⇧⌘P` 批量打印、`⌘G`/`⇧⌘G` 查找、`⌘=`/`⌘-` 缩放、`⌘1`/`⌘2` 阅读/组织、`⇧⌘M` 合并等；Windows：对应 `Ctrl+...` 组合），老板键仍默认不预设；用户清空或自定义后不再覆盖，可随时在「设置 → 快捷键 → 恢复推荐键位」写回（覆盖当前 / 仅补充 / 清空全部）。
+- **Issue #33 Windows 默认打开方式自动设置 + 每周巡查（仅 Windows）**：启动/安装后自动把 GerbeePDF 设为 `.pdf` 默认打开方式（注册 `GerbeePDF.PDF`、写入当前用户 `.pdf` 关联、尝试用户选择哈希）；默认创建每周日 09:00 的 Windows 计划任务「GerbeePDF Default App Guard」巡查一次，若被其它软件改掉会自动改回；若 Windows 11 新版系统保护拦截 UserChoice 写入，则自动引导打开「默认应用」设置页由用户点选。设置 →「右键与默认应用」新增「开启每周巡查」开关（关闭即删除计划任务）与「立即设为默认并巡查」按钮。
+- 补充回归测试：macOS 311 项全绿（2 项本地 GGUF 集成跳过）、Windows 137 项全绿。
+
+### English (`[Dual-Platform]` · Issues #32/#33: default shortcut presets + Windows default PDF app auto-set & weekly guard)
+- **Issue #32 default shortcut presets (both platforms)**: shortcuts are no longer empty by default — first launch seeds 40+ common shortcuts (macOS: `⌘O` Open, `⌘S` Save, `⇧⌘S` Save As, `⌘Z` Undo, `⇧⌘Z` Redo, `⌘P` Print, `⇧⌘P` Batch Print, `⌘G`/`⇧⌘G` Find, `⌘=`/`⌘-` Zoom, `⌘1`/`⌘2` Reader/Organizer, etc.; Windows uses the matching `Ctrl+...` combos). The boss key remains unset. Clearing or customizing is respected and never overwritten; Settings → Shortcuts → Restore recommended keys can write them back (overwrite / fill missing / clear all).
+- **Issue #33 Windows default PDF handler auto-set + weekly guard (Windows only)**: on install/startup GerbeePDF registers itself and attempts to become the `.pdf` default handler (ProgID `GerbeePDF.PDF`, per-user `.pdf` association, UserChoice hash), and installs a weekly Sunday 09:00 Scheduled Task "GerbeePDF Default App Guard" that re-asserts the default if another app takes over. On Windows 11 builds where UserChoice writes are protected by the OS, it falls back to opening the Windows Default Apps settings page for a one-click user selection. Settings → Right-click & Default Apps gains an "Enable weekly guard" checkbox (removing the scheduled task when off) and a "Set default & guard now" button.
+- Regression tests: macOS 311 green (2 local-GGUF integration skipped), Windows 137 green.
+
 ## v1.3.1 — 2026-12-29
 
 ### 中文（`[双端]` · 打印界面与实时预览修复）

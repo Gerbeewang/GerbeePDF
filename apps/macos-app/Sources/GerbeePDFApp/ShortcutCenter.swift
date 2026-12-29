@@ -198,7 +198,7 @@ extension Notification.Name {
 }
 
 /// 快捷键唯一调度中心：
-/// - 持有 `CommandShortcutStore`（UserDefaults 持久化，默认全空）；
+/// - 持有 `CommandShortcutStore`（UserDefaults 持久化，首次启动自动写入推荐预设）；
 /// - 统一本地 keyDown 监听查表（`NSEvent.addLocalMonitorForEvents`），文本框内放行文本编辑键；
 /// - 通过 `ShortcutExecutor` 执行对应动作；
 /// - 管理老板键 Carbon 注册与隐藏/显示状态机。
@@ -223,7 +223,8 @@ final class ShortcutCenter: ObservableObject {
 
     private init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        self.store = CommandShortcutStore.load(from: defaults)
+        // Issue #32：首次使用（尚无任何保存配置）自动写入当前平台通用快捷键预设。
+        self.store = CommandShortcutStore.load(from: defaults, applyDefaults: true)
         bossKeyManager.onPressed = { [weak self] in
             self?.visibility.toggle()
         }
@@ -509,7 +510,7 @@ final class ShortcutCenter: ObservableObject {
         return false
     }
 
-    /// 同步菜单栏显示的快捷键（按当前绑定；默认全空 → 清空菜单键位）。
+    /// 同步菜单栏显示的快捷键（按当前绑定；未绑定 → 清空菜单键位）。
     func refreshMenuKeyEquivalents() {
         AppDelegate.refreshMenuShortcuts()
     }

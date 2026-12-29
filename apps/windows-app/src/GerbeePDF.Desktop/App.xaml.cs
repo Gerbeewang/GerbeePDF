@@ -27,16 +27,41 @@ public partial class App : Application
         base.OnStartup(e);
         WindowsCjkFontResolver.EnsureRegistered();
         PdfRenderService.EnsureInitialized();
-        // 自动向当前用户注册 Windows「默认应用 / 打开方式」能力（仅 HKCU，不强抢默认关联，解决设置默认打开方式找不到 GerbeePDF）
+        // 自动向当前用户注册 Windows「默认应用 / 打开方式」能力（仅 HKCU），并按 Issue #33 自动设为默认 PDF 打开方式
         try
         {
             var exe = Environment.ProcessPath;
             if (!string.IsNullOrWhiteSpace(exe) && exe.EndsWith("GerbeePDF.exe", StringComparison.OrdinalIgnoreCase))
+            {
                 ExplorerContextMenuService.EnsureDefaultAppRegistered(exe);
+                // Issue #33：每周巡查模式（默认开启）；设置页关闭后不再改回默认关联
+                var guardSettings = DefaultAppGuardService.LoadSettings();
+                if (guardSettings.Enabled)
+                {
+                    _ = Task.Run(() => DefaultAppGuardService.RunGuard(exe));
+                }
+            }
         }
         catch { }
         // #31 批量打印：清理上次异常退出遗留的超过 24 小时的系统临时目录批量打印临时 PDF
         try { BatchPrintPlan.CleanupStaleTemporaryFiles(TimeSpan.FromHours(24)); } catch { }
+
+        // Issue #33：每周定时巡查入口（由 Windows 计划任务以 --guard-default-app 参数拉起）：
+        // 检查并改回默认打开方式，完成后直接退出，不显示主窗口。
+        if (e.Args.Any(a => a.Equals(DefaultAppGuardService.GuardArgument, StringComparison.OrdinalIgnoreCase)))
+        {
+            try
+            {
+                var exe = Environment.ProcessPath;
+                if (!string.IsNullOrWhiteSpace(exe) && exe.EndsWith("GerbeePDF.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    DefaultAppGuardService.RunGuard(exe);
+                }
+            }
+            catch { }
+            Shutdown(0);
+            return;
+        }
 
         // 全局异常兜底：AI 助手等面板大量使用 async void 事件处理器，异常不会回到调用方；
         // 未注册时任何一次 IO 失败（导出到只读目录、磁盘满）都会直接杀掉整个应用。

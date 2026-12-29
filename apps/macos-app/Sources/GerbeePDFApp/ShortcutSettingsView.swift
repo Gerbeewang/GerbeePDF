@@ -59,6 +59,7 @@ struct ShortcutSettingsView: View {
         .confirmationDialog("恢复推荐键位？", isPresented: $showResetConfirm, titleVisibility: .visible) {
             Button("恢复推荐键位（覆盖当前动作绑定）") { center.applyRecommendedBindings() }
             Button("恢复推荐键位（仅补充未设置的项）") { applyRecommendedFillingEmpty() }
+            Button("清空全部快捷键（用于彻底自定义）") { center.resetAll() }
             Button("取消", role: .cancel) {}
         } message: {
             Text("只会写入常规推荐键位（如 ⌘O / ⌘S / ⌘Z / ⌘P 等），老板键不会被预设。")
@@ -105,7 +106,7 @@ struct ShortcutSettingsView: View {
             Spacer()
             Button("恢复推荐键位…") { showResetConfirm = true }
                 .controlSize(.small)
-                .help("由用户主动写入 ⌘O / ⌘S / ⌘Z / ⌘P 等常用键位（初始化绝不预填）")
+                .help("写回 ⌘O / ⌘S / ⌘Z / ⌘P / ⇧⌘P 等当前平台通用快捷键预设")
             Button("清空全部") {
                 center.resetAll()
                 banner = Banner(text: "已清空全部快捷键与老板键。", isError: false)

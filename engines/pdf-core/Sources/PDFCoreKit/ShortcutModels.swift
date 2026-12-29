@@ -627,15 +627,23 @@ public enum ShortcutMutationResult: Equatable, Sendable {
     case invalid(reason: String)
 }
 
-// MARK: - 绑定存储（纯逻辑，默认全空）
+// MARK: - 绑定存储（纯逻辑，首次使用自动写入推荐预设）
 
 public final class CommandShortcutStore {
     public static let defaultsKey = "GerbeePDFShortcutConfigV1"
 
     public private(set) var snapshot: ShortcutConfigSnapshot
 
-    public init(snapshot: ShortcutConfigSnapshot = .empty) {
-        self.snapshot = Self.sanitize(snapshot)
+    /// `applyDefaults == true` 且没有任何已保存配置时，自动写入一次推荐预设（Issue #32）；
+    /// 之后用户清空或自定义的内容原样尊重，不再覆盖。
+    public init(snapshot: ShortcutConfigSnapshot = .empty, applyDefaults: Bool = false) {
+        if applyDefaults && snapshot.bindings.isEmpty && snapshot.bossKey == nil {
+            var seeded = ShortcutConfigSnapshot.empty
+            seeded.bindings = Dictionary(uniqueKeysWithValues: Self.recommendedBindings.map { ($0.key.rawValue, $0.value) })
+            self.snapshot = Self.sanitize(seeded)
+        } else {
+            self.snapshot = Self.sanitize(snapshot)
+        }
     }
 
     // MARK: 只读访问
@@ -715,32 +723,66 @@ public final class CommandShortcutStore {
         snapshot = .empty
     }
 
+    /// 「恢复默认快捷键」：写回整套推荐预设（含老板键保持清空；与既有恢复推荐键位一致）。
+
     /// 事务回滚用（例如系统级老板键注册被占用时恢复旧配置，M-07）。
     public func restoreSnapshot(_ oldSnapshot: ShortcutConfigSnapshot) {
         snapshot = Self.sanitize(oldSnapshot)
     }
 
-    // MARK: 推荐键位（仅用户主动点击「恢复推荐键位」时写入，初始化绝不预填）
+    // MARK: 推荐键位（Issue #32：首次使用自动写入；「恢复推荐键位」亦可写回）
 
     public static let recommendedBindings: [CommandID: CommandShortcut] = {
         var map: [CommandID: CommandShortcut] = [:]
         func put(_ id: CommandID, _ token: String, _ mods: ShortcutModifiers) {
             if let c = CommandShortcut(token: token, modifiers: mods) { map[id] = c }
         }
+        // 文件
         put(.fileOpen, "O", [.command])
         put(.fileSave, "S", [.command])
         put(.fileSaveAs, "S", [.command, .shift])
+        put(.filePrint, "P", [.command])
+        put(.fileBatchPrint, "P", [.command, .shift])
+        put(.fileMerge, "M", [.command, .shift])
+        put(.fileSplit, "K", [.command, .shift])
+        put(.fileExportImages, "I", [.command, .shift])
+        put(.fileCompress, "C", [.command, .option])
+        put(.fileImportDocument, "D", [.command, .shift])
+        // 编辑
         put(.editUndo, "Z", [.command])
         put(.editRedo, "Z", [.command, .shift])
-        put(.filePrint, "P", [.command])
-        put(.appAiAssistant, "A", [.command, .shift])
-        put(.viewSearchNext, "G", [.command])
-        put(.viewSearchPrev, "G", [.command, .shift])
+        put(.editTextToggle, "E", [.command, .shift])
+        // 页面与视图
+        put(.pagePrev, "PageUp", [.command])
+        put(.pageNext, "PageDown", [.command])
+        put(.pageOrganizerMode, "2", [.command])
+        put(.viewReaderMode, "1", [.command])
+        put(.pageRotate90, "R", [.command])
+        put(.pageExtract, "X", [.command, .shift])
         put(.viewZoomIn, "=", [.command])
         put(.viewZoomOut, "-", [.command])
         put(.viewZoomActual, "0", [.command])
         put(.viewZoomFitPage, "9", [.command])
-        put(.editTextToggle, "E", [.command, .shift])
+        put(.viewZoomFitWidth, "9", [.command, .option])
+        put(.viewSearchNext, "G", [.command])
+        put(.viewSearchPrev, "G", [.command, .shift])
+        // 常用工具
+        put(.moreWatermark, "W", [.command, .shift])
+        put(.moreHeaderFooter, "H", [.command, .shift])
+        put(.moreBookmark, "B", [.command, .shift])
+        put(.moreOcr, "O", [.command, .shift])
+        put(.moreExportWord, "E", [.command, .option])
+        put(.moreEncryptDecrypt, "L", [.command, .shift])
+        put(.moreRedact, "R", [.command, .shift])
+        put(.moreClearMetadata, "U", [.command, .shift])
+        put(.moreEditMetadata, "I", [.command, .option])
+        // 应用
+        put(.appSettings, ",", [.command])
+        put(.appAbout, "A", [.command, .option])
+        put(.appCheckUpdate, "U", [.command, .option])
+        put(.appAiAssistant, "A", [.command, .shift])
+        put(.appCompare, "D", [.command, .option])
+        put(.appFinderMenu, "F", [.command, .shift])
         return map
     }()
 
@@ -756,9 +798,12 @@ public final class CommandShortcutStore {
 
     // MARK: 用户偏好读写（UserDefaults JSON Data）
 
-    public static func load(from defaults: UserDefaults = .standard, key: String = defaultsKey) -> CommandShortcutStore {
+    /// 加载配置；`applyDefaults == true` 时首次启动自动写入推荐预设并落盘（Issue #32）。
+    public static func load(from defaults: UserDefaults = .standard, key: String = defaultsKey, applyDefaults: Bool = false) -> CommandShortcutStore {
         guard let data = defaults.data(forKey: key) else {
-            return CommandShortcutStore(snapshot: .empty)
+            let store = CommandShortcutStore(snapshot: .empty, applyDefaults: applyDefaults)
+            if applyDefaults { store.save(to: defaults, key: key) }
+            return store
         }
         return CommandShortcutStore(snapshot: decodeSnapshot(data) ?? .empty)
     }

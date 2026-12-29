@@ -128,35 +128,65 @@ public sealed class ShortcutTests
     // MARK: 默认全空
 
     [Fact]
-    public void DefaultServiceIsCompletelyEmpty()
+    public void DefaultServiceHasRecommendedPresetsOnFirstLaunch()
     {
-        var svc = new CommandShortcutService(new MemoryStorage());
-        Assert.Empty(svc.LocalBindings);
+        // Issue #32：首次使用（无配置文件）自动写入推荐预设
+        var storage = new MemoryStorage();
+        var svc = new CommandShortcutService(storage, applyDefaults: true);
+        Assert.NotEmpty(svc.LocalBindings);
         Assert.Null(svc.BossKey);
-        Assert.Null(svc.DisplayString(CommandId.FileOpen));
-        Assert.Null(svc.DisplayString(CommandId.FileSave));
+        Assert.Equal("Ctrl+O", svc.DisplayString(CommandId.FileOpen));
+        Assert.Equal("Ctrl+S", svc.DisplayString(CommandId.FileSave));
+        Assert.Equal("Ctrl+Shift+S", svc.DisplayString(CommandId.FileSaveAs));
+        Assert.Equal("Ctrl+Z", svc.DisplayString(CommandId.EditUndo));
+        Assert.Equal("Ctrl+P", svc.DisplayString(CommandId.FilePrint));
+        Assert.Equal("Ctrl+Shift+P", svc.DisplayString(CommandId.FileBatchPrint));
+        Assert.NotNull(storage.Content); // 落盘
     }
 
     [Fact]
-    public void LoadingEmptyFileStaysEmptyAndWritesNothing()
+    public void EmptyServiceWithoutApplyDefaultsStaysEmptyAndWritesNothing()
     {
         var storage = new MemoryStorage();
         var svc = new CommandShortcutService(storage);
         Assert.Empty(svc.LocalBindings);
+        Assert.Null(svc.BossKey);
+        Assert.Null(svc.DisplayString(CommandId.FileOpen));
         Assert.Null(storage.Content);
+    }
+
+    [Fact]
+    public void ClearedConfigIsNotOverwrittenByDefaults()
+    {
+        // 用户主动清空后保存 → 再次以 applyDefaults 加载仍保持为空
+        var storage = new MemoryStorage();
+        var svc = new CommandShortcutService(storage, applyDefaults: true);
+        svc.ResetAll();
+        Assert.NotNull(storage.Content);
+        var reloaded = new CommandShortcutService(storage, applyDefaults: true);
+        Assert.Empty(reloaded.LocalBindings);
+        Assert.Null(reloaded.BossKey);
     }
 
     [Fact]
     public void RecommendedBindingsOnlyAppliedOnExplicitCall()
     {
-        Assert.Equal(14, CommandShortcutService.RecommendedBindings.Count);
+        Assert.True(CommandShortcutService.RecommendedBindings.Count >= 30);
         var svc = new CommandShortcutService(new MemoryStorage());
         Assert.Null(svc.Binding(CommandId.FileOpen));
         svc.ApplyRecommendedBindings();
-        Assert.Equal(14, svc.LocalBindings.Count);
+        Assert.Equal(CommandShortcutService.RecommendedBindings.Count, svc.LocalBindings.Count);
         Assert.Equal("Ctrl+O", svc.Binding(CommandId.FileOpen)!.DisplayString);
         Assert.Equal("Ctrl+Shift+S", svc.Binding(CommandId.FileSaveAs)!.DisplayString);
+        Assert.Equal("Ctrl+Shift+P", svc.Binding(CommandId.FileBatchPrint)!.DisplayString);
         Assert.Null(svc.BossKey);
+        // 预设键位两两不冲突且全部合法
+        var canon = new HashSet<string>();
+        foreach (var (id, chord) in CommandShortcutService.RecommendedBindings)
+        {
+            Assert.True(canon.Add(chord.CanonicalId), $"{id} 的预设键位与其他动作冲突");
+            Assert.Null(chord.ValidationError());
+        }
     }
 
     // MARK: 校验 / 冲突

@@ -84,36 +84,64 @@ final class ShortcutTests: XCTestCase {
 
     // MARK: - 默认全空
 
-    func testDefaultStoreIsCompletelyEmpty() {
-        let store = CommandShortcutStore()
-        XCTAssertTrue(store.bindings.isEmpty, "默认不得预置任何动作快捷键")
-        XCTAssertNil(store.bossKey, "默认不得预置老板键")
-        XCTAssertTrue(store.snapshot.bindings.isEmpty)
-        XCTAssertNil(store.displayString(for: .fileOpen))
-        XCTAssertNil(store.displayString(for: .fileSave))
+    // MARK: - 首次自动写入推荐预设（Issue #32）
+
+    func testDefaultStoreSeedsRecommendedPresetsOnFirstLaunch() {
+        let store = CommandShortcutStore(applyDefaults: true)
+        XCTAssertFalse(store.bindings.isEmpty, "首次启动应自动写入推荐预设（#32）")
+        XCTAssertNil(store.bossKey, "老板键不随推荐预设写入")
+        XCTAssertEqual(store.displayString(for: .fileOpen), "⌘O")
+        XCTAssertEqual(store.displayString(for: .fileSave), "⌘S")
+        XCTAssertEqual(store.displayString(for: .filePrint), "⌘P")
+        XCTAssertEqual(store.displayString(for: .fileBatchPrint), "⇧⌘P")
+        XCTAssertEqual(store.displayString(for: .editUndo), "⌘Z")
+        XCTAssertEqual(store.bindings, CommandShortcutStore.recommendedBindings)
     }
 
-    func testLoadingWithoutSavedDataReturnsEmpty() {
+    func testEmptyStoreRemainsEmptyWithoutApplyDefaults() {
+        let store = CommandShortcutStore()
+        XCTAssertTrue(store.bindings.isEmpty, "显式构造空 store 不预填写入（供测试/清空）")
+        XCTAssertNil(store.displayString(for: .fileOpen))
+    }
+
+    func testLoadingWithoutSavedDataSeedsDefaultsOnFirstLaunch() {
         let suite = "GerbeePDFShortcutTests-empty-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let store = CommandShortcutStore.load(from: defaults)
-        XCTAssertTrue(store.bindings.isEmpty)
+        let store = CommandShortcutStore.load(from: defaults, applyDefaults: true)
+        XCTAssertFalse(store.bindings.isEmpty, "首次启动加载应写入推荐预设")
+        XCTAssertEqual(store.bindings.count, CommandShortcutStore.recommendedBindings.count)
         XCTAssertNil(store.bossKey)
-        // 加载不写入任何默认绑定
-        XCTAssertNil(defaults.data(forKey: CommandShortcutStore.defaultsKey))
+        XCTAssertNotNil(defaults.data(forKey: CommandShortcutStore.defaultsKey), "预设落盘，后续用户清空不会反复覆盖")
+    }
+
+    func testSavedEmptyConfigIsNotOverwrittenByDefaults() {
+        let suite = "GerbeePDFShortcutTests-cleared-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        // 用户主动清空后保存 → 再次加载应保持为空（不再强制写回预设）
+        CommandShortcutStore().save(to: defaults)
+        let loaded = CommandShortcutStore.load(from: defaults, applyDefaults: true)
+        XCTAssertTrue(loaded.bindings.isEmpty, "用户清空全部快捷键后不得被首次预设覆盖")
     }
 
     func testRecommendedBindingsOnlyWrittenOnExplicitAction() {
-        // 推荐模板存在，但不会被自动应用
-        XCTAssertEqual(CommandShortcutStore.recommendedBindings.count, 14)
+        // 推荐模板存在，且首次启动/恢复时写出
+        XCTAssertGreaterThanOrEqual(CommandShortcutStore.recommendedBindings.count, 30)
         XCTAssertEqual(CommandShortcutStore.recommendedBindings[.fileOpen]?.displayString, "⌘O")
         XCTAssertEqual(CommandShortcutStore.recommendedBindings[.fileSaveAs]?.displayString, "⇧⌘S")
+        XCTAssertEqual(CommandShortcutStore.recommendedBindings[.fileBatchPrint]?.displayString, "⇧⌘P")
         let store = CommandShortcutStore()
         XCTAssertNil(store.binding(for: .fileOpen))
         store.applyRecommendedBindings()
-        XCTAssertEqual(store.bindings.count, 14)
+        XCTAssertEqual(store.bindings.count, CommandShortcutStore.recommendedBindings.count)
         XCTAssertEqual(store.binding(for: .fileOpen)?.displayString, "⌘O")
+        // 所有预设键位均无重复，且均通过系统保留校验
+        let canonical = Set(CommandShortcutStore.recommendedBindings.values.map(\.canonicalID))
+        XCTAssertEqual(canonical.count, CommandShortcutStore.recommendedBindings.count, "预设键位不能互相冲突")
+        for (id, chord) in CommandShortcutStore.recommendedBindings {
+            XCTAssertNil(chord.validationError(), "\(id) 的预设键位 \(chord.displayString) 必须合法")
+        }
     }
 
     // MARK: - 键位校验与冲突

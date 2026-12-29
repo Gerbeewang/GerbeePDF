@@ -424,7 +424,7 @@ public sealed record ShortcutMutationResult(ShortcutMutationStatus Status, strin
     public static ShortcutMutationResult Invalid(string reason) => new(ShortcutMutationStatus.Invalid, Reason: reason);
 }
 
-/// <summary>快捷键绑定服务（纯逻辑，可单测；默认全空；JSON 持久化带版本、损坏回退空表）。</summary>
+/// <summary>快捷键绑定服务（纯逻辑，可单测；首次使用自动写入推荐预设；JSON 持久化带版本、损坏回退推荐预设）。</summary>
 public sealed class CommandShortcutService
 {
     public static string DefaultSettingsPath => System.IO.Path.Combine(
@@ -435,15 +435,29 @@ public sealed class CommandShortcutService
     private readonly Dictionary<string, KeyChord> _local = new(StringComparer.Ordinal);
     private KeyChord? _bossKey;
 
-    /// <summary>UI 输入/输出用的“是否允许替换冲突”由调用方决定。</summary>
-    public CommandShortcutService(IShortcutFileStorage? storage = null)
+    /// <summary>UI 输入/输出用的“是否允许替换冲突”由调用方决定。`applyDefaults=true` 且尚无配置文件时写入推荐预设。</summary>
+    public CommandShortcutService(IShortcutFileStorage? storage = null, bool applyDefaults = false)
     {
         _storage = storage ?? new DefaultShortcutFileStorage();
-        Load();
+        Load(applyDefaults);
+        if (applyDefaults && _local.Count == 0 && _bossKey is null && string.IsNullOrWhiteSpace(_storage.ReadAllText()))
+        {
+            // Issue #32：首次使用（尚无任何配置文件）自动写入推荐快捷键预设并落盘。
+            _ = SeedIfFirstRun();
+        }
     }
 
-    /// <summary>单例（Desktop 侧共享；测试用独立实例）。</summary>
-    public static CommandShortcutService Local { get; } = new();
+
+    private bool SeedIfFirstRun()
+    {
+        if (_local.Count > 0 || _bossKey is not null) return false;
+        foreach (var (id, chord) in RecommendedBindings)
+        {
+            _local[CommandRegistry.Definition(id)!.IdString] = chord;
+        }
+        Save();
+        return true;
+    }
 
     public IReadOnlyDictionary<string, KeyChord> LocalBindings => _local;
     public KeyChord? BossKey => _bossKey;
@@ -526,9 +540,20 @@ public sealed class CommandShortcutService
         SaveAndNotify();
     }
 
-    // MARK: 推荐键位（仅用户主动点击时写入，初始化绝不预填）
+    // MARK: 推荐键位（Issue #32：首次使用自动写入；「恢复推荐键位」亦可写回）
 
     public static readonly IReadOnlyDictionary<CommandId, KeyChord> RecommendedBindings = BuildRecommended();
+
+    /// <summary>单例（Desktop 侧共享，首次使用自动写入推荐预设；测试用独立实例默认不预填）。</summary>
+    public static CommandShortcutService Local => _localInstance;
+    private static readonly CommandShortcutService _localInstance = CreateDefaultService();
+
+    private static CommandShortcutService CreateDefaultService()
+    {
+        var svc = new CommandShortcutService(applyDefaults: false);
+        svc.SeedIfFirstRun();
+        return svc;
+    }
 
     private static Dictionary<CommandId, KeyChord> BuildRecommended()
     {
@@ -538,20 +563,52 @@ public sealed class CommandShortcutService
             var c = KeyCatalog.FromToken(token, mods);
             if (c is not null) map[id] = c;
         }
+        // 文件
         Put(CommandId.FileOpen, "O", ShortcutModifiers.Control);
         Put(CommandId.FileSave, "S", ShortcutModifiers.Control);
         Put(CommandId.FileSaveAs, "S", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.FilePrint, "P", ShortcutModifiers.Control);
+        Put(CommandId.FileBatchPrint, "P", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.FileMerge, "M", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.FileSplit, "K", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.FileExportImages, "I", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.FileCompress, "C", ShortcutModifiers.Control | ShortcutModifiers.Alt);
+        Put(CommandId.FileImportDocument, "D", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        // 编辑
         Put(CommandId.EditUndo, "Z", ShortcutModifiers.Control);
         Put(CommandId.EditRedo, "Z", ShortcutModifiers.Control | ShortcutModifiers.Shift);
-        Put(CommandId.FilePrint, "P", ShortcutModifiers.Control);
-        Put(CommandId.AppAiAssistant, "A", ShortcutModifiers.Control | ShortcutModifiers.Shift);
-        Put(CommandId.ViewSearchNext, "G", ShortcutModifiers.Control);
-        Put(CommandId.ViewSearchPrev, "G", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.EditTextToggle, "E", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        // 页面与视图
+        Put(CommandId.PagePrev, "PageUp", ShortcutModifiers.Control);
+        Put(CommandId.PageNext, "PageDown", ShortcutModifiers.Control);
+        Put(CommandId.PageOrganizerMode, "D2", ShortcutModifiers.Control);
+        Put(CommandId.ViewReaderMode, "D1", ShortcutModifiers.Control);
+        Put(CommandId.PageRotate90, "R", ShortcutModifiers.Control);
+        Put(CommandId.PageExtract, "X", ShortcutModifiers.Control | ShortcutModifiers.Shift);
         Put(CommandId.ViewZoomIn, "OemPlus", ShortcutModifiers.Control);
         Put(CommandId.ViewZoomOut, "OemMinus", ShortcutModifiers.Control);
         Put(CommandId.ViewZoomActual, "D0", ShortcutModifiers.Control);
         Put(CommandId.ViewZoomFitPage, "D9", ShortcutModifiers.Control);
-        Put(CommandId.EditTextToggle, "E", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.ViewZoomFitWidth, "D9", ShortcutModifiers.Control | ShortcutModifiers.Alt);
+        Put(CommandId.ViewSearchNext, "G", ShortcutModifiers.Control);
+        Put(CommandId.ViewSearchPrev, "G", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        // 常用工具
+        Put(CommandId.MoreWatermark, "W", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.MoreHeaderFooter, "H", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.MoreBookmark, "B", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.MoreOcr, "O", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.MoreExportWord, "E", ShortcutModifiers.Control | ShortcutModifiers.Alt);
+        Put(CommandId.MoreEncryptDecrypt, "L", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.MoreRedact, "R", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.MoreClearMetadata, "U", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.MoreEditMetadata, "I", ShortcutModifiers.Control | ShortcutModifiers.Alt);
+        // 应用
+        Put(CommandId.AppSettings, "OemComma", ShortcutModifiers.Control);
+        Put(CommandId.AppAbout, "A", ShortcutModifiers.Control | ShortcutModifiers.Alt);
+        Put(CommandId.AppCheckUpdate, "U", ShortcutModifiers.Control | ShortcutModifiers.Alt);
+        Put(CommandId.AppAiAssistant, "A", ShortcutModifiers.Control | ShortcutModifiers.Shift);
+        Put(CommandId.AppCompare, "D", ShortcutModifiers.Control | ShortcutModifiers.Alt);
+        Put(CommandId.AppExplorerMenu, "F", ShortcutModifiers.Control | ShortcutModifiers.Shift);
         return map;
     }
 
@@ -586,7 +643,7 @@ public sealed class CommandShortcutService
         Load();
     }
 
-    private void Load()
+    private void Load(bool applyDefaults = false)
     {
         var text = _storage.ReadAllText();
         if (string.IsNullOrWhiteSpace(text)) return;
