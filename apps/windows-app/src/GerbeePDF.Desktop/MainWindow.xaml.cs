@@ -170,6 +170,11 @@ public partial class MainWindow : FluentWindow
     private readonly DispatcherTimer _hudHideTimer;
     private bool _hudHovered;
 
+    // 自适应工具栏项原始测量宽度（DPI 变化时重新测量）
+    private readonly List<(UIElement Element, double Width)> _toolbarItemWidths = new();
+    private bool _toolbarMeasured;
+    private bool _updatingOverflow;
+
     // 全屏恢复状态
     private bool _isFullScreen;
     private WindowState _savedWindowState;
@@ -180,6 +185,7 @@ public partial class MainWindow : FluentWindow
     public MainWindow()
     {
         InitializeComponent();
+        ClampWindowToWorkArea();
         var mode = GerbeeAppInfo.IsPortableMode() ? "便携版 (Portable)" : "安装版 (Installed)";
         WelcomeVersionText.Text = $"版本 v{GerbeeAppInfo.Version} · Windows x64 · {mode}";
         StatusRightText.Text = $"v{GerbeeAppInfo.Version} · {mode}";
@@ -335,7 +341,7 @@ public partial class MainWindow : FluentWindow
             border.ContextMenu = BuildTabContextMenu(tab);
             TabItemsPanel.Children.Add(border);
         }
-        BtnDetachTab.Content = "在新窗口打开";
+        UpdateTabBarDensity();
     }
 
     private static bool IsVisualDescendantOf(DependencyObject? node, DependencyObject ancestor)
@@ -4467,6 +4473,266 @@ public partial class MainWindow : FluentWindow
 
     private void OnAboutClick(object sender, RoutedEventArgs e) =>
         SettingsAndAboutDialogs.ShowAboutWindow(this, _prefs);
+
+    // MARK: - 自适应窗口与工具栏溢出菜单
+
+    private void ClampWindowToWorkArea()
+    {
+        var wa = SystemParameters.WorkArea;
+        if (wa.Width <= 0 || wa.Height <= 0) return;
+
+        var targetW = Math.Min(1240, Math.Max(MinWidth, wa.Width * 0.94));
+        var targetH = Math.Min(800, Math.Max(MinHeight, wa.Height * 0.92));
+        Width = Math.Min(targetW, wa.Width);
+        Height = Math.Min(targetH, wa.Height);
+        Left = wa.Left + Math.Max(0, (wa.Width - Width) / 2);
+        Top = wa.Top + Math.Max(0, (wa.Height - Height) / 2);
+    }
+
+    private void OnWindowLoaded(object sender, RoutedEventArgs e)
+    {
+        EnsureToolbarItemWidths(force: true);
+        UpdateResponsiveLayout();
+    }
+
+    private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e) => UpdateResponsiveLayout();
+
+    private void OnWindowDpiChanged(object sender, DpiChangedEventArgs e)
+    {
+        EnsureToolbarItemWidths(force: true);
+        UpdateResponsiveLayout();
+    }
+
+    private void OnMainToolbarSizeChanged(object sender, SizeChangedEventArgs e) => UpdateMainToolbarOverflow();
+
+    private void OnDocSubBarSizeChanged(object sender, SizeChangedEventArgs e) => UpdateDocSubBarLayout();
+
+    private void OnTabScrollPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (TabScrollViewer.ScrollableWidth <= 0) return;
+        TabScrollViewer.ScrollToHorizontalOffset(TabScrollViewer.HorizontalOffset - e.Delta * 0.5);
+        e.Handled = true;
+    }
+
+    private void EnsureToolbarItemWidths(bool force)
+    {
+        if (MainToolbarItems is null) return;
+        if (_toolbarMeasured && !force) return;
+
+        var prevVis = new List<Visibility>(MainToolbarItems.Children.Count);
+        foreach (UIElement child in MainToolbarItems.Children)
+        {
+            prevVis.Add(child.Visibility);
+            child.Visibility = Visibility.Visible;
+        }
+
+        _toolbarItemWidths.Clear();
+        var inf = new Size(double.PositiveInfinity, double.PositiveInfinity);
+        foreach (UIElement child in MainToolbarItems.Children)
+        {
+            child.Measure(inf);
+            _toolbarItemWidths.Add((child, child.DesiredSize.Width));
+        }
+
+        for (var i = 0; i < prevVis.Count; i++)
+        {
+            MainToolbarItems.Children[i].Visibility = prevVis[i];
+        }
+        _toolbarMeasured = _toolbarItemWidths.Count > 0;
+    }
+
+    private void UpdateResponsiveLayout()
+    {
+        if (!IsLoaded) return;
+        UpdateMainToolbarOverflow();
+        UpdateDocSubBarLayout();
+        UpdateTabBarDensity();
+
+        if (ActualWidth > 0)
+        {
+            SidebarColumn.MaxWidth = Math.Max(110, ActualWidth * 0.36);
+
+            var compactWelcome = ActualWidth < 620 || ActualHeight < 520;
+            WelcomeCard.Padding = compactWelcome ? new Thickness(18, 18, 18, 18) : new Thickness(36, 30, 36, 30);
+            WelcomeCard.Margin = compactWelcome ? new Thickness(10) : new Thickness(16);
+            WelcomeDropZone.Padding = compactWelcome ? new Thickness(14, 12, 14, 12) : new Thickness(28, 22, 28, 22);
+        }
+    }
+
+    private void UpdateTabBarDensity()
+    {
+        if (BtnNewTab is null || BtnDetachTab is null) return;
+        var compact = ActualWidth > 0 && ActualWidth < 680;
+        BtnNewTab.Content = compact ? "＋" : "＋ 新标签";
+        BtnDetachTab.Content = compact ? "↗" : "在新窗口打开";
+    }
+
+    private void UpdateDocSubBarLayout()
+    {
+        if (DocSubBarGrid is null || DocSearchPanel is null || SearchBox is null) return;
+        var w = DocSubBarGrid.ActualWidth;
+        if (w <= 0) w = Math.Max(0, ActualWidth - 24);
+        var narrow = w < 980;
+        if (narrow)
+        {
+            Grid.SetRow(DocSearchPanel, 1);
+            Grid.SetColumn(DocSearchPanel, 0);
+            Grid.SetColumnSpan(DocSearchPanel, 2);
+            DocSearchPanel.Margin = new Thickness(0, 5, 0, 0);
+            SearchBox.Width = double.NaN;
+            SearchBox.HorizontalAlignment = HorizontalAlignment.Stretch;
+        }
+        else
+        {
+            Grid.SetRow(DocSearchPanel, 0);
+            Grid.SetColumn(DocSearchPanel, 1);
+            Grid.SetColumnSpan(DocSearchPanel, 1);
+            DocSearchPanel.Margin = new Thickness(10, 0, 0, 0);
+            SearchBox.Width = 200;
+            SearchBox.HorizontalAlignment = HorizontalAlignment.Left;
+        }
+    }
+
+    private void UpdateMainToolbarOverflow()
+    {
+        if (_updatingOverflow || MainToolbarGrid is null || MainToolbarItems is null || BtnAbout is null || BtnToolbarOverflow is null)
+            return;
+        if (!_toolbarMeasured) EnsureToolbarItemWidths(force: false);
+        if (_toolbarItemWidths.Count == 0) return;
+
+        var gridW = MainToolbarGrid.ActualWidth;
+        if (gridW <= 0) return;
+
+        _updatingOverflow = true;
+        try
+        {
+            var inf = new Size(double.PositiveInfinity, double.PositiveInfinity);
+            BtnAbout.Measure(inf);
+            var aboutW = Math.Max(BtnAbout.ActualWidth, BtnAbout.DesiredSize.Width) + 12;
+            var avail = Math.Max(0, gridW - aboutW);
+
+            double totalW = 0;
+            foreach (var (_, w) in _toolbarItemWidths) totalW += w;
+
+            if (totalW <= avail + 0.5)
+            {
+                foreach (var (el, _) in _toolbarItemWidths) el.Visibility = Visibility.Visible;
+                BtnToolbarOverflow.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            const double overflowReserve = 42;
+            var budget = Math.Max(0, avail - overflowReserve);
+            double used = 0;
+            var overflowed = false;
+            var lastVisibleIdx = -1;
+
+            for (var i = 0; i < _toolbarItemWidths.Count; i++)
+            {
+                var (el, w) = _toolbarItemWidths[i];
+                if (i == 0)
+                {
+                    el.Visibility = Visibility.Visible;
+                    used += w;
+                    lastVisibleIdx = 0;
+                    continue;
+                }
+
+                if (!overflowed && used + w <= budget)
+                {
+                    el.Visibility = Visibility.Visible;
+                    used += w;
+                    lastVisibleIdx = i;
+                }
+                else
+                {
+                    overflowed = true;
+                    el.Visibility = Visibility.Collapsed;
+                }
+            }
+
+            // 隐藏尾部残留分隔线
+            for (var i = lastVisibleIdx; i >= 0; i--)
+            {
+                var el = _toolbarItemWidths[i].Element;
+                if (el is FrameworkElement fe && Equals(fe.Tag, "sep"))
+                    el.Visibility = Visibility.Collapsed;
+                else
+                    break;
+            }
+
+            BtnToolbarOverflow.Visibility = Visibility.Visible;
+        }
+        finally
+        {
+            _updatingOverflow = false;
+        }
+    }
+
+    private void OnToolbarOverflowClick(object sender, RoutedEventArgs e)
+    {
+        var menu = new ContextMenu();
+        var pendingSep = false;
+
+        foreach (UIElement child in MainToolbarItems.Children)
+        {
+            if (child.Visibility == Visibility.Visible) continue;
+            if (child is FrameworkElement fe && Equals(fe.Tag, "sep"))
+            {
+                if (menu.Items.Count > 0) pendingSep = true;
+                continue;
+            }
+
+            void FlushSeparator()
+            {
+                if (pendingSep && menu.Items.Count > 0) menu.Items.Add(new Separator());
+                pendingSep = false;
+            }
+
+            if (child is FrameworkElement group && Equals(group.Tag, "mode-group"))
+            {
+                FlushSeparator();
+                var readerItem = new MenuItem
+                {
+                    Header = "阅读",
+                    IsCheckable = true,
+                    IsChecked = !_isOrganizerMode,
+                    IsEnabled = BtnModeReader.IsEnabled
+                };
+                readerItem.Click += (_, _) => BtnModeReader.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                menu.Items.Add(readerItem);
+
+                var orgItem = new MenuItem
+                {
+                    Header = "组织",
+                    IsCheckable = true,
+                    IsChecked = _isOrganizerMode,
+                    IsEnabled = BtnModeOrganizer.IsEnabled
+                };
+                orgItem.Click += (_, _) => BtnModeOrganizer.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                menu.Items.Add(orgItem);
+                continue;
+            }
+
+            if (child is Button btn)
+            {
+                FlushSeparator();
+                var item = new MenuItem
+                {
+                    Header = btn.Content,
+                    IsEnabled = btn.IsEnabled,
+                    ToolTip = btn.ToolTip
+                };
+                item.Click += (_, _) => btn.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                menu.Items.Add(item);
+            }
+        }
+
+        if (menu.Items.Count == 0) return;
+        menu.PlacementTarget = BtnToolbarOverflow;
+        menu.Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom;
+        menu.IsOpen = true;
+    }
 
     // MARK: - 快捷键与拖拽
 

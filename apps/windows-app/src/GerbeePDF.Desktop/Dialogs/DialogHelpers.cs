@@ -16,16 +16,24 @@ internal static class DialogHelpers
 {
     public static Window CreateDialog(Window owner, string title, double width, double height, bool resizable = false)
     {
+        var wa = SystemParameters.WorkArea;
+        var hasWa = wa.Width > 0 && wa.Height > 0;
+        var maxW = hasWa ? Math.Max(360, wa.Width * 0.94) : width;
+        var maxH = hasWa ? Math.Max(300, wa.Height * 0.90) : height;
+        var finalW = Math.Min(width, maxW);
+        var finalH = Math.Min(height, maxH);
+        var clamped = finalW < width || finalH < height;
+
         return new Window
         {
             Owner = owner,
             Title = title,
-            Width = width,
-            Height = height,
-            MinWidth = Math.Min(width, 420),
-            MinHeight = Math.Min(height, 280),
+            Width = finalW,
+            Height = finalH,
+            MinWidth = Math.Min(finalW, 420),
+            MinHeight = Math.Min(finalH, 280),
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            ResizeMode = resizable ? ResizeMode.CanResize : ResizeMode.NoResize,
+            ResizeMode = (resizable || clamped) ? ResizeMode.CanResize : ResizeMode.NoResize,
             Background = new SolidColorBrush(Color.FromRgb(248, 249, 251)),
             Foreground = new SolidColorBrush(Color.FromRgb(28, 30, 34)),
             FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI"),

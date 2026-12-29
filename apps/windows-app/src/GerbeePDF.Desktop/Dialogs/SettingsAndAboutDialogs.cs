@@ -26,16 +26,101 @@ public sealed class AppUserPreferences
 }
 
 /// <summary>
-/// 设置窗口（通用 / 资源管理器右键菜单 / 更新）与关于窗口（打赏二维码 / 更新日志 / 检查更新）。
+/// 统一「关于 GerbeePDF」窗口（关于 / 通用设置 / 右键与默认应用 / 检查更新 / 快捷键）。
 /// </summary>
 internal static class SettingsAndAboutDialogs
 {
-    public static void ShowSettingsWindow(Window owner, AppUserPreferences prefs, int initialTabIndex = 0)
-    {
-        var win = DialogHelpers.CreateDialog(owner, "GerbeePDF 设置", 720, 600, resizable: true);
-        var tabs = new TabControl { Margin = new Thickness(0, 4, 0, 0) };
+    public static void ShowAboutWindow(Window owner, AppUserPreferences prefs) =>
+        ShowAboutOrSettingsDialog(owner, prefs, unifiedTabIndex: 0);
 
-        // Tab 1: 通用
+    public static void ShowSettingsWindow(Window owner, AppUserPreferences prefs, int initialTabIndex = 0) =>
+        ShowAboutOrSettingsDialog(owner, prefs, unifiedTabIndex: Math.Clamp(initialTabIndex, 0, 3) + 1);
+
+    private static void ShowAboutOrSettingsDialog(Window owner, AppUserPreferences prefs, int unifiedTabIndex)
+    {
+        var win = DialogHelpers.CreateDialog(owner, "关于 GerbeePDF", 740, 600, resizable: true);
+        var tabs = new TabControl { Margin = new Thickness(0, 4, 0, 0) };
+        var mode = GerbeeAppInfo.IsPortableMode() ? "便携版 (Portable)" : "安装版 (Installed)";
+
+        // Tab 0: 关于（总览与快捷入口）
+        var aboutBody = new StackPanel { Margin = new Thickness(16) };
+        aboutBody.Children.Add(new TextBlock
+        {
+            Text = $"GerbeePDF v{GerbeeAppInfo.Version}",
+            FontSize = 18,
+            FontWeight = FontWeights.Bold,
+            Foreground = new SolidColorBrush(Color.FromRgb(22, 24, 28)),
+            Margin = new Thickness(0, 0, 0, 4)
+        });
+        aboutBody.Children.Add(new TextBlock
+        {
+            Text = $"Windows x64 · {mode} · MITNC-1.1",
+            Foreground = Brushes.DimGray,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 12)
+        });
+        aboutBody.Children.Add(new TextBlock
+        {
+            Text = "本地离线 PDF 桌面工作台——无云端、无账号、无上传、零隐私泄露。\n引擎栈：PDFiumCore (Apache-2.0) + PDFsharp-WPF 6.2.4 (MIT) + PdfPig (Apache-2.0) + Windows.Media.Ocr。",
+            TextWrapping = TextWrapping.Wrap,
+            LineHeight = 20,
+            Margin = new Thickness(0, 0, 0, 16)
+        });
+
+        var quickLabel = new TextBlock
+        {
+            Text = "配置与管理",
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Color.FromRgb(65, 72, 84)),
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        aboutBody.Children.Add(quickLabel);
+
+        var configActions = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
+        var goGen = DialogHelpers.MakeSecondaryButton("通用设置", (_, _) => tabs.SelectedIndex = 1);
+        goGen.Margin = new Thickness(0, 0, 8, 8);
+        var goShell = DialogHelpers.MakeSecondaryButton("右键菜单与默认应用", (_, _) => tabs.SelectedIndex = 2);
+        goShell.Margin = new Thickness(0, 0, 8, 8);
+        var goKeys = DialogHelpers.MakeSecondaryButton("快捷键与老板键", (_, _) => tabs.SelectedIndex = 4);
+        goKeys.Margin = new Thickness(0, 0, 8, 8);
+        var goUpd = DialogHelpers.MakeSecondaryButton("检查更新", (_, _) => tabs.SelectedIndex = 3);
+        goUpd.Margin = new Thickness(0, 0, 8, 8);
+        configActions.Children.Add(goGen);
+        configActions.Children.Add(goShell);
+        configActions.Children.Add(goKeys);
+        configActions.Children.Add(goUpd);
+        aboutBody.Children.Add(configActions);
+
+        var moreLabel = new TextBlock
+        {
+            Text = "更多信息",
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Color.FromRgb(65, 72, 84)),
+            Margin = new Thickness(0, 4, 0, 8)
+        };
+        aboutBody.Children.Add(moreLabel);
+
+        var aboutActions = new WrapPanel();
+        var coffee = DialogHelpers.MakeSecondaryButton("请作者喝咖啡 ☕", (_, _) => ShowDonateWindow(win));
+        coffee.Margin = new Thickness(0, 0, 8, 8);
+        var log = DialogHelpers.MakeSecondaryButton("更新日志", (_, _) => ShowChangelogWindow(win));
+        log.Margin = new Thickness(0, 0, 8, 8);
+        var gh = DialogHelpers.MakeSecondaryButton("GitHub 仓库", (_, _) =>
+            Process.Start(new ProcessStartInfo(GerbeeAppInfo.GithubUrl) { UseShellExecute = true }));
+        gh.Margin = new Thickness(0, 0, 8, 8);
+        aboutActions.Children.Add(coffee);
+        aboutActions.Children.Add(log);
+        aboutActions.Children.Add(gh);
+        aboutBody.Children.Add(aboutActions);
+        tabs.Items.Add(new TabItem
+        {
+            Header = "关于",
+            Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = aboutBody }
+        });
+
+        // Tab 1: 通用设置
         var dpiBox = DialogHelpers.MakeTextBox(prefs.DefaultExportDpi.ToString("0"), 90);
         var zoomBox = DialogHelpers.MakeTextBox(((int)Math.Round(prefs.DefaultZoom * 100)).ToString(), 90);
         var ocrLangs = WindowsOcrAvailability.GetInstalledLanguages();
@@ -44,7 +129,11 @@ internal static class SettingsAndAboutDialogs
         genPanel.Children.Add(DialogHelpers.MakeLabeledRow("默认缩放 (%)", zoomBox, 130));
         var autoOcrCheck = new CheckBox
         {
-            Content = "打开文档时自动识别扫描页文字（仅叠加透明文字选择层，便于划词复制，绝不修改原 PDF 字体与排版）",
+            Content = new TextBlock
+            {
+                Text = "打开文档时自动识别扫描页文字（仅叠加透明文字选择层，便于划词复制，绝不修改原 PDF 字体与排版）",
+                TextWrapping = TextWrapping.Wrap
+            },
             IsChecked = prefs.AutoOcrForSelection,
             Margin = new Thickness(0, 10, 0, 0),
             VerticalContentAlignment = VerticalAlignment.Center
@@ -52,7 +141,7 @@ internal static class SettingsAndAboutDialogs
         genPanel.Children.Add(autoOcrCheck);
         genPanel.Children.Add(new TextBlock
         {
-            Text = $"运行形态：{(GerbeeAppInfo.IsPortableMode() ? "便携版 (Portable)" : "安装版 (Installed)")}\n" +
+            Text = $"运行形态：{mode}\n" +
                    $"程序目录：{AppContext.BaseDirectory}\n" +
                    $"离线 OCR 语言包：{(ocrLangs.Count > 0 ? string.Join(", ", ocrLangs.Select(l => l.LanguageTag)) : "未检测到（可在 Windows 设置中安装）")}",
             Foreground = Brushes.DimGray,
@@ -62,8 +151,13 @@ internal static class SettingsAndAboutDialogs
         });
         var aiSettingsBtn = DialogHelpers.MakeSecondaryButton("AI 助手设置（本地模型 / 在线 API）…", (_, _) => V1FeatureDialogs.ShowAiSettingsDialog(win));
         aiSettingsBtn.Margin = new Thickness(0, 12, 0, 0);
+        aiSettingsBtn.HorizontalAlignment = HorizontalAlignment.Left;
         genPanel.Children.Add(aiSettingsBtn);
-        tabs.Items.Add(new TabItem { Header = "通用", Content = genPanel });
+        tabs.Items.Add(new TabItem
+        {
+            Header = "通用设置",
+            Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = genPanel }
+        });
 
         // Tab 2: 资源管理器右键菜单与默认打开方式
         var shellPanel = new StackPanel { Margin = new Thickness(16) };
@@ -121,7 +215,11 @@ internal static class SettingsAndAboutDialogs
 
         var guardToggle = new CheckBox
         {
-            Content = "开启每周巡查（每周自动检查 .pdf 默认打开方式，被改掉则改回 GerbeePDF；关闭后不再自动改回）",
+            Content = new TextBlock
+            {
+                Text = "开启每周巡查（每周自动检查 .pdf 默认打开方式，被改掉则改回 GerbeePDF；关闭后不再自动改回）",
+                TextWrapping = TextWrapping.Wrap
+            },
             IsChecked = DefaultAppGuardService.LoadSettings().Enabled,
             VerticalContentAlignment = VerticalAlignment.Center,
             Margin = new Thickness(0, 8, 0, 2)
@@ -187,14 +285,19 @@ internal static class SettingsAndAboutDialogs
             Margin = new Thickness(0, 4, 0, 6)
         });
         shellPanel.Children.Add(shellBtns);
-        tabs.Items.Add(new TabItem { Header = "右键与默认应用", Content = shellPanel });
+        tabs.Items.Add(new TabItem
+        {
+            Header = "右键与默认应用",
+            Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = shellPanel }
+        });
 
-        // Tab 3: 更新
+        // Tab 3: 检查更新
         var updPanel = new StackPanel { Margin = new Thickness(16) };
         var updStatus = new TextBlock
         {
             Text = $"当前版本：v{GerbeeAppInfo.Version}（Windows x64 · {(GerbeeAppInfo.IsPortableMode() ? "便携版" : "安装版")}）",
             FontWeight = FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 8)
         };
         var updNotes = new TextBox
@@ -252,7 +355,9 @@ internal static class SettingsAndAboutDialogs
         });
         checkBtn.Margin = new Thickness(0);
 
-        var updBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
+        var updBtnRow = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+        checkBtn.Margin = new Thickness(0, 0, 8, 8);
+        downloadBtn.Margin = new Thickness(0, 0, 0, 8);
         updBtnRow.Children.Add(checkBtn);
         updBtnRow.Children.Add(downloadBtn);
 
@@ -260,26 +365,36 @@ internal static class SettingsAndAboutDialogs
         updPanel.Children.Add(updNotes);
         updPanel.Children.Add(progress);
         updPanel.Children.Add(updBtnRow);
-        tabs.Items.Add(new TabItem { Header = "检查更新", Content = updPanel });
+        tabs.Items.Add(new TabItem
+        {
+            Header = "检查更新",
+            Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = updPanel }
+        });
 
         // Tab 4: 快捷键（老板键 + 全功能自定义快捷键，首次使用自动写入推荐预设）
         var shortcutsTab = BuildShortcutsTab(win);
 
         tabs.Items.Add(new TabItem { Header = "快捷键", Content = shortcutsTab });
 
-        tabs.SelectedIndex = Math.Clamp(initialTabIndex, 0, 3);
+        tabs.SelectedIndex = Math.Clamp(unifiedTabIndex, 0, 4);
 
-        var close = DialogHelpers.MakePrimaryButton("保存并关闭", (_, _) =>
+        void ApplyGeneralPrefs()
         {
             if (double.TryParse(dpiBox.Text, out var d)) prefs.DefaultExportDpi = Math.Clamp(d, 72, 600);
             if (double.TryParse(zoomBox.Text, out var z)) prefs.DefaultZoom = Math.Clamp(z / 100.0, 0.25, 4.0);
             prefs.AutoOcrForSelection = autoOcrCheck.IsChecked == true;
+        }
+        win.Closing += (_, _) => ApplyGeneralPrefs();
+
+        var close = DialogHelpers.MakePrimaryButton("保存并关闭", (_, _) =>
+        {
+            ApplyGeneralPrefs();
             win.Close();
         });
 
         win.Content = DialogHelpers.CreatePinnedDialogLayout(
-            "设置",
-            "GerbeePDF for Windows 偏好、右键菜单与离线更新设置。",
+            "关于 GerbeePDF",
+            "关于、通用设置、右键菜单与默认应用、快捷键及离线更新。",
             tabs,
             [close],
             scrollableBody: false);
@@ -361,8 +476,9 @@ internal static class SettingsAndAboutDialogs
         top.Children.Add(bossRecorder);
         top.Children.Add(bossStatus);
 
-        var bottomBar = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
-        var searchBox = DialogHelpers.MakeTextBox("", 180);
+        var bottomBar = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
+        var searchBox = DialogHelpers.MakeTextBox("", 160);
+        searchBox.Margin = new Thickness(0, 0, 12, 6);
         searchBox.ToolTip = "搜索功能名称 / 动作 ID / 当前快捷键";
         var resetRecBtn = DialogHelpers.MakeSecondaryButton("恢复推荐键位…", (_, _) =>
         {
@@ -384,14 +500,15 @@ internal static class SettingsAndAboutDialogs
                 }
             }
         });
-        resetRecBtn.Margin = new Thickness(0, 0, 8, 0);
+        resetRecBtn.Margin = new Thickness(0, 0, 8, 6);
         var resetAllBtn = DialogHelpers.MakeSecondaryButton("清空全部", (_, _) =>
         {
             CommandShortcutService.Local.ResetAll();
         });
-        bottomBar.Children.Add(new TextBlock { Text = "搜索", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) });
+        resetAllBtn.Margin = new Thickness(0, 0, 0, 6);
+        var searchLabel = new TextBlock { Text = "搜索", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 6) };
+        bottomBar.Children.Add(searchLabel);
         bottomBar.Children.Add(searchBox);
-        bottomBar.Children.Add(new Border { Width = 12 });
         bottomBar.Children.Add(resetRecBtn);
         bottomBar.Children.Add(resetAllBtn);
 
@@ -509,48 +626,6 @@ internal static class SettingsAndAboutDialogs
         };
         RebuildActions();
         return root;
-    }
-
-    public static void ShowAboutWindow(Window owner, AppUserPreferences prefs)
-    {
-        var win = DialogHelpers.CreateDialog(owner, "关于 GerbeePDF", 500, 380);
-        var mode = GerbeeAppInfo.IsPortableMode() ? "便携版 (Portable)" : "安装版 (Installed)";
-
-        var body = new StackPanel();
-        body.Children.Add(new TextBlock
-        {
-            Text = $"Windows x64 · {mode} · MITNC-1.1",
-            Foreground = Brushes.DimGray,
-            Margin = new Thickness(0, 0, 0, 12)
-        });
-        body.Children.Add(new TextBlock
-        {
-            Text = "本地离线 PDF 桌面工作台——无云端、无账号、无上传、零隐私泄露。\n引擎栈：PDFiumCore (Apache-2.0) + PDFsharp-WPF 6.2.4 (MIT) + PdfPig (Apache-2.0) + Windows.Media.Ocr。",
-            TextWrapping = TextWrapping.Wrap,
-            LineHeight = 20,
-            Margin = new Thickness(0, 0, 0, 14)
-        });
-
-        var actions = new WrapPanel();
-        var coffee = DialogHelpers.MakeSecondaryButton("请作者喝咖啡 ☕", (_, _) => ShowDonateWindow(win));
-        coffee.Margin = new Thickness(0, 0, 8, 8);
-        var log = DialogHelpers.MakeSecondaryButton("更新日志", (_, _) => ShowChangelogWindow(win));
-        log.Margin = new Thickness(0, 0, 8, 8);
-        var upd = DialogHelpers.MakeSecondaryButton("检查更新", (_, _) => ShowSettingsWindow(win, prefs, initialTabIndex: 2));
-        upd.Margin = new Thickness(0, 0, 8, 8);
-        var gh = DialogHelpers.MakeSecondaryButton("GitHub 仓库", (_, _) =>
-            Process.Start(new ProcessStartInfo(GerbeeAppInfo.GithubUrl) { UseShellExecute = true }));
-        gh.Margin = new Thickness(0, 0, 8, 8);
-
-        actions.Children.Add(coffee);
-        actions.Children.Add(log);
-        actions.Children.Add(upd);
-        actions.Children.Add(gh);
-        body.Children.Add(actions);
-
-        var close = DialogHelpers.MakePrimaryButton("关闭", (_, _) => win.Close());
-        win.Content = DialogHelpers.CreatePinnedDialogLayout($"GerbeePDF v{GerbeeAppInfo.Version}", "本地离线 PDF 桌面工作台", body, [close]);
-        win.ShowDialog();
     }
 
     public static void ShowDonateWindow(Window owner)
