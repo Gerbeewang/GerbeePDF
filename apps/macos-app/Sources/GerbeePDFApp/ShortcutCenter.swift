@@ -606,7 +606,7 @@ enum ShortcutExecutor {
             state.saveDocumentAs()
         case .filePrint:
             guard state.document != nil else { return false }
-            state.showPrintSheet = true
+            PrintService.Console.shared.printCurrentDocument(nil, state: state)
         case .fileBatchPrint:
             state.showBatchPrintSheet = true
         case .fileImportDocument:

@@ -153,6 +153,8 @@ struct GerbeePDFApp: App {
             CommandGroup(replacing: .printItem) {
                 Button("打印…") { ShortcutCenter.shared.perform(.filePrint) }
                     .disabled(coordinator.activeState?.document == nil)
+                Button("打印排版 / 另存为 PDF…") { coordinator.activeState?.showPrintSheet = true }
+                    .disabled(coordinator.activeState?.document == nil)
                 Button("批量打印…") { ShortcutCenter.shared.perform(.fileBatchPrint) }
             }
             CommandGroup(after: .pasteboard) {

@@ -2,6 +2,16 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.3.1 — 2026-12-29
+
+### 中文（`[双端]` · 打印界面与实时预览修复）
+- **macOS**：修复 v1.3.0 接入自定义快捷键后，`⌘P` / 菜单「打印…」/ 工具栏「打印」被误切到表单弹窗 `PrintSheet` 的回归——现已恢复为直接弹出 macOS 原生系统打印面板（左侧实时预览 + 「布局」每张页数/4 种布局方向/边框/颠倒页面方向/水平翻转 + 「纸张处理」+ 「PDF ▾」）；原 `PrintSheet`（自定义边距 / N 合 1 拼版输出 / 另存为 PDF）仍保留在菜单「文件 → 打印排版 / 另存为 PDF…」。
+- **Windows**：替换原先无预览、无布局选项的简易 `PrintModeDialog` + 系统 `PrintDialog` 流程——新增与 macOS 原生打印面板 1:1 对齐的实时预览打印对话框（`PrintPreviewDialog`）：左侧分页实时预览（点击纸张下方「✓ 页码：k/M」胶囊可跳过单张），右侧提供打印机、份数、页数（所有 / 范围 / 所选页）、纸张与方向/缩放、可折叠「布局」（每张 1/2/4/6/9/16 页、4 种布局方向图标、无/单细线/单粗线/双细线/双粗线边框、颠倒页面方向、水平翻转）及可折叠「纸张处理」（逐份打印、仅奇数/偶数张、正序/逆序），底部支持「PDF ▾」（另存为排版 PDF / 使用系统打印对话框）；预览、打印输出与另存 PDF 共用同一核心引擎 `PrintSheetLayout`，所见即所得，批量打印亦同步接入。
+
+### English (`[Dual-Platform]` · Print dialog & live preview fix)
+- **macOS**: fixed a v1.3.0 regression introduced by the custom shortcuts wiring where `⌘P`, File → Print…, and the toolbar Print button opened the `PrintSheet` form instead of the native macOS print panel. Printing now directly opens the system `NSPrintPanel` again (live left preview, Layout with pages per sheet / 4 layout directions / border / reverse orientation / flip horizontally, Paper Handling, and PDF menu), while `PrintSheet` remains accessible under File → Print Layout / Save as PDF….
+- **Windows**: replaced the bare `PrintModeDialog` + WPF `PrintDialog` flow (which had no preview or layout controls) with a new `PrintPreviewDialog` modeled after the macOS print panel: live sheet-by-sheet preview on the left with clickable per-sheet inclusion pills, and right-side cards for printer, copies, page range (All / Range / Selected), paper/orientation/scaling, collapsible Layout (1/2/4/6/9/16 pages per sheet, 4 vector layout-direction buttons, None/Single/Double hairline & thick borders, reverse orientation, horizontal flip), and collapsible Paper Handling (collate, odd/even sheets, normal/reverse order), plus a bottom `PDF ▾` menu (Save Layout PDF / Use System Print Dialog). Preview, printer pagination, and PDF export share the same `PrintSheetLayout` core engine for WYSIWYG parity, and batch printing uses it as well.
+
 ## v1.3.0 — 2026-12-29
 
 ### 中文（`[双端]` · Issue #28–#31 新功能：自定义快捷键/老板键、多文档标签页、批量打印、Windows 自动 OCR 划词复制）

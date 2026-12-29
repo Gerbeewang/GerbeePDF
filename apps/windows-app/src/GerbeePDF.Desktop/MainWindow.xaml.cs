@@ -3980,27 +3980,21 @@ public partial class MainWindow : FluentWindow
     private void OnPrintClick(object sender, RoutedEventArgs e)
     {
         if (!_session.HasDocument) return;
-        var choice = CoreToolDialogs.ShowPrintModeDialog(this, _session.OutputAnchorPath ?? _session.DisplayFileName);
-        if (choice is null) return;
         try
         {
-            if (choice.SaveAsPdfConfig is not null && !string.IsNullOrEmpty(choice.SaveAsPdfPath))
-            {
-                var selected = _selectedPages.OrderBy(i => i).ToList();
-                PdfPrintPreparation.PrepareToPdf(
-                    _session.ActiveWorkingPath!,
-                    choice.SaveAsPdfPath,
-                    choice.SaveAsPdfConfig,
-                    _session.CurrentPassword,
-                    _currentPageIndex,
-                    selected);
-                SetStatus($"已按打印排版参数另存为 PDF：{choice.SaveAsPdfPath}");
-                DialogHelpers.RevealInExplorer(choice.SaveAsPdfPath);
-                return;
-            }
-            var ok = choice.IsNUp && choice.NUpOptions is not null
-                ? PrintService.PrintNUp(_session.ActiveWorkingPath!, choice.NUpOptions, _session.DisplayFileName, _session.CurrentPassword)
-                : PrintService.PrintPdf(_session.ActiveWorkingPath!, _session.DisplayFileName, _session.CurrentPassword);
+            var selected = _selectedPages.OrderBy(i => i).ToList();
+            var ok = PrintService.PrintPdf(
+                _session.ActiveWorkingPath!,
+                _session.DisplayFileName,
+                _session.CurrentPassword,
+                selected,
+                owner: this,
+                defaultAnchor: _session.OutputAnchorPath ?? _session.DisplayFileName,
+                onSavedPdf: savedPath =>
+                {
+                    SetStatus($"已按打印排版参数另存为 PDF：{savedPath}");
+                    DialogHelpers.RevealInExplorer(savedPath);
+                });
             if (ok) SetStatus("已发送打印任务到 Windows 打印机。");
         }
         catch (Exception ex)
@@ -4036,7 +4030,7 @@ public partial class MainWindow : FluentWindow
             }
             try
             {
-                var ok = PrintService.PrintBatchTemporaryPdf(tempPath, jobTitle);
+                var ok = PrintService.PrintBatchTemporaryPdf(tempPath, jobTitle, owner: this);
                 if (ok) SetStatus($"已发送批量打印任务：{plan.ValidFileCount} 个文件，共 {plan.TotalPages} 页。");
             }
             catch (Exception ex)
