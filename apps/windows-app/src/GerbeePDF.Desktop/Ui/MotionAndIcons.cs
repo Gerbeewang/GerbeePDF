@@ -31,13 +31,26 @@ internal static class WinUiTokens
 
     public static readonly Color CanvasBg = Color.FromRgb(0xF6, 0xF8, 0xFC);
     public static readonly Color Surface = Colors.White;
+    public static readonly Color SurfaceSubtle = Color.FromRgb(0xF8, 0xFA, 0xFC);
     public static readonly Color SurfaceMuted = Color.FromRgb(0xF1, 0xF5, 0xF9);
     public static readonly Color BorderSubtle = Color.FromRgb(0xE5, 0xEA, 0xF2);
+    public static readonly Color BorderDefault = Color.FromRgb(0xE2, 0xE8, 0xF0);
+    public static readonly Color BorderStrong = Color.FromRgb(0xCB, 0xD5, 0xE1);
     public static readonly Color BorderHover = Color.FromRgb(0x93, 0xC5, 0xFD);
+    public static readonly Color DividerLine = Color.FromRgb(0xF1, 0xF5, 0xF9);
 
     public static readonly Color TextPrimary = Color.FromRgb(0x0F, 0x17, 0x2A);
     public static readonly Color TextSecondary = Color.FromRgb(0x47, 0x55, 0x69);
     public static readonly Color TextMuted = Color.FromRgb(0x64, 0x74, 0x8B);
+    public static readonly Color TextPlaceholder = Color.FromRgb(0x94, 0xA3, 0xB8);
+
+    public static readonly Color AmberBg = Color.FromRgb(0xFE, 0xF3, 0xC7);
+    public static readonly Color AmberBorder = Color.FromRgb(0xFD, 0xE6, 0x8A);
+    public static readonly Color AmberText = Color.FromRgb(0xB4, 0x53, 0x09);
+
+    public static readonly Color SuccessBg = Color.FromRgb(0xEC, 0xFD, 0xF5);
+    public static readonly Color SuccessBorder = Color.FromRgb(0xBB, 0xF7, 0xD0);
+    public static readonly Color SuccessText = Color.FromRgb(0x04, 0x78, 0x57);
 
     public static readonly Color AiBg = Color.FromRgb(0xF5, 0xF3, 0xFF);
     public static readonly Color AiBorder = Color.FromRgb(0xDD, 0xD6, 0xFE);
@@ -49,16 +62,29 @@ internal static class WinUiTokens
     public static readonly Color StatusError = Color.FromRgb(0xEF, 0x44, 0x44);
 
     public static readonly SolidColorBrush BrandBlueBrush = Freeze(new SolidColorBrush(BrandBlue));
+    public static readonly SolidColorBrush BrandBlueHoverBrush = Freeze(new SolidColorBrush(BrandBlueHover));
     public static readonly SolidColorBrush BrandBlueSoftBrush = Freeze(new SolidColorBrush(BrandBlueSoft));
     public static readonly SolidColorBrush BrandBlueBorderBrush = Freeze(new SolidColorBrush(BrandBlueBorder));
     public static readonly SolidColorBrush BrandBlueFocusBrush = Freeze(new SolidColorBrush(BrandBlueFocus));
     public static readonly SolidColorBrush BorderSubtleBrush = Freeze(new SolidColorBrush(BorderSubtle));
+    public static readonly SolidColorBrush BorderDefaultBrush = Freeze(new SolidColorBrush(BorderDefault));
+    public static readonly SolidColorBrush BorderStrongBrush = Freeze(new SolidColorBrush(BorderStrong));
     public static readonly SolidColorBrush BorderHoverBrush = Freeze(new SolidColorBrush(BorderHover));
+    public static readonly SolidColorBrush DividerLineBrush = Freeze(new SolidColorBrush(DividerLine));
     public static readonly SolidColorBrush TextPrimaryBrush = Freeze(new SolidColorBrush(TextPrimary));
     public static readonly SolidColorBrush TextSecondaryBrush = Freeze(new SolidColorBrush(TextSecondary));
     public static readonly SolidColorBrush TextMutedBrush = Freeze(new SolidColorBrush(TextMuted));
+    public static readonly SolidColorBrush TextPlaceholderBrush = Freeze(new SolidColorBrush(TextPlaceholder));
+    public static readonly SolidColorBrush CanvasBgBrush = Freeze(new SolidColorBrush(CanvasBg));
     public static readonly SolidColorBrush SurfaceBrush = Freeze(new SolidColorBrush(Surface));
+    public static readonly SolidColorBrush SurfaceSubtleBrush = Freeze(new SolidColorBrush(SurfaceSubtle));
     public static readonly SolidColorBrush SurfaceMutedBrush = Freeze(new SolidColorBrush(SurfaceMuted));
+    public static readonly SolidColorBrush AmberBgBrush = Freeze(new SolidColorBrush(AmberBg));
+    public static readonly SolidColorBrush AmberBorderBrush = Freeze(new SolidColorBrush(AmberBorder));
+    public static readonly SolidColorBrush AmberTextBrush = Freeze(new SolidColorBrush(AmberText));
+    public static readonly SolidColorBrush SuccessBgBrush = Freeze(new SolidColorBrush(SuccessBg));
+    public static readonly SolidColorBrush SuccessBorderBrush = Freeze(new SolidColorBrush(SuccessBorder));
+    public static readonly SolidColorBrush SuccessTextBrush = Freeze(new SolidColorBrush(SuccessText));
 
     /// <summary>检测系统是否开启「关闭动画效果 / 减少动态效果」或高对比度模式。</summary>
     public static bool ReduceMotion => !SystemParameters.ClientAreaAnimation || SystemParameters.HighContrast;
@@ -236,6 +262,12 @@ internal static class WinIcons
     public const string Menu = "M4 6h16 M4 12h16 M4 18h16";
     public const string Overflow = "M7 8l4 4-4 4 M13 8l4 4-4 4";
     public const string ImportDoc = "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M12 12v6 M9 15l3 3 3-3";
+    public const string Sliders = "M4 21v-7 M4 10V3 M12 21v-9 M12 8V3 M20 21v-5 M20 12V3 M1 14h6 M9 8h6 M17 16h6";
+    public const string Pointer = "M4 4l7.07 16.97 2.51-7.39 7.39-2.51L4 4z M13 13l6 6";
+    public const string Refresh = "M21 12a9 9 0 1 1-2.64-6.36L21 8 M21 3v5h-5";
+    public const string Keyboard = "M3 6h18a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z M6 10h.01 M10 10h.01 M14 10h.01 M18 10h.01 M7 14h10";
+    public const string EyeOff = "M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94 M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19 M1 1l22 22";
+    public const string RotateCcw = "M3 12a9 9 0 1 0 3-6.7L3 8 M3 3v5h5";
 
     public static Viewbox MakeIcon(string pathData, Brush stroke, double size = 16, double strokeThickness = 1.8)
     {
@@ -274,5 +306,307 @@ internal static class WinIcons
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
+    }
+}
+
+/// <summary>
+/// Windows 三端（主界面 / 二级工具面板 / 设置与快捷键页）统一复用的基础控件工厂。
+/// 所有按钮显式设置 Style = null 并使用自定义 ControlTemplate，彻底隔离 WPF-UI 全局隐式 Button 样式
+/// （例如 HorizontalAlignment=Left 导致的卡片 hug-content 宽度参差与禁用灰雾）。
+/// </summary>
+internal static class WinUiControls
+{
+    public static ControlTemplate CreateRoundedButtonTemplate(
+        CornerRadius radius,
+        HorizontalAlignment contentHAlign = HorizontalAlignment.Center,
+        VerticalAlignment contentVAlign = VerticalAlignment.Center)
+    {
+        var border = new FrameworkElementFactory(typeof(Border));
+        border.SetValue(Border.CornerRadiusProperty, radius);
+        border.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding("Background") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+        border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding("BorderBrush") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+        border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding("BorderThickness") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+        border.SetBinding(Border.PaddingProperty, new System.Windows.Data.Binding("Padding") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+
+        var cp = new FrameworkElementFactory(typeof(ContentPresenter));
+        cp.SetValue(FrameworkElement.HorizontalAlignmentProperty, contentHAlign);
+        cp.SetValue(FrameworkElement.VerticalAlignmentProperty, contentVAlign);
+        border.AppendChild(cp);
+
+        return new ControlTemplate(typeof(Button)) { VisualTree = border };
+    }
+
+    public static ControlTemplate CreateBareTextBoxTemplate()
+    {
+        var host = new FrameworkElementFactory(typeof(ScrollViewer));
+        host.Name = "PART_ContentHost";
+        host.SetValue(FrameworkElement.MarginProperty, new Thickness(0));
+        host.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        return new ControlTemplate(typeof(TextBox)) { VisualTree = host };
+    }
+
+    public static Button MakePrimaryButton(string text, RoutedEventHandler? onClick = null, double radius = 9, Thickness? padding = null)
+    {
+        var bg = new SolidColorBrush(WinUiTokens.BrandBlue);
+        var btn = new Button
+        {
+            Style = null,
+            Content = text,
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = Brushes.White,
+            Background = bg,
+            BorderBrush = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = padding ?? new Thickness(22, 8, 22, 8),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Cursor = System.Windows.Input.Cursors.Hand,
+            FocusVisualStyle = WinUiTokens.CreateFocusRingStyle(new CornerRadius(radius)),
+            Template = CreateRoundedButtonTemplate(new CornerRadius(radius))
+        };
+        btn.MouseEnter += (_, _) => { if (btn.IsEnabled) WinMotion.AnimateColor(bg, WinUiTokens.BrandBlueHover, WinUiTokens.MicroMs); };
+        btn.MouseLeave += (_, _) => WinMotion.AnimateColor(bg, WinUiTokens.BrandBlue, WinUiTokens.MicroMs);
+        btn.IsEnabledChanged += (_, _) => btn.Opacity = btn.IsEnabled ? 1.0 : 0.48;
+        if (onClick is not null) btn.Click += onClick;
+        WinMotion.AttachPressScale(btn, 0.98);
+        return btn;
+    }
+
+    public static Button MakeSecondaryButton(string text, RoutedEventHandler? onClick = null, string? iconPath = null, double radius = 9, Thickness? padding = null)
+    {
+        var bg = new SolidColorBrush(Colors.White);
+        var border = new SolidColorBrush(WinUiTokens.BorderDefault);
+        object content;
+        if (!string.IsNullOrEmpty(iconPath))
+        {
+            var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var ic = WinIcons.MakeIcon(iconPath, WinUiTokens.TextSecondaryBrush, 14, 1.85);
+            ic.Margin = new Thickness(0, 0, 6, 0);
+            ic.VerticalAlignment = VerticalAlignment.Center;
+            sp.Children.Add(ic);
+            sp.Children.Add(new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center });
+            content = sp;
+        }
+        else
+        {
+            content = text;
+        }
+        var btn = new Button
+        {
+            Style = null,
+            Content = content,
+            FontSize = 12.5,
+            FontWeight = FontWeights.Medium,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            Background = bg,
+            BorderBrush = border,
+            BorderThickness = new Thickness(1),
+            Padding = padding ?? new Thickness(14, 7, 14, 7),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Cursor = System.Windows.Input.Cursors.Hand,
+            FocusVisualStyle = WinUiTokens.CreateFocusRingStyle(new CornerRadius(radius)),
+            Template = CreateRoundedButtonTemplate(new CornerRadius(radius))
+        };
+        btn.MouseEnter += (_, _) =>
+        {
+            if (!btn.IsEnabled) return;
+            WinMotion.AnimateColor(bg, WinUiTokens.SurfaceSubtle, WinUiTokens.MicroMs);
+            WinMotion.AnimateColor(border, WinUiTokens.BorderStrong, WinUiTokens.MicroMs);
+        };
+        btn.MouseLeave += (_, _) =>
+        {
+            WinMotion.AnimateColor(bg, Colors.White, WinUiTokens.MicroMs);
+            WinMotion.AnimateColor(border, WinUiTokens.BorderDefault, WinUiTokens.MicroMs);
+        };
+        btn.IsEnabledChanged += (_, _) => btn.Opacity = btn.IsEnabled ? 1.0 : 0.48;
+        if (onClick is not null) btn.Click += onClick;
+        WinMotion.AttachPressScale(btn, 0.98);
+        return btn;
+    }
+
+    public static Button MakeIconCloseButton(string tooltip, Action onClick)
+    {
+        var bg = new SolidColorBrush(WinUiTokens.SurfaceSubtle);
+        var border = new SolidColorBrush(WinUiTokens.BorderDefault);
+        var btn = new Button
+        {
+            Style = null,
+            Width = 34,
+            Height = 34,
+            Background = bg,
+            BorderBrush = border,
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Cursor = System.Windows.Input.Cursors.Hand,
+            ToolTip = tooltip,
+            FocusVisualStyle = WinUiTokens.CreateFocusRingStyle(new CornerRadius(10)),
+            Template = CreateRoundedButtonTemplate(new CornerRadius(10)),
+            Content = WinIcons.MakeIcon(WinIcons.Close, WinUiTokens.TextSecondaryBrush, 15, 2.0)
+        };
+        btn.MouseEnter += (_, _) =>
+        {
+            WinMotion.AnimateColor(bg, WinUiTokens.SurfaceMuted, WinUiTokens.MicroMs);
+            WinMotion.AnimateColor(border, WinUiTokens.BorderStrong, WinUiTokens.MicroMs);
+        };
+        btn.MouseLeave += (_, _) =>
+        {
+            WinMotion.AnimateColor(bg, WinUiTokens.SurfaceSubtle, WinUiTokens.MicroMs);
+            WinMotion.AnimateColor(border, WinUiTokens.BorderDefault, WinUiTokens.MicroMs);
+        };
+        btn.Click += (_, _) => onClick();
+        WinMotion.AttachPressScale(btn, 0.94);
+        return btn;
+    }
+
+    public static Border MakeSearchBox(string placeholder, out TextBox textBox, out TextBlock placeholderTb, string? rightBadgeText = null, double height = 36)
+    {
+        var borderBrush = new SolidColorBrush(WinUiTokens.BorderDefault);
+        var shell = new Border
+        {
+            Height = height,
+            CornerRadius = new CornerRadius(10),
+            Background = Colors.White.Equals(WinUiTokens.Surface) ? WinUiTokens.SurfaceBrush : WinUiTokens.SurfaceSubtleBrush,
+            BorderBrush = borderBrush,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10, 0, 8, 0)
+        };
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var icon = WinIcons.MakeIcon(WinIcons.Search, WinUiTokens.TextPlaceholderBrush, 15, 1.9);
+        icon.VerticalAlignment = VerticalAlignment.Center;
+        icon.Margin = new Thickness(0, 0, 8, 0);
+        Grid.SetColumn(icon, 0);
+        grid.Children.Add(icon);
+
+        var inputHost = new Grid { VerticalAlignment = VerticalAlignment.Center };
+        var ph = new TextBlock
+        {
+            Text = placeholder,
+            FontSize = 12.5,
+            Foreground = WinUiTokens.TextPlaceholderBrush,
+            IsHitTestVisible = false,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var tb = new TextBox
+        {
+            Style = null,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            FontSize = 12.5,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            CaretBrush = WinUiTokens.TextPrimaryBrush,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Padding = new Thickness(0),
+            FocusVisualStyle = null,
+            Template = CreateBareTextBoxTemplate()
+        };
+        tb.TextChanged += (_, _) => ph.Visibility = string.IsNullOrEmpty(tb.Text) ? Visibility.Visible : Visibility.Collapsed;
+        tb.GotFocus += (_, _) => WinMotion.AnimateColor(borderBrush, WinUiTokens.BrandBlueFocus, WinUiTokens.MicroMs);
+        tb.LostFocus += (_, _) => WinMotion.AnimateColor(borderBrush, WinUiTokens.BorderDefault, WinUiTokens.MicroMs);
+        inputHost.Children.Add(ph);
+        inputHost.Children.Add(tb);
+        Grid.SetColumn(inputHost, 1);
+        grid.Children.Add(inputHost);
+
+        if (!string.IsNullOrEmpty(rightBadgeText))
+        {
+            var badge = new Border
+            {
+                Background = WinUiTokens.SurfaceSubtleBrush,
+                BorderBrush = WinUiTokens.BorderDefaultBrush,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(6, 2, 6, 2),
+                Margin = new Thickness(6, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = rightBadgeText,
+                    FontSize = 10,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = WinUiTokens.TextMutedBrush
+                }
+            };
+            Grid.SetColumn(badge, 2);
+            grid.Children.Add(badge);
+        }
+
+        shell.Child = grid;
+        textBox = tb;
+        placeholderTb = ph;
+        return shell;
+    }
+
+    public static Border MakePillBadge(string text, Color bg, Color fg, Color? border = null, double fontSize = 11)
+    {
+        return new Border
+        {
+            Padding = new Thickness(8, 2, 8, 2),
+            CornerRadius = new CornerRadius(10),
+            Background = WinUiTokens.Freeze(new SolidColorBrush(bg)),
+            BorderBrush = border.HasValue ? WinUiTokens.Freeze(new SolidColorBrush(border.Value)) : Brushes.Transparent,
+            BorderThickness = new Thickness(border.HasValue ? 1 : 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = text,
+                FontSize = fontSize,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = WinUiTokens.Freeze(new SolidColorBrush(fg)),
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+    }
+
+    public static Border MakeDocRequiredBadge() =>
+        MakePillBadge("需打开文档", WinUiTokens.AmberBg, WinUiTokens.AmberText, WinUiTokens.AmberBorder, 10.5);
+
+    /// <summary>把「Ctrl+Shift+M」渲染为独立圆角按键键帽行（与设置页设计稿一致）。</summary>
+    public static StackPanel MakeKeyCapRow(string displayString)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var parts = displayString.Split('+', StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < parts.Length; i++)
+        {
+            if (i > 0)
+            {
+                row.Children.Add(new TextBlock
+                {
+                    Text = "+",
+                    FontSize = 11.5,
+                    Foreground = WinUiTokens.TextPlaceholderBrush,
+                    Margin = new Thickness(4, 0, 4, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+            }
+            var keyText = parts[i].Trim();
+            row.Children.Add(new Border
+            {
+                MinWidth = 26,
+                Padding = new Thickness(8, 3, 8, 3),
+                CornerRadius = new CornerRadius(6),
+                Background = WinUiTokens.SurfaceBrush,
+                BorderBrush = WinUiTokens.BorderStrongBrush,
+                BorderThickness = new Thickness(1),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = keyText,
+                    FontFamily = new FontFamily("Consolas, Segoe UI, Microsoft YaHei UI"),
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = WinUiTokens.TextPrimaryBrush,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            });
+        }
+        return row;
     }
 }

@@ -5,6 +5,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using GerbeePDF.Desktop.Ui;
 using Microsoft.Win32;
 
 namespace GerbeePDF.Desktop.Dialogs;
@@ -34,8 +35,8 @@ internal static class DialogHelpers
             MinHeight = Math.Min(finalH, 280),
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             ResizeMode = (resizable || clamped) ? ResizeMode.CanResize : ResizeMode.NoResize,
-            Background = new SolidColorBrush(Color.FromRgb(248, 249, 251)),
-            Foreground = new SolidColorBrush(Color.FromRgb(28, 30, 34)),
+            Background = WinUiTokens.SurfaceSubtleBrush,
+            Foreground = WinUiTokens.TextPrimaryBrush,
             FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI"),
             FontSize = 13,
             ShowInTaskbar = false
@@ -100,8 +101,8 @@ internal static class DialogHelpers
         var footerBorder = new Border
         {
             BorderThickness = new Thickness(0, 1, 0, 0),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(226, 230, 236)),
-            Background = Brushes.White,
+            BorderBrush = WinUiTokens.BorderSubtleBrush,
+            Background = WinUiTokens.SurfaceBrush,
             Padding = new Thickness(22, 12, 22, 12)
         };
         var footerPanel = new StackPanel
@@ -122,35 +123,15 @@ internal static class DialogHelpers
 
     public static Button MakePrimaryButton(string text, RoutedEventHandler onClick)
     {
-        var b = new Button
-        {
-            Content = text,
-            Padding = new Thickness(18, 7, 18, 7),
-            Margin = new Thickness(8, 0, 0, 0),
-            Background = new SolidColorBrush(Color.FromRgb(0, 103, 192)),
-            Foreground = Brushes.White,
-            BorderThickness = new Thickness(0),
-            FontWeight = FontWeights.SemiBold,
-            Cursor = System.Windows.Input.Cursors.Hand
-        };
-        b.Click += onClick;
+        var b = WinUiControls.MakePrimaryButton(text, onClick, radius: 8, padding: new Thickness(18, 7, 18, 7));
+        b.Margin = new Thickness(8, 0, 0, 0);
         return b;
     }
 
     public static Button MakeSecondaryButton(string text, RoutedEventHandler onClick)
     {
-        var b = new Button
-        {
-            Content = text,
-            Padding = new Thickness(14, 7, 14, 7),
-            Margin = new Thickness(8, 0, 0, 0),
-            Background = Brushes.White,
-            Foreground = new SolidColorBrush(Color.FromRgb(36, 40, 48)),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(205, 211, 220)),
-            BorderThickness = new Thickness(1),
-            Cursor = System.Windows.Input.Cursors.Hand
-        };
-        b.Click += onClick;
+        var b = WinUiControls.MakeSecondaryButton(text, onClick, radius: 8, padding: new Thickness(14, 7, 14, 7));
+        b.Margin = new Thickness(8, 0, 0, 0);
         return b;
     }
 

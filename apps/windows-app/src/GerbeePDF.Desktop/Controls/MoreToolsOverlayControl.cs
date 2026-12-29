@@ -2,7 +2,6 @@
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
@@ -13,10 +12,10 @@ namespace GerbeePDF.Desktop.Controls;
 
 /// <summary>
 /// 窗内动画二级「全部 PDF 工具」面板：
-/// - 遮罩淡入 + 面板 scale(0.96 -> 1) / translateY(8 -> 0) 180ms 入场，120ms 退场；
-/// - 顶部自动聚焦搜索框（支持关键词与快捷键实时过滤、清空筛选空态）；
-/// - 分类胶囊切换带滑动激活背景滑块；
-/// - 等宽等高响应式卡片网格（4/3/2/1 列），完整支持键盘 Tab 焦点环与方向键导航。
+/// - 统一使用 WinUiTokens / WinUiControls 设计系统，显式 Style = null 隔离第三方隐式 Button 样式；
+/// - 真正的等宽弹性列网格（Grid 1* 列 + 固定 12px 间隙），同一行卡片严格等宽、等高、垂直基准线对齐；
+/// - Header / Footer 采用可收缩 Grid 布局 + ClipToBounds，杜绝右上 × 与右下「关闭」按钮贴边裁切；
+/// - 保持高对比度清晰文本与饱和图标，需文档工具通过琥珀色「需打开文档」胶囊明确标识而不再整卡蒙灰。
 /// </summary>
 internal sealed class MoreToolsOverlayControl : Grid
 {
@@ -32,9 +31,9 @@ internal sealed class MoreToolsOverlayControl : Grid
     private readonly Grid _panel;
     private readonly ScaleTransform _panelScale = new(1, 1);
     private readonly TranslateTransform _panelTranslate = new(0, 0);
+    private readonly Border _searchShell;
     private readonly TextBox _searchBox;
     private readonly TextBlock _searchPlaceholder;
-    private readonly SolidColorBrush _searchBorderBrush = new(Color.FromRgb(0xE2, 0xE8, 0xF0));
     private readonly Grid _pillsHost;
     private readonly Canvas _pillSliderLayer;
     private readonly Border _pillSlider;
@@ -55,6 +54,9 @@ internal sealed class MoreToolsOverlayControl : Grid
     {
         Visibility = Visibility.Collapsed;
         Background = Brushes.Transparent;
+        HorizontalAlignment = HorizontalAlignment.Stretch;
+        VerticalAlignment = VerticalAlignment.Stretch;
+        ClipToBounds = true;
 
         // 半透明遮罩
         _backdrop = new Border
@@ -72,9 +74,9 @@ internal sealed class MoreToolsOverlayControl : Grid
 
         _panel = new Grid
         {
-            MaxWidth = 1040,
+            MaxWidth = 1080,
             MaxHeight = 760,
-            Margin = new Thickness(28, 22, 28, 22),
+            Margin = new Thickness(24, 20, 24, 20),
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch,
             RenderTransformOrigin = new Point(0.5, 0.5),
@@ -85,7 +87,7 @@ internal sealed class MoreToolsOverlayControl : Grid
 
         var panelShadowLayer = new Border
         {
-            CornerRadius = new CornerRadius(18),
+            CornerRadius = new CornerRadius(16),
             Background = Brushes.White,
             IsHitTestVisible = false,
             Effect = WinUiTokens.Freeze(new DropShadowEffect
@@ -98,10 +100,11 @@ internal sealed class MoreToolsOverlayControl : Grid
         };
         var panelSurface = new Border
         {
-            CornerRadius = new CornerRadius(18),
-            Background = Brushes.White,
-            BorderBrush = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0))),
-            BorderThickness = new Thickness(1)
+            CornerRadius = new CornerRadius(16),
+            Background = WinUiTokens.SurfaceBrush,
+            BorderBrush = WinUiTokens.BorderDefaultBrush,
+            BorderThickness = new Thickness(1),
+            ClipToBounds = true
         };
         _panel.Children.Add(panelShadowLayer);
         _panel.Children.Add(panelSurface);
@@ -112,21 +115,27 @@ internal sealed class MoreToolsOverlayControl : Grid
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Body
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Footer
 
-        // === Header ===
+        // === Header（左侧 Grid 允许标题/副标题自适应收缩，绝不把右侧搜索框和关闭 × 挤出边界） ===
         var headerBorder = new Border
         {
-            Padding = new Thickness(24, 20, 20, 14),
-            Background = Brushes.White,
-            CornerRadius = new CornerRadius(18, 18, 0, 0)
+            Padding = new Thickness(24, 18, 24, 14),
+            Background = WinUiTokens.SurfaceBrush,
+            CornerRadius = new CornerRadius(16, 16, 0, 0)
         };
         var headerGrid = new Grid();
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var leftHeader = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        leftHeader.Children.Add(WinIcons.MakeIconBadge(WinIcons.Grid4, WinUiTokens.BrandBlueSoft, WinUiTokens.BrandBlue, 42, 20, 11));
+        var leftHeader = new Grid { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
+        leftHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        leftHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var titleStack = new StackPanel { Margin = new Thickness(14, 0, 16, 0), VerticalAlignment = VerticalAlignment.Center };
+        var headerIcon = WinIcons.MakeIconBadge(WinIcons.Grid4, WinUiTokens.BrandBlueSoft, WinUiTokens.BrandBlue, 42, 20, 11);
+        headerIcon.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(headerIcon, 0);
+        leftHeader.Children.Add(headerIcon);
+
+        var titleStack = new StackPanel { Margin = new Thickness(14, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
         var titleRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         titleRow.Children.Add(new TextBlock
         {
@@ -141,7 +150,7 @@ internal sealed class MoreToolsOverlayControl : Grid
             Text = $"{_allItems.Count} 项",
             FontSize = 11.5,
             FontWeight = FontWeights.SemiBold,
-            Foreground = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0x1D, 0x4E, 0xD8))),
+            Foreground = WinUiTokens.BrandBlueHoverBrush,
             VerticalAlignment = VerticalAlignment.Center
         };
         titleRow.Children.Add(new Border
@@ -161,92 +170,25 @@ internal sealed class MoreToolsOverlayControl : Grid
             Text = "所有功能 100% 本地离线执行；编辑类操作均先暂存于会话并支持 Ctrl+Z 撤销。",
             FontSize = 12,
             Foreground = WinUiTokens.TextMutedBrush,
-            TextWrapping = TextWrapping.Wrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
             Margin = new Thickness(0, 3, 0, 0)
         });
+        Grid.SetColumn(titleStack, 1);
         leftHeader.Children.Add(titleStack);
+
         Grid.SetColumn(leftHeader, 0);
         headerGrid.Children.Add(leftHeader);
 
-        // 右侧搜索框 + 关闭按钮
+        // 右侧搜索框 + 关闭 × 按钮
         var rightHeader = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        var searchShell = new Border
-        {
-            Width = 250,
-            Height = 36,
-            CornerRadius = new CornerRadius(10),
-            Background = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0xFA, 0xFC))),
-            BorderBrush = _searchBorderBrush,
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(10, 0, 6, 0),
-            Margin = new Thickness(0, 0, 10, 0)
-        };
-        var searchGrid = new Grid();
-        searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _searchShell = WinUiControls.MakeSearchBox("搜索工具或快捷键…", out _searchBox, out _searchPlaceholder, rightBadgeText: "Ctrl+K", height: 36);
+        _searchShell.Width = 236;
+        _searchShell.Background = WinUiTokens.SurfaceSubtleBrush;
+        _searchShell.Margin = new Thickness(0, 0, 10, 0);
+        _searchBox.TextChanged += (_, _) => RebuildContent(animate: false, scrollToTop: true);
+        rightHeader.Children.Add(_searchShell);
 
-        var searchIcon = WinIcons.MakeIcon(WinIcons.Search, WinUiTokens.TextMutedBrush, 15, 1.9);
-        searchIcon.VerticalAlignment = VerticalAlignment.Center;
-        searchIcon.Margin = new Thickness(0, 0, 7, 0);
-        Grid.SetColumn(searchIcon, 0);
-        searchGrid.Children.Add(searchIcon);
-
-        var inputHost = new Grid { VerticalAlignment = VerticalAlignment.Center };
-        _searchPlaceholder = new TextBlock
-        {
-            Text = "搜索工具或快捷键…",
-            FontSize = 12.5,
-            Foreground = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8))),
-            IsHitTestVisible = false,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        _searchBox = new TextBox
-        {
-            Background = Brushes.Transparent,
-            BorderThickness = new Thickness(0),
-            FontSize = 12.5,
-            Foreground = WinUiTokens.TextPrimaryBrush,
-            VerticalContentAlignment = VerticalAlignment.Center,
-            Padding = new Thickness(0),
-            FocusVisualStyle = null,
-            Template = CreateBareTextBoxTemplate()
-        };
-        _searchBox.TextChanged += (_, _) =>
-        {
-            _searchPlaceholder.Visibility = string.IsNullOrEmpty(_searchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
-            RebuildContent(animate: false, scrollToTop: true);
-        };
-        _searchBox.GotFocus += (_, _) => WinMotion.AnimateColor(_searchBorderBrush, WinUiTokens.BrandBlueFocus, WinUiTokens.MicroMs);
-        _searchBox.LostFocus += (_, _) => WinMotion.AnimateColor(_searchBorderBrush, Color.FromRgb(0xE2, 0xE8, 0xF0), WinUiTokens.MicroMs);
-        inputHost.Children.Add(_searchPlaceholder);
-        inputHost.Children.Add(_searchBox);
-        Grid.SetColumn(inputHost, 1);
-        searchGrid.Children.Add(inputHost);
-
-        var kbdBadge = new Border
-        {
-            Background = Brushes.White,
-            BorderBrush = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0))),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(5),
-            Padding = new Thickness(5, 2, 5, 2),
-            Margin = new Thickness(4, 0, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = new TextBlock
-            {
-                Text = "Ctrl+K",
-                FontSize = 10,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = WinUiTokens.TextMutedBrush
-            }
-        };
-        Grid.SetColumn(kbdBadge, 2);
-        searchGrid.Children.Add(kbdBadge);
-        searchShell.Child = searchGrid;
-        rightHeader.Children.Add(searchShell);
-
-        var closeIconBtn = MakePillIconButton(WinIcons.Close, "关闭 (Esc)", () => CloseAnimated());
+        var closeIconBtn = WinUiControls.MakeIconCloseButton("关闭 (Esc)", () => CloseAnimated());
         rightHeader.Children.Add(closeIconBtn);
 
         Grid.SetColumn(rightHeader, 1);
@@ -259,9 +201,9 @@ internal sealed class MoreToolsOverlayControl : Grid
         var pillsBar = new Border
         {
             Padding = new Thickness(24, 0, 24, 14),
-            BorderBrush = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xED, 0xF2, 0xF7))),
+            BorderBrush = WinUiTokens.BorderSubtleBrush,
             BorderThickness = new Thickness(0, 0, 0, 1),
-            Background = Brushes.White
+            Background = WinUiTokens.SurfaceBrush
         };
         var pillsScroll = new ScrollViewer
         {
@@ -293,6 +235,7 @@ internal sealed class MoreToolsOverlayControl : Grid
         {
             var btn = new Button
             {
+                Style = null,
                 Content = label,
                 FontSize = 12.5,
                 FontWeight = FontWeights.Medium,
@@ -300,10 +243,12 @@ internal sealed class MoreToolsOverlayControl : Grid
                 Margin = new Thickness(0, 0, 8, 0),
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(1),
-                BorderBrush = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0))),
+                BorderBrush = WinUiTokens.BorderDefaultBrush,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
                 Cursor = Cursors.Hand,
                 FocusVisualStyle = WinUiTokens.CreateFocusRingStyle(new CornerRadius(16)),
-                Template = CreateSimpleRoundedButtonTemplate(new CornerRadius(15.5))
+                Template = WinUiControls.CreateRoundedButtonTemplate(new CornerRadius(15.5))
             };
             btn.Click += (_, _) => SelectCategory(key, animate: true);
             WinMotion.AttachPressScale(btn, 0.97);
@@ -323,43 +268,57 @@ internal sealed class MoreToolsOverlayControl : Grid
         Grid.SetRow(pillsBar, 1);
         root.Children.Add(pillsBar);
 
-        // === Scrollable Tool Sections ===
-        _sectionsHost = new StackPanel { Margin = new Thickness(24, 16, 20, 20) };
+        // === Scrollable Tool Sections（左右对称 24px 留白，内容区水平 Stretch 撑满） ===
+        _sectionsHost = new StackPanel
+        {
+            Margin = new Thickness(24, 18, 24, 24),
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
         _contentScroll = new ScrollViewer
         {
             Content = _sectionsHost,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Background = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0xFA, 0xFC)))
+            Background = WinUiTokens.SurfaceSubtleBrush
         };
         Grid.SetRow(_contentScroll, 2);
         root.Children.Add(_contentScroll);
 
-        // === Footer ===
+        // === Footer（左侧自适应收缩，右侧蓝色关闭按钮完整呼吸绝不截断） ===
         var footer = new Border
         {
             Padding = new Thickness(24, 12, 24, 12),
-            Background = Brushes.White,
-            BorderBrush = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xE5, 0xEA, 0xF2))),
+            Background = WinUiTokens.SurfaceBrush,
+            BorderBrush = WinUiTokens.BorderSubtleBrush,
             BorderThickness = new Thickness(0, 1, 0, 0),
-            CornerRadius = new CornerRadius(0, 0, 18, 18)
+            CornerRadius = new CornerRadius(0, 0, 16, 16)
         };
         var footerGrid = new Grid();
         footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var hintRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var hintGrid = new Grid { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
+        hintGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        hintGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        hintGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
         var infoIcon = WinIcons.MakeIcon(WinIcons.Info, WinUiTokens.TextMutedBrush, 14, 1.8);
         infoIcon.Margin = new Thickness(0, 0, 6, 0);
         infoIcon.VerticalAlignment = VerticalAlignment.Center;
-        hintRow.Children.Add(infoIcon);
-        hintRow.Children.Add(new TextBlock
+        Grid.SetColumn(infoIcon, 0);
+        hintGrid.Children.Add(infoIcon);
+
+        var hintTb = new TextBlock
         {
             Text = "提示：悬停可预览快捷键，点击即刻在当前会话运行",
             FontSize = 12,
             Foreground = WinUiTokens.TextMutedBrush,
+            TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center
-        });
+        };
+        Grid.SetColumn(hintTb, 1);
+        hintGrid.Children.Add(hintTb);
+
         _shownCountText = new TextBlock
         {
             Text = $"已显示 {_allItems.Count} / {_allItems.Count} 项",
@@ -367,7 +326,7 @@ internal sealed class MoreToolsOverlayControl : Grid
             FontWeight = FontWeights.Medium,
             Foreground = WinUiTokens.TextSecondaryBrush
         };
-        hintRow.Children.Add(new Border
+        var shownBadge = new Border
         {
             Margin = new Thickness(10, 0, 0, 0),
             Padding = new Thickness(8, 2, 8, 2),
@@ -375,27 +334,14 @@ internal sealed class MoreToolsOverlayControl : Grid
             Background = WinUiTokens.SurfaceMutedBrush,
             VerticalAlignment = VerticalAlignment.Center,
             Child = _shownCountText
-        });
-        Grid.SetColumn(hintRow, 0);
-        footerGrid.Children.Add(hintRow);
-
-        var footerClose = new Button
-        {
-            Content = "关闭",
-            FontSize = 13,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = Brushes.White,
-            Background = WinUiTokens.BrandBlueBrush,
-            BorderThickness = new Thickness(0),
-            Padding = new Thickness(26, 8, 26, 8),
-            Cursor = Cursors.Hand,
-            FocusVisualStyle = WinUiTokens.CreateFocusRingStyle(new CornerRadius(9)),
-            Template = CreateSimpleRoundedButtonTemplate(new CornerRadius(9))
         };
-        footerClose.MouseEnter += (_, _) => footerClose.Background = WinUiTokens.Freeze(new SolidColorBrush(WinUiTokens.BrandBlueHover));
-        footerClose.MouseLeave += (_, _) => footerClose.Background = WinUiTokens.BrandBlueBrush;
-        footerClose.Click += (_, _) => CloseAnimated();
-        WinMotion.AttachPressScale(footerClose, 0.98);
+        Grid.SetColumn(shownBadge, 2);
+        hintGrid.Children.Add(shownBadge);
+
+        Grid.SetColumn(hintGrid, 0);
+        footerGrid.Children.Add(hintGrid);
+
+        var footerClose = WinUiControls.MakePrimaryButton("关闭", (_, _) => CloseAnimated(), radius: 9, padding: new Thickness(24, 8, 24, 8));
         Grid.SetColumn(footerClose, 1);
         footerGrid.Children.Add(footerClose);
 
@@ -417,7 +363,7 @@ internal sealed class MoreToolsOverlayControl : Grid
         Visibility = Visibility.Visible;
         _searchBox.Text = "";
         _searchPlaceholder.Visibility = Visibility.Visible;
-        UpdateResponsiveColumns();
+        UpdateResponsiveLayout();
         RebuildContent(animate: false, scrollToTop: true);
         UpdatePillVisuals(animate: false);
 
@@ -447,6 +393,7 @@ internal sealed class MoreToolsOverlayControl : Grid
         Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, new Action(() =>
         {
             if (!_isOpen) return;
+            UpdateResponsiveLayout();
             _searchBox.Focus();
             Keyboard.Focus(_searchBox);
             UpdatePillVisuals(animate: false);
@@ -481,19 +428,31 @@ internal sealed class MoreToolsOverlayControl : Grid
 
     private void OnPanelSizeChanged()
     {
-        UpdateResponsiveColumns();
+        UpdateResponsiveLayout();
         UpdatePillVisuals(animate: false);
     }
 
-    private void UpdateResponsiveColumns()
+    private void UpdateResponsiveLayout()
     {
-        var w = _panel.ActualWidth;
-        var nextCols = w switch
+        var hostW = ActualWidth > 0 ? ActualWidth : _panel.ActualWidth;
+        _panel.Margin = (hostW > 0 && hostW < 760)
+            ? new Thickness(12, 12, 12, 12)
+            : new Thickness(24, 20, 24, 20);
+
+        var panelW = _panel.ActualWidth > 0 ? _panel.ActualWidth : (hostW > 0 ? Math.Min(1080, hostW - 48) : 1040);
+        _searchShell.Width = panelW switch
+        {
+            < 680 => 156,
+            < 860 => 196,
+            _ => 236
+        };
+
+        var nextCols = panelW switch
         {
             <= 0 => 4,
-            < 500 => 1,
-            < 700 => 2,
-            < 920 => 3,
+            < 480 => 1,
+            < 680 => 2,
+            < 880 => 3,
             _ => 4
         };
         if (nextCols != _currentCols)
@@ -501,10 +460,6 @@ internal sealed class MoreToolsOverlayControl : Grid
             _currentCols = nextCols;
             if (_isOpen) RebuildContent(animate: false, scrollToTop: false);
         }
-        // 窄屏时缩小外边距和搜索框宽度
-        _panel.Margin = (ActualWidth > 0 && ActualWidth < 680)
-            ? new Thickness(10, 10, 10, 10)
-            : new Thickness(28, 22, 28, 22);
     }
 
     private void SelectCategory(string key, bool animate)
@@ -526,13 +481,10 @@ internal sealed class MoreToolsOverlayControl : Grid
             var active = i == idx;
             btn.Foreground = active ? Brushes.White : WinUiTokens.TextSecondaryBrush;
             btn.Background = active ? Brushes.Transparent : WinUiTokens.SurfaceMutedBrush;
-            btn.BorderBrush = active
-                ? Brushes.Transparent
-                : WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0)));
+            btn.BorderBrush = active ? Brushes.Transparent : WinUiTokens.BorderDefaultBrush;
             btn.FontWeight = active ? FontWeights.SemiBold : FontWeights.Medium;
         }
 
-        // 滑动蓝色胶囊到当前选中项（TransformToAncestor 必须指向共同父级 _pillsHost，而非兄弟 Canvas）
         if (idx >= 0 && idx < _pillButtons.Count)
         {
             var target = _pillButtons[idx];
@@ -601,33 +553,24 @@ internal sealed class MoreToolsOverlayControl : Grid
                 HorizontalAlignment = HorizontalAlignment.Center,
                 Margin = new Thickness(0, 0, 0, 16)
             });
-            var clearBtn = new Button
-            {
-                Content = "清空筛选",
-                FontSize = 12.5,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = WinUiTokens.BrandBlueBrush,
-                Background = WinUiTokens.BrandBlueSoftBrush,
-                BorderBrush = WinUiTokens.BrandBlueBorderBrush,
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(18, 7, 18, 7),
-                HorizontalAlignment = HorizontalAlignment.Center,
-                Cursor = Cursors.Hand,
-                FocusVisualStyle = WinUiTokens.CreateFocusRingStyle(new CornerRadius(8)),
-                Template = CreateSimpleRoundedButtonTemplate(new CornerRadius(8))
-            };
-            clearBtn.Click += (_, _) =>
+            var clearBtn = WinUiControls.MakeSecondaryButton("清空筛选", (_, _) =>
             {
                 _activeCategoryKey = "__ALL__";
                 _searchBox.Text = "";
                 UpdatePillVisuals(animate: true);
                 RebuildContent(animate: true, scrollToTop: true);
                 _searchBox.Focus();
-            };
+            });
+            clearBtn.Foreground = WinUiTokens.BrandBlueBrush;
+            clearBtn.Background = WinUiTokens.BrandBlueSoftBrush;
+            clearBtn.BorderBrush = WinUiTokens.BrandBlueBorderBrush;
             empty.Children.Add(clearBtn);
             _sectionsHost.Children.Add(empty);
             return;
         }
+
+        const double gap = 12;
+        var cols = Math.Max(1, _currentCols);
 
         foreach (var cat in MoreToolsCatalog.Categories)
         {
@@ -638,7 +581,7 @@ internal sealed class MoreToolsOverlayControl : Grid
             var secHeader = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
-                Margin = new Thickness(0, _sectionsHost.Children.Count == 0 ? 0 : 18, 0, 10),
+                Margin = new Thickness(0, _sectionsHost.Children.Count == 0 ? 0 : 20, 0, 12),
                 VerticalAlignment = VerticalAlignment.Center
             };
             secHeader.Children.Add(new Border
@@ -675,13 +618,32 @@ internal sealed class MoreToolsOverlayControl : Grid
             });
             _sectionsHost.Children.Add(secHeader);
 
-            var grid = new UniformGrid { Columns = _currentCols, Margin = new Thickness(0, 0, -10, 0) };
-            foreach (var item in groupItems)
+            // 真正的 1* 等宽弹性网格（内容列 Width=1* + 固定 12px 间隙列，无负 Margin 偏移）
+            var grid = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch };
+            for (var c = 0; c < cols; c++)
             {
-                var card = BuildToolCard(item, cat);
+                if (c > 0) grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(gap) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            }
+
+            var rowCount = (groupItems.Count + cols - 1) / cols;
+            for (var r = 0; r < rowCount; r++)
+            {
+                if (r > 0) grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(gap) });
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            }
+
+            for (var idx = 0; idx < groupItems.Count; idx++)
+            {
+                var r = idx / cols;
+                var c = idx % cols;
+                var card = BuildToolCard(groupItems[idx], cat);
+                Grid.SetRow(card, r * 2);
+                Grid.SetColumn(card, c * 2);
                 grid.Children.Add(card);
                 _visibleCards.Add(card);
             }
+
             _sectionsHost.Children.Add(grid);
         }
 
@@ -702,13 +664,19 @@ internal sealed class MoreToolsOverlayControl : Grid
         var enabled = !item.RequiresDocument || _hasDocument;
         var shortcut = MoreToolsCatalog.ResolveShortcut(item);
 
-        var borderBrush = new SolidColorBrush(Color.FromRgb(0xE5, 0xEA, 0xF2));
-        var bgBrush = new SolidColorBrush(enabled ? Colors.White : Color.FromRgb(0xF8, 0xFA, 0xFC));
+        var normalBorder = WinUiTokens.BorderSubtle;
+        var normalBg = enabled ? WinUiTokens.Surface : Color.FromRgb(0xFB, 0xFC, 0xFE);
+        var borderBrush = new SolidColorBrush(normalBorder);
+        var bgBrush = new SolidColorBrush(normalBg);
         var badgeBg = new SolidColorBrush(cat.BadgeBg);
-        var shortcutBg = new SolidColorBrush(Color.FromRgb(0xF1, 0xF5, 0xF9));
-        var shortcutFg = new SolidColorBrush(Color.FromRgb(0x47, 0x55, 0x69));
+        var shortcutBg = new SolidColorBrush(WinUiTokens.SurfaceMuted);
+        var shortcutFg = new SolidColorBrush(WinUiTokens.TextSecondary);
 
-        var cardInner = new Grid();
+        var cardInner = new Grid
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch
+        };
         cardInner.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         cardInner.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         cardInner.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -718,31 +686,42 @@ internal sealed class MoreToolsOverlayControl : Grid
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
+        // 图标徽章保持清晰饱满的饱和度（即使需打开文档也不蒙灰）
         var badge = new Border
         {
-            Width = 30,
-            Height = 30,
-            CornerRadius = new CornerRadius(8),
+            Width = 32,
+            Height = 32,
+            CornerRadius = new CornerRadius(9),
             Background = badgeBg,
-            Child = WinIcons.MakeIcon(item.IconPath, WinUiTokens.Freeze(new SolidColorBrush(cat.BadgeStroke)), 16, 1.85)
+            Child = WinIcons.MakeIcon(item.IconPath, WinUiTokens.Freeze(new SolidColorBrush(cat.BadgeStroke)), 16, 1.9)
         };
         Grid.SetColumn(badge, 0);
         topRow.Children.Add(badge);
 
-        if (!string.IsNullOrEmpty(shortcut))
+        // 右上标签：不可用时以精致克制的琥珀胶囊标注「需打开文档」，可用且有快捷键时显示清晰快捷键胶囊
+        if (!enabled)
+        {
+            var needDocBadge = WinUiControls.MakePillBadge("需打开文档", Color.FromRgb(0xFE, 0xF9, 0xE7), WinUiTokens.AmberText, WinUiTokens.AmberBorder, 10);
+            needDocBadge.Padding = new Thickness(6, 1.5, 6, 1.5);
+            needDocBadge.VerticalAlignment = VerticalAlignment.Top;
+            Grid.SetColumn(needDocBadge, 2);
+            topRow.Children.Add(needDocBadge);
+        }
+        else if (!string.IsNullOrEmpty(shortcut))
         {
             var scBadge = new Border
             {
                 Background = shortcutBg,
-                BorderBrush = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0))),
+                BorderBrush = WinUiTokens.BorderDefaultBrush,
                 BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(6),
-                Padding = new Thickness(6, 2, 6, 2),
+                Padding = new Thickness(7, 2, 7, 2),
                 VerticalAlignment = VerticalAlignment.Top,
                 Child = new TextBlock
                 {
                     Text = shortcut,
-                    FontSize = 10,
+                    FontFamily = new FontFamily("Consolas, Segoe UI, Microsoft YaHei UI"),
+                    FontSize = 10.5,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = shortcutFg
                 }
@@ -753,17 +732,21 @@ internal sealed class MoreToolsOverlayControl : Grid
         Grid.SetRow(topRow, 0);
         cardInner.Children.Add(topRow);
 
+        // 主标题采用清晰深色 #0F172A，需打开文档时仍保持高可读 #334155（绝不再蒙灰雾）
         var titleTb = new TextBlock
         {
             Text = item.Title,
             FontSize = 13.5,
             FontWeight = FontWeights.SemiBold,
-            Foreground = WinUiTokens.TextPrimaryBrush,
+            Foreground = enabled
+                ? WinUiTokens.TextPrimaryBrush
+                : WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0x33, 0x41, 0x55))),
             TextTrimming = TextTrimming.CharacterEllipsis
         };
         Grid.SetRow(titleTb, 1);
         cardInner.Children.Add(titleTb);
 
+        // 描述采用清晰的次级灰 #64748B
         var descTb = new TextBlock
         {
             Text = item.Description,
@@ -772,30 +755,36 @@ internal sealed class MoreToolsOverlayControl : Grid
             TextWrapping = TextWrapping.Wrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
             MaxHeight = 34,
-            Margin = new Thickness(0, 3, 0, 0)
+            Margin = new Thickness(0, 4, 0, 0)
         };
         Grid.SetRow(descTb, 2);
         cardInner.Children.Add(descTb);
 
         var btn = new Button
         {
-            Margin = new Thickness(0, 0, 10, 10),
-            Padding = new Thickness(13, 12, 13, 12),
-            MinHeight = 100,
+            Style = null,
+            Margin = new Thickness(0),
+            Padding = new Thickness(14, 13, 14, 13),
+            MinHeight = 104,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             VerticalContentAlignment = VerticalAlignment.Stretch,
             Background = bgBrush,
             BorderBrush = borderBrush,
             BorderThickness = new Thickness(1),
-            Opacity = enabled ? 1.0 : 0.56,
+            Opacity = 1.0,
             IsEnabled = enabled,
             Cursor = enabled ? Cursors.Hand : Cursors.Arrow,
             FocusVisualStyle = WinUiTokens.CreateFocusRingStyle(new CornerRadius(12)),
-            Template = CreateCardButtonTemplate(new CornerRadius(12)),
+            Template = WinUiControls.CreateRoundedButtonTemplate(
+                new CornerRadius(12),
+                HorizontalAlignment.Stretch,
+                VerticalAlignment.Stretch),
             Content = cardInner,
             ToolTip = enabled
                 ? (string.IsNullOrEmpty(shortcut) ? $"{item.Title} — {item.Description}" : $"{item.Title}（{shortcut}）— {item.Description}")
-                : "打开 PDF 后可用"
+                : (string.IsNullOrEmpty(shortcut) ? "打开 PDF 文档后可用" : $"打开 PDF 文档后可用（快捷键 {shortcut}）")
         };
         ToolTipService.SetShowOnDisabled(btn, true);
         ToolTipService.SetInitialShowDelay(btn, WinUiTokens.DisabledTooltipDelayMs);
@@ -815,10 +804,10 @@ internal sealed class MoreToolsOverlayControl : Grid
             };
             btn.MouseLeave += (_, _) =>
             {
-                WinMotion.AnimateColor(borderBrush, Color.FromRgb(0xE5, 0xEA, 0xF2), WinUiTokens.MicroMs);
-                WinMotion.AnimateColor(bgBrush, Colors.White, WinUiTokens.MicroMs);
-                WinMotion.AnimateColor(shortcutBg, Color.FromRgb(0xF1, 0xF5, 0xF9), WinUiTokens.MicroMs);
-                WinMotion.AnimateColor(shortcutFg, Color.FromRgb(0x47, 0x55, 0x69), WinUiTokens.MicroMs);
+                WinMotion.AnimateColor(borderBrush, normalBorder, WinUiTokens.MicroMs);
+                WinMotion.AnimateColor(bgBrush, normalBg, WinUiTokens.MicroMs);
+                WinMotion.AnimateColor(shortcutBg, WinUiTokens.SurfaceMuted, WinUiTokens.MicroMs);
+                WinMotion.AnimateColor(shortcutFg, WinUiTokens.TextSecondary, WinUiTokens.MicroMs);
                 WinMotion.AnimateDouble(lift, TranslateTransform.YProperty, 0.0, WinUiTokens.MicroMs);
             };
             btn.Click += (_, _) =>
@@ -850,7 +839,6 @@ internal sealed class MoreToolsOverlayControl : Grid
             return;
         }
 
-        // 方向键在卡片网格内移动（搜索框为空或按下键时切到卡片）
         if (e.Key is Key.Right or Key.Left or Key.Down or Key.Up)
         {
             var focused = Keyboard.FocusedElement as Button;
@@ -891,70 +879,5 @@ internal sealed class MoreToolsOverlayControl : Grid
                 e.Handled = true;
             }
         }
-    }
-
-    private static Button MakePillIconButton(string pathData, string tooltip, Action onClick)
-    {
-        var btn = new Button
-        {
-            Width = 34,
-            Height = 34,
-            Background = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0xFA, 0xFC))),
-            BorderBrush = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0))),
-            BorderThickness = new Thickness(1),
-            Cursor = Cursors.Hand,
-            ToolTip = tooltip,
-            FocusVisualStyle = WinUiTokens.CreateFocusRingStyle(new CornerRadius(10)),
-            Template = CreateSimpleRoundedButtonTemplate(new CornerRadius(10)),
-            Content = WinIcons.MakeIcon(pathData, WinUiTokens.TextSecondaryBrush, 15, 2.0)
-        };
-        btn.MouseEnter += (_, _) => btn.Background = WinUiTokens.SurfaceMutedBrush;
-        btn.MouseLeave += (_, _) => btn.Background = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xF8, 0xFA, 0xFC)));
-        btn.Click += (_, _) => onClick();
-        WinMotion.AttachPressScale(btn, 0.94);
-        return btn;
-    }
-
-    private static ControlTemplate CreateSimpleRoundedButtonTemplate(CornerRadius radius)
-    {
-        var border = new FrameworkElementFactory(typeof(Border));
-        border.SetValue(Border.CornerRadiusProperty, radius);
-        border.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding("Background") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
-        border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding("BorderBrush") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
-        border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding("BorderThickness") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
-        border.SetBinding(Border.PaddingProperty, new System.Windows.Data.Binding("Padding") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
-
-        var cp = new FrameworkElementFactory(typeof(ContentPresenter));
-        cp.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
-        cp.SetValue(VerticalAlignmentProperty, VerticalAlignment.Center);
-        border.AppendChild(cp);
-
-        return new ControlTemplate(typeof(Button)) { VisualTree = border };
-    }
-
-    private static ControlTemplate CreateCardButtonTemplate(CornerRadius radius)
-    {
-        var border = new FrameworkElementFactory(typeof(Border));
-        border.SetValue(Border.CornerRadiusProperty, radius);
-        border.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding("Background") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
-        border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding("BorderBrush") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
-        border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding("BorderThickness") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
-        border.SetBinding(Border.PaddingProperty, new System.Windows.Data.Binding("Padding") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
-
-        var cp = new FrameworkElementFactory(typeof(ContentPresenter));
-        cp.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Stretch);
-        cp.SetValue(VerticalAlignmentProperty, VerticalAlignment.Stretch);
-        border.AppendChild(cp);
-
-        return new ControlTemplate(typeof(Button)) { VisualTree = border };
-    }
-
-    private static ControlTemplate CreateBareTextBoxTemplate()
-    {
-        var host = new FrameworkElementFactory(typeof(ScrollViewer));
-        host.Name = "PART_ContentHost";
-        host.SetValue(FrameworkElement.MarginProperty, new Thickness(0));
-        host.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
-        return new ControlTemplate(typeof(TextBox)) { VisualTree = host };
     }
 }

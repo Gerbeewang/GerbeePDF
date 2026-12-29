@@ -4,23 +4,35 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using GerbeePDF.Core;
+using GerbeePDF.Desktop.Ui;
 
 namespace GerbeePDF.Desktop.Controls;
 
 /// <summary>
-/// 快捷键录制控件（WPF）：
-/// - 点击进入录制态，按下 Ctrl/Alt/Shift + Key 捕获组合；Esc 取消；Backspace/Delete 清除；
-/// - 过滤单独修饰键；非法组合 / 系统保留键原地提示；显示格式 Ctrl+Alt+Shift+Key。
+/// 现代快捷键录制控件（WPF）：
+/// - 已绑定时渲染为精致独立按键键帽（如 [Ctrl] + [Shift] + [M]）；
+/// - 未绑定时渲染为虚线圆角按钮（如「点击设置」或老板键蓝色虚线框「点击录制」）；
+/// - 点击即进入录制态，按下 Ctrl/Alt/Shift + Key 捕获组合；Esc 取消；Backspace/Delete 清除；
+/// - 支持独立隐藏内置「清除」按钮（由表格「操作」列统一放置「清除」按钮）。
 /// </summary>
 public sealed class ShortcutRecorderControl : Border
 {
     private readonly Button _button;
     private readonly Button _clearButton;
     private readonly TextBlock _message;
+    private readonly Grid _buttonHost;
+    private readonly Border _solidBg;
+    private readonly Rectangle _dashedBorder;
+    private readonly ContentPresenter _contentHost;
+
     private KeyChord? _chord;
     private bool _recording;
     private Window? _hookedWindow;
+    private bool _showInlineClearButton = true;
+    private bool _isBossKeyAccent;
+    private string _placeholder = "点击设置";
 
     /// <summary>回调：传入新快捷键（null 表示清除），返回提交结果（冲突 / 非法时由父级提示）。</summary>
     public Func<KeyChord?, ShortcutMutationResult>? OnCommit { get; set; }
@@ -31,12 +43,99 @@ public sealed class ShortcutRecorderControl : Border
         set { _chord = value; RefreshLabel(); }
     }
 
-    public string Placeholder { get; set; } = "未设置";
+    public string Placeholder
+    {
+        get => _placeholder;
+        set { _placeholder = value; RefreshLabel(); }
+    }
+
+    /// <summary>是否在本控件右侧显示内置「清除」按钮（表格式布局时可设为 false，由独立「操作」列提供清除）。</summary>
+    public bool ShowInlineClearButton
+    {
+        get => _showInlineClearButton;
+        set { _showInlineClearButton = value; RefreshLabel(); }
+    }
+
+    /// <summary>老板键蓝色虚线强调风格。</summary>
+    public bool IsBossKeyAccent
+    {
+        get => _isBossKeyAccent;
+        set { _isBossKeyAccent = value; RefreshLabel(); }
+    }
 
     public ShortcutRecorderControl()
     {
         Background = Brushes.Transparent;
-        Child = BuildLayout(out _button, out _clearButton, out _message);
+        HorizontalAlignment = HorizontalAlignment.Left;
+        VerticalAlignment = VerticalAlignment.Center;
+
+        var panel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+        _solidBg = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(1),
+            BorderBrush = Brushes.Transparent
+        };
+        _dashedBorder = new Rectangle
+        {
+            RadiusX = 8,
+            RadiusY = 8,
+            StrokeThickness = 1.2,
+            StrokeDashArray = new DoubleCollection { 4, 3 },
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed
+        };
+        _contentHost = new ContentPresenter
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(12, 5, 12, 5)
+        };
+        _buttonHost = new Grid { MinHeight = 32 };
+        _buttonHost.Children.Add(_solidBg);
+        _buttonHost.Children.Add(_dashedBorder);
+        _buttonHost.Children.Add(_contentHost);
+
+        _button = new Button
+        {
+            Style = null,
+            Focusable = true,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center,
+            Cursor = Cursors.Hand,
+            FocusVisualStyle = WinUiTokens.CreateFocusRingStyle(new CornerRadius(8)),
+            Template = WinUiControls.CreateRoundedButtonTemplate(new CornerRadius(8)),
+            Content = _buttonHost,
+            ToolTip = "点击后按下新的快捷键组合；Esc 取消，Backspace/Delete 清除"
+        };
+
+        _clearButton = WinUiControls.MakeSecondaryButton("清除", null, radius: 7, padding: new Thickness(10, 4, 10, 4));
+        _clearButton.Margin = new Thickness(8, 0, 0, 0);
+        _clearButton.FontSize = 12;
+        _clearButton.Visibility = Visibility.Collapsed;
+        _clearButton.ToolTip = "清除该快捷键";
+
+        _message = new TextBlock
+        {
+            Margin = new Thickness(8, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            FontSize = 11.5,
+            Foreground = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xDC, 0x26, 0x26))),
+            TextWrapping = TextWrapping.Wrap,
+            MaxWidth = 220,
+            Visibility = Visibility.Collapsed
+        };
+
+        panel.Children.Add(_button);
+        panel.Children.Add(_clearButton);
+        panel.Children.Add(_message);
+        Child = panel;
+
         _button.Click += (_, _) => ToggleRecording();
         _clearButton.Click += (_, _) =>
         {
@@ -49,55 +148,62 @@ public sealed class ShortcutRecorderControl : Border
         RefreshLabel();
     }
 
-    private UIElement BuildLayout(out Button button, out Button clearButton, out TextBlock message)
+    /// <summary>外部「操作」列触发清除该快捷键。</summary>
+    public void ClearShortcut()
     {
-        var panel = new StackPanel { Orientation = Orientation.Horizontal };
-        button = new Button
-        {
-            MinWidth = 112,
-            Padding = new Thickness(8, 3, 8, 3),
-            FontFamily = new FontFamily("Consolas, Microsoft YaHei UI"),
-            FontSize = 12.5,
-            Focusable = true,
-            Content = Placeholder,
-            ToolTip = "点击后按下新的快捷键组合；Esc 取消，Backspace/Delete 清除",
-        };
-        clearButton = new Button
-        {
-            Content = "清除",
-            Margin = new Thickness(6, 0, 0, 0),
-            Padding = new Thickness(7, 3, 7, 3),
-            Visibility = Visibility.Collapsed,
-            ToolTip = "清除该快捷键",
-        };
-        message = new TextBlock
-        {
-            Margin = new Thickness(8, 0, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center,
-            FontSize = 11.5,
-            Foreground = new SolidColorBrush(Color.FromRgb(200, 40, 40)),
-            TextWrapping = TextWrapping.Wrap,
-            MaxWidth = 220,
-        };
-        panel.Children.Add(button);
-        panel.Children.Add(clearButton);
-        panel.Children.Add(message);
-        return panel;
+        Submit(null);
+        StopRecording();
     }
 
     private void RefreshLabel()
     {
         if (_recording)
         {
-            _button.Content = "请按下快捷键…";
-            _button.Foreground = new SolidColorBrush(Color.FromRgb(0, 103, 192));
+            _solidBg.Background = WinUiTokens.BrandBlueSoftBrush;
+            _solidBg.BorderBrush = WinUiTokens.BrandBlueFocusBrush;
+            _solidBg.BorderThickness = new Thickness(1.5);
+            _dashedBorder.Visibility = Visibility.Collapsed;
+            _buttonHost.MinWidth = _isBossKeyAccent ? 136 : 116;
+            _contentHost.Margin = new Thickness(12, 5, 12, 5);
+            _contentHost.Content = new TextBlock
+            {
+                Text = "请按下快捷键…",
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = WinUiTokens.BrandBlueBrush
+            };
+        }
+        else if (_chord is not null)
+        {
+            _solidBg.Background = Brushes.Transparent;
+            _solidBg.BorderBrush = Brushes.Transparent;
+            _solidBg.BorderThickness = new Thickness(0);
+            _dashedBorder.Visibility = Visibility.Collapsed;
+            _buttonHost.MinWidth = 0;
+            _contentHost.Margin = new Thickness(0);
+            _contentHost.Content = WinUiControls.MakeKeyCapRow(_chord.DisplayString);
         }
         else
         {
-            _button.Content = _chord?.DisplayString ?? Placeholder;
-            _button.Foreground = _chord is not null ? Brushes.Black : Brushes.Gray;
+            _solidBg.Background = _isBossKeyAccent ? WinUiTokens.SurfaceBrush : WinUiTokens.SurfaceSubtleBrush;
+            _solidBg.BorderBrush = Brushes.Transparent;
+            _solidBg.BorderThickness = new Thickness(0);
+            _dashedBorder.Stroke = _isBossKeyAccent ? WinUiTokens.BrandBlueFocusBrush : WinUiTokens.BorderStrongBrush;
+            _dashedBorder.Visibility = Visibility.Visible;
+            _buttonHost.MinWidth = _isBossKeyAccent ? 136 : 112;
+            _contentHost.Margin = new Thickness(14, 5, 14, 5);
+            _contentHost.Content = new TextBlock
+            {
+                Text = _placeholder,
+                FontSize = 12,
+                FontWeight = _isBossKeyAccent ? FontWeights.SemiBold : FontWeights.Medium,
+                Foreground = _isBossKeyAccent ? WinUiTokens.BrandBlueBrush : WinUiTokens.TextMutedBrush
+            };
         }
-        _clearButton.Visibility = _chord is not null && !_recording ? Visibility.Visible : Visibility.Collapsed;
+
+        _clearButton.Visibility = _showInlineClearButton && _chord is not null && !_recording
+            ? Visibility.Visible
+            : Visibility.Collapsed;
     }
 
     private void ToggleRecording()
@@ -111,11 +217,9 @@ public sealed class ShortcutRecorderControl : Border
         if (_recording) return;
         _recording = true;
         _message.Text = "";
-        _button.Content = "请按下快捷键…";
-        _button.Foreground = new SolidColorBrush(Color.FromRgb(0, 103, 192));
-        _clearButton.Visibility = Visibility.Collapsed;
+        _message.Visibility = Visibility.Collapsed;
+        RefreshLabel();
         Hotkeys.BossKeyCoordinator.Shared.PauseForRecording();
-        // 捕获后续按键（不依赖焦点落在按钮上）：在窗口级别挂临时 PreviewKeyDown，并保存句柄确保 Unloaded 时摘钩（W-13）
         _hookedWindow = Window.GetWindow(this);
         if (_hookedWindow is not null)
         {
@@ -141,7 +245,6 @@ public sealed class ShortcutRecorderControl : Border
     private void OnWindowPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
         if (!_recording) return;
-        // 点击录制控件之外区域取消
         if (!IsAncestorOf(e.OriginalSource as DependencyObject))
         {
             StopRecording();
@@ -158,21 +261,18 @@ public sealed class ShortcutRecorderControl : Border
     {
         if (!_recording) return;
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
-        // 修饰键本身：继续等待主键
         if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift
             or Key.LWin or Key.RWin or Key.CapsLock or Key.None)
         {
             e.Handled = true;
             return;
         }
-        // Esc 取消
         if (key == Key.Escape && (Keyboard.Modifiers & ~ModifierKeys.Shift) == 0)
         {
             e.Handled = true;
             StopRecording();
             return;
         }
-        // Backspace / Delete 清除
         if ((key == Key.Back || key == Key.Delete) && Keyboard.Modifiers == 0)
         {
             e.Handled = true;
@@ -184,28 +284,33 @@ public sealed class ShortcutRecorderControl : Border
         if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) mods |= ShortcutModifiers.Control;
         if (Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)) mods |= ShortcutModifiers.Alt;
         if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)) mods |= ShortcutModifiers.Shift;
-        // 忽略 Win 修饰（Win+L 等为系统保留）
         if (Keyboard.Modifiers.HasFlag(ModifierKeys.Windows))
         {
             e.Handled = true;
-            _message.Text = "包含 Win 键的组合为系统保留，请换 Ctrl / Alt 组合";
+            ShowInlineError("包含 Win 键的组合为系统保留，请换 Ctrl / Alt 组合");
             return;
         }
         var chord = KeyCatalog.FromVirtualKey((int)KeyInterop.VirtualKeyFromKey(key), mods);
         if (chord is null)
         {
             e.Handled = true;
-            _message.Text = "暂不支持该按键，请换一个组合";
+            ShowInlineError("暂不支持该按键，请换一个组合");
             return;
         }
         if (chord.ValidationError() is { } invalid)
         {
             e.Handled = true;
-            _message.Text = invalid;
+            ShowInlineError(invalid);
             return;
         }
         e.Handled = true;
         Submit(chord);
+    }
+
+    private void ShowInlineError(string text)
+    {
+        _message.Text = text;
+        _message.Visibility = string.IsNullOrWhiteSpace(text) ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void Submit(KeyChord? chord)
@@ -221,10 +326,10 @@ public sealed class ShortcutRecorderControl : Border
             var result = OnCommit(chord);
             if (result.Status == ShortcutMutationStatus.Invalid)
             {
-                _message.Text = result.Reason ?? "无效的快捷键";
-                return; // 保持录制态，允许重按
+                ShowInlineError(result.Reason ?? "无效的快捷键");
+                return;
             }
-            _message.Text = "";
+            ShowInlineError("");
             _chord = result.Status == ShortcutMutationStatus.Success ? chord : _chord;
             StopRecording();
             RefreshLabel();
@@ -232,7 +337,7 @@ public sealed class ShortcutRecorderControl : Border
         }
         var clearResult = OnCommit(null);
         if (clearResult.Status == ShortcutMutationStatus.Success) _chord = null;
-        _message.Text = clearResult.Reason ?? "";
+        ShowInlineError(clearResult.Reason ?? "");
         RefreshLabel();
     }
 }

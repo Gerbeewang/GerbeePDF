@@ -205,7 +205,7 @@ public partial class MainWindow : FluentWindow
         ClampWindowToWorkArea();
         var mode = GerbeeAppInfo.IsPortableMode() ? "便携版 (Portable)" : "安装版 (Installed)";
         TitleBarVersionText.Text = $"v{GerbeeAppInfo.Version}";
-        WelcomeVersionText.Text = $"版本 v{GerbeeAppInfo.Version} · Windows x64 · {mode}";
+        WelcomeVersionText.Text = $"v{GerbeeAppInfo.Version} · Windows x64 · {mode}";
         StatusRightText.Text = $"v{GerbeeAppInfo.Version} · {mode}";
 
         WelcomeDropBg.Background = _dropBgBrush;
@@ -5225,11 +5225,14 @@ public partial class MainWindow : FluentWindow
 
         var btn = new Button
         {
+            Style = null,
             Margin = new Thickness(0, 0, 12, 12),
-            MinHeight = 70,
+            MinHeight = 72,
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
             Cursor = Cursors.Hand,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
             VerticalContentAlignment = VerticalAlignment.Stretch,
             RenderTransformOrigin = new Point(0.5, 0.5),
@@ -5239,6 +5242,8 @@ public partial class MainWindow : FluentWindow
         };
 
         var templateFactory = new FrameworkElementFactory(typeof(ContentPresenter));
+        templateFactory.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Stretch);
+        templateFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Stretch);
         btn.Template = new ControlTemplate(typeof(Button)) { VisualTree = templateFactory };
 
         btn.MouseEnter += (_, _) =>

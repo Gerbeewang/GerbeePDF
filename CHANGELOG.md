@@ -12,6 +12,10 @@
   - macOS：修复关闭「AI 设置」弹窗后 AI 助手页面未同步引擎偏好、新增/切换服务商未刷新上传确认状态，以及点击发送/总结时未弹窗引导上传确认的问题；
   - Windows：修复引擎下拉框切换未持久化到 `ai-providers.json`、从「AI 设置」返回后未自动切换为「在线 API」的问题；
   - 增强 OpenAI 兼容响应解析：支持 `message.content` 内容块数组、深度思考模型 `reasoning_content` 与 `gpt-5` 推理参数，并将连接测试 `max_tokens` 由 16 放宽至 64。
+- **Windows 端 UI 布局与设计系统统一返工（仅 Windows）**：
+  - 统一抽离 `WinUiTokens` / `WinUiControls` 设计系统与通用控件工厂，显式隔离 WPF-UI 隐式 `Button` 样式（消除卡片 hug-content 参差与禁用灰雾）；
+  - 二级「全部 PDF 工具」面板改为真正的 `Grid` 4 列 `1*` 等宽弹性网格 + 12px 固定间距（同一行卡片严格等宽等高、垂直基准线对齐、左右对称留白）；Header/Footer 改为可收缩 `Grid` + `ClipToBounds`，彻底修复右上 `×` 与右下「关闭」按钮贴边裁切；恢复清晰高对比度文字与饱和图标（需文档工具改为轻盈琥珀色「需打开文档」胶囊标识，不再整卡蒙灰）；
+  - 按设计稿彻底重构双栏「设置 / 关于 GerbeePDF」与快捷键页：顶部品牌栏与版本胶囊、左侧 212px 导航栏 + 底部离线状态卡（无上下截断）、老板键专属蓝卡、独立按键键帽表格（固定表头 + 独立滚屏）与底部「取消 / 保存并关闭」操作栏；同步对齐主界面欢迎页 2×3 卡片拉伸宽度。
 
 ### English (`[Dual-Platform]` · Critical Bug Fix: Direct PDF Upload for Online AI APIs & Removal of Silent Extractive Fallback)
 - **Eliminated silent local extractive fallback in AI Assistant**: fixed a critical bug on both macOS and Windows where failed API calls, unconfirmed providers, or unswitched engine preferences silently fell back to the local extractive matcher and produced irrelevant snippet answers. Errors are now surfaced clearly with parsed server `error.message` and quick access to AI Settings.
@@ -21,6 +25,10 @@
   - macOS: synced `enginePreference` when dismissing AI Settings, added reactive `confirmedProviderIDs` updates, and prompted for upload confirmation inline before sending;
   - Windows: persisted `engineCombo` changes to `ai-providers.json` and synced back when closing AI Settings;
   - Improved OpenAI-compatible parsing for structured content arrays, `reasoning_content`, `gpt-5` reasoning parameters, and increased test-connection `max_tokens` from 16 to 64.
+- **Windows UI layout & design-system unification rework (Windows only)**:
+  - Centralized shared tokens and button/input/badge/keycap factories in `WinUiTokens` / `WinUiControls` with explicit `Style = null` to isolate WPF-UI's implicit `Button` style;
+  - Rebuilt the "All PDF Tools" overlay on a true `Grid` with equal `1*` columns and fixed 12px gaps (uniform card widths/heights aligned to vertical guides with balanced side margins), switched Header/Footer to shrinkable `Grid` + `ClipToBounds` so the top-right `×` and bottom-right Close button never clip, and restored crisp `#0F172A` / `#64748B` contrast and saturated icons (using subtle amber "Requires document" pills instead of washing cards out);
+  - Redesigned the Settings / About GerbeePDF window into a two-pane layout matching the design spec (top header bar, 212px sidebar with offline status card, boss-key card, fixed-header shortcut table with individual keycaps and scrollable rows, and bottom Cancel / Save & Close bar); aligned welcome-screen cards to full-width stretch.
 
 ## v1.4.0 — 2026-12-29
 

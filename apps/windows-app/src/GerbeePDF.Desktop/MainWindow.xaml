@@ -190,7 +190,7 @@
                     </Border>
                     <TextBlock Text="GerbeePDF" FontSize="13" FontWeight="SemiBold" Foreground="#0F172A" VerticalAlignment="Center" />
                     <Border Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="9" Padding="7,1" Margin="8,0,0,0" VerticalAlignment="Center">
-                        <TextBlock x:Name="TitleBarVersionText" Text="v1.4.0" FontSize="10.5" FontWeight="SemiBold" Foreground="#1D4ED8" />
+                        <TextBlock x:Name="TitleBarVersionText" Text="v1.4.1" FontSize="10.5" FontWeight="SemiBold" Foreground="#1D4ED8" />
                     </Border>
                     <TextBlock x:Name="TitleBarDocText"
                                Text=""
@@ -602,7 +602,7 @@
                                 </Grid>
 
                                 <!-- 2×3 快捷入口卡片（由 code-behind 构建并绑定悬停浮起/阴影/键盘导航） -->
-                                <UniformGrid x:Name="WelcomeCardsGrid" Columns="3" Margin="0,0,-12,0" />
+                                <UniformGrid x:Name="WelcomeCardsGrid" Columns="3" HorizontalAlignment="Stretch" Margin="0,0,-12,0" />
 
                                 <TextBlock x:Name="WelcomeFooterHint"
                                            Text="支持快捷键 Ctrl+O 打开文件 · 点击工具栏「更多」或 Ctrl+K 查看全部 41 项 PDF 工具"

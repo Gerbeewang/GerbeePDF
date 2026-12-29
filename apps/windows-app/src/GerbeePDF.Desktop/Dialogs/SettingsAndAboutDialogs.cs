@@ -4,11 +4,14 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
 using GerbeePDF.Core;
 using GerbeePDF.Desktop.Controls;
 using GerbeePDF.Desktop.Hotkeys;
+using GerbeePDF.Desktop.Ui;
 using GerbeePDF.Ocr;
 
 namespace GerbeePDF.Desktop.Dialogs;
@@ -26,7 +29,11 @@ public sealed class AppUserPreferences
 }
 
 /// <summary>
-/// 统一「关于 GerbeePDF」窗口（关于 / 通用设置 / 右键与默认应用 / 检查更新 / 快捷键）。
+/// 统一现代双栏「设置 / 关于 GerbeePDF」窗口（与主界面、二级工具菜单共用 WinUiTokens / WinUiControls 设计系统）：
+/// - 顶部品牌栏 + 版本胶囊 + 关闭 × 按钮；
+/// - 左侧固定导航栏（关于 / 通用设置 / 右键与默认应用 / 检查更新 / 快捷键）+ 底部离线状态卡；
+/// - 右侧统一白底圆角卡片区，其中快捷键页采用固定表头 + 独立键帽 + 老板键专属蓝卡 + 独立滚屏，无上下截断；
+/// - 底部操作栏提供「取消」（回滚会话修改）与「保存并关闭」。
 /// </summary>
 internal static class SettingsAndAboutDialogs
 {
@@ -38,136 +45,595 @@ internal static class SettingsAndAboutDialogs
 
     private static void ShowAboutOrSettingsDialog(Window owner, AppUserPreferences prefs, int unifiedTabIndex)
     {
-        var win = DialogHelpers.CreateDialog(owner, "关于 GerbeePDF", 740, 600, resizable: true);
-        var tabs = new TabControl { Margin = new Thickness(0, 4, 0, 0) };
+        var win = DialogHelpers.CreateDialog(owner, "设置 / 关于 GerbeePDF", 980, 700, resizable: true);
+        win.MinWidth = 760;
+        win.MinHeight = 520;
+        win.Background = WinUiTokens.SurfaceSubtleBrush;
+
+        // 拍摄快捷键快照，点击「取消」或右上角关闭时回滚未保存的更改
+        var shortcutService = CommandShortcutService.Local;
+        var origShortcuts = shortcutService.LocalBindings.ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+        var origBossKey = shortcutService.BossKey;
+        var committed = false;
+
         var mode = GerbeeAppInfo.IsPortableMode() ? "便携版 (Portable)" : "安装版 (Installed)";
 
-        // Tab 0: 关于（总览与快捷入口）
-        var aboutBody = new StackPanel { Margin = new Thickness(16) };
-        aboutBody.Children.Add(new TextBlock
+        void RestoreShortcutsSnapshot()
+        {
+            shortcutService.ResetAll();
+            foreach (var (idStr, chord) in origShortcuts)
+            {
+                if (CommandRegistry.Definition(idStr) is { } def)
+                    shortcutService.SetBinding(chord, def.Id, replaceConflicts: true);
+            }
+            if (origBossKey is not null)
+                shortcutService.SetBossKey(origBossKey, replaceConflicts: true);
+        }
+
+        // === 顶层三行网格：Header / Body(左导航 + 右内容) / Footer ===
+        var root = new Grid { Background = WinUiTokens.SurfaceSubtleBrush };
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        // --- 顶部栏 ---
+        var headerBar = new Border
+        {
+            Background = WinUiTokens.SurfaceBrush,
+            BorderBrush = WinUiTokens.BorderSubtleBrush,
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(20, 12, 20, 12)
+        };
+        var headerGrid = new Grid();
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var brandRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        brandRow.Children.Add(WinIcons.MakeIconBadge(WinIcons.Doc, WinUiTokens.BrandBlue, Colors.White, 28, 15, 7));
+        brandRow.Children.Add(new TextBlock
+        {
+            Text = "设置",
+            FontSize = 15,
+            FontWeight = FontWeights.Bold,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            Margin = new Thickness(10, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        brandRow.Children.Add(new TextBlock
+        {
+            Text = "/",
+            FontSize = 14,
+            Foreground = WinUiTokens.BorderStrongBrush,
+            Margin = new Thickness(8, 0, 8, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        brandRow.Children.Add(new TextBlock
+        {
+            Text = "关于 GerbeePDF",
+            FontSize = 13.5,
+            FontWeight = FontWeights.Medium,
+            Foreground = WinUiTokens.TextMutedBrush,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        var verPill = WinUiControls.MakePillBadge($"v{GerbeeAppInfo.Version}", WinUiTokens.BrandBlueSoft, WinUiTokens.BrandBlueHover, WinUiTokens.BrandBlueBorder, 11);
+        verPill.Margin = new Thickness(10, 0, 0, 0);
+        brandRow.Children.Add(verPill);
+        Grid.SetColumn(brandRow, 0);
+        headerGrid.Children.Add(brandRow);
+
+        var headerClose = WinUiControls.MakeIconCloseButton("关闭 (Esc)", () => win.Close());
+        Grid.SetColumn(headerClose, 1);
+        headerGrid.Children.Add(headerClose);
+
+        headerBar.Child = headerGrid;
+        Grid.SetRow(headerBar, 0);
+        root.Children.Add(headerBar);
+
+        // --- 中部双栏 ---
+        var bodyGrid = new Grid();
+        bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(212) });
+        bodyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        // 左侧导航栏（3 行：标题 + 滚动导航项 + 底部固定离线状态卡，绝不截断）
+        var sidebarBorder = new Border
+        {
+            Background = WinUiTokens.SurfaceBrush,
+            BorderBrush = WinUiTokens.BorderSubtleBrush,
+            BorderThickness = new Thickness(0, 0, 1, 0)
+        };
+        var sidebarGrid = new Grid();
+        sidebarGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        sidebarGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        sidebarGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var navSectionLabel = new TextBlock
+        {
+            Text = "系统与偏好",
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = WinUiTokens.TextPlaceholderBrush,
+            Margin = new Thickness(20, 18, 16, 8)
+        };
+        Grid.SetRow(navSectionLabel, 0);
+        sidebarGrid.Children.Add(navSectionLabel);
+
+        var navStack = new StackPanel { Margin = new Thickness(12, 0, 12, 8) };
+        var navScroll = new ScrollViewer
+        {
+            Content = navStack,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        Grid.SetRow(navScroll, 1);
+        sidebarGrid.Children.Add(navScroll);
+
+        // 左下角离线状态卡片
+        var statusCard = new Border
+        {
+            Margin = new Thickness(12, 8, 12, 14),
+            Padding = new Thickness(14, 11, 14, 11),
+            CornerRadius = new CornerRadius(10),
+            Background = WinUiTokens.SurfaceBrush,
+            BorderBrush = WinUiTokens.BorderSubtleBrush,
+            BorderThickness = new Thickness(1)
+        };
+        var statusStack = new StackPanel();
+        statusStack.Children.Add(new TextBlock
         {
             Text = $"GerbeePDF v{GerbeeAppInfo.Version}",
-            FontSize = 18,
+            FontSize = 12.5,
             FontWeight = FontWeights.Bold,
-            Foreground = new SolidColorBrush(Color.FromRgb(22, 24, 28)),
-            Margin = new Thickness(0, 0, 0, 4)
+            Foreground = WinUiTokens.TextPrimaryBrush
         });
-        aboutBody.Children.Add(new TextBlock
-        {
-            Text = $"Windows x64 · {mode} · MITNC-1.1",
-            Foreground = Brushes.DimGray,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 12)
-        });
-        aboutBody.Children.Add(new TextBlock
-        {
-            Text = "本地离线 PDF 桌面工作台——无云端、无账号、无上传、零隐私泄露。\n引擎栈：PDFiumCore (Apache-2.0) + PDFsharp-WPF 6.2.4 (MIT) + PdfPig (Apache-2.0) + Windows.Media.Ocr。",
-            TextWrapping = TextWrapping.Wrap,
-            LineHeight = 20,
-            Margin = new Thickness(0, 0, 0, 16)
-        });
+        var offlineRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 5, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        offlineRow.Children.Add(new Ellipse { Width = 7, Height = 7, Fill = WinUiTokens.Freeze(new SolidColorBrush(WinUiTokens.StatusReady)), Margin = new Thickness(0, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
+        offlineRow.Children.Add(new TextBlock { Text = "100% 本地离线运行", FontSize = 11.5, Foreground = WinUiTokens.TextMutedBrush, VerticalAlignment = VerticalAlignment.Center });
+        statusStack.Children.Add(offlineRow);
+        statusCard.Child = statusStack;
+        Grid.SetRow(statusCard, 2);
+        sidebarGrid.Children.Add(statusCard);
 
-        var quickLabel = new TextBlock
-        {
-            Text = "配置与管理",
-            FontSize = 13,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(Color.FromRgb(65, 72, 84)),
-            Margin = new Thickness(0, 0, 0, 8)
-        };
-        aboutBody.Children.Add(quickLabel);
+        sidebarBorder.Child = sidebarGrid;
+        Grid.SetColumn(sidebarBorder, 0);
+        bodyGrid.Children.Add(sidebarBorder);
 
-        var configActions = new WrapPanel { Margin = new Thickness(0, 0, 0, 12) };
-        var goGen = DialogHelpers.MakeSecondaryButton("通用设置", (_, _) => tabs.SelectedIndex = 1);
-        goGen.Margin = new Thickness(0, 0, 8, 8);
-        var goShell = DialogHelpers.MakeSecondaryButton("右键菜单与默认应用", (_, _) => tabs.SelectedIndex = 2);
-        goShell.Margin = new Thickness(0, 0, 8, 8);
-        var goKeys = DialogHelpers.MakeSecondaryButton("快捷键与老板键", (_, _) => tabs.SelectedIndex = 4);
-        goKeys.Margin = new Thickness(0, 0, 8, 8);
-        var goUpd = DialogHelpers.MakeSecondaryButton("检查更新", (_, _) => tabs.SelectedIndex = 3);
-        goUpd.Margin = new Thickness(0, 0, 8, 8);
-        configActions.Children.Add(goGen);
-        configActions.Children.Add(goShell);
-        configActions.Children.Add(goKeys);
-        configActions.Children.Add(goUpd);
-        aboutBody.Children.Add(configActions);
+        // 右侧内容宿主与底部提示文案
+        var contentHost = new Grid { ClipToBounds = true };
+        Grid.SetColumn(contentHost, 1);
+        bodyGrid.Children.Add(contentHost);
 
-        var moreLabel = new TextBlock
-        {
-            Text = "更多信息",
-            FontSize = 13,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(Color.FromRgb(65, 72, 84)),
-            Margin = new Thickness(0, 4, 0, 8)
-        };
-        aboutBody.Children.Add(moreLabel);
+        Grid.SetRow(bodyGrid, 1);
+        root.Children.Add(bodyGrid);
 
-        var aboutActions = new WrapPanel();
-        var coffee = DialogHelpers.MakeSecondaryButton("请作者喝咖啡 ☕", (_, _) => ShowDonateWindow(win));
-        coffee.Margin = new Thickness(0, 0, 8, 8);
-        var log = DialogHelpers.MakeSecondaryButton("更新日志", (_, _) => ShowChangelogWindow(win));
-        log.Margin = new Thickness(0, 0, 8, 8);
-        var gh = DialogHelpers.MakeSecondaryButton("GitHub 仓库", (_, _) =>
-            Process.Start(new ProcessStartInfo(GerbeeAppInfo.GithubUrl) { UseShellExecute = true }));
-        gh.Margin = new Thickness(0, 0, 8, 8);
-        aboutActions.Children.Add(coffee);
-        aboutActions.Children.Add(log);
-        aboutActions.Children.Add(gh);
-        aboutBody.Children.Add(aboutActions);
-        tabs.Items.Add(new TabItem
-        {
-            Header = "关于",
-            Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = aboutBody }
-        });
-
-        // Tab 1: 通用设置
-        var dpiBox = DialogHelpers.MakeTextBox(prefs.DefaultExportDpi.ToString("0"), 90);
-        var zoomBox = DialogHelpers.MakeTextBox(((int)Math.Round(prefs.DefaultZoom * 100)).ToString(), 90);
-        var ocrLangs = WindowsOcrAvailability.GetInstalledLanguages();
-        var genPanel = new StackPanel { Margin = new Thickness(16) };
-        genPanel.Children.Add(DialogHelpers.MakeLabeledRow("默认导出 DPI", dpiBox, 130));
-        genPanel.Children.Add(DialogHelpers.MakeLabeledRow("默认缩放 (%)", zoomBox, 130));
+        // === 5 个页面的通用输入控件（提前声明以便保存时统一读取） ===
+        var dpiBox = MakeModernTextBox(prefs.DefaultExportDpi.ToString("0"), 110);
+        var zoomBox = MakeModernTextBox(((int)Math.Round(prefs.DefaultZoom * 100)).ToString(), 110);
         var autoOcrCheck = new CheckBox
         {
             Content = new TextBlock
             {
                 Text = "打开文档时自动识别扫描页文字（仅叠加透明文字选择层，便于划词复制，绝不修改原 PDF 字体与排版）",
-                TextWrapping = TextWrapping.Wrap
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = WinUiTokens.TextPrimaryBrush,
+                FontSize = 12.5
             },
             IsChecked = prefs.AutoOcrForSelection,
-            Margin = new Thickness(0, 10, 0, 0),
+            Margin = new Thickness(0, 8, 0, 0),
             VerticalContentAlignment = VerticalAlignment.Center
         };
-        genPanel.Children.Add(autoOcrCheck);
-        genPanel.Children.Add(new TextBlock
+
+        var footerHintText = new TextBlock
+        {
+            Text = "点击任意键位即可重新录制 · 按 Esc 取消",
+            FontSize = 12,
+            Foreground = WinUiTokens.TextMutedBrush,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        Action<int>? selectPage = null;
+
+        // 构建 5 个页面
+        var page0About = BuildAboutPage(win, mode, idx => selectPage?.Invoke(idx));
+        var page1General = BuildGeneralPage(win, mode, dpiBox, zoomBox, autoOcrCheck);
+        var page2Shell = BuildShellPage(win);
+        var page3Update = BuildUpdatePage(win);
+        var page4Shortcuts = BuildShortcutsTab(win);
+
+        var pages = new UIElement[] { page0About, page1General, page2Shell, page3Update, page4Shortcuts };
+        foreach (var p in pages)
+        {
+            p.Visibility = Visibility.Collapsed;
+            contentHost.Children.Add(p);
+        }
+
+        // 左侧导航按钮构造
+        var navSpecs = new (string Label, string Icon)[]
+        {
+            ("关于", WinIcons.Info),
+            ("通用设置", WinIcons.Sliders),
+            ("右键与默认应用", WinIcons.Pointer),
+            ("检查更新", WinIcons.Refresh),
+            ("快捷键", WinIcons.Keyboard),
+        };
+
+        var navButtons = new List<(Button Btn, Border Indicator, Border Bg, TextBlock Label, Viewbox IconHost, string IconPath)>();
+
+        for (var i = 0; i < navSpecs.Length; i++)
+        {
+            var idx = i;
+            var spec = navSpecs[i];
+
+            var rowGrid = new Grid { Height = 38 };
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var indicator = new Border
+            {
+                Width = 3,
+                Height = 18,
+                CornerRadius = new CornerRadius(1.5),
+                Background = Brushes.Transparent,
+                Margin = new Thickness(0, 0, 10, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(indicator, 0);
+            rowGrid.Children.Add(indicator);
+
+            var iconHost = WinIcons.MakeIcon(spec.Icon, WinUiTokens.TextSecondaryBrush, 16, 1.85);
+            iconHost.Margin = new Thickness(0, 0, 10, 0);
+            iconHost.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(iconHost, 1);
+            rowGrid.Children.Add(iconHost);
+
+            var labelTb = new TextBlock
+            {
+                Text = spec.Label,
+                FontSize = 13.5,
+                FontWeight = FontWeights.Medium,
+                Foreground = WinUiTokens.TextSecondaryBrush,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(labelTb, 2);
+            rowGrid.Children.Add(labelTb);
+
+            var bg = new Border
+            {
+                CornerRadius = new CornerRadius(9),
+                Background = Brushes.Transparent,
+                BorderBrush = Brushes.Transparent,
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(4, 0, 10, 0),
+                Child = rowGrid
+            };
+
+            var btn = new Button
+            {
+                Style = null,
+                Margin = new Thickness(0, 0, 0, 4),
+                Padding = new Thickness(0),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalContentAlignment = VerticalAlignment.Stretch,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                FocusVisualStyle = null,
+                Template = WinUiControls.CreateRoundedButtonTemplate(new CornerRadius(9), HorizontalAlignment.Stretch, VerticalAlignment.Stretch),
+                Content = bg
+            };
+            btn.Click += (_, _) => selectPage?.Invoke(idx);
+            navButtons.Add((btn, indicator, bg, labelTb, iconHost, spec.Icon));
+            navStack.Children.Add(btn);
+        }
+
+        var activeIndex = -1;
+        selectPage = idx =>
+        {
+            idx = Math.Clamp(idx, 0, pages.Length - 1);
+            activeIndex = idx;
+            for (var i = 0; i < pages.Length; i++)
+            {
+                pages[i].Visibility = i == idx ? Visibility.Visible : Visibility.Collapsed;
+                var item = navButtons[i];
+                var active = i == idx;
+                item.Bg.Background = active ? WinUiTokens.BrandBlueSoftBrush : Brushes.Transparent;
+                item.Bg.BorderBrush = active ? WinUiTokens.BrandBlueBorderBrush : Brushes.Transparent;
+                item.Indicator.Background = active ? WinUiTokens.BrandBlueBrush : Brushes.Transparent;
+                item.Label.Foreground = active ? WinUiTokens.BrandBlueHoverBrush : WinUiTokens.TextPrimaryBrush;
+                item.Label.FontWeight = active ? FontWeights.SemiBold : FontWeights.Medium;
+
+                // 同步图标颜色
+                var row = (Grid)item.Bg.Child;
+                var newIcon = WinIcons.MakeIcon(item.IconPath, active ? WinUiTokens.BrandBlueBrush : WinUiTokens.TextSecondaryBrush, 16, 1.85);
+                newIcon.Margin = new Thickness(0, 0, 10, 0);
+                newIcon.VerticalAlignment = VerticalAlignment.Center;
+                Grid.SetColumn(newIcon, 1);
+                row.Children.RemoveAt(1);
+                row.Children.Insert(1, newIcon);
+            }
+            footerHintText.Text = idx == 4
+                ? "点击任意键位即可重新录制 · 按 Esc 取消"
+                : "所有配置均保存在本地，100% 离线运行";
+        };
+
+        // 悬停柔和高亮（非激活项）
+        for (var i = 0; i < navButtons.Count; i++)
+        {
+            var idx = i;
+            var item = navButtons[i];
+            item.Btn.MouseEnter += (_, _) => { if (activeIndex != idx) item.Bg.Background = WinUiTokens.SurfaceSubtleBrush; };
+            item.Btn.MouseLeave += (_, _) => { if (activeIndex != idx) item.Bg.Background = Brushes.Transparent; };
+        }
+
+        selectPage(Math.Clamp(unifiedTabIndex, 0, 4));
+
+        // --- 底部操作栏 ---
+        var footerBar = new Border
+        {
+            Background = WinUiTokens.SurfaceBrush,
+            BorderBrush = WinUiTokens.BorderSubtleBrush,
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Padding = new Thickness(24, 12, 24, 12)
+        };
+        var footerGrid = new Grid();
+        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var hintStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var hintIcon = WinIcons.MakeIcon(WinIcons.Info, WinUiTokens.TextMutedBrush, 14, 1.8);
+        hintIcon.Margin = new Thickness(0, 0, 6, 0);
+        hintIcon.VerticalAlignment = VerticalAlignment.Center;
+        hintStack.Children.Add(hintIcon);
+        hintStack.Children.Add(footerHintText);
+        Grid.SetColumn(hintStack, 0);
+        footerGrid.Children.Add(hintStack);
+
+        void ApplyGeneralPrefs()
+        {
+            if (double.TryParse(dpiBox.Text, out var d)) prefs.DefaultExportDpi = Math.Clamp(d, 72, 600);
+            if (double.TryParse(zoomBox.Text, out var z)) prefs.DefaultZoom = Math.Clamp(z / 100.0, 0.25, 4.0);
+            prefs.AutoOcrForSelection = autoOcrCheck.IsChecked == true;
+        }
+
+        var footerBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var cancelBtn = WinUiControls.MakeSecondaryButton("取消", (_, _) =>
+        {
+            committed = false;
+            win.Close();
+        }, radius: 9, padding: new Thickness(18, 8, 18, 8));
+        var saveBtn = WinUiControls.MakePrimaryButton("保存并关闭", (_, _) =>
+        {
+            committed = true;
+            ApplyGeneralPrefs();
+            win.Close();
+        }, radius: 9, padding: new Thickness(22, 8, 22, 8));
+        saveBtn.Margin = new Thickness(10, 0, 0, 0);
+        footerBtns.Children.Add(cancelBtn);
+        footerBtns.Children.Add(saveBtn);
+        Grid.SetColumn(footerBtns, 1);
+        footerGrid.Children.Add(footerBtns);
+
+        footerBar.Child = footerGrid;
+        Grid.SetRow(footerBar, 2);
+        root.Children.Add(footerBar);
+
+        win.Closing += (_, _) =>
+        {
+            if (!committed)
+                RestoreShortcutsSnapshot();
+        };
+
+        win.Content = root;
+        win.ShowDialog();
+    }
+
+    private static TextBox MakeModernTextBox(string initial, double width)
+    {
+        var tb = new TextBox
+        {
+            Text = initial,
+            Width = width,
+            Height = 34,
+            Padding = new Thickness(10, 4, 10, 4),
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Background = WinUiTokens.SurfaceBrush,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            BorderBrush = WinUiTokens.BorderStrongBrush,
+            BorderThickness = new Thickness(1),
+            FontSize = 13
+        };
+        return tb;
+    }
+
+    private static Border MakeSectionCard(UIElement child, Thickness? padding = null) =>
+        new()
+        {
+            Background = WinUiTokens.SurfaceBrush,
+            BorderBrush = WinUiTokens.BorderSubtleBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = padding ?? new Thickness(20, 16, 20, 16),
+            Margin = new Thickness(0, 0, 0, 14),
+            Child = child
+        };
+
+    private static UIElement MakePageHeader(string title, string subtitle, UIElement? badge = null)
+    {
+        var stack = new StackPanel { Margin = new Thickness(0, 0, 0, 16) };
+        var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        row.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 20,
+            FontWeight = FontWeights.Bold,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        if (badge is not null) row.Children.Add(badge);
+        stack.Children.Add(row);
+        if (!string.IsNullOrWhiteSpace(subtitle))
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = subtitle,
+                FontSize = 12.5,
+                Foreground = WinUiTokens.TextMutedBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 0)
+            });
+        }
+        return stack;
+    }
+
+    private static UIElement BuildAboutPage(Window win, string mode, Action<int> navigateTo)
+    {
+        var body = new StackPanel { Margin = new Thickness(28, 22, 28, 22) };
+        body.Children.Add(MakePageHeader(
+            $"GerbeePDF v{GerbeeAppInfo.Version}",
+            $"Windows x64 · {mode} · MITNC-1.1"));
+
+        var introStack = new StackPanel();
+        introStack.Children.Add(new TextBlock
+        {
+            Text = "本地离线 PDF 桌面工作台——无云端、无账号、无上传、零隐私泄露。",
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            TextWrapping = TextWrapping.Wrap
+        });
+        introStack.Children.Add(new TextBlock
+        {
+            Text = "引擎栈：PDFiumCore (Apache-2.0) + PDFsharp-WPF 6.2.4 (MIT) + PdfPig (Apache-2.0) + Windows.Media.Ocr。",
+            FontSize = 12.5,
+            Foreground = WinUiTokens.TextMutedBrush,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 0)
+        });
+        body.Children.Add(MakeSectionCard(introStack));
+
+        var quickCard = new StackPanel();
+        quickCard.Children.Add(new TextBlock
+        {
+            Text = "快速配置入口",
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            Margin = new Thickness(0, 0, 0, 12)
+        });
+        var configActions = new WrapPanel();
+        void AddJump(string text, string icon, Action act)
+        {
+            var b = WinUiControls.MakeSecondaryButton(text, (_, _) => act(), icon);
+            b.Margin = new Thickness(0, 0, 10, 8);
+            configActions.Children.Add(b);
+        }
+        AddJump("通用设置", WinIcons.Sliders, () => navigateTo(1));
+        AddJump("右键菜单与默认应用", WinIcons.Pointer, () => navigateTo(2));
+        AddJump("检查更新", WinIcons.Refresh, () => navigateTo(3));
+        AddJump("快捷键与老板键", WinIcons.Keyboard, () => navigateTo(4));
+        quickCard.Children.Add(configActions);
+        body.Children.Add(MakeSectionCard(quickCard));
+
+        var moreCard = new StackPanel();
+        moreCard.Children.Add(new TextBlock
+        {
+            Text = "更多信息与支持",
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            Margin = new Thickness(0, 0, 0, 12)
+        });
+        var aboutActions = new WrapPanel();
+        var coffee = WinUiControls.MakeSecondaryButton("请作者喝咖啡 ☕", (_, _) => ShowDonateWindow(win));
+        coffee.Margin = new Thickness(0, 0, 10, 8);
+        var log = WinUiControls.MakeSecondaryButton("更新日志", (_, _) => ShowChangelogWindow(win));
+        log.Margin = new Thickness(0, 0, 10, 8);
+        var gh = WinUiControls.MakeSecondaryButton("GitHub 仓库", (_, _) =>
+            Process.Start(new ProcessStartInfo(GerbeeAppInfo.GithubUrl) { UseShellExecute = true }));
+        gh.Margin = new Thickness(0, 0, 10, 8);
+        aboutActions.Children.Add(coffee);
+        aboutActions.Children.Add(log);
+        aboutActions.Children.Add(gh);
+        moreCard.Children.Add(aboutActions);
+        body.Children.Add(MakeSectionCard(moreCard));
+
+        return new ScrollViewer
+        {
+            Content = body,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+    }
+
+    private static UIElement BuildGeneralPage(Window win, string mode, TextBox dpiBox, TextBox zoomBox, CheckBox autoOcrCheck)
+    {
+        var body = new StackPanel { Margin = new Thickness(28, 22, 28, 22) };
+        body.Children.Add(MakePageHeader("通用设置", "阅读、导出默认参数与 AI 助手配置"));
+
+        var paramsStack = new StackPanel();
+        paramsStack.Children.Add(DialogHelpers.MakeLabeledRow("默认导出 DPI", dpiBox, 130));
+        paramsStack.Children.Add(DialogHelpers.MakeLabeledRow("默认缩放 (%)", zoomBox, 130));
+        paramsStack.Children.Add(autoOcrCheck);
+        body.Children.Add(MakeSectionCard(paramsStack));
+
+        var aiStack = new StackPanel();
+        aiStack.Children.Add(new TextBlock
+        {
+            Text = "AI 助手配置",
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            Margin = new Thickness(0, 0, 0, 6)
+        });
+        aiStack.Children.Add(new TextBlock
+        {
+            Text = "管理离线本地大模型（GGUF）或在线 API 服务商、API Key 与默认推理参数。",
+            FontSize = 12,
+            Foreground = WinUiTokens.TextMutedBrush,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 12)
+        });
+        var aiSettingsBtn = WinUiControls.MakeSecondaryButton("打开 AI 助手设置…", (_, _) => V1FeatureDialogs.ShowAiSettingsDialog(win), WinIcons.Sparkle);
+        aiSettingsBtn.HorizontalAlignment = HorizontalAlignment.Left;
+        aiStack.Children.Add(aiSettingsBtn);
+        body.Children.Add(MakeSectionCard(aiStack));
+
+        var ocrLangs = WindowsOcrAvailability.GetInstalledLanguages();
+        var envText = new TextBlock
         {
             Text = $"运行形态：{mode}\n" +
                    $"程序目录：{AppContext.BaseDirectory}\n" +
                    $"离线 OCR 语言包：{(ocrLangs.Count > 0 ? string.Join(", ", ocrLangs.Select(l => l.LanguageTag)) : "未检测到（可在 Windows 设置中安装）")}",
-            Foreground = Brushes.DimGray,
+            Foreground = WinUiTokens.TextMutedBrush,
+            FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 12, 0, 0),
             LineHeight = 20
-        });
-        var aiSettingsBtn = DialogHelpers.MakeSecondaryButton("AI 助手设置（本地模型 / 在线 API）…", (_, _) => V1FeatureDialogs.ShowAiSettingsDialog(win));
-        aiSettingsBtn.Margin = new Thickness(0, 12, 0, 0);
-        aiSettingsBtn.HorizontalAlignment = HorizontalAlignment.Left;
-        genPanel.Children.Add(aiSettingsBtn);
-        tabs.Items.Add(new TabItem
-        {
-            Header = "通用设置",
-            Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = genPanel }
-        });
+        };
+        body.Children.Add(MakeSectionCard(envText));
 
-        // Tab 2: 资源管理器右键菜单与默认打开方式
-        var shellPanel = new StackPanel { Margin = new Thickness(16) };
-        var statusBadge = new TextBlock { FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap };
-        var guardStatusText = new TextBlock { Foreground = Brushes.DimGray, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 4) };
+        return new ScrollViewer
+        {
+            Content = body,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+    }
+
+    private static UIElement BuildShellPage(Window win)
+    {
+        var body = new StackPanel { Margin = new Thickness(28, 22, 28, 22) };
+        body.Children.Add(MakePageHeader("右键与默认应用", "配置 .pdf 默认打开方式、每周自动巡查与资源管理器右键菜单"));
+
+        var statusBadge = new TextBlock { FontWeight = FontWeights.SemiBold, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, LineHeight = 20 };
+        var guardStatusText = new TextBlock { Foreground = WinUiTokens.TextMutedBrush, FontSize = 12, TextWrapping = TextWrapping.Wrap, LineHeight = 19, Margin = new Thickness(0, 8, 0, 0) };
+
         void RefreshShellStatus()
         {
             var ok = ExplorerContextMenuService.IsRegistered();
             var defOk = ExplorerContextMenuService.IsDefaultAppRegistered();
-            var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
+            var exe = Environment.ProcessPath ?? System.IO.Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
             var isDefaultPdf = DefaultAppGuardService.IsGerbeeDefault(exe);
             var guard = DefaultAppGuardService.LoadSettings();
             var taskExists = DefaultAppGuardService.IsWeeklyTaskInstalled();
@@ -180,9 +646,9 @@ internal static class SettingsAndAboutDialogs
                 : "默认打开方式：未注册（点击下方按钮注册，即可在 Windows「默认应用」中找到 GerbeePDF）";
             var pdfLine = isDefaultPdf
                 ? "当前 .pdf 默认打开方式：GerbeePDF ✓"
-                : $"当前 .pdf 默认打开方式：{Path.GetFileName(current)}（点击上方按钮可改为 GerbeePDF）";
+                : $"当前 .pdf 默认打开方式：{System.IO.Path.GetFileName(current)}（点击下方按钮可改为 GerbeePDF）";
             statusBadge.Text = menuLine + "\n" + defLine + "\n" + pdfLine;
-            statusBadge.Foreground = (ok && defOk && isDefaultPdf) ? new SolidColorBrush(Color.FromRgb(20, 120, 50)) : Brushes.DarkOrange;
+            statusBadge.Foreground = (ok && defOk && isDefaultPdf) ? WinUiTokens.SuccessTextBrush : WinUiTokens.AmberTextBrush;
             guardStatusText.Text = (guard.Enabled
                 ? "每周巡查：已开启（每周日 09:00 自动检查 .pdf 默认打开方式，被改掉会改回 GerbeePDF）"
                 : "每周巡查：已关闭（不会自动检查/改回默认打开方式）")
@@ -191,11 +657,43 @@ internal static class SettingsAndAboutDialogs
         }
         RefreshShellStatus();
 
-        var regBtn = DialogHelpers.MakePrimaryButton("立即设为默认并巡查", (_, _) =>
+        var statusStack = new StackPanel();
+        statusStack.Children.Add(statusBadge);
+        statusStack.Children.Add(guardStatusText);
+        body.Children.Add(MakeSectionCard(statusStack));
+
+        var actionStack = new StackPanel();
+        var guardToggle = new CheckBox
+        {
+            Content = new TextBlock
+            {
+                Text = "开启每周巡查（每周自动检查 .pdf 默认打开方式，被改掉则改回 GerbeePDF；关闭后不再自动改回）",
+                TextWrapping = TextWrapping.Wrap,
+                Foreground = WinUiTokens.TextPrimaryBrush,
+                FontSize = 12.5
+            },
+            IsChecked = DefaultAppGuardService.LoadSettings().Enabled,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        guardToggle.Checked += (_, _) =>
+        {
+            var exe = Environment.ProcessPath ?? System.IO.Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
+            DefaultAppGuardService.SetEnabled(true, exe);
+            RefreshShellStatus();
+        };
+        guardToggle.Unchecked += (_, _) =>
+        {
+            var exe = Environment.ProcessPath ?? System.IO.Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
+            DefaultAppGuardService.SetEnabled(false, exe);
+            RefreshShellStatus();
+        };
+
+        var regBtn = WinUiControls.MakePrimaryButton("立即设为默认并巡查", (_, _) =>
         {
             try
             {
-                var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
+                var exe = Environment.ProcessPath ?? System.IO.Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
                 ExplorerContextMenuService.Register(exe);
                 var result = DefaultAppGuardService.RunGuard(exe);
                 RefreshShellStatus();
@@ -211,37 +709,13 @@ internal static class SettingsAndAboutDialogs
                 MessageBox.Show(win, $"设置失败：{ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         });
-        regBtn.Margin = new Thickness(0, 8, 8, 8);
+        regBtn.Margin = new Thickness(0, 0, 10, 8);
 
-        var guardToggle = new CheckBox
-        {
-            Content = new TextBlock
-            {
-                Text = "开启每周巡查（每周自动检查 .pdf 默认打开方式，被改掉则改回 GerbeePDF；关闭后不再自动改回）",
-                TextWrapping = TextWrapping.Wrap
-            },
-            IsChecked = DefaultAppGuardService.LoadSettings().Enabled,
-            VerticalContentAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 8, 0, 2)
-        };
-        guardToggle.Checked += (_, _) =>
-        {
-            var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
-            DefaultAppGuardService.SetEnabled(true, exe);
-            RefreshShellStatus();
-        };
-        guardToggle.Unchecked += (_, _) =>
-        {
-            var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
-            DefaultAppGuardService.SetEnabled(false, exe);
-            RefreshShellStatus();
-        };
-
-        var openDefaultAppsBtn = DialogHelpers.MakeSecondaryButton("打开 Windows 默认应用设置…", (_, _) =>
+        var openDefaultAppsBtn = WinUiControls.MakeSecondaryButton("打开 Windows 默认应用设置…", (_, _) =>
         {
             try
             {
-                var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
+                var exe = Environment.ProcessPath ?? System.IO.Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
                 ExplorerContextMenuService.EnsureDefaultAppRegistered(exe);
                 RefreshShellStatus();
                 DefaultAppGuardService.OpenDefaultAppsSettings();
@@ -251,9 +725,9 @@ internal static class SettingsAndAboutDialogs
                 MessageBox.Show(win, $"打开系统设置失败：{ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         });
-        openDefaultAppsBtn.Margin = new Thickness(0, 8, 8, 8);
+        openDefaultAppsBtn.Margin = new Thickness(0, 0, 10, 8);
 
-        var unregBtn = DialogHelpers.MakeSecondaryButton("移除右键菜单", (_, _) =>
+        var unregBtn = WinUiControls.MakeSecondaryButton("移除右键菜单", (_, _) =>
         {
             try
             {
@@ -266,53 +740,64 @@ internal static class SettingsAndAboutDialogs
                 MessageBox.Show(win, $"移除失败：{ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
             }
         });
-        unregBtn.Margin = new Thickness(0, 8, 0, 8);
+        unregBtn.Margin = new Thickness(0, 0, 0, 8);
 
         var shellBtns = new WrapPanel();
         shellBtns.Children.Add(regBtn);
         shellBtns.Children.Add(openDefaultAppsBtn);
         shellBtns.Children.Add(unregBtn);
 
-        shellPanel.Children.Add(statusBadge);
-        shellPanel.Children.Add(guardToggle);
-        shellPanel.Children.Add(guardStatusText);
-        shellPanel.Children.Add(new TextBlock
+        actionStack.Children.Add(guardToggle);
+        actionStack.Children.Add(shellBtns);
+        actionStack.Children.Add(new TextBlock
         {
-            Text = "启用后：\n• 自动把 GerbeePDF 设为 .pdf 默认打开方式（若被系统或其它软件改掉，每周巡查会自动改回，可在上方关闭巡查）\n• 可在 Windows「设置 → 默认应用 → .pdf」或右键「打开方式」中手动选择 GerbeePDF 为默认 PDF 阅读器\n• 文件资源管理器右键 PDF / 图片可直接使用：用 GerbeePDF 打开、快速合并为 PDF、压缩 PDF、导出为图片",
+            Text = "启用后可在资源管理器右键 PDF / 图片直接使用：用 GerbeePDF 打开、快速合并为 PDF、压缩 PDF、导出为图片。",
             TextWrapping = TextWrapping.Wrap,
-            Foreground = Brushes.DimGray,
-            LineHeight = 20,
-            Margin = new Thickness(0, 4, 0, 6)
+            Foreground = WinUiTokens.TextMutedBrush,
+            FontSize = 12,
+            Margin = new Thickness(0, 6, 0, 0)
         });
-        shellPanel.Children.Add(shellBtns);
-        tabs.Items.Add(new TabItem
-        {
-            Header = "右键与默认应用",
-            Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = shellPanel }
-        });
+        body.Children.Add(MakeSectionCard(actionStack));
 
-        // Tab 3: 检查更新
-        var updPanel = new StackPanel { Margin = new Thickness(16) };
+        return new ScrollViewer
+        {
+            Content = body,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+    }
+
+    private static UIElement BuildUpdatePage(Window win)
+    {
+        var body = new StackPanel { Margin = new Thickness(28, 22, 28, 22) };
+        body.Children.Add(MakePageHeader("检查更新", "对比 GitHub Releases 最新版本，自动校验 SHA-256 并更新"));
+
+        var updStack = new StackPanel();
         var updStatus = new TextBlock
         {
             Text = $"当前版本：v{GerbeeAppInfo.Version}（Windows x64 · {(GerbeeAppInfo.IsPortableMode() ? "便携版" : "安装版")}）",
             FontWeight = FontWeights.SemiBold,
+            Foreground = WinUiTokens.TextPrimaryBrush,
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 8)
+            Margin = new Thickness(0, 0, 0, 10)
         };
         var updNotes = new TextBox
         {
             IsReadOnly = true,
-            Height = 145,
+            Height = 180,
             TextWrapping = TextWrapping.Wrap,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Background = Brushes.White,
-            Text = "点击「检查更新」对比 GitHub Releases 最新版本（严格匹配对应 Windows x64 安装包/便携包）。"
+            Background = WinUiTokens.SurfaceSubtleBrush,
+            Foreground = WinUiTokens.TextSecondaryBrush,
+            BorderBrush = WinUiTokens.BorderDefaultBrush,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(10, 8, 10, 8),
+            Text = "点击「检查更新」对比 GitHub Releases 最新版本（严格匹配 Windows x64 安装包）。"
         };
-        var progress = new ProgressBar { Height = 6, Margin = new Thickness(0, 8, 0, 8), Visibility = Visibility.Collapsed };
+        var progress = new ProgressBar { Height = 6, Margin = new Thickness(0, 10, 0, 4), Visibility = Visibility.Collapsed };
         UpdateCheckResult? lastCheck = null;
 
-        var downloadBtn = DialogHelpers.MakePrimaryButton("下载并自动更新", async (_, _) =>
+        var downloadBtn = WinUiControls.MakePrimaryButton("下载并自动更新", async (_, _) =>
         {
             if (lastCheck?.RecommendedAsset is null)
             {
@@ -322,9 +807,9 @@ internal static class SettingsAndAboutDialogs
             await RunWindowsUpdateFlowAsync(win, lastCheck, progress, updStatus);
         });
         downloadBtn.IsEnabled = false;
-        downloadBtn.Margin = new Thickness(8, 0, 0, 0);
+        downloadBtn.Margin = new Thickness(10, 0, 0, 0);
 
-        var checkBtn = DialogHelpers.MakeSecondaryButton("检查更新", async (_, _) =>
+        var checkBtn = WinUiControls.MakeSecondaryButton("检查更新", async (_, _) =>
         {
             updStatus.Text = "正在连接 GitHub Releases 检查最新版本…";
             downloadBtn.IsEnabled = false;
@@ -339,7 +824,6 @@ internal static class SettingsAndAboutDialogs
                     updStatus.Text = $"发现新版本 v{lastCheck.LatestVersion}！（推荐资产：{assetText}）";
                     updNotes.Text = string.IsNullOrWhiteSpace(lastCheck.ReleaseNotes) ? "(无更新说明)" : lastCheck.ReleaseNotes;
                     downloadBtn.IsEnabled = true;
-                    // Issue #27：检查到新版本后先弹出更新说明弹窗，由用户决定是否立即下载并自动覆盖更新
                     ShowUpdateNotesDialog(win, lastCheck);
                 }
                 else
@@ -352,56 +836,27 @@ internal static class SettingsAndAboutDialogs
             {
                 updStatus.Text = $"检查失败：{ex.Message}";
             }
-        });
-        checkBtn.Margin = new Thickness(0);
+        }, WinIcons.Refresh);
 
-        var updBtnRow = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
-        checkBtn.Margin = new Thickness(0, 0, 8, 8);
-        downloadBtn.Margin = new Thickness(0, 0, 0, 8);
+        var updBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 14, 0, 0) };
         updBtnRow.Children.Add(checkBtn);
         updBtnRow.Children.Add(downloadBtn);
 
-        updPanel.Children.Add(updStatus);
-        updPanel.Children.Add(updNotes);
-        updPanel.Children.Add(progress);
-        updPanel.Children.Add(updBtnRow);
-        tabs.Items.Add(new TabItem
+        updStack.Children.Add(updStatus);
+        updStack.Children.Add(updNotes);
+        updStack.Children.Add(progress);
+        updStack.Children.Add(updBtnRow);
+        body.Children.Add(MakeSectionCard(updStack));
+
+        return new ScrollViewer
         {
-            Header = "检查更新",
-            Content = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = updPanel }
-        });
-
-        // Tab 4: 快捷键（老板键 + 全功能自定义快捷键，首次使用自动写入推荐预设）
-        var shortcutsTab = BuildShortcutsTab(win);
-
-        tabs.Items.Add(new TabItem { Header = "快捷键", Content = shortcutsTab });
-
-        tabs.SelectedIndex = Math.Clamp(unifiedTabIndex, 0, 4);
-
-        void ApplyGeneralPrefs()
-        {
-            if (double.TryParse(dpiBox.Text, out var d)) prefs.DefaultExportDpi = Math.Clamp(d, 72, 600);
-            if (double.TryParse(zoomBox.Text, out var z)) prefs.DefaultZoom = Math.Clamp(z / 100.0, 0.25, 4.0);
-            prefs.AutoOcrForSelection = autoOcrCheck.IsChecked == true;
-        }
-        win.Closing += (_, _) => ApplyGeneralPrefs();
-
-        var close = DialogHelpers.MakePrimaryButton("保存并关闭", (_, _) =>
-        {
-            ApplyGeneralPrefs();
-            win.Close();
-        });
-
-        win.Content = DialogHelpers.CreatePinnedDialogLayout(
-            "关于 GerbeePDF",
-            "关于、通用设置、右键菜单与默认应用、快捷键及离线更新。",
-            tabs,
-            [close],
-            scrollableBody: false);
-        win.ShowDialog();
+            Content = body,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
     }
 
-    // MARK: - #28 自定义快捷键 + 老板键 Tab
+    // MARK: - #28 自定义快捷键 + 老板键页（严格对齐设计稿）
 
     private static Action? _activeShortcutsRefresh;
 
@@ -413,36 +868,150 @@ internal static class SettingsAndAboutDialogs
 
     private static UIElement BuildShortcutsTab(Window owner)
     {
-        var root = new DockPanel { Margin = new Thickness(0, 8, 0, 0) };
+        var root = new Grid { Margin = new Thickness(28, 22, 28, 16) };
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Header
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Search + Actions
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Boss key card
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Table card
 
-        // 顶部：老板键区（单独区域）
-        var top = new StackPanel();
-        var bossHeader = new TextBlock
+        var countText = new TextBlock
         {
-            Text = "隐藏/显示窗口（老板键）",
-            FontWeight = FontWeights.Bold,
-            FontSize = 14,
-            Margin = new Thickness(0, 0, 0, 4)
-        };
-        var bossHint = new TextBlock
-        {
-            Text = "全局热键 · 任意应用中按一下隐藏窗口，再按一下恢复显示；也可点击系统托盘图标恢复。默认不预设，由你自行录制。",
-            Foreground = Brushes.DimGray,
-            TextWrapping = TextWrapping.Wrap,
+            Text = $"共 {CommandRegistry.All.Count} 项",
             FontSize = 11.5,
-            Margin = new Thickness(0, 0, 0, 6)
+            FontWeight = FontWeights.SemiBold,
+            Foreground = WinUiTokens.TextSecondaryBrush
         };
+        var countBadge = new Border
+        {
+            Margin = new Thickness(10, 0, 0, 0),
+            Padding = new Thickness(9, 2, 9, 2),
+            CornerRadius = new CornerRadius(10),
+            Background = WinUiTokens.SurfaceMutedBrush,
+            BorderBrush = WinUiTokens.BorderDefaultBrush,
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = countText
+        };
+        var header = MakePageHeader("快捷键", "点击键位即可重新录制 · 所有修改在点击「保存并关闭」后生效", countBadge);
+        Grid.SetRow(header, 0);
+        root.Children.Add(header);
+
+        // 搜索栏 + 恢复推荐键位 + 清空全部
+        var toolbarGrid = new Grid { Margin = new Thickness(0, 0, 0, 14) };
+        toolbarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        toolbarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        toolbarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var searchShell = WinUiControls.MakeSearchBox("搜索功能或快捷键…", out var searchBox, out _, height: 38);
+        searchShell.Background = WinUiTokens.SurfaceBrush;
+        searchShell.Margin = new Thickness(0, 0, 10, 0);
+        Grid.SetColumn(searchShell, 0);
+        toolbarGrid.Children.Add(searchShell);
+
+        var resetRecBtn = WinUiControls.MakeSecondaryButton("恢复推荐键位", (_, _) =>
+        {
+            var choice = MessageBox.Show(owner,
+                "恢复推荐键位写入常规通用快捷键（如 Ctrl+O / Ctrl+S / Ctrl+Z / Ctrl+P / Ctrl+Shift+P 等），不会预设老板键。\n\n是：覆盖当前全部动作绑定；否：仅补充尚未设置的项。",
+                "恢复推荐键位", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
+            if (choice == MessageBoxResult.Cancel) return;
+            if (choice == MessageBoxResult.Yes)
+            {
+                CommandShortcutService.Local.ApplyRecommendedBindings();
+            }
+            else
+            {
+                var bossCanon = CommandShortcutService.Local.BossKey?.CanonicalId;
+                foreach (var (id, chord) in CommandShortcutService.Local.RecommendedFillOnly())
+                {
+                    if (chord.CanonicalId == bossCanon) continue;
+                    CommandShortcutService.Local.SetBinding(chord, id);
+                }
+            }
+        }, WinIcons.RotateCcw, radius: 9, padding: new Thickness(14, 8, 14, 8));
+        resetRecBtn.Margin = new Thickness(0, 0, 8, 0);
+        Grid.SetColumn(resetRecBtn, 1);
+        toolbarGrid.Children.Add(resetRecBtn);
+
+        var resetAllBtn = WinUiControls.MakeSecondaryButton("清空全部", (_, _) =>
+        {
+            CommandShortcutService.Local.ResetAll();
+        }, WinIcons.Trash, radius: 9, padding: new Thickness(14, 8, 14, 8));
+        Grid.SetColumn(resetAllBtn, 2);
+        toolbarGrid.Children.Add(resetAllBtn);
+
+        Grid.SetRow(toolbarGrid, 1);
+        root.Children.Add(toolbarGrid);
+
+        // 老板键专属蓝框卡片
+        var bossCard = new Border
+        {
+            Background = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xF0, 0xF6, 0xFF))),
+            BorderBrush = WinUiTokens.BrandBlueBorderBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(18, 14, 18, 14),
+            Margin = new Thickness(0, 0, 0, 14)
+        };
+        var bossGrid = new Grid();
+        bossGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bossGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        bossGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var bossBadge = WinIcons.MakeIconBadge(WinIcons.EyeOff, WinUiTokens.BrandBlue, Colors.White, 42, 20, 11);
+        bossBadge.Margin = new Thickness(0, 0, 14, 0);
+        Grid.SetColumn(bossBadge, 0);
+        bossGrid.Children.Add(bossBadge);
+
+        var bossInfo = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
+        var bossTitleRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        bossTitleRow.Children.Add(new TextBlock
+        {
+            Text = "隐藏 / 显示窗口（老板键）",
+            FontSize = 14,
+            FontWeight = FontWeights.Bold,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        var globalPill = WinUiControls.MakePillBadge("全局热键", Color.FromRgb(0xDB, 0xEA, 0xFE), WinUiTokens.BrandBlueHover, fontSize: 10.5);
+        globalPill.Margin = new Thickness(8, 0, 0, 0);
+        bossTitleRow.Children.Add(globalPill);
+        bossInfo.Children.Add(bossTitleRow);
+        bossInfo.Children.Add(new TextBlock
+        {
+            Text = "任意应用中按一下隐藏窗口，再按一下恢复；也可通过系统托盘恢复。",
+            FontSize = 12,
+            Foreground = WinUiTokens.TextSecondaryBrush,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 4, 0, 0)
+        });
         var bossStatus = new TextBlock
         {
-            Foreground = new SolidColorBrush(Color.FromRgb(200, 40, 40)),
+            Foreground = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xDC, 0x26, 0x26))),
             FontSize = 11.5,
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 2, 0, 0)
+            Margin = new Thickness(0, 3, 0, 0),
+            Visibility = Visibility.Collapsed
+        };
+        bossInfo.Children.Add(bossStatus);
+        Grid.SetColumn(bossInfo, 1);
+        bossGrid.Children.Add(bossInfo);
+
+        var bossRight = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
+        var bossRecommend = new TextBlock
+        {
+            Text = "推荐 Ctrl+Alt+H",
+            FontSize = 11,
+            Foreground = WinUiTokens.TextMutedBrush,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 5, 0, 0)
         };
         ShortcutRecorderControl? bossRecorder = null;
         bossRecorder = new ShortcutRecorderControl
         {
-            Placeholder = "未设置（推荐 Ctrl+Alt+H）",
+            Placeholder = "点击录制",
+            IsBossKeyAccent = true,
+            ShowInlineClearButton = true,
+            HorizontalAlignment = HorizontalAlignment.Right,
             Chord = CommandShortcutService.Local.BossKey,
             OnCommit = chord =>
             {
@@ -468,69 +1037,78 @@ internal static class SettingsAndAboutDialogs
         void RefreshBossStatus()
         {
             if (bossRecorder is not null) bossRecorder.Chord = CommandShortcutService.Local.BossKey;
-            bossStatus.Text = BossKeyCoordinator.Shared.StatusMessage ?? "";
+            bossRecommend.Visibility = CommandShortcutService.Local.BossKey is null ? Visibility.Visible : Visibility.Collapsed;
+            var msg = BossKeyCoordinator.Shared.StatusMessage ?? "";
+            bossStatus.Text = msg;
+            bossStatus.Visibility = string.IsNullOrWhiteSpace(msg) ? Visibility.Collapsed : Visibility.Visible;
         }
         RefreshBossStatus();
-        top.Children.Add(bossHeader);
-        top.Children.Add(bossHint);
-        top.Children.Add(bossRecorder);
-        top.Children.Add(bossStatus);
+        bossRight.Children.Add(bossRecorder);
+        bossRight.Children.Add(bossRecommend);
+        Grid.SetColumn(bossRight, 2);
+        bossGrid.Children.Add(bossRight);
 
-        var bottomBar = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
-        var searchBox = DialogHelpers.MakeTextBox("", 160);
-        searchBox.Margin = new Thickness(0, 0, 12, 6);
-        searchBox.ToolTip = "搜索功能名称 / 动作 ID / 当前快捷键";
-        var resetRecBtn = DialogHelpers.MakeSecondaryButton("恢复推荐键位…", (_, _) =>
-        {
-            var choice = MessageBox.Show(owner,
-                "恢复推荐键位写入常规通用快捷键（如 Ctrl+O / Ctrl+S / Ctrl+Z / Ctrl+P / Ctrl+Shift+P 等），不会预设老板键。\n\n是：覆盖当前全部动作绑定；否：仅补充尚未设置的项。",
-                "恢复推荐键位", MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
-            if (choice == MessageBoxResult.Cancel) return;
-            if (choice == MessageBoxResult.Yes)
-            {
-                CommandShortcutService.Local.ApplyRecommendedBindings();
-            }
-            else
-            {
-                var bossCanon = CommandShortcutService.Local.BossKey?.CanonicalId;
-                foreach (var (id, chord) in CommandShortcutService.Local.RecommendedFillOnly())
-                {
-                    if (chord.CanonicalId == bossCanon) continue;
-                    CommandShortcutService.Local.SetBinding(chord, id);
-                }
-            }
-        });
-        resetRecBtn.Margin = new Thickness(0, 0, 8, 6);
-        var resetAllBtn = DialogHelpers.MakeSecondaryButton("清空全部", (_, _) =>
-        {
-            CommandShortcutService.Local.ResetAll();
-        });
-        resetAllBtn.Margin = new Thickness(0, 0, 0, 6);
-        var searchLabel = new TextBlock { Text = "搜索", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 6) };
-        bottomBar.Children.Add(searchLabel);
-        bottomBar.Children.Add(searchBox);
-        bottomBar.Children.Add(resetRecBtn);
-        bottomBar.Children.Add(resetAllBtn);
+        bossCard.Child = bossGrid;
+        Grid.SetRow(bossCard, 2);
+        root.Children.Add(bossCard);
 
-        // 列表区：按分类展示全部动作（滚屏）
-        var listPanel = new StackPanel();
+        // === 快捷键表格白色圆角卡片（固定表头 + 独立可滚动列表，绝不上下截断） ===
+        var tableCard = new Border
+        {
+            Background = WinUiTokens.SurfaceBrush,
+            BorderBrush = WinUiTokens.BorderDefaultBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            ClipToBounds = true
+        };
+        var tableGrid = new Grid();
+        tableGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // Header
+        tableGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // Scrollable rows
+
+        var tableHeaderBorder = new Border
+        {
+            Background = WinUiTokens.SurfaceSubtleBrush,
+            BorderBrush = WinUiTokens.BorderSubtleBrush,
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(20, 10, 32, 10)
+        };
+        var tableHeaderGrid = new Grid();
+        tableHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        tableHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
+        tableHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(76) });
+
+        var hCol0 = new TextBlock { Text = "功能与说明", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = WinUiTokens.TextMutedBrush, VerticalAlignment = VerticalAlignment.Center };
+        var hCol1 = new TextBlock { Text = "当前快捷键", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = WinUiTokens.TextMutedBrush, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
+        var hCol2 = new TextBlock { Text = "操作", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = WinUiTokens.TextMutedBrush, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(hCol0, 0);
+        Grid.SetColumn(hCol1, 1);
+        Grid.SetColumn(hCol2, 2);
+        tableHeaderGrid.Children.Add(hCol0);
+        tableHeaderGrid.Children.Add(hCol1);
+        tableHeaderGrid.Children.Add(hCol2);
+        tableHeaderBorder.Child = tableHeaderGrid;
+        Grid.SetRow(tableHeaderBorder, 0);
+        tableGrid.Children.Add(tableHeaderBorder);
+
+        var listPanel = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
         var listScroll = new ScrollViewer
         {
             Content = listPanel,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Padding = new Thickness(0, 6, 6, 0)
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
         };
-        DockPanel.SetDock(top, Dock.Top);
-        DockPanel.SetDock(bottomBar, Dock.Bottom);
-        root.Children.Add(top);
-        root.Children.Add(bottomBar);
-        root.Children.Add(listScroll);
+        Grid.SetRow(listScroll, 1);
+        tableGrid.Children.Add(listScroll);
+        tableCard.Child = tableGrid;
+        Grid.SetRow(tableCard, 3);
+        root.Children.Add(tableCard);
 
         void RebuildActions()
         {
             listPanel.Children.Clear();
             var query = searchBox.Text.Trim().ToLowerInvariant();
+            var matchedCount = 0;
+
             foreach (var (category, defs) in CommandRegistry.GroupedByCategory())
             {
                 var filtered = defs.Where(d =>
@@ -540,31 +1118,75 @@ internal static class SettingsAndAboutDialogs
                     || d.IdString.ToLowerInvariant().Contains(query)
                     || (CommandShortcutService.Local.DisplayString(d.Id)?.ToLowerInvariant().Contains(query) ?? false)).ToList();
                 if (filtered.Count == 0) continue;
-                listPanel.Children.Add(new TextBlock
+                matchedCount += filtered.Count;
+
+                // 分组小标题行（紧凑且有层次，不喧宾夺主）
+                var catHeader = new Border
                 {
-                    Text = $"{category}（{filtered.Count} 项）",
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = new SolidColorBrush(Color.FromRgb(90, 96, 108)),
-                    Margin = new Thickness(0, 10, 0, 4)
-                });
+                    Background = WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xFA, 0xFB, 0xFD))),
+                    BorderBrush = WinUiTokens.DividerLineBrush,
+                    BorderThickness = new Thickness(0, 0, 0, 1),
+                    Padding = new Thickness(20, 6, 20, 6),
+                    Child = new TextBlock
+                    {
+                        Text = $"{category}（{filtered.Count}）",
+                        FontSize = 11.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = WinUiTokens.TextMutedBrush
+                    }
+                };
+                listPanel.Children.Add(catHeader);
+
                 foreach (var def in filtered)
                 {
-                    var row = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+                    var currentChord = CommandShortcutService.Local.Binding(def.Id);
+                    var rowBorder = new Border
+                    {
+                        Background = WinUiTokens.SurfaceBrush,
+                        BorderBrush = WinUiTokens.DividerLineBrush,
+                        BorderThickness = new Thickness(0, 0, 0, 1),
+                        Padding = new Thickness(20, 12, 16, 12)
+                    };
+                    var row = new Grid();
                     row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(76) });
+
+                    var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0) };
+                    var titleLine = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    titleLine.Children.Add(new TextBlock
+                    {
+                        Text = def.Title,
+                        FontSize = 13.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = WinUiTokens.TextPrimaryBrush,
+                        VerticalAlignment = VerticalAlignment.Center
+                    });
+                    if (def.RequiresDocument)
+                    {
+                        var needDoc = WinUiControls.MakeDocRequiredBadge();
+                        needDoc.Margin = new Thickness(8, 0, 0, 0);
+                        titleLine.Children.Add(needDoc);
+                    }
+                    info.Children.Add(titleLine);
                     info.Children.Add(new TextBlock
                     {
-                        Text = def.Title + (def.RequiresDocument ? "  （需打开文档）" : ""),
-                        FontSize = 12.5,
-                        FontWeight = FontWeights.Medium
+                        Text = def.Detail,
+                        FontSize = 11.5,
+                        Foreground = WinUiTokens.TextMutedBrush,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        Margin = new Thickness(0, 3, 0, 0)
                     });
-                    info.Children.Add(new TextBlock { Text = def.Detail, FontSize = 11, Foreground = Brushes.Gray, TextTrimming = TextTrimming.CharacterEllipsis });
+
                     ShortcutRecorderControl? recorder = null;
                     recorder = new ShortcutRecorderControl
                     {
-                        Chord = CommandShortcutService.Local.Binding(def.Id),
+                        Placeholder = "点击设置",
+                        ShowInlineClearButton = false,
+                        Chord = currentChord,
+                        HorizontalAlignment = HorizontalAlignment.Right,
                         VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(0, 0, 12, 0),
                         OnCommit = chord =>
                         {
                             var result = chord is null
@@ -585,18 +1207,54 @@ internal static class SettingsAndAboutDialogs
                             return result;
                         }
                     };
+
+                    UIElement actionCell;
+                    if (currentChord is not null)
+                    {
+                        var clearBtn = WinUiControls.MakeSecondaryButton("清除", (_, _) => recorder?.ClearShortcut(), radius: 7, padding: new Thickness(12, 5, 12, 5));
+                        clearBtn.FontSize = 12;
+                        clearBtn.HorizontalAlignment = HorizontalAlignment.Center;
+                        clearBtn.VerticalAlignment = VerticalAlignment.Center;
+                        actionCell = clearBtn;
+                    }
+                    else
+                    {
+                        actionCell = new TextBlock
+                        {
+                            Text = "—",
+                            FontSize = 13,
+                            Foreground = WinUiTokens.BorderStrongBrush,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                    }
+
                     Grid.SetColumn(info, 0);
                     Grid.SetColumn(recorder, 1);
+                    Grid.SetColumn(actionCell, 2);
                     row.Children.Add(info);
                     row.Children.Add(recorder);
-                    listPanel.Children.Add(row);
+                    row.Children.Add(actionCell);
+                    rowBorder.Child = row;
+                    listPanel.Children.Add(rowBorder);
                 }
             }
+
+            countText.Text = query.Length == 0 ? $"共 {CommandRegistry.All.Count} 项" : $"匹配 {matchedCount} / {CommandRegistry.All.Count} 项";
+
             if (listPanel.Children.Count == 0)
             {
-                listPanel.Children.Add(new TextBlock { Text = "没有匹配的功能", Foreground = Brushes.Gray, Margin = new Thickness(0, 20, 0, 0) });
+                listPanel.Children.Add(new TextBlock
+                {
+                    Text = "没有匹配的功能或快捷键",
+                    FontSize = 13,
+                    Foreground = WinUiTokens.TextMutedBrush,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(0, 36, 0, 36)
+                });
             }
         }
+
         static ShortcutMutationResult CommitClear(CommandId id)
         {
             CommandShortcutService.Local.ClearBinding(id);
@@ -607,7 +1265,6 @@ internal static class SettingsAndAboutDialogs
         CommandShortcutService.Local.Changed += OnServiceChanged;
         void OnServiceChanged()
         {
-            // 等录制控件结束当前按键处理后再重建列表，避免在事件回调中销毁正在使用的控件
             owner.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() =>
             {
                 RebuildActions();
@@ -653,11 +1310,12 @@ internal static class SettingsAndAboutDialogs
                 {
                     Width = 190,
                     Height = 190,
-                    Background = new SolidColorBrush(Color.FromRgb(235, 238, 242)),
+                    Background = WinUiTokens.SurfaceMutedBrush,
+                    CornerRadius = new CornerRadius(10),
                     Child = new TextBlock { Text = "未找到收款码资源", HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
                 });
             }
-            panel.Children.Add(new TextBlock { Text = label, HorizontalAlignment = HorizontalAlignment.Center, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+            panel.Children.Add(new TextBlock { Text = label, HorizontalAlignment = HorizontalAlignment.Center, FontWeight = FontWeights.SemiBold, Foreground = WinUiTokens.TextPrimaryBrush, Margin = new Thickness(0, 8, 0, 0) });
             grid.Children.Add(panel);
         }
 
@@ -675,25 +1333,16 @@ internal static class SettingsAndAboutDialogs
     public static void ShowChangelogWindow(Window owner)
     {
         var text = """
-v0.4.0 (2026-12-26) [双端功能齐平]
-• Windows 客户端与 macOS 全面功能齐平，补齐全部基础与高级交互能力
-• 左侧缩略图栏页间常驻仿 Adobe Acrobat 横线，支持把外部 PDF / 图片拖入缩略图栏或「组织」网格任意位置直接插页（Ctrl+Z 撤销 / Ctrl+S 保存）
-• 支持从缩略图栏或「组织」网格直接把单页或多选页面拖出到桌面、资源管理器、微信或浏览器快捷提取为独立 PDF，不改动原文档
-• 支持 Ctrl+单击加减选与 Shift+单击连续选中多页，侧栏多选保持阅读视图同步，右键与拖拽支持批量操作
-• 解除缩放上限并新增抓手平移：支持 5%–6400% 无级缩放（预设菜单 / Ctrl++ / Ctrl+- / Ctrl+0 / Ctrl+9 适合页面 / Ctrl 或 Alt + 滚轮指针居中缩放），支持抓手工具 / 空格键+拖动 / 鼠标中键拖动画布
-• 新增交互式「编辑 PDF 文字」（Ctrl+Shift+E）：自动提取页内文本与原字体，智能精确/近似匹配已安装 Windows 系统字体（完美匹配 / 近似匹配徽标），支持原地改字、添加文字框、字体/字号/B/I/颜色色板/背景遮盖与「清除旧字底稿」模式
+v1.4.1 (2026-12-29) [双端]
+• 彻底移除 AI 助手静默本地抽取式兜底，在线 API 默认直传 PDF 原件（免本地 OCR），修复引擎状态与上传确认同步
+• Windows 端统一视觉设计系统返工：全部 PDF 工具改为真正 4 列 1* 等宽等高网格、修复右侧裁切溢出与高对比度文本、按设计稿重构双栏设置与快捷键窗口
 
-v0.3.5 (2026-12-26) [双端功能齐平]
-• Windows 客户端全面对齐 macOS v0.3.5 全部 12 类核心与扩展能力
-• 支持侧边栏缩略图与「组织」多列网格视图直接拖拽调序、多选批量旋转/提取/删除
-• 全面引入「会话暂存编辑 + 25 步 Ctrl+Z 撤销 / Ctrl+Shift+Z 重做」，Ctrl+S 保存 / Ctrl+Shift+S 另存为
-• 新增阅读区左下角仿 Adobe 高对比度尺寸浮层（mm / 纸型方向 / pt / in / 页码 / 缩放）
-• 支持 F11 无边框原生全屏、4 列可滚动「更多」工具面板、拆分自选输出目录并自动打开资源管理器
-• 支持离线 OCR（Windows.Media.Ocr）、批注、水印、页眉页脚、书签、填表签章、加密解密、真涂黑、拍平、页面版面、导入/导出 Word、对比、修复、色彩、批量工作流与完整 gerbeepdf-cli.exe 命令行工具
-• 支持 HKCU 免管理员权限一键注册 4 项资源管理器右键菜单与 GitHub 自动更新下载
+v1.4.0 (2026-12-29) [双端]
+• 扩展支持 JPG / PNG / HEIC / HEIF / WebP / 多页 TIFF / BMP / GIF / ICO / AVIF / SVG 及 Office 文档拖入自动转 PDF
+• Windows 端界面视觉与克制动效系统重构
 
-v0.3.4 — v0.1.0
-• macOS 双架构客户端、Finder 扩展、25 项 PDF 离线工具与自动化流水线演进历史
+v1.3.2 — v0.1.0
+• 默认快捷键预设、Windows 默认打开方式自动设置与每周巡查、实时预览打印面板、双端全功能齐平与离线工具体系
 """;
         MoreAndEnhancementDialogs.ShowTextOutputDialog(owner, "更新日志", $"当前版本 v{GerbeeAppInfo.Version}", text);
     }
@@ -709,6 +1358,7 @@ v0.3.4 — v0.1.0
         {
             Text = $"当前版本 v{check.CurrentVersion} → 最新版本 v{check.LatestVersion} · {assetText}",
             FontWeight = FontWeights.SemiBold,
+            Foreground = WinUiTokens.TextPrimaryBrush,
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 8)
         };
@@ -718,7 +1368,7 @@ v0.3.4 — v0.1.0
             Height = 200,
             TextWrapping = TextWrapping.Wrap,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Background = Brushes.White,
+            Background = WinUiTokens.SurfaceBrush,
             Text = string.IsNullOrWhiteSpace(check.ReleaseNotes) ? "(无更新说明)" : check.ReleaseNotes
         };
         var progress = new ProgressBar { Height = 6, Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed };
@@ -766,7 +1416,7 @@ v0.3.4 — v0.1.0
         statusText.Text = $"正在下载 {asset.Name}…";
         try
         {
-            var dlDir = Path.Combine(Path.GetTempPath(), "GerbeePDF-Updates");
+            var dlDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "GerbeePDF-Updates");
             var saved = await UpdateCheckerService.DownloadAssetAsync(asset, dlDir, p =>
                 win.Dispatcher.BeginInvoke(() =>
                 {
