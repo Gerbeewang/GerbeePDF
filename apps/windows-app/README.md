@@ -60,9 +60,8 @@
 - **版本号来源**：根目录 `VERSION`（`X.Y.Z`）由 `Directory.Build.props` 与 `packaging/windows/build.ps1` 编译期自动读取；CI 强校验其与 macOS `GerbeePDFInfo.swift` 及 Git Tag（`vX.Y.Z`）一致。
 - **统一 GitHub Release 产物**（推 `v*` Tag 时由 [`build-release.yml`](../../.github/workflows/build-release.yml) 汇总发布到同一 Release）：
   - `GerbeePDF-macOS-Universal.dmg`
-  - `GerbeePDF-Windows-x64-Setup.exe`
-  - `GerbeePDF-Windows-x64-Portable.zip`（内置 `.portable` 标记文件）
-  - `SHA256SUMS.txt`（统一覆盖上述 3 个安装包）
+  - `GerbeePDF-Windows-x64-Setup.exe`（不再打包 `Portable.zip`，所有 Windows 用户统一安装）
+  - `SHA256SUMS.txt`（统一覆盖上述 2 个安装包）
 - **更新资产白名单隔离**（见 `UpdateAssetSelector.cs`）：
   - 安装版仅匹配 `Windows` + `x64` + `Setup*.exe`；
   - 便携版（检测到程序目录存在 `.portable`）仅匹配 `Windows` + `x64` + `Portable*.zip`；
@@ -78,7 +77,7 @@
 # 运行单元测试与核心引擎冒烟（PDFsharp + PdfPig + PDFium + OCR 可用性）
 dotnet test apps/windows-app/GerbeePDF.Windows.sln -c Release
 
-# 一键测试 + 自包含发布 + 生成 Setup.exe & Portable.zip
+# 一键测试 + 自包含发布 + 生成 Setup.exe
 pwsh -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build.ps1
 ```
 

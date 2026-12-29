@@ -65,7 +65,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build Windows x64 (.exe + Portable .zip)
+    name: Build Windows x64 (.exe)
     needs: verify-sync
     runs-on: windows-latest
     steps:
@@ -96,9 +96,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: GerbeePDF-Windows-x64
-          path: |
-            dist/GerbeePDF-Windows-x64-Setup.exe
-            dist/GerbeePDF-Windows-x64-Portable.zip
+          path: dist/GerbeePDF-Windows-x64-Setup.exe
           if-no-files-found: error
 
   release:
@@ -127,8 +125,7 @@ jobs:
           cd release-assets
           for f in \
             GerbeePDF-macOS-Universal.dmg \
-            GerbeePDF-Windows-x64-Setup.exe \
-            GerbeePDF-Windows-x64-Portable.zip; do
+            GerbeePDF-Windows-x64-Setup.exe; do
             if [ ! -s "$f" ]; then
               echo "ERROR: 缺少或为空的发布产物: $f" >&2
               ls -la >&2
@@ -137,8 +134,7 @@ jobs:
           done
           sha256sum \
             GerbeePDF-macOS-Universal.dmg \
-            GerbeePDF-Windows-x64-Setup.exe \
-            GerbeePDF-Windows-x64-Portable.zip > SHA256SUMS.txt
+            GerbeePDF-Windows-x64-Setup.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload unified release bundle artifact
@@ -181,7 +177,6 @@ jobs:
           files: |
             release-assets/GerbeePDF-macOS-Universal.dmg
             release-assets/GerbeePDF-Windows-x64-Setup.exe
-            release-assets/GerbeePDF-Windows-x64-Portable.zip
             release-assets/SHA256SUMS.txt
 
       - name: Create GitHub Release with auto notes fallback (tag push)
@@ -192,5 +187,4 @@ jobs:
           files: |
             release-assets/GerbeePDF-macOS-Universal.dmg
             release-assets/GerbeePDF-Windows-x64-Setup.exe
-            release-assets/GerbeePDF-Windows-x64-Portable.zip
             release-assets/SHA256SUMS.txt

@@ -5,7 +5,6 @@
 .DESCRIPTION
     产出：
       dist/GerbeePDF-Windows-x64-Setup.exe      Inno Setup 安装包
-      dist/GerbeePDF-Windows-x64-Portable.zip   绿色便携版（含 .portable 标记）
       dist/SHA256SUMS-windows.txt               Windows 产物校验值
 #>
 param(
@@ -102,8 +101,6 @@ $BuildRoot = Join-Path $Root 'build\windows'
 $DesktopStage = Join-Path $BuildRoot 'stage-desktop'
 $CliStage = Join-Path $BuildRoot 'stage-cli'
 $MergedStage = Join-Path $BuildRoot 'stage-x64'
-$PortableStage = Join-Path $BuildRoot 'portable-x64'
-$PortableZip = Join-Path $DistDir 'GerbeePDF-Windows-x64-Portable.zip'
 $SetupExe = Join-Path $DistDir 'GerbeePDF-Windows-x64-Setup.exe'
 $ShaFile = Join-Path $DistDir 'SHA256SUMS-windows.txt'
 
@@ -111,8 +108,8 @@ Write-Host "==> GerbeePDF v$Version Windows x64 构建开始"
 
 if (Test-Path -LiteralPath $BuildRoot) { Remove-Item -LiteralPath $BuildRoot -Recurse -Force }
 New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
-New-Item -ItemType Directory -Path $DesktopStage, $CliStage, $MergedStage, $PortableStage -Force | Out-Null
-Remove-Item -LiteralPath $PortableZip, $SetupExe, $ShaFile -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Path $DesktopStage, $CliStage, $MergedStage -Force | Out-Null
+Remove-Item -LiteralPath $SetupExe, $ShaFile -Force -ErrorAction SilentlyContinue
 
 # 1. 还原与测试
 Write-Host "==> dotnet restore"
@@ -217,24 +214,7 @@ if ($cliOut -notmatch [regex]::Escape($Version)) {
 Invoke-AuthenticodeSignIfConfigured -FilePath $MainExe
 Invoke-AuthenticodeSignIfConfigured -FilePath $CliExe
 
-# 6. 打包绿色便携版 ZIP（带 .portable 标记，供 UpdateChecker 识别便携版）
-Write-Host "==> 生成绿色便携版: $PortableZip"
-Copy-Item -Path (Join-Path $MergedStage '*') -Destination $PortableStage -Recurse -Force
-Copy-Item -LiteralPath (Join-Path $Root 'LICENSE') -Destination (Join-Path $PortableStage 'LICENSE.txt') -Force
-Copy-Item -LiteralPath (Join-Path $Root 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $PortableStage 'THIRD_PARTY_NOTICES.md') -Force
-Set-Content -LiteralPath (Join-Path $PortableStage '.portable') -Value "GerbeePDF Portable Mode Marker`n" -Encoding UTF8
-Set-Content -LiteralPath (Join-Path $PortableStage '使用说明.txt') -Value @"
-GerbeePDF v$Version (Windows x64 便携版 / Portable)
-
-1. 解压后直接双击 GerbeePDF.exe 即可使用，无需安装。
-2. 同目录下的 .portable 文件用于标识便携模式（检查更新时将只匹配 Portable.zip）。
-3. 命令行工具为同目录下的 gerbeepdf-cli.exe。
-4. 所有处理均在本地离线完成，无云端、无账号、无上传。
-"@ -Encoding UTF8
-
-Compress-Archive -Path (Join-Path $PortableStage '*') -DestinationPath $PortableZip -CompressionLevel Optimal -Force
-
-# 7. 使用 Inno Setup 6 生成安装版 Setup.exe
+# 6. 使用 Inno Setup 6 生成安装版 Setup.exe
 Write-Host "==> 生成安装包: $SetupExe"
 $Iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
 if ($Iscc) {
@@ -261,15 +241,14 @@ if (-not (Test-Path -LiteralPath $SetupExe)) {
 
 Invoke-AuthenticodeSignIfConfigured -FilePath $SetupExe
 
-# 8. 生成 Windows 校验清单（与 Linux sha256sum / macOS shasum -a 256 同格式）
+# 7. 生成 Windows 校验清单（与 Linux sha256sum / macOS shasum -a 256 同格式）
 Write-Host "==> 生成 SHA256SUMS-windows.txt"
-$lines = foreach ($artifact in @($SetupExe, $PortableZip)) {
+[string[]]$lines = @(foreach ($artifact in @($SetupExe)) {
     $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
     "{0}  {1}" -f $hash, (Split-Path -Leaf $artifact)
-}
+})
 [System.IO.File]::WriteAllLines($ShaFile, $lines, [System.Text.UTF8Encoding]::new($false))
 Get-Content -LiteralPath $ShaFile
 
 Write-Host "==> 完成 Windows x64 构建:"
 Write-Host "    Setup   : $SetupExe"
-Write-Host "    Portable: $PortableZip"

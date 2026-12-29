@@ -15,8 +15,7 @@ pwsh -File packaging/windows/build.ps1
 
 产出位于 `dist/`：
 
-- `dist/GerbeePDF-Windows-x64-Setup.exe`：Inno Setup 6 安装包（默认免管理员权限按用户安装，可选管理员安装，支持 PDF 右键菜单与干净卸载）
-- `dist/GerbeePDF-Windows-x64-Portable.zip`：绿色便携版（内置 `.portable` 标记，应用内检查更新将严格匹配便携版）
+- `dist/GerbeePDF-Windows-x64-Setup.exe`：Inno Setup 6 安装包（默认免管理员权限按用户安装，可选管理员安装，支持 PDF 右键菜单与干净卸载；不再打包 `Portable.zip`）
 - `dist/SHA256SUMS-windows.txt`：本地校验清单（正式 GitHub Release 由 CI `release` Job 生成覆盖双端的统一 `SHA256SUMS.txt`）
 
 ## Authenticode 代码签名钩子（预留）
