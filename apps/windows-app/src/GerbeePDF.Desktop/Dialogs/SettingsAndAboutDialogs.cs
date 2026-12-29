@@ -15,6 +15,9 @@ namespace GerbeePDF.Desktop.Dialogs;
 
 public sealed class AppUserPreferences
 {
+    /// <summary>多窗口共享偏好单例，保证任意窗口修改设置后所有窗口同步生效（W-22）。</summary>
+    public static AppUserPreferences Shared { get; } = new();
+
     public double DefaultExportDpi { get; set; } = 150;
     public double DefaultZoom { get; set; } = 1.0;
 
@@ -62,27 +65,32 @@ internal static class SettingsAndAboutDialogs
         genPanel.Children.Add(aiSettingsBtn);
         tabs.Items.Add(new TabItem { Header = "通用", Content = genPanel });
 
-        // Tab 2: 资源管理器右键菜单
+        // Tab 2: 资源管理器右键菜单与默认打开方式
         var shellPanel = new StackPanel { Margin = new Thickness(16) };
         var statusBadge = new TextBlock { FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap };
         void RefreshShellStatus()
         {
             var ok = ExplorerContextMenuService.IsRegistered();
-            statusBadge.Text = ok
-                ? $"状态：已启用（HKCU 当前用户作用域，无需管理员权限）\n命令：{ExplorerContextMenuService.GetRegisteredExePath()}"
-                : "状态：未启用（点击下方按钮可一键注册 4 项右键菜单）";
-            statusBadge.Foreground = ok ? new SolidColorBrush(Color.FromRgb(20, 120, 50)) : Brushes.DarkOrange;
+            var defOk = ExplorerContextMenuService.IsDefaultAppRegistered();
+            var menuLine = ok
+                ? $"右键菜单：已启用（HKCU 免管理员）\n命令：{ExplorerContextMenuService.GetRegisteredExePath()}"
+                : "右键菜单：未启用（点击下方按钮可一键注册 4 项右键菜单）";
+            var defLine = defOk
+                ? "默认打开方式：已向 Windows 注册（可在「设置 → 默认应用」与「打开方式」中找到 GerbeePDF）"
+                : "默认打开方式：未注册（点击下方按钮注册，即可在 Windows「默认应用」中找到 GerbeePDF）";
+            statusBadge.Text = menuLine + "\n" + defLine;
+            statusBadge.Foreground = (ok && defOk) ? new SolidColorBrush(Color.FromRgb(20, 120, 50)) : Brushes.DarkOrange;
         }
         RefreshShellStatus();
 
-        var regBtn = DialogHelpers.MakePrimaryButton("一键启用 / 更新右键菜单", (_, _) =>
+        var regBtn = DialogHelpers.MakePrimaryButton("一键启用 / 更新右键与默认打开方式", (_, _) =>
         {
             try
             {
                 var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
                 ExplorerContextMenuService.Register(exe);
                 RefreshShellStatus();
-                MessageBox.Show(win, "已注册 4 项资源管理器右键菜单（用 GerbeePDF 打开、快速合并、压缩 PDF、导出图片）。", "成功", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(win, "已注册 4 项资源管理器右键菜单与 Windows 默认应用（.pdf 打开方式），现在可在系统「默认应用」或右键「打开方式」中选择 GerbeePDF。", "成功", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             catch (Exception ex)
             {
@@ -90,6 +98,22 @@ internal static class SettingsAndAboutDialogs
             }
         });
         regBtn.Margin = new Thickness(0, 8, 8, 8);
+
+        var openDefaultAppsBtn = DialogHelpers.MakeSecondaryButton("打开 Windows 默认应用设置…", (_, _) =>
+        {
+            try
+            {
+                var exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "GerbeePDF.exe");
+                ExplorerContextMenuService.EnsureDefaultAppRegistered(exe);
+                RefreshShellStatus();
+                Process.Start(new ProcessStartInfo("ms-settings:defaultapps") { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(win, $"打开系统设置失败：{ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        });
+        openDefaultAppsBtn.Margin = new Thickness(0, 8, 8, 8);
 
         var unregBtn = DialogHelpers.MakeSecondaryButton("移除右键菜单", (_, _) =>
         {
@@ -106,21 +130,22 @@ internal static class SettingsAndAboutDialogs
         });
         unregBtn.Margin = new Thickness(0, 8, 0, 8);
 
-        var shellBtns = new StackPanel { Orientation = Orientation.Horizontal };
+        var shellBtns = new WrapPanel();
         shellBtns.Children.Add(regBtn);
+        shellBtns.Children.Add(openDefaultAppsBtn);
         shellBtns.Children.Add(unregBtn);
 
         shellPanel.Children.Add(statusBadge);
         shellPanel.Children.Add(new TextBlock
         {
-            Text = "启用后，在文件资源管理器右键 PDF 或图片文件可直接使用：\n• 用 GerbeePDF 打开\n• GerbeePDF：快速合并为 PDF\n• GerbeePDF：压缩 PDF\n• GerbeePDF：导出为图片",
+            Text = "启用后：\n• 可在 Windows「设置 → 默认应用 → .pdf」或右键「打开方式」中选择 GerbeePDF 为默认 PDF 阅读器\n• 文件资源管理器右键 PDF / 图片可直接使用：用 GerbeePDF 打开、快速合并为 PDF、压缩 PDF、导出为图片",
             TextWrapping = TextWrapping.Wrap,
             Foreground = Brushes.DimGray,
             LineHeight = 20,
             Margin = new Thickness(0, 4, 0, 6)
         });
         shellPanel.Children.Add(shellBtns);
-        tabs.Items.Add(new TabItem { Header = "资源管理器右键菜单", Content = shellPanel });
+        tabs.Items.Add(new TabItem { Header = "右键与默认应用", Content = shellPanel });
 
         // Tab 3: 更新
         var updPanel = new StackPanel { Margin = new Thickness(16) };
@@ -273,7 +298,7 @@ internal static class SettingsAndAboutDialogs
                     if (answer == MessageBoxResult.Yes)
                         result = CommandShortcutService.Local.SetBossKey(chord, replaceConflicts: true);
                     else
-                        return ShortcutMutationResult.Ok();
+                        return result;
                 }
                 if (result.Status == ShortcutMutationStatus.Success)
                 {
@@ -286,10 +311,7 @@ internal static class SettingsAndAboutDialogs
         void RefreshBossStatus()
         {
             if (bossRecorder is not null) bossRecorder.Chord = CommandShortcutService.Local.BossKey;
-            // 通过主窗口查看注册状态（失败原因）
-            var status = (owner as MainWindow)?.BossKeyStatusMessage
-                         ?? (System.Windows.Application.Current?.MainWindow as MainWindow)?.BossKeyStatusMessage;
-            bossStatus.Text = status ?? "";
+            bossStatus.Text = BossKeyCoordinator.Shared.StatusMessage ?? "";
         }
         RefreshBossStatus();
         top.Children.Add(bossHeader);
@@ -397,7 +419,7 @@ internal static class SettingsAndAboutDialogs
                                 if (answer == MessageBoxResult.Yes)
                                     result = CommandShortcutService.Local.SetBinding(chord, def.Id, replaceConflicts: true);
                                 else
-                                    return ShortcutMutationResult.Ok();
+                                    return result;
                             }
                             if (result.Status == ShortcutMutationStatus.Success && recorder is not null)
                                 recorder.Chord = CommandShortcutService.Local.Binding(def.Id);

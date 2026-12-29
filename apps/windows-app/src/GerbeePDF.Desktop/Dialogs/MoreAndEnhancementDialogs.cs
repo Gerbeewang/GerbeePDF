@@ -145,7 +145,6 @@ internal static class MoreAndEnhancementDialogs
 
         var windowsOnly = new[]
         {
-            (Label: "批量重命名", Action: MoreToolAction.RenameByContent, NeedsDoc: false),
             (Label: "外观与暗黑模式", Action: MoreToolAction.Appearance, NeedsDoc: false),
             (Label: "批量工作流（高级）", Action: MoreToolAction.BatchWorkflowV1, NeedsDoc: false),
             (Label: "诊断与修复 PDF", Action: MoreToolAction.RepairV1, NeedsDoc: false),

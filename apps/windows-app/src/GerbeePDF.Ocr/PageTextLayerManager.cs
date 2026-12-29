@@ -7,7 +7,7 @@ using Windows.Media.Ocr;
 
 namespace GerbeePDF.Ocr;
 
-/// <summary>文本选择层的文档级状态快照（供状态栏展示）。</summary>
+/// <summary>文本选择层的文档级状态快照（供状态栏展示；带 Generation 防跨切标签旧回调覆盖，W-08）。</summary>
 public sealed record PageTextLayerState(
     bool HasDocument,
     int TotalPages,
@@ -15,7 +15,8 @@ public sealed record PageTextLayerState(
     int OcrDonePages,
     bool OcrUnavailable,
     string? OcrUnavailableReason,
-    bool IsComplete);
+    bool IsComplete,
+    int Generation = 0);
 
 /// <summary>
 /// 文档级页面文本布局管理器：
@@ -40,6 +41,7 @@ public sealed class PageTextLayerManager : IDisposable
     private readonly Task _worker;
 
     private CancellationTokenSource _cts = new();
+    private readonly List<CancellationTokenSource> _retiredCts = new();
     private int _generation;
     private bool _disposed;
 
@@ -77,6 +79,12 @@ public sealed class PageTextLayerManager : IDisposable
         get { lock (_sync) return _pageCount; }
     }
 
+    /// <summary>当前文档代际编号，用于 UI 过滤切标签/切文档前的过时异步回调（W-08）。</summary>
+    public int Generation
+    {
+        get { lock (_sync) return _generation; }
+    }
+
     public PageTextLayout? TryGetLayout(int pageIndex)
     {
         lock (_sync)
@@ -101,33 +109,56 @@ public sealed class PageTextLayerManager : IDisposable
         }
     }
 
-    /// <summary>切换/重新加载文档：取消旧任务、清空缓存并自动入队全部页面（当前页优先）。</summary>
-    public void ResetDocument(string path, string? password, int pageCount, int currentPage, bool autoOcr)
+    /// <summary>切换/重新加载文档：取消旧任务、可选回填标签级缓存布局，仅对缺失页面入队（W-08）。</summary>
+    public void ResetDocument(
+        string path,
+        string? password,
+        int pageCount,
+        int currentPage,
+        bool autoOcr,
+        IReadOnlyDictionary<int, PageTextLayout>? cachedLayouts = null)
     {
         // 只记录路径，文件字节在后台线程按需读取，避免大文档阻塞 UI 线程
-        ResetCore(null, File.Exists(path) ? path : null, password, pageCount, currentPage, autoOcr);
+        ResetCore(null, File.Exists(path) ? path : null, password, pageCount, currentPage, autoOcr, cachedLayouts);
     }
 
     /// <summary>以内存字节重置文档（测试/会话快照直接复用）。</summary>
     public void ResetDocument(byte[] pdfBytes, string? password, int pageCount, int currentPage, bool autoOcr)
     {
-        ResetCore(pdfBytes, null, password, pageCount, currentPage, autoOcr);
+        ResetCore(pdfBytes, null, password, pageCount, currentPage, autoOcr, null);
     }
 
     /// <summary>关闭文档：取消后台任务并清空缓存。</summary>
     public void CloseDocument()
     {
-        ResetCore(null, null, null, 0, 0, false);
+        ResetCore(null, null, null, 0, 0, false, null);
     }
 
-    private void ResetCore(byte[]? bytes, string? path, string? password, int pageCount, int currentPage, bool autoOcr)
+    private void ResetCore(
+        byte[]? bytes,
+        string? path,
+        string? password,
+        int pageCount,
+        int currentPage,
+        bool autoOcr,
+        IReadOnlyDictionary<int, PageTextLayout>? cachedLayouts)
     {
         PageTextLayerState state;
         lock (_sync)
         {
             _generation++;
-            try { _cts.Cancel(); } catch { }
+            var oldCts = _cts;
             _cts = new CancellationTokenSource();
+            try { oldCts.Cancel(); } catch { }
+            // 若当前无任务在跑，立即释放旧 CTS；否则交由 worker 完成当前迭代后统一 Dispose（W-08）
+            if (_inFlight.Count == 0)
+            {
+                try { oldCts.Dispose(); } catch { }
+            }
+            else
+            {
+                _retiredCts.Add(oldCts);
+            }
             _layouts.Clear();
             _pending.Clear();
             _inFlight.Clear();
@@ -145,8 +176,24 @@ public sealed class PageTextLayerManager : IDisposable
 
             if (_hasDocument && _pageCount > 0)
             {
+                if (cachedLayouts is not null)
+                {
+                    foreach (var (idx, cached) in cachedLayouts)
+                    {
+                        if (idx >= 0 && idx < _pageCount)
+                        {
+                            _layouts[idx] = cached;
+                            if (cached.Source == PageTextSource.Ocr)
+                            {
+                                _ocrDonePages++;
+                                _ocrAttempted.Add(idx);
+                            }
+                        }
+                    }
+                }
                 for (var i = 0; i < _pageCount; i++)
                 {
+                    if (_layouts.ContainsKey(i)) continue;
                     // autoOcr=false 时仍入队但不允许 OCR（只提取 PDF 文本层，滚动/点选立即可选）
                     _pending[i] = autoOcr;
                 }
@@ -180,6 +227,8 @@ public sealed class PageTextLayerManager : IDisposable
             if (_inFlight.Contains(pageIndex) || _pending.ContainsKey(pageIndex)) return;
             if (_layouts.TryGetValue(pageIndex, out var existing))
             {
+                // Auto-OCR 关闭时若已提取过（哪怕是扫描页 None），绝不重复入队（W-07）
+                if (!allowOcr) return;
                 if (existing.Source != PageTextSource.None && existing.Source != PageTextSource.Failed) return;
                 // 已尝试过 OCR（无结果/失败）或语言包缺失：不再自动重试，避免悬停/拖动时反复排队
                 if (_ocrAttempted.Contains(pageIndex) || _ocrUnavailable) return;
@@ -277,9 +326,15 @@ public sealed class PageTextLayerManager : IDisposable
 
             PageTextLayerState? state = null;
             var published = false;
+            List<CancellationTokenSource>? toDispose = null;
             lock (_sync)
             {
                 if (gen == _generation) _inFlight.Remove(page);
+                if (_inFlight.Count == 0 && _retiredCts.Count > 0)
+                {
+                    toDispose = new List<CancellationTokenSource>(_retiredCts);
+                    _retiredCts.Clear();
+                }
                 if (!_disposed && gen == _generation && !ct.IsCancellationRequested && result is not null)
                 {
                     _layouts[page] = result;
@@ -289,8 +344,20 @@ public sealed class PageTextLayerManager : IDisposable
                         _ocrAttempted.Add(page);
                     }
                     published = true;
+                    // 全页提取完毕且保留了磁盘路径时释放内存副本，避免多标签大文档长期驻留内存（W-08）
+                    if (_pending.Count == 0 && _inFlight.Count == 0 && _layouts.Count >= _pageCount && _pendingPath is not null)
+                    {
+                        _pdfBytes = null;
+                    }
                 }
                 state = BuildStateLocked();
+            }
+            if (toDispose is not null)
+            {
+                foreach (var old in toDispose)
+                {
+                    try { old.Dispose(); } catch { }
+                }
             }
 
             if (published && result is not null)
@@ -511,7 +578,8 @@ public sealed class PageTextLayerManager : IDisposable
             _ocrDonePages,
             _ocrUnavailable,
             _ocrUnavailableReason,
-            complete);
+            complete,
+            _generation);
     }
 
     private void RaiseState(PageTextLayerState? state)
@@ -522,12 +590,17 @@ public sealed class PageTextLayerManager : IDisposable
 
     public void Dispose()
     {
+        CancellationTokenSource? activeCts;
+        List<CancellationTokenSource> retired;
         lock (_sync)
         {
             if (_disposed) return;
             _disposed = true;
             _generation++;
-            try { _cts.Cancel(); } catch { }
+            activeCts = _cts;
+            retired = new List<CancellationTokenSource>(_retiredCts);
+            _retiredCts.Clear();
+            try { activeCts.Cancel(); } catch { }
             _layouts.Clear();
             _pending.Clear();
             _inFlight.Clear();
@@ -539,6 +612,12 @@ public sealed class PageTextLayerManager : IDisposable
             _pendingPath = null;
         }
         try { _wake.Release(); } catch { }
+        try { _worker.Wait(TimeSpan.FromMilliseconds(300)); } catch { }
+        try { activeCts.Dispose(); } catch { }
+        foreach (var old in retired)
+        {
+            try { old.Dispose(); } catch { }
+        }
         try { _wake.Dispose(); } catch { }
     }
 }

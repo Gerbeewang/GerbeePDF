@@ -40,6 +40,9 @@ public sealed class DocumentTab : INotifyPropertyChanged, IDisposable
     public Dictionary<int, IReadOnlyList<EditableTextBlock>> TextEditDraft { get; set; } = new();
     public double TextEditorZoom { get; set; } = 1.25;
     public bool RemoveUnderlyingTextDraft { get; set; }
+    /// <summary>标签级轻量文本/OCR 选择层缓存，切换标签再切回时无需重新 OCR（W-08）。</summary>
+    public Dictionary<int, TextSelection.PageTextLayout> CachedTextLayouts { get; set; } = new();
+    public bool HasUnappliedTextDraft => TextEditDraft.Values.Any(list => list.Any(b => b.IsModified));
 
     public int CurrentPageIndex
     {
@@ -119,7 +122,7 @@ public sealed class DocumentTab : INotifyPropertyChanged, IDisposable
     public WorkspaceViewModel? Owner { get; internal set; }
 
     public string Title => string.IsNullOrWhiteSpace(Session.DisplayFileName) ? "未命名" : Session.DisplayFileName;
-    public bool IsDirty => Session.HasUnsavedChanges;
+    public bool IsDirty => Session.HasUnsavedChanges || HasUnappliedTextDraft;
     public bool HasDocument => Session.HasDocument;
 
     /// <summary>文档状态变化后由 MainWindow 调用，通知标题/脏标记/关闭按钮刷新。</summary>
@@ -140,6 +143,7 @@ public sealed class DocumentTab : INotifyPropertyChanged, IDisposable
         }
         DragExtractTempDirs.Clear();
         TextEditDraft.Clear();
+        CachedTextLayouts.Clear();
         SelectedPages.Clear();
     }
 

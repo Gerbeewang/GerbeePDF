@@ -259,4 +259,36 @@ final class ShortcutTests: XCTestCase {
         XCTAssertTrue(store.bindings.isEmpty)
         XCTAssertNil(store.bossKey)
     }
+
+    func testTabFixedShortcutsAreReservedOnMac() {
+        let store = CommandShortcutStore()
+        for chord in [
+            CommandShortcut(token: "T", modifiers: [.command])!,
+            CommandShortcut(token: "Tab", modifiers: [.control])!,
+            CommandShortcut(token: "Tab", modifiers: [.control, .shift])!
+        ] {
+            if case .invalid(let reason) = store.setBinding(chord, for: .fileMerge) {
+                XCTAssertTrue(reason.contains("固定键位"), "应提示固定键位：\(reason)")
+            } else {
+                XCTFail("\(chord.displayString) 应被拒绝为应用固定键位")
+            }
+        }
+    }
+
+    func testRestoreSnapshotRollsBackFailedBossKeyChange() {
+        let store = CommandShortcutStore()
+        let oldBoss = CommandShortcut(token: "H", modifiers: [.control, .option])!
+        let oldSave = CommandShortcut(token: "S", modifiers: [.command])!
+        XCTAssertEqual(store.setBossKey(oldBoss), .success)
+        XCTAssertEqual(store.setBinding(oldSave, for: .fileSave), .success)
+
+        let snap = store.snapshot
+        let candidate = CommandShortcut(token: "K", modifiers: [.control, .option])!
+        XCTAssertEqual(store.setBossKey(candidate), .success)
+        XCTAssertEqual(store.bossKey, candidate)
+
+        store.restoreSnapshot(snap)
+        XCTAssertEqual(store.bossKey, oldBoss)
+        XCTAssertEqual(store.binding(for: .fileSave), oldSave)
+    }
 }

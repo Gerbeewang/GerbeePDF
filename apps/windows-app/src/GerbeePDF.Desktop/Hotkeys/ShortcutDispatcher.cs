@@ -32,28 +32,30 @@ public sealed class ShortcutDispatcher
     public bool TryHandleKeyDown(KeyEventArgs e)
     {
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
-        // 系统交互键：不参与用户快捷键查表（F11 全屏 / Esc / F3 / Space 由 MainWindow 顶层保留）
-        if (key is Key.F11 or Key.Escape or Key.F3 or Key.Space or Key.LeftCtrl or Key.RightCtrl
-            or Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin)
+        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt
+            or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin)
             return false;
 
         var mods = CurrentModifiers();
+        var hasCtrlOrAlt = (mods & (ShortcutModifiers.Control | ShortcutModifiers.Alt)) != ShortcutModifiers.None;
+        // 仅无 Ctrl/Alt 修饰时跳过顶层固定阅读交互键（W-04：允许 Ctrl+F3 / Ctrl+Space 等自定义组合）
+        if (!hasCtrlOrAlt && key is Key.F11 or Key.Escape or Key.F3 or Key.Space)
+            return false;
+
         var vk = KeyInterop.VirtualKeyFromKey(key);
         var chord = KeyCatalog.FromVirtualKey(vk, mods);
         if (chord is null) return false;
         var action = CommandShortcutService.Local.ActionFor(chord);
         if (action is null) return false;
 
-        var inTextInput = Keyboard.FocusedElement is TextBoxBase;
+        var inTextInput = Keyboard.FocusedElement is TextBoxBase or PasswordBox;
         if (inTextInput)
         {
-            // 文本框内：标准编辑键优先文本编辑（不触发功能动作，交给 TextBox 默认处理）
+            // 文本框/密码框内：标准编辑键优先文本编辑（交给控件默认处理）
             if (IsStandardTextEditingChord(chord)) return false;
-            // 无 Ctrl/Alt 的组合（仅 Shift 或功能键）也放行文本输入
-            if ((mods & (ShortcutModifiers.Control | ShortcutModifiers.Alt)) == ShortcutModifiers.None) return false;
-            // 已绑定的功能组合在文本输入焦点下吞掉，不误触发动作
-            e.Handled = true;
-            return true;
+            // 无 Ctrl/Alt 的组合（普通字符、仅 Shift 或 F1-F12）放行文本输入
+            if (!hasCtrlOrAlt) return false;
+            // 带 Ctrl/Alt 的非编辑功能键：允许执行（与注释和用户预期一致，W-14）
         }
 
         var def = CommandRegistry.Definition(action.Value);

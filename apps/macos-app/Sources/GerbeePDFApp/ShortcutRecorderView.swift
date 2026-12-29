@@ -4,7 +4,7 @@ import SwiftUI
 import AppKit
 import PDFCoreKit
 
-/// 全局录制状态：录制期间快捷键中心不拦截按键（录制控件自己消费）。
+/// 全局录制状态：录制期间快捷键中心不拦截按键并暂停老板键（M-07）。
 @MainActor
 final class ShortcutRecorderState {
     static let shared = ShortcutRecorderState()
@@ -12,23 +12,43 @@ final class ShortcutRecorderState {
     private(set) var isRecording = false
     /// 当前正在录制的控件 ID（避免多个录制控件同时录制）。
     private(set) var activeToken: UUID?
+    /// 被其他录制控件抢占或强制结束时通知前一个控件清理 NSEvent monitor。
+    private var onInterrupted: (() -> Void)?
 
-    func begin(_ token: UUID) {
+    func begin(_ token: UUID, onInterrupted: @escaping () -> Void) {
+        if let prev = self.onInterrupted, activeToken != token {
+            self.onInterrupted = nil
+            prev()
+        }
+        let wasRecording = isRecording
         isRecording = true
         activeToken = token
+        self.onInterrupted = onInterrupted
+        if !wasRecording {
+            ShortcutCenter.shared.pauseBossKeyForRecording()
+        }
     }
 
     func end(_ token: UUID) {
         if activeToken == token {
             isRecording = false
             activeToken = nil
+            onInterrupted = nil
+            ShortcutCenter.shared.resumeBossKeyAfterRecording()
         }
     }
 
     /// 强制结束（设置页关闭等）。
     func forceEnd() {
+        let wasRecording = isRecording
+        let prev = onInterrupted
         isRecording = false
         activeToken = nil
+        onInterrupted = nil
+        prev?()
+        if wasRecording {
+            ShortcutCenter.shared.resumeBossKeyAfterRecording()
+        }
     }
 }
 
@@ -98,7 +118,8 @@ struct ShortcutRecorderButton: View {
                 Text("Esc 取消 · ⌫ 清除")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-            } else if let message {
+            }
+            if let message {
                 Text(message)
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -117,7 +138,9 @@ struct ShortcutRecorderButton: View {
         isRecording = true
         let myToken = UUID()
         token = myToken
-        ShortcutRecorderState.shared.begin(myToken)
+        ShortcutRecorderState.shared.begin(myToken) {
+            stopRecording(forceLocalOnly: true)
+        }
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             MainActor.assumeIsolated {
@@ -128,7 +151,7 @@ struct ShortcutRecorderButton: View {
         mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
             MainActor.assumeIsolated {
                 guard ShortcutRecorderState.shared.activeToken == myToken else { return event }
-                if let anchor = anchorView, let window = anchor.window {
+                if let anchor = anchorView, let window = anchor.window, event.window === window {
                     let point = anchor.convert(event.locationInWindow, from: nil)
                     if anchor.bounds.contains(point) { return event }
                 }
@@ -138,10 +161,12 @@ struct ShortcutRecorderButton: View {
         }
     }
 
-    private func stopRecording(myToken: UUID? = nil) {
-        if let myToken, ShortcutRecorderState.shared.activeToken != myToken { return }
-        if isRecording || ShortcutRecorderState.shared.isRecording {
-            ShortcutRecorderState.shared.end(token)
+    private func stopRecording(myToken: UUID? = nil, forceLocalOnly: Bool = false) {
+        if !forceLocalOnly {
+            if let myToken, ShortcutRecorderState.shared.activeToken != myToken { return }
+            if isRecording || ShortcutRecorderState.shared.activeToken == token {
+                ShortcutRecorderState.shared.end(token)
+            }
         }
         isRecording = false
         if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
@@ -155,8 +180,9 @@ struct ShortcutRecorderButton: View {
         let isReturnOrEnter = event.keyCode == 0x24 || event.keyCode == 0x4C
         _ = isReturnOrEnter
 
-        // Esc 取消录制（不保存）
+        // Esc 取消录制（不保存，同时清掉之前的校验错误提示）
         if keyCode == 0x35 && flags.intersection([.command, .control, .option]).isEmpty {
+            message = nil
             stopRecording(myToken: myToken)
             return nil
         }

@@ -16,9 +16,18 @@ public static class PrintService
 {
     public static bool PrintPdf(string pdfPath, string jobTitle, string? password = null, IReadOnlyList<int>? pageIndices = null)
     {
+        var pdfBytes = File.ReadAllBytes(pdfPath);
+        var total = PdfRenderService.GetPageCount(pdfBytes, password);
+        if (total <= 0)
+        {
+            return false;
+        }
+
         var dialog = new PrintDialog
         {
-            UserPageRangeEnabled = true
+            UserPageRangeEnabled = true,
+            MinPage = 1,
+            MaxPage = (uint)total
         };
 
         if (dialog.ShowDialog() != true)
@@ -26,8 +35,6 @@ public static class PrintService
             return false;
         }
 
-        var pdfBytes = File.ReadAllBytes(pdfPath);
-        var total = PdfRenderService.GetPageCount(pdfPath, password);
         List<int> indices;
 
         if (dialog.PageRangeSelection == PageRangeSelection.UserPages)

@@ -128,7 +128,7 @@ struct MergeSheet: View {
         let password = state.currentPassword
         dismiss()
         state.runTask("正在合并 \(inputs.count) 个文件…", onSuccess: { _ in
-            Task { @MainActor in state.open(url: output, password: password) }
+            Task { @MainActor in state.openInNewTab(url: output, password: password) }
         }) { progress in
             try PDFDocumentService.merge(inputs: inputs, outputURL: output, password: password, progress: progress)
             return "已合并为 \(output.lastPathComponent)（\(inputs.count) 个来源）"
@@ -929,13 +929,13 @@ struct MetadataSheet: View {
         }
     }
 
-    /// 快捷键 / 「更多」面板统一走「先关面板 + 延迟 0.35s 再执行」约定；需文档的动作检查上下文。
+    /// 快捷键 / 「更多」面板统一走「先关面板 + 延迟 0.35s 再执行」约定；使用捕获的源标签 state，避免延迟期间切标签串台（M-09）。
     private func openTool(_ def: CommandDefinition) {
         let st = state
         st.showMetadataSheet = false
         dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            _ = ShortcutCenter.shared.perform(def.id)
+            _ = ShortcutExecutor.perform(def.id, state: st)
         }
     }
 

@@ -140,8 +140,11 @@ public static class PdfRenderService
         }
 
         var bytes = File.ReadAllBytes(filePath);
-        return WithPdfiumDocument(bytes, password, fpdfview.FPDF_GetPageCount);
+        return GetPageCount(bytes, password);
     }
+
+    public static int GetPageCount(byte[] pdfBytes, string? password = null)
+        => WithPdfiumDocument(pdfBytes, password, fpdfview.FPDF_GetPageCount);
 
     public static PageDimensionInfo GetPageDimensions(string filePath, int pageIndex, string? password = null)
     {

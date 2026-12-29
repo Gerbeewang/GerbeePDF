@@ -3,6 +3,7 @@
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -34,7 +35,11 @@ public partial class MainWindow : FluentWindow
 {
     /// <summary>#30 多文档标签页：本窗口的标签集合与活动标签。</summary>
     public WorkspaceViewModel Workspace { get; } = new();
-    private readonly AppUserPreferences _prefs = new();
+    /// <summary>共享用户偏好单例，确保多窗口设置同步（W-22）。</summary>
+    private AppUserPreferences _prefs => AppUserPreferences.Shared;
+    /// <summary>当前界面实际展示中的标签，用于在切换标签前精准保存旧标签视图状态（W-02）。</summary>
+    private DocumentTab? _displayedTab;
+    private bool _isClosing;
 
     /// <summary>当前活动标签的文档会话（无标签时为回退空会话）。</summary>
     private DocumentSessionManager _session => Workspace.ActiveTab?.Session ?? _fallbackSession;
@@ -81,12 +86,9 @@ public partial class MainWindow : FluentWindow
         set { if (ActiveTab is not null) ActiveTab.SidebarVisible = value; }
     }
 
-    // #28 自定义快捷键 + 老板键
+    // #28 自定义快捷键 + 老板键（老板键由应用级 BossKeyCoordinator.Shared 单例托管，W-03）
     private readonly Hotkeys.ShortcutDispatcher _shortcutDispatcher;
-    private readonly Hotkeys.GlobalHotKeyManager _bossHotKey = new();
-    private readonly Hotkeys.WindowVisibilityController _visibility;
     private bool _shortcutInitialized;
-    private string? _bossKeyError;
     private bool _isBusy;
 
     // 抓手平移画布状态
@@ -124,6 +126,8 @@ public partial class MainWindow : FluentWindow
     // 渲染与搜索状态
     private CancellationTokenSource? _renderCts;
     private CancellationTokenSource? _thumbCts;
+    private CancellationTokenSource? _organizerCts;
+    private int _activeTextLayerGeneration;
     private readonly List<Border> _readerPageContainers = new();
     private readonly List<Canvas> _readerHighlightLayers = new();
     private readonly List<Image> _readerPageImages = new();
@@ -156,12 +160,11 @@ public partial class MainWindow : FluentWindow
     private readonly HashSet<int> _lastSelectionPages = new();
     private bool _selectAllRequested;
 
-    // 拖拽调序 / 拖出提取临时目录
+    // 拖拽调序 / 拖出提取临时目录（已按标签托管于 DocumentTab.DragExtractTempDirs，W-12）
     private Point _dragStartPoint;
     private int _dragCandidateIndex = -1;
     private bool _dragCollapseMultiOnClickUp;
     private bool _isDraggingPagesSession;
-    private readonly List<string> _dragExtractTempDirs = new();
 
     // 左下角仿 Adobe 尺寸浮层计时器
     private readonly DispatcherTimer _hudHideTimer;
@@ -220,11 +223,8 @@ public partial class MainWindow : FluentWindow
         RebuildTabStrip();
         UpdateChromeState();
 
-        // #28 自定义快捷键 + 老板键（初始化；老板键全局热键在 OnSourceInitialized 挂接）
-        _visibility = new Hotkeys.WindowVisibilityController(this);
+        // #28 自定义快捷键 + 老板键（老板键由应用级 BossKeyCoordinator.Shared 统一管理，W-03）
         _shortcutDispatcher = new Hotkeys.ShortcutDispatcher(this);
-        _bossHotKey.Pressed = () => _visibility.Toggle();
-        CommandShortcutService.Local.Changed += OnShortcutConfigChanged;
     }
 
     // MARK: - #30 多标签栏与标签切换
@@ -294,6 +294,7 @@ public partial class MainWindow : FluentWindow
 
             border.MouseLeftButtonDown += (_, ev) =>
             {
+                if (ev.OriginalSource is DependencyObject dep && IsVisualDescendantOf(dep, closeBtn)) return;
                 if (ev.ClickCount == 2)
                 {
                     DetachTabToNewWindow(tab);
@@ -302,6 +303,12 @@ public partial class MainWindow : FluentWindow
             };
             border.PreviewMouseLeftButtonDown += (_, ev) =>
             {
+                // 点击关闭按钮时不触发切换或拖拽候选（W-11）
+                if (ev.OriginalSource is DependencyObject dep && IsVisualDescendantOf(dep, closeBtn))
+                {
+                    _tabDragCandidate = null;
+                    return;
+                }
                 _tabDragStart = ev.GetPosition(null);
                 _tabDragCandidate = tab;
             };
@@ -329,6 +336,16 @@ public partial class MainWindow : FluentWindow
             TabItemsPanel.Children.Add(border);
         }
         BtnDetachTab.Content = "在新窗口打开";
+    }
+
+    private static bool IsVisualDescendantOf(DependencyObject? node, DependencyObject ancestor)
+    {
+        while (node is not null)
+        {
+            if (ReferenceEquals(node, ancestor)) return true;
+            node = VisualTreeHelper.GetParent(node);
+        }
+        return false;
     }
 
     private Point _tabDragStart;
@@ -377,24 +394,19 @@ public partial class MainWindow : FluentWindow
     private bool CloseTabWithConfirm(DocumentTab tab)
     {
         if (!ConfirmDiscardTab(tab)) return false;
-        // 若正在文字编辑该标签，先退出编辑态
+        var wasActive = ReferenceEquals(tab, ActiveTab);
+        // 仅当关闭的是当前活动标签时才重置共享的 TextEditorControl（W-10）
         if (tab.IsTextEditMode)
         {
-            TextEditorControl.ResetState();
+            if (wasActive) TextEditorControl.ResetState();
             tab.IsTextEditMode = false;
         }
-        var wasActive = ReferenceEquals(tab, ActiveTab);
+        if (ReferenceEquals(_displayedTab, tab)) _displayedTab = null;
         Workspace.Remove(tab);
         tab.Dispose();
-        if (wasActive) SwitchActiveTabView();
+        // Workspace.Remove 改变 ActiveTab 时已通过 OnActiveTabChanged 自动刷新；仅未触发变更时才补刷标签栏（W-12）
+        if (!wasActive) RebuildTabStrip();
         return true;
-    }
-
-    private void SwitchToTab(DocumentTab tab)
-    {
-        if (ReferenceEquals(tab, ActiveTab)) return;
-        CaptureActiveTabViewState();
-        Workspace.ActiveTab = tab;
     }
 
     private void OnActiveTabChanged()
@@ -402,10 +414,9 @@ public partial class MainWindow : FluentWindow
         RestoreTabView();
     }
 
-    /// <summary>切换到活动标签前：保存当前标签的视图状态与文字编辑草稿。</summary>
-    private void CaptureActiveTabViewState()
+    /// <summary>切换离开指定标签前：保存其文字编辑草稿、滚动偏移、搜索词与 OCR 选择层缓存（W-02/W-08）。</summary>
+    private void CaptureTabViewState(DocumentTab? old)
     {
-        var old = ActiveTab;
         if (old is null) return;
         if (old.IsTextEditMode && TextEditorControl.IsLoaded)
         {
@@ -419,19 +430,64 @@ public partial class MainWindow : FluentWindow
         if (old.HasDocument)
         {
             old.SearchText = SearchBox.Text;
+            if (_textLayerManager is not null && _textLayerManager.Generation == _activeTextLayerGeneration)
+            {
+                var snap = _textLayerManager.SnapshotLayouts();
+                if (snap.Count > 0)
+                {
+                    old.CachedTextLayouts = new Dictionary<int, PageTextLayout>(snap);
+                }
+            }
         }
     }
 
-    /// <summary>切换到活动标签后：恢复该标签的页码/缩放/模式/搜索/侧栏/文字编辑草稿并重建视图。</summary>
+    private void CaptureActiveTabViewState() => CaptureTabViewState(_displayedTab ?? ActiveTab);
+
+    private static void CancelAndDisposeCts(ref CancellationTokenSource? cts)
+    {
+        var old = cts;
+        cts = null;
+        if (old is null) return;
+        try { old.Cancel(); } catch { }
+        try { old.Dispose(); } catch { }
+    }
+
+    /// <summary>切换到活动标签后：先保存旧展示标签状态，再恢复新活动标签视图并重建渲染（W-02/W-06）。</summary>
     private void RestoreTabView()
     {
-        // 先停止旧标签的后台渲染，避免切走后回调写入错误标签/控件
-        _renderCts?.Cancel();
-        _thumbCts?.Cancel();
+        // 先保存此前实际展示中的标签状态（切标签时 Workspace.ActiveTab 已先变，必须用 _displayedTab，W-02）
+        if (_displayedTab is not null && !ReferenceEquals(_displayedTab, ActiveTab) && Workspace.Tabs.Contains(_displayedTab))
+        {
+            CaptureTabViewState(_displayedTab);
+        }
+
+        // 停止并释放旧标签的后台渲染（含组织网格，W-18/W-22）
+        CancelAndDisposeCts(ref _renderCts);
+        CancelAndDisposeCts(ref _thumbCts);
+        CancelAndDisposeCts(ref _organizerCts);
 
         var tab = ActiveTab;
+        _displayedTab = tab;
         if (tab is null || !tab.HasDocument)
         {
+            // W-06：关闭最后一个标签时停止后台 OCR 并释放所有渲染位图与面板引用
+            ResetTextSelectionForDocument(null);
+            ReaderPagesPanel.Children.Clear();
+            _readerPageContainers.Clear();
+            _readerHighlightLayers.Clear();
+            _readerPageImages.Clear();
+            _readerSelectionVisuals.Clear();
+            _readerHitLayers.Clear();
+            _selectionVisualByPage.Clear();
+            _hitLayerByPage.Clear();
+            ThumbnailItemsPanel.Children.Clear();
+            _thumbCards.Clear();
+            _thumbImages.Clear();
+            _thumbRestingLines.Clear();
+            _thumbActiveBars.Clear();
+            OrganizerWrapPanel.Children.Clear();
+            _organizerCards.Clear();
+
             WelcomeView.Visibility = Visibility.Visible;
             WorkspaceView.Visibility = Visibility.Collapsed;
             DocSubBar.Visibility = Visibility.Collapsed;
@@ -509,7 +565,8 @@ public partial class MainWindow : FluentWindow
         RebuildTabStrip();
         Dispatcher.BeginInvoke(() =>
         {
-            if (ActiveTab is null) return;
+            // W-19：确认回调执行时仍是同一活动标签，防止快速切标签后滚动位置串台
+            if (!ReferenceEquals(ActiveTab, tab)) return;
             ReaderScrollViewer.ScrollToVerticalOffset(Math.Max(0, tab.ReaderVerticalOffset));
             ReaderScrollViewer.ScrollToHorizontalOffset(Math.Max(0, tab.ReaderHorizontalOffset));
         }, DispatcherPriority.Loaded);
@@ -531,6 +588,30 @@ public partial class MainWindow : FluentWindow
 
     private const string TabDragFormat = "GerbeeTabDragId";
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Win32Point { public int X; public int Y; }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCursorPos(out Win32Point lpPoint);
+
+    /// <summary>获取鼠标当前屏幕像素坐标（W-11：WPF Mouse.GetPosition 在 DoDragDrop 结束后不可靠）。</summary>
+    private Point GetScreenCursorPhysicalPoint()
+    {
+        if (GetCursorPos(out var pt)) return new Point(pt.X, pt.Y);
+        return PointToScreen(Mouse.GetPosition(this));
+    }
+
+    private Point PhysicalToDip(Point physicalScreenPoint)
+    {
+        var src = PresentationSource.FromVisual(this);
+        if (src?.CompositionTarget is not null)
+        {
+            return src.CompositionTarget.TransformFromDevice.Transform(physicalScreenPoint);
+        }
+        return physicalScreenPoint;
+    }
+
     private void StartTabDragSession(DependencyObject source, DocumentTab tab)
     {
         var data = new DataObject();
@@ -545,12 +626,14 @@ public partial class MainWindow : FluentWindow
         {
             _tabDragOrigin = null;
         }
-        // 未落在任何窗口 Drop 目标：判断鼠标是否在源窗口标签栏之外（拖出为独立窗口）
-        if (effect == DragDropEffects.None && Workspace.Tabs.Contains(tab))
+        // 未落在任何窗口 Drop 目标：用 Win32 GetCursorPos + TabBarBorder 真实屏幕矩形判断是否拖出（W-11）
+        if (effect == DragDropEffects.None && Workspace.Tabs.Contains(tab) && TabBarBorder.ActualHeight > 0)
         {
-            var pt = PointToScreen(Mouse.GetPosition(this));
-            var inOwnTabBar = pt.Y >= PointToScreen(new Point(0, 0)).Y - 4
-                              && pt.Y <= PointToScreen(new Point(0, TabBarBorder.ActualHeight)).Y + 4;
+            var pt = GetScreenCursorPhysicalPoint();
+            var barTopLeft = TabBarBorder.PointToScreen(new Point(0, 0));
+            var barBottomRight = TabBarBorder.PointToScreen(new Point(TabBarBorder.ActualWidth, TabBarBorder.ActualHeight));
+            var inOwnTabBar = pt.X >= barTopLeft.X - 8 && pt.X <= barBottomRight.X + 8
+                              && pt.Y >= barTopLeft.Y - 8 && pt.Y <= barBottomRight.Y + 8;
             if (!inOwnTabBar)
             {
                 DetachTabToNewWindow(tab);
@@ -587,24 +670,25 @@ public partial class MainWindow : FluentWindow
         }
         else
         {
-            if (tab.IsTextEditMode && sourceWindow.ActiveTab == tab)
-            {
-                sourceWindow.CaptureActiveTabViewState();
-                sourceWindow.TextEditorControl.ResetState();
-                tab.IsTextEditMode = false;
-            }
-            sourceWindow.Workspace.Remove(tab);
-            Workspace.AttachTab(tab, targetIndex);
-            if (sourceWindow.Workspace.Tabs.Count == 0)
-            {
-                sourceWindow.Close();
-            }
-            else
-            {
-                sourceWindow.SwitchActiveTabView();
-            }
-            SwitchActiveTabView();
+            MoveTabFromWindow(sourceWindow, tab, targetIndex);
             Activate();
+        }
+    }
+
+    /// <summary>跨窗口迁移标签：保留文字编辑态与草稿，源窗口空标签时直接 Close 避免僵尸窗（W-01/W-10/W-12）。</summary>
+    private void MoveTabFromWindow(MainWindow sourceWindow, DocumentTab tab, int targetIndex)
+    {
+        if (ReferenceEquals(sourceWindow.ActiveTab, tab))
+        {
+            sourceWindow.CaptureTabViewState(tab);
+            if (tab.IsTextEditMode) sourceWindow.TextEditorControl.ResetState();
+            sourceWindow._displayedTab = null;
+        }
+        sourceWindow.Workspace.Remove(tab);
+        Workspace.AttachTab(tab, targetIndex);
+        if (sourceWindow.Workspace.Tabs.Count == 0)
+        {
+            sourceWindow.Close();
         }
     }
 
@@ -623,55 +707,35 @@ public partial class MainWindow : FluentWindow
         return Math.Clamp(idx, 0, Workspace.Tabs.Count);
     }
 
-    /// <summary>把标签从本窗口迁移到新的独立窗口（保留同一个 Session/撤销栈/未保存状态）。</summary>
+    /// <summary>把标签从本窗口迁移到新的独立窗口（保留同一个 Session/撤销栈/未保存状态与文字编辑态，W-01/W-10/W-11）。</summary>
     private bool DetachTabToNewWindow(DocumentTab tab)
     {
         if (!Workspace.Tabs.Contains(tab)) return false;
-        if (Workspace.Tabs.Count <= 1 && WorkspaceWindowRegistry.Shared.Windows.Count > 1) return false;
+        // 仅剩 1 个标签时不再拆出，避免源窗口变成 Hide() 僵尸窗口导致进程永不退出（W-01）
+        if (Workspace.Tabs.Count <= 1) return false;
 
-        // 离开文字编辑前保存草稿，随后在新窗口恢复
-        if (tab.IsTextEditMode)
-        {
-            if (ReferenceEquals(tab, ActiveTab))
-            {
-                tab.TextEditDraft = TextEditorControl.SnapshotDraftBlocks()
-                    .ToDictionary(kv => kv.Key, kv => (IReadOnlyList<EditableTextBlock>)kv.Value);
-                tab.TextEditorZoom = TextEditorControl.EditorZoom;
-                tab.RemoveUnderlyingTextDraft = TextEditorControl.RemoveUnderlyingText;
-            }
-            if (ReferenceEquals(tab, ActiveTab)) TextEditorControl.ResetState();
-            tab.IsTextEditMode = false;
-        }
+        // 迁移前保存草稿与滚动位置，并保留 tab.IsTextEditMode 供新窗口自动恢复（W-10）
         if (ReferenceEquals(tab, ActiveTab))
         {
-            CaptureActiveTabViewState();
+            CaptureTabViewState(tab);
+            if (tab.IsTextEditMode) TextEditorControl.ResetState();
+            _displayedTab = null;
         }
         Workspace.Remove(tab);
 
         var newWin = new MainWindow();
         newWin.WindowStartupLocation = WindowStartupLocation.Manual;
-        var curPos = Mouse.GetPosition(this);
-        var screenPos = PointToScreen(curPos);
+        var dipPos = PhysicalToDip(GetScreenCursorPhysicalPoint());
         var work = SystemParameters.WorkArea;
-        newWin.Left = Math.Clamp(screenPos.X - 80, work.Left + 8, Math.Max(work.Left + 8, work.Right - 1100));
-        newWin.Top = Math.Clamp(screenPos.Y - 30, work.Top + 8, Math.Max(work.Top + 8, work.Bottom - 760));
-        newWin.Width = Math.Max(920, Math.Min(Width, 1400));
-        newWin.Height = Math.Max(620, Math.Min(Height, 980));
+        var newW = Math.Max(920, Math.Min(Width, 1400));
+        var newH = Math.Max(620, Math.Min(Height, 980));
+        newWin.Left = Math.Clamp(dipPos.X - 80, work.Left + 8, Math.Max(work.Left + 8, work.Right - newW));
+        newWin.Top = Math.Clamp(dipPos.Y - 30, work.Top + 8, Math.Max(work.Top + 8, work.Bottom - newH));
+        newWin.Width = newW;
+        newWin.Height = newH;
         newWin.Show();
         newWin.Workspace.AttachTab(tab);
-        newWin.SwitchActiveTabView();
         newWin.Activate();
-
-        if (Workspace.Tabs.Count > 0)
-        {
-            SwitchActiveTabView();
-        }
-        else
-        {
-            // 主窗口标签全部拖出后保留空态（可继续打开/合并）；关闭本窗口前确认没有已迁移标签被 Dispose
-            SwitchActiveTabView();
-            Hide();
-        }
         return true;
     }
 
@@ -686,49 +750,22 @@ public partial class MainWindow : FluentWindow
     /// <summary>当前是否有可用于快捷键的文档上下文（无文档时需文档的动作不执行）。</summary>
     internal bool HasDocumentForShortcut => _session.HasDocument;
 
-    /// <summary>窗口加载后初始化：挂接老板键全局热键（读取持久化配置）并绑定全屏状态桥。</summary>
+    /// <summary>供应用级老板键协调器读写本窗口全屏状态（W-03）。</summary>
+    internal bool IsFullScreenMode => _isFullScreen;
+    internal void ExitFullScreenForBossKey() { if (_isFullScreen) ToggleFullScreen(); }
+    internal void EnterFullScreenForBossKey() { if (!_isFullScreen) ToggleFullScreen(); }
+
+    /// <summary>窗口加载后初始化：启动应用级唯一老板键协调器（W-03）。</summary>
     public void InitializeShortcuts()
     {
         if (_shortcutInitialized) return;
         _shortcutInitialized = true;
-        _bossHotKey.Attach(this);
-        _visibility.BindFullScreen(
-            () => _isFullScreen,
-            () => { if (_isFullScreen) ToggleFullScreen(); },
-            () => { if (!_isFullScreen) ToggleFullScreen(); });
-        ReapplyBossKey();
-        AttachShortcutOwner();
-    }
-
-    private void AttachShortcutOwner()
-    {
-        // 单实例转发来的新参数 / 重新激活时，清理隐藏标记（确保任务栏/托盘恢复一致）
-        Activated += (_, _) => _visibility.NoteExternallyShown();
-    }
-
-    private void OnShortcutConfigChanged()
-    {
-        Dispatcher.BeginInvoke(() =>
-        {
-            ReapplyBossKey();
-            SettingsAndAboutDialogs.NotifyShortcutsChanged();
-        });
-    }
-
-    private void ReapplyBossKey()
-    {
-        var chord = CommandShortcutService.Local.BossKey;
-        if (chord is null)
-        {
-            _bossHotKey.Unregister();
-            _bossKeyError = null;
-            return;
-        }
-        _bossKeyError = _bossHotKey.Register(chord);
+        Hotkeys.BossKeyCoordinator.Shared.EnsureInitialized();
+        Activated += (_, _) => Hotkeys.BossKeyCoordinator.Shared.NoteExternallyShown();
     }
 
     /// <summary>老板键状态文本（设置页展示注册失败原因，如被其他程序占用）。</summary>
-    internal string? BossKeyStatusMessage => CommandShortcutService.Local.BossKey is null ? null : _bossKeyError;
+    internal string? BossKeyStatusMessage => Hotkeys.BossKeyCoordinator.Shared.StatusMessage;
 
     /// <summary>执行动作（快捷键 / 分配器统一入口）；返回是否实际执行。</summary>
     internal bool DispatchCommand(CommandId id)
@@ -788,6 +825,10 @@ public partial class MainWindow : FluentWindow
             case CommandId.AppExplorerMenu: OnExplorerMenuClick(this, routed); return true;
             case CommandId.AppAiAssistant: OnAiAssistantClick(this, routed); return true;
             case CommandId.AppMoreTools: OnMoreToolsClick(this, routed); return true;
+            // 兼容跨端经典入口 ID，确保绑定后有明确动作（W-14）
+            case CommandId.MorePrepressChain: DispatchMoreTool(MoreToolAction.Bleed); return true;
+            case CommandId.MoreSignature: DispatchMoreTool(MoreToolAction.FormsAndStamp); return true;
+            case CommandId.MoreWorkflowLegacy: DispatchMoreTool(MoreToolAction.Workflow); return true;
         }
 
         if (id == CommandId.MoreAnnotation)
@@ -920,13 +961,26 @@ public partial class MainWindow : FluentWindow
 
     // MARK: - 打开 / 保存 / 撤销 / 重做
 
-    /// <summary>确认单个标签是否有未保存修改（文字编辑草稿 + 会话脏状态）；支持保存/放弃/取消。</summary>
+    /// <summary>确认单个标签是否有未保存修改（文字编辑草稿 + 会话脏状态）；支持非活动标签草稿检查（W-10）。</summary>
     private bool ConfirmDiscardTab(DocumentTab tab)
     {
-        if (tab.IsTextEditMode)
+        if (tab.IsTextEditMode && ReferenceEquals(tab, ActiveTab))
         {
-            if (ReferenceEquals(tab, ActiveTab) && !TextEditorControl.ConfirmDiscardIfDirty()) return false;
-            if (ReferenceEquals(tab, ActiveTab)) TextEditorControl.ResetState();
+            if (!TextEditorControl.ConfirmDiscardIfDirty()) return false;
+            TextEditorControl.ResetState();
+            tab.TextEditDraft.Clear();
+            tab.IsTextEditMode = false;
+        }
+        else if (tab.HasUnappliedTextDraft)
+        {
+            var draftAns = MessageBox.Show(
+                this,
+                $"「{tab.Title}」在文字编辑模式中有尚未应用的文字修改草稿。关闭将丢失这些草稿，是否放弃？",
+                "未应用的文字草稿",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            if (draftAns != MessageBoxResult.Yes) return false;
+            tab.TextEditDraft.Clear();
             tab.IsTextEditMode = false;
         }
         if (!tab.Session.HasUnsavedChanges) return true;
@@ -959,16 +1013,14 @@ public partial class MainWindow : FluentWindow
                 return;
             }
         }
-        _renderCts?.Cancel();
-        _thumbCts?.Cancel();
+        _isClosing = true;
+        CancelAndDisposeCts(ref _renderCts);
+        CancelAndDisposeCts(ref _thumbCts);
+        CancelAndDisposeCts(ref _organizerCts);
         StopAutoScroll();
         _textLayerManager?.Dispose();
         _textLayerManager = null;
         TextEditorControl.ResetState();
-        // #28：解绑快捷键与全局热键
-        CommandShortcutService.Local.Changed -= OnShortcutConfigChanged;
-        _bossHotKey.Dispose();
-        _visibility.Dispose();
         // #30：逐个标签清理临时目录与资源（含标签自己的 Session）
         foreach (var tab in Workspace.Tabs.ToList())
         {
@@ -979,7 +1031,7 @@ public partial class MainWindow : FluentWindow
             tab.DragExtractTempDirs.Clear();
             tab.Dispose();
         }
-        CleanupDragTempDirs();
+        _displayedTab = null;
         Workspace.Tabs.Clear();
         Workspace.ActiveTab = null;
         WorkspaceWindowRegistry.Shared.Unregister(this);
@@ -1041,10 +1093,11 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    /// <summary>以新标签打开单个文件（图片/导入文档先转临时 PDF）；失败返回 false。</summary>
+    /// <summary>以新标签打开单个文件（图片/导入文档先转临时 PDF 并用后清理）；失败返回 false（W-12）。</summary>
     private async Task<bool> OpenPathAsNewTabAsync(string filePath)
     {
         if (!File.Exists(filePath)) return false;
+        string? tempConvertedPdf = null;
         try
         {
             string? workingPath = filePath;
@@ -1057,6 +1110,7 @@ public partial class MainWindow : FluentWindow
             if (OutputNaming.IsSupportedImage(filePath))
             {
                 var tmpPdf = Path.Combine(Path.GetTempPath(), $"gerbee-img-{Guid.NewGuid():N}.pdf");
+                tempConvertedPdf = tmpPdf;
                 var t = await RunBusyTaskAsync<bool?>($"正在将图片转换为 PDF…", async _ =>
                 {
                     await Task.Run(() => PdfDocumentOperations.ConvertImageToPdf(filePath, tmpPdf));
@@ -1070,6 +1124,7 @@ public partial class MainWindow : FluentWindow
             else if (!OutputNaming.IsPdf(filePath) && PdfExtrasService.IsSupportedImportDocument(filePath))
             {
                 var tmpPdf = Path.Combine(Path.GetTempPath(), $"gerbee-import-{Guid.NewGuid():N}.pdf");
+                tempConvertedPdf = tmpPdf;
                 var t = await RunBusyTaskAsync<bool?>($"正在导入并转换 {Path.GetFileName(filePath)}…", async progress =>
                 {
                     await Task.Run(() => PdfExtrasService.ImportToPdf(filePath, tmpPdf, new ImportDocumentOptions(), progress));
@@ -1124,6 +1179,13 @@ public partial class MainWindow : FluentWindow
             MessageBox.Show(this, $"打开失败：{ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
             return false;
         }
+        finally
+        {
+            if (tempConvertedPdf is not null && File.Exists(tempConvertedPdf))
+            {
+                try { File.Delete(tempConvertedPdf); } catch { }
+            }
+        }
     }
 
     /// <summary>以新标签打开（兼容单文件入口）。保留工作区已有标签，不再替换当前文档。</summary>
@@ -1145,8 +1207,8 @@ public partial class MainWindow : FluentWindow
             tab.CurrentPageIndex = 0;
             tab.SelectedPages.Add(0);
             tab.SelectionAnchor = 0;
+            // Workspace.Add(activate: true) 会触发 ActiveTab PropertyChanged → OnActiveTabChanged → RestoreTabView，无需二次渲染（W-12）
             Workspace.Add(tab, activate: true);
-            _ = tab.Session.ActiveWorkingPath;
         }
         catch (Exception ex)
         {
@@ -1154,8 +1216,6 @@ public partial class MainWindow : FluentWindow
             MessageBox.Show(this, $"打开失败：{ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
             return;
         }
-        ClearSearchBoxSilently();
-        SwitchActiveTabView();
         SetStatus($"已打开「{tab.Session.DisplayFileName}」（共 {tab.PageCount} 页）");
     }
 
@@ -1417,7 +1477,7 @@ public partial class MainWindow : FluentWindow
     private void BuildReaderPages()
     {
         CancelSelectionDrag();
-        _renderCts?.Cancel();
+        CancelAndDisposeCts(ref _renderCts);
         _renderCts = new CancellationTokenSource();
         var ct = _renderCts.Token;
 
@@ -1569,7 +1629,10 @@ public partial class MainWindow : FluentWindow
         if (activePath is null || _pageCount <= 0 || !File.Exists(activePath))
         {
             _textLayerManager.CloseDocument();
+            _activeTextLayerGeneration = _textLayerManager.Generation;
+            _lastTextLayerState = _textLayerManager.GetState();
             UpdateTextLayerStatus();
+            UpdateOcrStatusBadge(_lastTextLayerState);
             RedrawSelectionVisuals();
             return;
         }
@@ -1579,12 +1642,18 @@ public partial class MainWindow : FluentWindow
             _session.CurrentPassword,
             _pageCount,
             _currentPageIndex,
-            autoOcr: _prefs.AutoOcrForSelection);
+            autoOcr: _prefs.AutoOcrForSelection,
+            cachedLayouts: ActiveTab?.CachedTextLayouts);
+        _activeTextLayerGeneration = _textLayerManager.Generation;
+        _lastTextLayerState = _textLayerManager.GetState();
         UpdateTextLayerStatus();
+        UpdateOcrStatusBadge(_lastTextLayerState);
         RedrawSelectionVisuals();
+        var genForIdle = _activeTextLayerGeneration;
         Dispatcher.BeginInvoke(() =>
         {
-            if (_textLayerManager is not null) _textLayerManager.RequestAll();
+            if (_textLayerManager is not null && _activeTextLayerGeneration == genForIdle)
+                _textLayerManager.RequestAll();
         }, DispatcherPriority.ApplicationIdle);
     }
 
@@ -1595,6 +1664,8 @@ public partial class MainWindow : FluentWindow
             Dispatcher.BeginInvoke(() => OnTextLayerStateChanged(state));
             return;
         }
+        // W-08：丢弃切标签/切文档前残留的旧代际异步回调
+        if (state.Generation != _activeTextLayerGeneration) return;
         _lastTextLayerState = state;
         UpdateTextLayerStatus();
         UpdateOcrStatusBadge(state);
@@ -1615,10 +1686,21 @@ public partial class MainWindow : FluentWindow
 
     private void OnTextLayerLayoutReady(int pageIndex, PageTextLayout layout)
     {
+        var callbackGen = _textLayerManager?.Generation ?? -1;
         if (!Dispatcher.CheckAccess())
         {
-            Dispatcher.BeginInvoke(() => OnTextLayerLayoutReady(pageIndex, layout));
+            Dispatcher.BeginInvoke(() => ApplyTextLayerLayoutReadyOnUi(pageIndex, layout, callbackGen));
             return;
+        }
+        ApplyTextLayerLayoutReadyOnUi(pageIndex, layout, callbackGen);
+    }
+
+    private void ApplyTextLayerLayoutReadyOnUi(int pageIndex, PageTextLayout layout, int callbackGen)
+    {
+        if (callbackGen != _activeTextLayerGeneration) return;
+        if (ActiveTab is not null)
+        {
+            ActiveTab.CachedTextLayouts[pageIndex] = layout;
         }
         RedrawSelectionVisuals();
         UpdateTextLayerStatus();
@@ -2546,6 +2628,13 @@ public partial class MainWindow : FluentWindow
         if (ReaderScrollViewer.IsMouseCaptured) ReaderScrollViewer.ReleaseMouseCapture();
     }
 
+    private void OnReaderLostMouseCapture(object sender, MouseEventArgs e)
+    {
+        // W-20：Alt+Tab/弹窗/系统打断鼠标捕获时停止边缘自动滚动并清理拖动状态
+        CancelSelectionDrag();
+        EndReaderPan();
+    }
+
     private void OnPrevPageClick(object sender, RoutedEventArgs e) => ScrollToPage(Math.Max(0, _currentPageIndex - 1));
     private void OnNextPageClick(object sender, RoutedEventArgs e) => ScrollToPage(Math.Min(_pageCount - 1, _currentPageIndex + 1));
 
@@ -2569,7 +2658,7 @@ public partial class MainWindow : FluentWindow
 
     private void BuildThumbnails()
     {
-        _thumbCts?.Cancel();
+        CancelAndDisposeCts(ref _thumbCts);
         _thumbCts = new CancellationTokenSource();
         var ct = _thumbCts.Token;
 
@@ -2937,7 +3026,7 @@ public partial class MainWindow : FluentWindow
         {
             var dir = Path.Combine(Path.GetTempPath(), $"gerbee-dragout-{Guid.NewGuid():N}");
             Directory.CreateDirectory(dir);
-            _dragExtractTempDirs.Add(dir);
+            ActiveTab?.DragExtractTempDirs.Add(dir);
             var fileName = PdfDocumentOperations.SuggestedExtractFileName(_session.DisplayFileName, pagesToDrag);
             var outPath = Path.Combine(dir, fileName);
             PdfDocumentOperations.ExtractPages(activePath, pagesToDrag, outPath, _session.CurrentPassword);
@@ -3210,26 +3299,32 @@ public partial class MainWindow : FluentWindow
 
         RefreshOrganizerCardsVisuals();
 
-        // 异步填充卡片缩略图
+        // 异步填充卡片缩略图（可取消，切标签/关闭窗口立即中止，W-18）
+        CancelAndDisposeCts(ref _organizerCts);
+        _organizerCts = new CancellationTokenSource();
+        var orgCt = _organizerCts.Token;
         Task.Run(() =>
         {
+            if (orgCt.IsCancellationRequested) return;
             byte[] bytes;
             try { bytes = File.ReadAllBytes(activePath); } catch { return; }
             for (var i = 0; i < cardImgs.Count; i++)
             {
+                if (orgCt.IsCancellationRequested) return;
                 var idx = i;
                 try
                 {
                     var data = PdfRenderService.RenderPageToBgra(bytes, idx, 85, false, false, 260, pw);
+                    if (orgCt.IsCancellationRequested) return;
                     var bs = PdfRenderService.ToFrozenBitmapSource(data, 96.0);
                     Dispatcher.BeginInvoke(() =>
                     {
-                        if (idx < cardImgs.Count) cardImgs[idx].Source = bs;
+                        if (!orgCt.IsCancellationRequested && idx < cardImgs.Count) cardImgs[idx].Source = bs;
                     }, DispatcherPriority.Background);
                 }
                 catch { }
             }
-        });
+        }, orgCt);
     }
 
     private void RefreshOrganizerCardsVisuals()
@@ -3556,18 +3651,22 @@ public partial class MainWindow : FluentWindow
             return dst;
         }, produced =>
         {
-            // 结果始终提交回发起任务的标签；仅当它仍是当前活动标签时刷新 UI，避免切标签后串档
+            // 结果始终提交回发起任务的标签；清空该标签过期的 OCR 缓存并使页数元数据失效（W-05/W-08）
             if (!Workspace.Tabs.Contains(tab)) return;
             tab.Session.CommitEditSnapshot(produced, actionLabel, newPassword: null);
+            tab.CachedTextLayouts.Clear();
+            afterCommitBeforeReload?.Invoke();
             tab.NotifyStateChanged();
             if (ReferenceEquals(tab, ActiveTab))
             {
-                afterCommitBeforeReload?.Invoke();
                 ReloadActiveSnapshot(preservePageIndex: true);
                 SetStatus(customDoneMessage ?? $"已完成：{actionLabel}（已暂存，按 Ctrl+Z 撤销、Ctrl+S 保存）");
             }
             else
             {
+                // 非活动标签：置零 PageCount，切回时由 RestoreTabView 重新读取真实页数与尺寸
+                tab.PageCount = 0;
+                tab.PageDims = Array.Empty<PageDimensionInfo>();
                 SetStatus($"标签「{tab.Title}」已完成：{actionLabel}");
             }
             RebuildTabStrip();
@@ -3872,7 +3971,7 @@ public partial class MainWindow : FluentWindow
             PdfTextEditService.ApplyEdits(src, editsByPage, removeUnderlyingText, dst, pw, progress);
         }, () =>
         {
-            TextEditorControl.ResetState();
+            if (ReferenceEquals(tab, ActiveTab)) TextEditorControl.ResetState();
             tab.IsTextEditMode = false;
             tab.TextEditDraft.Clear();
         }, $"已应用 {editCount} 处文字修改（已暂存，按 Ctrl+Z 撤销、Ctrl+S 保存）", targetTab: tab);
@@ -3929,6 +4028,12 @@ public partial class MainWindow : FluentWindow
             return await Task.Run(() => BatchPrintPlan.MergeToTemporaryPdf(plan, progress));
         }, tempPath =>
         {
+            // W-15：若合并期间窗口已关闭，立即删除临时文件避免泄漏
+            if (_isClosing)
+            {
+                BatchPrintPlan.TryDeleteTemporaryFile(tempPath);
+                return;
+            }
             try
             {
                 var ok = PrintService.PrintBatchTemporaryPdf(tempPath, jobTitle);
@@ -4294,7 +4399,6 @@ public partial class MainWindow : FluentWindow
     {
         var choice = LayoutAndExtrasDialogs.ShowImportDocumentDialog(this);
         if (choice is null) return;
-        if (!ConfirmDiscardIfDirty()) return;
 
         var tmp = Path.Combine(Path.GetTempPath(), $"gerbee-import-{Guid.NewGuid():N}.pdf");
         _ = RunBusyTaskAsync($"正在导入 {Path.GetFileName(choice.InputPath)}…", async p =>
@@ -4379,36 +4483,37 @@ public partial class MainWindow : FluentWindow
     {
         var ctrl = (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control;
         var shift = (Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift;
-        var inTextInput = Keyboard.FocusedElement is TextBoxBase;
+        var alt = (Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt;
+        var inTextInput = Keyboard.FocusedElement is TextBoxBase or System.Windows.Controls.PasswordBox or Wpf.Ui.Controls.PasswordBox;
 
-        // 顶层固定阅读交互键（不属于可自定义的功能快捷键）：
-        if (e.Key == Key.F11)
+        // 顶层固定阅读交互键（仅在无额外冲突修饰键时生效，不劫持用户自定义快捷键，W-04）：
+        if (e.Key == Key.F11 && !ctrl && !alt && !shift)
         {
             ToggleFullScreen();
             e.Handled = true;
             return;
         }
-        if (e.Key == Key.Escape && _isFullScreen)
+        if (e.Key == Key.Escape && !ctrl && !alt && !shift && _isFullScreen)
         {
             ToggleFullScreen();
             e.Handled = true;
             return;
         }
         // Issue #29：Esc 清除文本选区（保留原有「全屏优先退出」语义：上面已先处理全屏）
-        if (e.Key == Key.Escape && !inTextInput && _textSelection.HasSelection && !_isOrganizerMode && !_isTextEditMode)
+        if (e.Key == Key.Escape && !ctrl && !alt && !shift && !inTextInput && _textSelection.HasSelection && !_isOrganizerMode && !_isTextEditMode)
         {
             CancelSelectionDrag();
             ClearTextSelection();
             e.Handled = true;
             return;
         }
-        if (e.Key == Key.F3 && _session.HasDocument)
+        if (e.Key == Key.F3 && !ctrl && !alt && _session.HasDocument)
         {
             NavigateSearchHit(shift ? -1 : +1);
             e.Handled = true;
             return;
         }
-        if (e.Key == Key.Space && !ctrl && !inTextInput && _session.HasDocument && !_isOrganizerMode && !_isTextEditMode)
+        if (e.Key == Key.Space && !ctrl && !alt && !shift && !inTextInput && _session.HasDocument && !_isOrganizerMode && !_isTextEditMode)
         {
             if (!_isSpaceHeld)
             {
@@ -4420,9 +4525,8 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
-        // Issue #29：Ctrl+C 复制选区 / Ctrl+A 全选（不干扰文本框/对话框/编辑/组织模式）
-        // 注意：必须放在 #28 快捷键查表之前，且快捷键表默认不绑定 Ctrl+C / Ctrl+A（标准文本编辑保留键）。
-        if (ctrl && e.Key == Key.C && !inTextInput && !_isOrganizerMode && !_isTextEditMode && _session.HasDocument)
+        // Issue #29：Ctrl+C 复制选区 / Ctrl+Shift+C 复制当前页 / Ctrl+A 全选（W-04 修复 Ctrl+Shift+C 不可达）
+        if (ctrl && !shift && !alt && e.Key == Key.C && !inTextInput && !_isOrganizerMode && !_isTextEditMode && _session.HasDocument)
         {
             if (_textSelection.HasSelection && !string.IsNullOrEmpty(GetSelectedText()))
             {
@@ -4430,24 +4534,22 @@ public partial class MainWindow : FluentWindow
                 e.Handled = true;
                 return;
             }
-            // 无选区时不处理，让系统默认行为生效
         }
-        if (ctrl && e.Key == Key.A && !shift && !inTextInput && !_isOrganizerMode && !_isTextEditMode && _session.HasDocument)
+        if (ctrl && !shift && !alt && e.Key == Key.A && !inTextInput && !_isOrganizerMode && !_isTextEditMode && _session.HasDocument)
         {
             SelectAllReaderText();
             e.Handled = true;
             return;
         }
-        // Issue #29：Ctrl+Shift+C 复制当前页全部文字
-        if (ctrl && shift && e.Key == Key.C && !inTextInput && !_isOrganizerMode && !_isTextEditMode && _session.HasDocument)
+        if (ctrl && shift && !alt && e.Key == Key.C && !inTextInput && !_isOrganizerMode && !_isTextEditMode && _session.HasDocument)
         {
             CopyPageText(_currentPageIndex);
             e.Handled = true;
             return;
         }
 
-        // #30 标签页固定导航键（与 #28 可自定义快捷键共存：固定键在查表之前处理，不进入快捷键表）
-        if (ctrl)
+        // #30 标签页固定导航键（与 #28 可自定义快捷键共存：已在 WinReserved 保留，绝不拦截带 Alt 的组合）
+        if (ctrl && !alt)
         {
             if (e.Key == Key.Tab)
             {
@@ -4468,23 +4570,13 @@ public partial class MainWindow : FluentWindow
                 e.Handled = true;
                 return;
             }
-            // #31 Ctrl+Shift+P：批量打印（独立新通道，无文档也可用；不影响 #28 快捷键表）
-            if (e.Key == Key.P && shift)
-            {
-                OnBatchPrintClick(this, new RoutedEventArgs());
-                e.Handled = true;
-                return;
-            }
         }
 
-        // #28：所有功能快捷键统一查表分发（默认全部为空，绝不保留旧硬编码键位）。
-        // 使用物理键转换后的 KeyChord 与 CommandShortcutService.Local 精确匹配；文本框内放行文本编辑键。
+        // #28：所有功能快捷键（含批量打印）统一查表分发（默认全部为空，绝不保留硬编码键位，W-04）。
         if (_shortcutDispatcher.TryHandleKeyDown(e))
         {
             return;
         }
-
-        // 无绑定时不拦截任何按键（原 Ctrl+O/S/Z/P 等硬编码已全部移除）。
     }
 
     private void OnWindowPreviewKeyUp(object sender, KeyEventArgs e)
@@ -4540,17 +4632,14 @@ public partial class MainWindow : FluentWindow
                 if (ReferenceEquals(sourceWindow, this)) Workspace.MoveTab(tabId, idx);
                 else
                 {
-                    sourceWindow!.Workspace.Remove(tab);
-                    Workspace.AttachTab(tab, idx);
-                    if (sourceWindow.Workspace.Tabs.Count == 0) sourceWindow.Close();
-                    else sourceWindow.SwitchActiveTabView();
-                    SwitchActiveTabView();
+                    MoveTabFromWindow(sourceWindow!, tab, idx);
+                    Activate();
                 }
             }
             else
             {
-                // 松开在标签栏之外：拖出为独立窗口
-                DetachTabToNewWindow(tab);
+                // 松开在标签栏之外：从真正持有该标签的源窗口拆出（W-10）
+                sourceWindow!.DetachTabToNewWindow(tab);
             }
             return;
         }

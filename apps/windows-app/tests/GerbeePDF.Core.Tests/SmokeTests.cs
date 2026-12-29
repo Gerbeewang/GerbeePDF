@@ -121,4 +121,42 @@ public sealed class SmokeTests
         var langs = WindowsOcrAvailability.GetInstalledLanguages();
         Assert.NotNull(langs);
     }
+
+    [Fact]
+    public void DefaultAppRegistration_WritesAndCleansHkcuKeys()
+    {
+        var wasRegistered = ExplorerContextMenuService.IsDefaultAppRegistered();
+        var prevCmd = ExplorerContextMenuService.GetRegisteredExePath();
+        var fakeExe = Path.Combine(Path.GetTempPath(), "GerbeePDF-Test", "GerbeePDF.exe");
+        try
+        {
+            ExplorerContextMenuService.RegisterDefaultApp(fakeExe);
+            Assert.True(ExplorerContextMenuService.IsDefaultAppRegistered());
+
+            // 再次调用 EnsureDefaultAppRegistered 应幂等通过
+            ExplorerContextMenuService.EnsureDefaultAppRegistered(fakeExe);
+            Assert.True(ExplorerContextMenuService.IsDefaultAppRegistered());
+
+            using var regApps = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\RegisteredApplications");
+            Assert.Equal(@"Software\GerbeePDF\Capabilities", regApps?.GetValue("GerbeePDF") as string);
+            using var openWith = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes\.pdf\OpenWithProgids");
+            Assert.NotNull(openWith?.GetValue("GerbeePDF.PDF"));
+            using var appKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes\Applications\GerbeePDF.exe\SupportedTypes");
+            Assert.NotNull(appKey?.GetValue(".pdf"));
+        }
+        finally
+        {
+            ExplorerContextMenuService.UnregisterDefaultApp();
+            if (wasRegistered && !string.IsNullOrWhiteSpace(prevCmd))
+            {
+                // 还原原有注册路径（去除引号与参数）
+                var trimmed = prevCmd.Trim();
+                if (trimmed.StartsWith('"'))
+                {
+                    var endQuote = trimmed.IndexOf('"', 1);
+                    if (endQuote > 1) ExplorerContextMenuService.RegisterDefaultApp(trimmed[1..endQuote]);
+                }
+            }
+        }
+    }
 }

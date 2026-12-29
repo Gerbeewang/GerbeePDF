@@ -380,7 +380,7 @@ public sealed class BatchPrintPlan
         var output = MakeTemporaryOutputPath();
         try
         {
-            PdfDocumentOperations.Merge(plan.MakeMergeInputs(), output, progress);
+            PdfDocumentOperations.Merge(plan.MakeMergeInputs(), output, progress, allowRasterFallback: true);
             return output;
         }
         catch

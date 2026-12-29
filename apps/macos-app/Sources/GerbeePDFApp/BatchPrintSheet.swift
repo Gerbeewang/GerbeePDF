@@ -21,6 +21,7 @@ final class BatchPrintModel: ObservableObject {
     @Published var isInspecting = false
     @Published var inspectDone = 0
     @Published var inspectTotal = 0
+    @Published var unlockingCount = 0
     @Published var isMerging = false
     @Published var mergeProgress: Double = 0
     @Published var mergeError: String?
@@ -31,8 +32,18 @@ final class BatchPrintModel: ObservableObject {
     @Published var passwordDraft = ""
     @Published var completedPrint: CompletedPrint?
 
+    /// 串行待检队列：连续添加文件/拖入时追加排队，不取消已在检的批次（M-06）。
+    private var pendingInspectURLs: [URL] = []
+    private var inspectGeneration: Int = 0
     private var inspectTask: Task<Void, Never>?
+    private var unlockTasks: [UUID: Task<Void, Never>] = [:]
     private var mergeTask: Task<Void, Never>?
+
+    var isUnlockingPassword: Bool { unlockingCount > 0 }
+
+    private static func normalizedKey(for url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+    }
 
     // MARK: 添加文件 / 文件夹 / 拖入
 
@@ -40,12 +51,14 @@ final class BatchPrintModel: ObservableObject {
         guard !urls.isEmpty, !isMerging else { return }
         let (collected, skipped) = BatchPrintPlan.collect(urls: urls)
 
-        let existing = Set(plan.sources.map { $0.url.standardizedFileURL.path.lowercased() })
-        var seen = existing
+        var seen = Set(plan.sources.map { Self.normalizedKey(for: $0.url) })
+        for queued in pendingInspectURLs {
+            seen.insert(Self.normalizedKey(for: queued))
+        }
         var fresh: [URL] = []
         var duplicates = 0
         for url in collected {
-            let key = url.standardizedFileURL.path.lowercased()
+            let key = Self.normalizedKey(for: url)
             if seen.contains(key) {
                 duplicates += 1
                 continue
@@ -69,26 +82,34 @@ final class BatchPrintModel: ObservableObject {
             return
         }
 
-        inspectTotal = fresh.count
-        inspectDone = 0
-        isInspecting = true
-        inspectTask?.cancel()
-        // 逐个后台读取页数并回填，保证大文件/大量文件时界面不卡顿（不设数量或体积上限）
+        pendingInspectURLs.append(contentsOf: fresh)
+        if !isInspecting {
+            inspectDone = 0
+            inspectTotal = pendingInspectURLs.count
+            isInspecting = true
+            startInspectDrainLoop()
+        } else {
+            inspectTotal += fresh.count
+        }
+    }
+
+    private func startInspectDrainLoop() {
+        let gen = inspectGeneration
         inspectTask = Task { [weak self] in
-            for (index, url) in fresh.enumerated() {
-                if Task.isCancelled { break }
+            while let self, !Task.isCancelled {
+                guard self.inspectGeneration == gen else { return }
+                guard !self.pendingInspectURLs.isEmpty else { break }
+                let url = self.pendingInspectURLs.removeFirst()
                 let source = await Task.detached(priority: .userInitiated) {
                     BatchPrintPlan.inspectSource(url: url)
                 }.value
-                if Task.isCancelled { break }
-                await MainActor.run {
-                    guard let self else { return }
-                    self.plan.sources.append(source)
-                    self.inspectDone = index + 1
-                }
+                if Task.isCancelled || self.inspectGeneration != gen { return }
+                self.plan.sources.append(source)
+                self.inspectDone += 1
             }
-            await MainActor.run { [weak self] in
-                self?.isInspecting = false
+            if let self, self.inspectGeneration == gen {
+                self.isInspecting = false
+                self.inspectTask = nil
             }
         }
     }
@@ -115,7 +136,13 @@ final class BatchPrintModel: ObservableObject {
 
     func clear() {
         guard !isMerging else { return }
+        inspectGeneration += 1
+        pendingInspectURLs.removeAll()
         inspectTask?.cancel()
+        inspectTask = nil
+        for (_, t) in unlockTasks { t.cancel() }
+        unlockTasks.removeAll()
+        unlockingCount = 0
         isInspecting = false
         inspectDone = 0
         inspectTotal = 0
@@ -144,17 +171,26 @@ final class BatchPrintModel: ObservableObject {
         passwordTarget = nil
         passwordDraft = ""
         guard !pw.isEmpty else { return }
-        Task {
+        let gen = inspectGeneration
+        unlockTasks[target.id]?.cancel()
+        unlockingCount += 1
+        unlockTasks[target.id] = Task { [weak self] in
             let updated = await Task.detached(priority: .userInitiated) {
                 BatchPrintPlan.inspectSource(url: target.url, password: pw)
             }.value
-            if let idx = plan.sources.firstIndex(where: { $0.id == target.id }) {
+            guard let self else { return }
+            self.unlockTasks.removeValue(forKey: target.id)
+            self.unlockingCount = max(0, self.unlockingCount - 1)
+            guard !Task.isCancelled, self.inspectGeneration == gen else { return }
+            if let idx = self.plan.sources.firstIndex(where: { $0.id == target.id }) {
                 var replacement = updated
                 replacement.id = target.id
                 replacement.password = updated.isValid ? pw : nil
-                plan.sources[idx] = replacement
+                self.plan.sources[idx] = replacement
                 if !updated.isValid {
-                    notice = "「\(target.displayName)」仍无法打开：\(updated.errorMessage ?? "密码不正确")"
+                    self.notice = "「\(target.displayName)」仍无法打开：\(updated.errorMessage ?? "密码不正确")"
+                } else {
+                    self.notice = nil
                 }
             }
         }
@@ -180,7 +216,7 @@ final class BatchPrintModel: ObservableObject {
     // MARK: 静默合并
 
     func startMerge() {
-        guard plan.canPrint, !isMerging, !isInspecting else { return }
+        guard plan.canPrint, !isMerging, !isInspecting, !isUnlockingPassword else { return }
         let refs = plan.makePageRefs()
         let jobTitle = plan.jobTitle
         let out = BatchPrintPlan.makeTemporaryOutputURL()
@@ -198,29 +234,61 @@ final class BatchPrintModel: ObservableObject {
                         }
                     }
                 }.value
+                if Task.isCancelled {
+                    try? FileManager.default.removeItem(at: out)
+                    await MainActor.run { [weak self] in
+                        self?.isMerging = false
+                        self?.mergeTask = nil
+                    }
+                    return
+                }
                 await MainActor.run { [weak self] in
                     guard let self else {
                         PrintService.scheduleTemporaryCleanup(out)
                         return
                     }
                     self.isMerging = false
+                    self.mergeTask = nil
                     self.mergeProgress = 1
                     self.completedPrint = CompletedPrint(url: out, jobTitle: jobTitle)
                 }
             } catch {
                 try? FileManager.default.removeItem(at: out)
+                if Task.isCancelled {
+                    await MainActor.run { [weak self] in
+                        self?.isMerging = false
+                        self?.mergeTask = nil
+                    }
+                    return
+                }
                 await MainActor.run { [weak self] in
                     self?.isMerging = false
+                    self?.mergeTask = nil
                     self?.mergeError = "合并失败：\(error.localizedDescription)"
                 }
             }
         }
     }
 
-    func cancelInspection() {
+    func cancelMerge() {
+        mergeTask?.cancel()
+        mergeTask = nil
+        isMerging = false
+        notice = "已取消批量打印合并"
+    }
+
+    func cancelAllTasks() {
+        inspectGeneration += 1
+        pendingInspectURLs.removeAll()
         inspectTask?.cancel()
         inspectTask = nil
         isInspecting = false
+        for (_, t) in unlockTasks { t.cancel() }
+        unlockTasks.removeAll()
+        unlockingCount = 0
+        mergeTask?.cancel()
+        mergeTask = nil
+        isMerging = false
     }
 }
 
@@ -334,14 +402,17 @@ struct BatchPrintSheet: View {
                 Text("合计：\(model.plan.summaryText)")
                     .font(.headline).monospacedDigit()
                 Spacer()
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                    .disabled(model.isMerging)
+                if model.isMerging {
+                    Button("取消合并") { model.cancelMerge() }
+                } else {
+                    Button("取消") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
                 Button("开始打印") {
                     model.startMerge()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!model.plan.canPrint || model.isInspecting || model.isMerging)
+                .disabled(!model.plan.canPrint || model.isInspecting || model.isUnlockingPassword || model.isMerging)
                 .help(model.plan.canPrint ? "按列表顺序合并并弹出系统打印面板（共 \(model.plan.totalPages) 页）" : "请先添加可打印的 PDF 或图片")
             }
         }
@@ -349,7 +420,7 @@ struct BatchPrintSheet: View {
         .frame(width: 720, height: 560)
         .interactiveDismissDisabled(model.isMerging)
         .onDisappear {
-            model.cancelInspection()
+            model.cancelAllTasks()
         }
         .onChange(of: model.completedPrint) { _, job in
             guard let job else { return }

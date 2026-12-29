@@ -153,11 +153,7 @@ struct GerbeePDFApp: App {
             CommandGroup(replacing: .printItem) {
                 Button("打印…") { ShortcutCenter.shared.perform(.filePrint) }
                     .disabled(coordinator.activeState?.document == nil)
-                Button("批量打印…") {
-                    if let st = coordinator.activeState { st.showBatchPrintSheet = true }
-                    else { env.showBatchPrintSheet = true }
-                }
-                    .keyboardShortcut("p", modifiers: [.command, .shift])
+                Button("批量打印…") { ShortcutCenter.shared.perform(.fileBatchPrint) }
             }
             CommandGroup(after: .pasteboard) {
                 Divider()
@@ -328,10 +324,6 @@ struct ContentView: View {
             }
         }
         .toolbar { toolbarContent }
-        .sheet(isPresented: $updater.showUpdateSheet) {
-            UpdatePromptSheet()
-                .environmentObject(updater)
-        }
         .sheet(isPresented: $state.showMetadataSheet) { MetadataSheet() }
         .sheet(isPresented: $state.showMergeSheet) { MergeSheet() }
         .sheet(isPresented: $state.showSplitSheet) { SplitSheet() }
@@ -420,8 +412,8 @@ struct ContentView: View {
                 .disabled(state.document == nil).help("压缩 PDF 体积" + ShortcutCenter.shared.keyHint(for: .fileCompress))
             Button { ShortcutCenter.shared.perform(.filePrint) } label: { Label("打印", systemImage: "printer") }
                 .disabled(state.document == nil).help("打印当前 PDF" + ShortcutCenter.shared.keyHint(for: .filePrint))
-            Button { state.showBatchPrintSheet = true } label: { Label("批量打印", systemImage: "printer.filled.and.paper") }
-                .help("批量打印多个 PDF / 图片（⇧⌘P，不占当前文档）")
+            Button { ShortcutCenter.shared.perform(.fileBatchPrint) } label: { Label("批量打印", systemImage: "printer.filled.and.paper") }
+                .help("批量打印多个 PDF / 图片（不占当前文档）" + ShortcutCenter.shared.keyHint(for: .fileBatchPrint))
             Button { ShortcutCenter.shared.perform(.appFinderMenu) } label: { Label("右键菜单", systemImage: "contextualmenu.and.cursorarrow") }
                 .help("Finder 右键菜单与系统扩展" + ShortcutCenter.shared.keyHint(for: .appFinderMenu))
             Spacer()
@@ -1920,23 +1912,39 @@ enum FinderRequestBridge {
         let urls = paths.compactMap { URL(fileURLWithPath: $0) }.filter { FileManager.default.fileExists(atPath: $0.path) }
         guard !urls.isEmpty else { return }
         AppDelegate.restoreMainWindowIfNeeded()
-        // 外部请求需要一个承载任务/面板的文档状态：优先当前活动标签，其次临时新建一个无文档状态挂到当前窗口
         let window = WorkspaceCoordinator.shared.keyWindowModel
+        // 直接打开文件不先建空白占位标签（M-13）
+        if action == .open {
+            WorkspaceCoordinator.shared.openDocuments(urls, in: window)
+            AppDelegate.restoreMainWindowIfNeeded()
+            return
+        }
+        // 外部批量请求需要一个承载任务/面板的文档状态：优先当前活动标签，其次临时新建一个占位标签，完成后若仍空白自动移除
+        var tempHostTab: DocumentTab?
         let state: AppState = {
             if let active = window.activeState { return active }
             let fresh = AppState()
             let tab = DocumentTab(state: fresh)
             window.append(tab, activate: true)
+            tempHostTab = tab
             return fresh
         }()
+        let cleanupTempHostIfUnused: @MainActor () -> Void = {
+            guard let host = tempHostTab else { return }
+            if host.state.document == nil && !host.state.needsPassword {
+                window.remove(host)
+            }
+        }
         switch action {
         case .open:
-            WorkspaceCoordinator.shared.openDocuments(urls, in: window)
-            AppDelegate.restoreMainWindowIfNeeded()
+            break
         case .quickMerge:
             let out = OutputNaming.uniqueURL(basedOn: urls[0], suffix: "-合并", directory: urls[0].deletingLastPathComponent())
             state.runTask("正在合并 \(urls.count) 个文件…", onSuccess: { _ in
-                Task { @MainActor in state.openInNewTab(url: out) }
+                Task { @MainActor in
+                    state.openInNewTab(url: out)
+                    cleanupTempHostIfUnused()
+                }
             }) { progress in
                 try PDFDocumentService.merge(inputs: urls, outputURL: out, progress: progress)
                 return "已合并为 \(out.lastPathComponent)"
@@ -1949,6 +1957,7 @@ enum FinderRequestBridge {
             state.runTask("正在压缩 \(inputs.count) 个 PDF…", onSuccess: { _ in
                 Task { @MainActor in
                     for out in outs { state.openInNewTab(url: out) }
+                    cleanupTempHostIfUnused()
                 }
             }) { progress in
                 var savedTotal: Int64 = 0

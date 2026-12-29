@@ -280,6 +280,9 @@ public enum ShortcutReservedKeys {
         .init(keyCode: 0x31, modifiers: [.command], reason: "是系统保留键位（聚焦搜索 ⌘Space）"),
         .init(keyCode: 0x35, modifiers: [.command, .option], reason: "是系统保留键位（强制退出 ⌥⌘Esc）"),
         .init(keyCode: 0x32, modifiers: [.command], reason: "是系统保留键位（切换窗口 ⌘`）"),
+        .init(keyCode: 0x11, modifiers: [.command], reason: "是应用固定键位（新建标签页 ⌘T）"),
+        .init(keyCode: 0x30, modifiers: [.control], reason: "是应用固定键位（下一个标签页 ⌃Tab）"),
+        .init(keyCode: 0x30, modifiers: [.control, .shift], reason: "是应用固定键位（上一个标签页 ⌃⇧Tab）"),
     ]
 
     public static func macReservedReason(keyCode: UInt16, modifiers: ShortcutModifiers) -> String? {
@@ -710,6 +713,11 @@ public final class CommandShortcutStore {
 
     public func resetAll() {
         snapshot = .empty
+    }
+
+    /// 事务回滚用（例如系统级老板键注册被占用时恢复旧配置，M-07）。
+    public func restoreSnapshot(_ oldSnapshot: ShortcutConfigSnapshot) {
+        snapshot = Self.sanitize(oldSnapshot)
     }
 
     // MARK: 推荐键位（仅用户主动点击「恢复推荐键位」时写入，初始化绝不预填）

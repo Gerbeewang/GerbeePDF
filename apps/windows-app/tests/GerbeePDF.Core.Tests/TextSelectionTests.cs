@@ -797,6 +797,64 @@ public sealed class TextSelectionTests : IDisposable
         Assert.Contains("OCR", joined);
     }
 
+    [Fact]
+    public async Task RequestPage_WhenAutoOcrDisabled_DoesNotRequeueScannedPageLoop()
+    {
+        var tempPdf = Path.Combine(Path.GetTempPath(), $"gerbee-scan-noloop-{Guid.NewGuid():N}.pdf");
+        try
+        {
+            // 纯空白扫描页（0 文本字符）
+            PdfEngineFacade.CreateBlankPdf(tempPdf, 1, "BlankScan");
+            var bytes = File.ReadAllBytes(tempPdf);
+            var readyCount = 0;
+            using var mgr = new PageTextLayerManager();
+            mgr.LayoutReady += (_, _) => Interlocked.Increment(ref readyCount);
+            mgr.ResetDocument(bytes, null, 1, 0, autoOcr: false);
+
+            var layout = await WaitForLayoutAsync(mgr, 0, timeoutMs: 5000);
+            Assert.NotNull(layout);
+            var countAfterInitial = Volatile.Read(ref readyCount);
+            Assert.Equal(1, countAfterInitial);
+
+            // 模拟悬停/滚动反复 RequestPage(0, allowOcr: false)，绝不能再次入队（W-07）
+            for (var i = 0; i < 5; i++) mgr.RequestPage(0, allowOcr: false);
+            await Task.Delay(250);
+            Assert.Equal(countAfterInitial, Volatile.Read(ref readyCount));
+        }
+        finally
+        {
+            if (File.Exists(tempPdf)) try { File.Delete(tempPdf); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task ResetDocument_IncrementsGenerationAndReusesCachedLayouts()
+    {
+        var tempPdf = Path.Combine(Path.GetTempPath(), $"gerbee-gen-cache-{Guid.NewGuid():N}.pdf");
+        try
+        {
+            PdfEngineFacade.CreateBlankPdf(tempPdf, 1, "GenCache");
+            using var mgr = new PageTextLayerManager();
+            var gen0 = mgr.Generation;
+            mgr.ResetDocument(tempPdf, null, 1, 0, autoOcr: false);
+            var gen1 = mgr.Generation;
+            Assert.True(gen1 > gen0);
+            var first = await WaitForLayoutAsync(mgr, 0, timeoutMs: 5000);
+            Assert.NotNull(first);
+
+            // 携带标签缓存重新 ResetDocument：应立即命中缓存且代际递增（W-08）
+            var cached = new Dictionary<int, PageTextLayout> { [0] = first! };
+            mgr.ResetDocument(tempPdf, null, 1, 0, autoOcr: false, cachedLayouts: cached);
+            Assert.True(mgr.Generation > gen1);
+            Assert.True(mgr.GetState().IsComplete);
+            Assert.Equal(mgr.Generation, mgr.GetState().Generation);
+        }
+        finally
+        {
+            if (File.Exists(tempPdf)) try { File.Delete(tempPdf); } catch { }
+        }
+    }
+
     private static async Task<PageTextLayout?> WaitForLayoutAsync(PageTextLayerManager mgr, int pageIndex, int timeoutMs = 15000, PageTextSource? expectSource = null)
     {
         var tcs = new TaskCompletionSource<PageTextLayout>(TaskCreationOptions.RunContinuationsAsynchronously);

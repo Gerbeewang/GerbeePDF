@@ -402,8 +402,21 @@ struct SettingsView: View {
             updateTab.tabItem { Label("更新", systemImage: "arrow.triangle.2.circlepath") }.tag(Tab.update)
         }
         .padding(18)
+        .onAppear {
+            applyRequestedTabIfNeeded()
+        }
+        .onChange(of: env.requestedSettingsTab) { _, _ in
+            applyRequestedTabIfNeeded()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .gerbeeOpenSettings)) { note in
             if let tab = note.object as? String, tab == "shortcuts" { selectedTab = .shortcuts }
+        }
+    }
+
+    private func applyRequestedTabIfNeeded() {
+        if env.requestedSettingsTab == "shortcuts" {
+            selectedTab = .shortcuts
+            env.requestedSettingsTab = nil
         }
     }
 

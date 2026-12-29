@@ -85,7 +85,7 @@
                     <Button x:Name="BtnAnnotate" Style="{StaticResource ToolbarBtn}" Content="批注" IsEnabled="False" Click="OnAnnotateClick" />
                     <Button x:Name="BtnEditText" Style="{StaticResource ToolbarBtn}" Content="编辑文字" ToolTip="交互式编辑 PDF 已有文字与字体（快捷键可自定义）" IsEnabled="False" Click="OnEditTextClick" />
                     <Button x:Name="BtnPrint" Style="{StaticResource ToolbarBtn}" Content="打印" ToolTip="打印或 N 合 1 拼版打印（快捷键可自定义）" IsEnabled="False" Click="OnPrintClick" />
-                    <Button Style="{StaticResource ToolbarBtn}" Content="批量打印" ToolTip="批量打印多个 PDF / 图片或整个文件夹（Ctrl+Shift+P，不影响当前文档）" Click="OnBatchPrintClick" />
+                    <Button Style="{StaticResource ToolbarBtn}" Content="批量打印" ToolTip="批量打印多个 PDF / 图片或整个文件夹（不影响当前文档，快捷键可自定义）" Click="OnBatchPrintClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="更多 ▾" ToolTip="查看全部 41 项 PDF 离线工具" Click="OnMoreToolsClick" />
                     <Button Style="{StaticResource ToolbarBtn}" Content="AI 助手" ToolTip="AI 助手：本地模型 / 在线 API 总结与问答（快捷键可自定义）" Click="OnAiAssistantClick" />
 
@@ -332,6 +332,7 @@
                                   PreviewMouseLeftButtonUp="OnReaderPreviewMouseLeftButtonUp"
                                   PreviewMouseUp="OnReaderPreviewMouseUp"
                                   PreviewMouseRightButtonUp="OnReaderPreviewMouseRightButtonUp"
+                                  LostMouseCapture="OnReaderLostMouseCapture"
                                   ContextMenuOpening="OnReaderContextMenuOpening"
                                   Background="#E5E8EE">
                         <StackPanel x:Name="ReaderPagesPanel"
@@ -423,24 +424,27 @@
                     </Border>
                 </Grid>
             </Grid>
+        </Grid>
 
-            <!-- 后台任务遮罩进度条 -->
-            <Grid x:Name="BusyOverlay"
-                  Background="#70101620"
-                  Visibility="Collapsed">
-                <Border Width="380"
-                        Background="White"
-                        CornerRadius="12"
-                        Padding="24,20"
-                        VerticalAlignment="Center"
-                        HorizontalAlignment="Center">
-                    <StackPanel>
-                        <TextBlock x:Name="BusyTitleText" Text="正在处理…" FontSize="15" FontWeight="SemiBold" />
-                        <ProgressBar x:Name="BusyProgressBar" Height="8" Margin="0,14,0,6" Minimum="0" Maximum="100" />
-                        <TextBlock x:Name="BusyPercentText" Text="0%" FontSize="12" Foreground="#606B7A" HorizontalAlignment="Right" />
-                    </StackPanel>
-                </Border>
-            </Grid>
+        <!-- 后台任务遮罩进度条（覆盖工具栏、标签栏与工作区，防止忙碌期间切标签串档，W-05） -->
+        <Grid x:Name="BusyOverlay"
+              Grid.Row="1"
+              Grid.RowSpan="5"
+              Panel.ZIndex="999"
+              Background="#70101620"
+              Visibility="Collapsed">
+            <Border Width="380"
+                    Background="White"
+                    CornerRadius="12"
+                    Padding="24,20"
+                    VerticalAlignment="Center"
+                    HorizontalAlignment="Center">
+                <StackPanel>
+                    <TextBlock x:Name="BusyTitleText" Text="正在处理…" FontSize="15" FontWeight="SemiBold" />
+                    <ProgressBar x:Name="BusyProgressBar" Height="8" Margin="0,14,0,6" Minimum="0" Maximum="100" />
+                    <TextBlock x:Name="BusyPercentText" Text="0%" FontSize="12" Foreground="#606B7A" HorizontalAlignment="Right" />
+                </StackPanel>
+            </Border>
         </Grid>
 
         <!-- 底部状态栏 -->

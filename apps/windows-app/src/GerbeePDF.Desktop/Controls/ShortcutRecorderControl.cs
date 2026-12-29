@@ -20,6 +20,7 @@ public sealed class ShortcutRecorderControl : Border
     private readonly TextBlock _message;
     private KeyChord? _chord;
     private bool _recording;
+    private Window? _hookedWindow;
 
     /// <summary>回调：传入新快捷键（null 表示清除），返回提交结果（冲突 / 非法时由父级提示）。</summary>
     public Func<KeyChord?, ShortcutMutationResult>? OnCommit { get; set; }
@@ -44,6 +45,7 @@ public sealed class ShortcutRecorderControl : Border
         };
         _button.PreviewKeyDown += OnPreviewKeyDown;
         _button.LostKeyboardFocus += (_, _) => { if (_recording) StopRecording(); };
+        Unloaded += (_, _) => StopRecording();
         RefreshLabel();
     }
 
@@ -106,17 +108,19 @@ public sealed class ShortcutRecorderControl : Border
 
     private void StartRecording()
     {
+        if (_recording) return;
         _recording = true;
         _message.Text = "";
         _button.Content = "请按下快捷键…";
         _button.Foreground = new SolidColorBrush(Color.FromRgb(0, 103, 192));
         _clearButton.Visibility = Visibility.Collapsed;
-        // 捕获后续按键（不依赖焦点落在按钮上）：在窗口级别挂临时 PreviewKeyDown
-        var window = Window.GetWindow(this);
-        if (window is not null)
+        Hotkeys.BossKeyCoordinator.Shared.PauseForRecording();
+        // 捕获后续按键（不依赖焦点落在按钮上）：在窗口级别挂临时 PreviewKeyDown，并保存句柄确保 Unloaded 时摘钩（W-13）
+        _hookedWindow = Window.GetWindow(this);
+        if (_hookedWindow is not null)
         {
-            window.PreviewKeyDown += OnWindowPreviewKeyDown;
-            window.PreviewMouseDown += OnWindowPreviewMouseDown;
+            _hookedWindow.PreviewKeyDown += OnWindowPreviewKeyDown;
+            _hookedWindow.PreviewMouseDown += OnWindowPreviewMouseDown;
         }
     }
 
@@ -124,12 +128,13 @@ public sealed class ShortcutRecorderControl : Border
     {
         if (!_recording) return;
         _recording = false;
-        var window = Window.GetWindow(this);
-        if (window is not null)
+        if (_hookedWindow is not null)
         {
-            window.PreviewKeyDown -= OnWindowPreviewKeyDown;
-            window.PreviewMouseDown -= OnWindowPreviewMouseDown;
+            _hookedWindow.PreviewKeyDown -= OnWindowPreviewKeyDown;
+            _hookedWindow.PreviewMouseDown -= OnWindowPreviewMouseDown;
+            _hookedWindow = null;
         }
+        Hotkeys.BossKeyCoordinator.Shared.ResumeAfterRecording();
         RefreshLabel();
     }
 

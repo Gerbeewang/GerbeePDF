@@ -167,7 +167,13 @@ public static class ReservedKeys
         new(0x2E, ShortcutModifiers.Control | ShortcutModifiers.Alt, "是系统保留键位（Ctrl+Alt+Delete）"),
         new(0x7B, ShortcutModifiers.None, "是系统保留键位（F12 保留给调试器）"),
         new(0x7A, ShortcutModifiers.None, "是系统保留键位（F11 全屏）"),
+        new(0x72, ShortcutModifiers.None, "是应用固定键位（F3 下一个搜索匹配）"),
+        new(0x72, ShortcutModifiers.Shift, "是应用固定键位（Shift+F3 上一个搜索匹配）"),
         new(0x1B, ShortcutModifiers.None, "是系统保留键位（Esc）"),
+        new(0x09, ShortcutModifiers.Control, "是应用固定键位（Ctrl+Tab 下一个标签页）"),
+        new(0x09, ShortcutModifiers.Control | ShortcutModifiers.Shift, "是应用固定键位（Ctrl+Shift+Tab 上一个标签页）"),
+        new(0x54, ShortcutModifiers.Control, "是应用固定键位（Ctrl+T 新建标签页）"),
+        new(0x57, ShortcutModifiers.Control, "是应用固定键位（Ctrl+W 关闭标签页）"),
     };
 
     public static string? ReservedReason(int vk, ShortcutModifiers mods)

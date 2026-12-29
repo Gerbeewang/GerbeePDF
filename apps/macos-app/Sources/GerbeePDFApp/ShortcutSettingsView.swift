@@ -81,8 +81,8 @@ struct ShortcutSettingsView: View {
                 ShortcutRecorderButton(chord: center.store.bossKey, placeholder: "未设置（推荐 ⌃⌥H）") { chord in
                     commit(chord, to: .bossKey)
                 }
-                if center.store.bossKey != nil {
-                    Text("当前生效：\(center.store.bossKey?.displayString ?? "")")
+                if let activeBossKey = center.store.bossKey, center.bossKeyStatusMessage == nil {
+                    Text("当前生效：\(activeBossKey.displayString)")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

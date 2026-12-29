@@ -141,7 +141,23 @@ public static class PdfTextGeometryExtractor
 
                         // UTF-16 代理对：把高位+低位合并为一个字符（选区内部索引仍保持连续）
                         var step = 1;
-                        if (code >= 0xD800 && code <= 0xDBFF && i + 1 < charCount)
+                        var isBreak = false;
+                        // 合并 Windows/PDFium 常见的 \r\n 断行对，避免双换行（W-09）
+                        if (code == '\r')
+                        {
+                            if (i + 1 < charCount && fpdf_text.FPDFTextGetUnicode(tp, i + 1) == '\n')
+                            {
+                                step = 2;
+                            }
+                            text = "\n";
+                            isBreak = true;
+                        }
+                        else if (code == '\n')
+                        {
+                            text = "\n";
+                            isBreak = true;
+                        }
+                        else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < charCount)
                         {
                             var low = fpdf_text.FPDFTextGetUnicode(tp, i + 1);
                             if (low >= 0xDC00 && low <= 0xDFFF)
@@ -166,8 +182,8 @@ public static class PdfTextGeometryExtractor
                         }
 
                         var ch = text[0];
-                        var isWhitespace = char.IsWhiteSpace(ch) || text == "\uFFFD" && code == 0;
-                        var isBreak = generated && (ch == '\n' || ch == '\r');
+                        var isWhitespace = char.IsWhiteSpace(ch) || (text == "\uFFFD" && code == 0);
+                        isBreak = isBreak || (generated && (ch == '\n' || ch == '\r'));
 
                         double l = 0, r = 0, b = 0, t = 0;
                         var ok = fpdf_text.FPDFTextGetCharBox(tp, i, ref l, ref r, ref b, ref t) != 0;
@@ -187,12 +203,13 @@ public static class PdfTextGeometryExtractor
                                     generated, isWhitespace || isBreak, 0, -1, HasBox: false));
                                 builder.Append(isBreak ? "\n" : text);
                             }
-                            else if (!isBreak)
+                            else
                             {
+                                var normalizedText = isBreak ? "\n" : text;
                                 chars.Add(new PageTextChar(
-                                    chars.Count, text, 0, 0, 0, 0,
-                                    generated, isWhitespace, 0, -1, HasBox: false));
-                                builder.Append(text);
+                                    chars.Count, normalizedText, 0, 0, 0, 0,
+                                    generated, isWhitespace || isBreak, 0, -1, HasBox: false));
+                                builder.Append(normalizedText);
                             }
                             i += step;
                             continue;

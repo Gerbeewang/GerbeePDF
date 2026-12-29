@@ -491,6 +491,8 @@ final class AppState: ObservableObject {
         searchQuery = ""
         searchHits = []
         activeSearchHit = nil
+        textEditBlocksByPage = [:]
+        textEditSelectedBlockID = nil
         openError = nil
         needsPassword = false
         pendingPassword = ""
@@ -551,17 +553,36 @@ final class AppState: ObservableObject {
         temporaryDragDirectories.append(dir)
     }
 
+    /// 文字编辑模式中是否有尚未「应用修改」的草稿（M-11）。
+    var hasUnappliedTextEdits: Bool {
+        textEditBlocksByPage.values.contains { list in
+            list.contains(where: \.isModified)
+        }
+    }
+
     /// 未保存确认的可注入钩子（测试用；为 nil 时弹系统三选一对话框）。
     var confirmSaveDiscardHandler: ((String) -> Bool)?
 
-    /// 当存在未保存修改时，弹出三选一确认框：保存 / 放弃修改 / 取消。返回 true 表示可以继续后续操作。
+    /// 当存在未保存修改或未应用的文字编辑草稿时，弹出确认框；返回 true 表示可以继续后续操作（M-11）。
     func confirmSaveOrDiscardIfNeeded(promptTitle: String = "当前文档有未保存的修改") -> Bool {
-        guard hasUnsavedChanges, document != nil else { return true }
+        let hasTextDraft = hasUnappliedTextEdits
+        guard (hasUnsavedChanges || hasTextDraft), document != nil else { return true }
         if let handler = confirmSaveDiscardHandler { return handler(promptTitle) }
+        if !hasUnsavedChanges && hasTextDraft {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = promptTitle
+            alert.informativeText = "「\(displayFileName)」在文字编辑模式中有尚未应用的文字修改。关闭将丢失这些草稿，是否放弃并关闭？"
+            alert.addButton(withTitle: "放弃并关闭")
+            alert.addButton(withTitle: "取消")
+            return alert.runModal() == .alertFirstButtonReturn
+        }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = promptTitle
-        alert.informativeText = "你对「\(displayFileName)」进行了编辑但尚未保存。是否先保存更改？"
+        alert.informativeText = hasTextDraft
+            ? "你对「\(displayFileName)」进行了编辑尚未保存（且包含未应用的文字编辑草稿，直接保存不会包含草稿）。是否先保存已提交的更改？"
+            : "你对「\(displayFileName)」进行了编辑但尚未保存。是否先保存更改？"
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "放弃修改")
         alert.addButton(withTitle: "取消")
@@ -591,12 +612,15 @@ final class AppState: ObservableObject {
         open(url: url, password: pendingPassword)
     }
 
-    /// 取消密码输入：只清理待打开请求，不影响当前已打开的文档。
+    /// 取消密码输入：若该标签尚未加载任何文档，则同步移除空白标签（M-13）。
     func cancelPasswordPrompt() {
         pendingOpenURL = nil
         needsPassword = false
         pendingPassword = ""
         openError = nil
+        if document == nil, let wm = windowModel, let tab = wm.tabs.first(where: { $0.state === self }) {
+            wm.remove(tab)
+        }
     }
 
     func closeDocument() {
@@ -616,6 +640,8 @@ final class AppState: ObservableObject {
         activeInternalDragPages = nil
         activeDragSession = nil
         isTextEditMode = false
+        textEditBlocksByPage = [:]
+        textEditSelectedBlockID = nil
         isHandPanTool = false
         searchHits = []
         activeSearchHit = nil

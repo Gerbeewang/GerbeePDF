@@ -477,7 +477,8 @@ struct UnifiedPageDropDelegate: DropDelegate {
     @Binding var activeInsertSlot: Int?
 
     private func isInternalDrag(_ info: DropInfo) -> Bool {
-        state.activeInternalDragPages != nil || info.hasItemsConforming(to: [.gerbeePageDrag])
+        // 仅当当前标签自身发起了内部页面拖拽时才走调序；跨窗口页面拖拽应落回 .fileURL 走外部插页（M-10）。
+        state.activeInternalDragPages != nil
     }
 
     private func computeSlot(at location: CGPoint) -> Int {

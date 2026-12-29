@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -214,12 +215,24 @@ public static class UpdateCheckerService
 }
 
 /// <summary>
-/// Windows 资源管理器右键菜单管理器（严格写 HKCU，无需 UAC 管理员权限即可一键启用与干净卸载）。
-/// 对标 macOS Finder 扩展的 4 项操作：打开、快速合并为 PDF、压缩 PDF、导出为图片。
+/// Windows 资源管理器右键菜单与「默认应用 / 打开方式」注册管理器（严格写 HKCU，无需 UAC 管理员权限）。
+/// 1) 右键菜单对标 macOS Finder 扩展的 4 项操作：打开、快速合并为 PDF、压缩 PDF、导出为图片；
+/// 2) 默认应用注册：写入 ProgID (GerbeePDF.PDF)、.pdf\OpenWithProgids、Applications\GerbeePDF.exe、
+///    App Paths、Capabilities 与 RegisteredApplications，并发送 SHChangeNotify 通知外壳刷新，
+///    让 Windows 10/11「设置 → 默认应用」与右键「打开方式 → 选择其他应用」都能直接找到 GerbeePDF。
 /// </summary>
 public static class ExplorerContextMenuService
 {
     private const string PdfShellRoot = @"Software\Classes\SystemFileAssociations\.pdf\shell";
+    private const string ProgId = "GerbeePDF.PDF";
+    private const string ProgIdKey = @"Software\Classes\" + ProgId;
+    private const string PdfOpenWithProgidsKey = @"Software\Classes\.pdf\OpenWithProgids";
+    private const string ApplicationsKey = @"Software\Classes\Applications\GerbeePDF.exe";
+    private const string AppPathsKey = @"Software\Microsoft\Windows\CurrentVersion\App Paths\GerbeePDF.exe";
+    private const string CapabilitiesRootKey = @"Software\GerbeePDF\Capabilities";
+    private const string RegisteredAppsKey = @"Software\RegisteredApplications";
+    private const string RegisteredAppValueName = "GerbeePDF";
+
     private static readonly string[] ImageExtensions = [".jpg", ".jpeg", ".png"];
 
     private static readonly (string Key, string Label, string ArgsTemplate)[] PdfEntries =
@@ -228,7 +241,20 @@ public static class ExplorerContextMenuService
         ("GerbeePDFMerge", "GerbeePDF：快速合并为 PDF", "--action merge \"%1\""),
         ("GerbeePDFCompress", "GerbeePDF：压缩 PDF", "--action compress \"%1\""),
         ("GerbeePDFImages", "GerbeePDF：导出为图片", "--action images \"%1\""),
+        ("GerbeePDFBatchPrint", "GerbeePDF：批量打印…", "--action batchprint \"%1\""),
     ];
+
+    [DllImport("shell32.dll", CharSet = CharSet.Auto, SetLastError = true)]
+    private static extern void SHChangeNotify(uint wEventId, uint uFlags, IntPtr dwItem1, IntPtr dwItem2);
+
+    private const uint SHCNE_ASSOCCHANGED = 0x08000000;
+    private const uint SHCNF_IDLIST = 0x0000;
+
+    public static void NotifyShellAssociationsChanged()
+    {
+        try { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, IntPtr.Zero, IntPtr.Zero); }
+        catch { }
+    }
 
     public static bool IsRegistered()
     {
@@ -240,6 +266,129 @@ public static class ExplorerContextMenuService
     {
         using var key = Registry.CurrentUser.OpenSubKey($@"{PdfShellRoot}\GerbeePDFOpen\command");
         return key?.GetValue("") as string;
+    }
+
+    public static bool IsDefaultAppRegistered()
+    {
+        using var regApps = Registry.CurrentUser.OpenSubKey(RegisteredAppsKey);
+        var capPath = regApps?.GetValue(RegisteredAppValueName) as string;
+        if (string.IsNullOrWhiteSpace(capPath)) return false;
+        using var cmd = Registry.CurrentUser.OpenSubKey($@"{ProgIdKey}\shell\open\command");
+        return cmd?.GetValue("") is string val && !string.IsNullOrWhiteSpace(val);
+    }
+
+    /// <summary>
+    /// 幂等确保默认应用能力已注册到当前 exePath：若已注册且路径一致则不重复写入、不触发外壳刷新。
+    /// </summary>
+    public static void EnsureDefaultAppRegistered(string exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath)) return;
+        var expectedCmd = $"\"{exePath}\" \"%1\"";
+        using (var regApps = Registry.CurrentUser.OpenSubKey(RegisteredAppsKey))
+        using (var cmd = Registry.CurrentUser.OpenSubKey($@"{ProgIdKey}\shell\open\command"))
+        using (var appCmd = Registry.CurrentUser.OpenSubKey($@"{ApplicationsKey}\shell\open\command"))
+        {
+            if (regApps?.GetValue(RegisteredAppValueName) is string cap && !string.IsNullOrWhiteSpace(cap)
+                && string.Equals(cmd?.GetValue("") as string, expectedCmd, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(appCmd?.GetValue("") as string, expectedCmd, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+        }
+        RegisterDefaultApp(exePath);
+    }
+
+    /// <summary>
+    /// 向 Windows 10/11 注册 GerbeePDF 为可选 PDF 默认应用（不篡改用户现有默认选择，仅使其出现在「默认应用」与「打开方式」列表中）。
+    /// </summary>
+    public static void RegisterDefaultApp(string exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath))
+            throw new ArgumentException("可执行文件路径无效。", nameof(exePath));
+
+        var fullExe = Path.GetFullPath(exePath);
+        var appDir = Path.GetDirectoryName(fullExe) ?? "";
+        var openCommand = $"\"{fullExe}\" \"%1\"";
+        var iconValue = $"\"{fullExe}\",0";
+
+        // 1. ProgID: GerbeePDF.PDF
+        using (var prog = Registry.CurrentUser.CreateSubKey(ProgIdKey))
+        {
+            prog.SetValue("", "GerbeePDF Document");
+            prog.SetValue("FriendlyTypeName", "GerbeePDF Document");
+            using (var icon = prog.CreateSubKey("DefaultIcon")) icon.SetValue("", iconValue);
+            using (var open = prog.CreateSubKey(@"shell\open"))
+            {
+                open.SetValue("", "用 GerbeePDF 打开");
+                open.SetValue("FriendlyAppName", "GerbeePDF");
+                using var cmd = open.CreateSubKey("command");
+                cmd.SetValue("", openCommand);
+            }
+        }
+
+        // 2. .pdf\OpenWithProgids
+        using (var openWith = Registry.CurrentUser.CreateSubKey(PdfOpenWithProgidsKey))
+        {
+            openWith.SetValue(ProgId, "");
+        }
+
+        // 3. Applications\GerbeePDF.exe（供资源管理器右键「打开方式 → 选择其他应用」列出）
+        using (var appKey = Registry.CurrentUser.CreateSubKey(ApplicationsKey))
+        {
+            appKey.SetValue("FriendlyAppName", "GerbeePDF");
+            appKey.SetValue("ApplicationCompany", "Gerbee Wang");
+            using (var icon = appKey.CreateSubKey("DefaultIcon")) icon.SetValue("", iconValue);
+            using (var types = appKey.CreateSubKey("SupportedTypes"))
+            {
+                types.SetValue(".pdf", "");
+                foreach (var ext in ImageExtensions) types.SetValue(ext, "");
+            }
+            using (var open = appKey.CreateSubKey(@"shell\open"))
+            {
+                open.SetValue("FriendlyAppName", "GerbeePDF");
+                using var cmd = open.CreateSubKey("command");
+                cmd.SetValue("", openCommand);
+            }
+        }
+
+        // 4. App Paths\GerbeePDF.exe
+        using (var appPaths = Registry.CurrentUser.CreateSubKey(AppPathsKey))
+        {
+            appPaths.SetValue("", fullExe);
+            if (!string.IsNullOrEmpty(appDir)) appPaths.SetValue("Path", appDir);
+        }
+
+        // 5. Default Programs Capabilities + RegisteredApplications（供 Windows 设置 → 默认应用 识别）
+        using (var cap = Registry.CurrentUser.CreateSubKey(CapabilitiesRootKey))
+        {
+            cap.SetValue("ApplicationName", "GerbeePDF");
+            cap.SetValue("ApplicationDescription", "GerbeePDF - 本地离线 PDF 桌面工作台");
+            using var fa = cap.CreateSubKey("FileAssociations");
+            fa.SetValue(".pdf", ProgId);
+        }
+        using (var regApps = Registry.CurrentUser.CreateSubKey(RegisteredAppsKey))
+        {
+            regApps.SetValue(RegisteredAppValueName, CapabilitiesRootKey);
+        }
+
+        NotifyShellAssociationsChanged();
+    }
+
+    public static void UnregisterDefaultApp()
+    {
+        Registry.CurrentUser.DeleteSubKeyTree(ProgIdKey, throwOnMissingSubKey: false);
+        Registry.CurrentUser.DeleteSubKeyTree(ApplicationsKey, throwOnMissingSubKey: false);
+        Registry.CurrentUser.DeleteSubKeyTree(AppPathsKey, throwOnMissingSubKey: false);
+        Registry.CurrentUser.DeleteSubKeyTree(CapabilitiesRootKey, throwOnMissingSubKey: false);
+        using (var openWith = Registry.CurrentUser.OpenSubKey(PdfOpenWithProgidsKey, writable: true))
+        {
+            openWith?.DeleteValue(ProgId, throwOnMissingValue: false);
+        }
+        using (var regApps = Registry.CurrentUser.OpenSubKey(RegisteredAppsKey, writable: true))
+        {
+            regApps?.DeleteValue(RegisteredAppValueName, throwOnMissingValue: false);
+        }
+        NotifyShellAssociationsChanged();
     }
 
     public static void Register(string exePath)
@@ -273,7 +422,16 @@ public static class ExplorerContextMenuService
             mergeKey.SetValue("Icon", $"\"{exePath}\",0");
             using var mergeCmd = mergeKey.CreateSubKey("command");
             mergeCmd.SetValue("", $"\"{exePath}\" --action merge \"%1\"");
+
+            using var bpKey = Registry.CurrentUser.CreateSubKey($@"{root}\GerbeePDFBatchPrint");
+            bpKey.SetValue("", "GerbeePDF：批量打印…");
+            bpKey.SetValue("Icon", $"\"{exePath}\",0");
+            using var bpCmd = bpKey.CreateSubKey("command");
+            bpCmd.SetValue("", $"\"{exePath}\" --action batchprint \"%1\"");
         }
+
+        // 同步注册默认应用与「打开方式」能力
+        RegisterDefaultApp(exePath);
     }
 
     public static void Unregister()
@@ -288,6 +446,8 @@ public static class ExplorerContextMenuService
             var root = $@"Software\Classes\SystemFileAssociations\{ext}\shell";
             Registry.CurrentUser.DeleteSubKeyTree($@"{root}\GerbeePDFOpen", throwOnMissingSubKey: false);
             Registry.CurrentUser.DeleteSubKeyTree($@"{root}\GerbeePDFMerge", throwOnMissingSubKey: false);
+            Registry.CurrentUser.DeleteSubKeyTree($@"{root}\GerbeePDFBatchPrint", throwOnMissingSubKey: false);
         }
+        NotifyShellAssociationsChanged();
     }
 }

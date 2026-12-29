@@ -49,6 +49,25 @@ public sealed class GlobalHotKeyManager : IDisposable
         }
     }
 
+    /// <summary>附着到独立的消息专用隐藏 HwndSource（多窗口共用唯一全局热键，关窗不失效，W-03）。</summary>
+    public void AttachMessageOnly()
+    {
+        if (_hwnd != IntPtr.Zero) return;
+        var parameters = new HwndSourceParameters("GerbeePDF_BossKey_Sink")
+        {
+            Width = 0,
+            Height = 0,
+            PositionX = 0,
+            PositionY = 0,
+            WindowStyle = 0,
+            ParentWindow = new IntPtr(-3) // HWND_MESSAGE
+        };
+        _source = new HwndSource(parameters);
+        _hwnd = _source.Handle;
+        _source.AddHook(WndProc);
+        _hooked = true;
+    }
+
     /// <summary>注册 / 更换老板键；先注销旧热键再注册新热键。失败返回可展示的错误信息。</summary>
     public string? Register(KeyChord chord)
     {
@@ -98,16 +117,268 @@ public sealed class GlobalHotKeyManager : IDisposable
             _source.RemoveHook(WndProc);
             _hooked = false;
         }
+        try { _source?.Dispose(); } catch { }
         _source = null;
         _hwnd = IntPtr.Zero;
     }
 }
 
 /// <summary>
-/// 老板键窗口显隐状态机：
-/// - 隐藏：记住窗口状态（最大化 / 全屏）→ Hide() + ShowInTaskbar=false；托盘图标兜底（NotifyIcon）双击显示、右键显示/退出；
-/// - 显示：ShowInTaskbar=true → Show() → 恢复状态 / 全屏 → Activate + SetForegroundWindow。
-/// 隐藏后可通过：再按老板键 / 托盘图标双击或右键 / 再次启动程序（单实例转发）找回。
+/// 应用级多窗口老板键协调器（W-03）：
+/// - 单一消息专用 HwndSource 持有唯一 Win32 全局热键（多窗口零 1409 冲突，关闭任意窗口热键不丢）；
+/// - 隐藏/恢复 WorkspaceWindowRegistry 中的全部存活窗口（保留各窗口全屏/最大化/位置状态）；
+/// - 恢复或退出时清理托盘图标与 GDI Icon 句柄，无句柄泄漏；
+/// - 录制快捷键期间临时暂停全局热键，防止原老板键劫持录制。
+/// </summary>
+public sealed class BossKeyCoordinator : IDisposable
+{
+    public static BossKeyCoordinator Shared { get; } = new();
+
+    private readonly GlobalHotKeyManager _hotKey = new();
+    private readonly Dictionary<MainWindow, SavedWindowState> _hiddenStates = new();
+    private System.Windows.Forms.NotifyIcon? _trayIcon;
+    private System.Drawing.Icon? _ownedTrayIcon;
+    private bool _initialized;
+    private bool _hiddenByBossKey;
+    private int _pauseDepth;
+
+    private sealed record SavedWindowState(WindowState State, bool WasFullScreen, Rect Bounds);
+
+    public bool IsHiddenByBossKey => _hiddenByBossKey;
+    public string? StatusMessage { get; private set; }
+
+    private BossKeyCoordinator()
+    {
+        _hotKey.Pressed = () =>
+        {
+            if (_pauseDepth > 0) return;
+            ToggleAll();
+        };
+    }
+
+    public void EnsureInitialized()
+    {
+        if (_initialized) return;
+        _initialized = true;
+        _hotKey.AttachMessageOnly();
+        CommandShortcutService.Local.Changed += OnShortcutConfigChanged;
+        ReapplyBossKey();
+    }
+
+    public void PauseForRecording()
+    {
+        _pauseDepth++;
+        if (_pauseDepth == 1) _hotKey.Unregister();
+    }
+
+    public void ResumeAfterRecording()
+    {
+        if (_pauseDepth > 0) _pauseDepth--;
+        if (_pauseDepth == 0) ReapplyBossKey();
+    }
+
+    private void OnShortcutConfigChanged()
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null) return;
+        dispatcher.BeginInvoke(() =>
+        {
+            if (_pauseDepth == 0) ReapplyBossKey();
+            Dialogs.SettingsAndAboutDialogs.NotifyShortcutsChanged();
+        });
+    }
+
+    public void ReapplyBossKey()
+    {
+        EnsureInitialized();
+        var chord = CommandShortcutService.Local.BossKey;
+        if (chord is null)
+        {
+            _hotKey.Unregister();
+            StatusMessage = null;
+            return;
+        }
+        StatusMessage = _hotKey.Register(chord);
+    }
+
+    public void ToggleAll()
+    {
+        var windows = WorkspaceWindowRegistry.Shared.Windows.ToList();
+        if (_hiddenByBossKey || (windows.Count > 0 && windows.All(w => !w.IsVisible)))
+        {
+            ShowAll();
+        }
+        else
+        {
+            HideAll();
+        }
+    }
+
+    public void HideAll()
+    {
+        if (_hiddenByBossKey) return;
+        var windows = WorkspaceWindowRegistry.Shared.Windows.Where(w => w.IsLoaded).ToList();
+        if (windows.Count == 0) return;
+        _hiddenStates.Clear();
+        foreach (var w in windows)
+        {
+            if (!w.IsVisible) continue;
+            var wasFull = w.IsFullScreenMode;
+            var saved = new SavedWindowState(w.WindowState, wasFull, new Rect(w.Left, w.Top, w.Width, w.Height));
+            _hiddenStates[w] = saved;
+            if (wasFull) w.ExitFullScreenForBossKey();
+            w.ShowInTaskbar = false;
+            w.Hide();
+        }
+        if (_hiddenStates.Count == 0) return;
+        _hiddenByBossKey = true;
+        EnsureTrayIcon();
+    }
+
+    public void ShowAll()
+    {
+        var liveWindows = WorkspaceWindowRegistry.Shared.Windows.Where(w => w.IsLoaded).ToList();
+        _hiddenByBossKey = false;
+        CleanupTray();
+
+        MainWindow? toFocus = WorkspaceWindowRegistry.Shared.LastActive;
+        var targets = _hiddenStates.Count > 0
+            ? _hiddenStates.Keys.Where(w => liveWindows.Contains(w)).ToList()
+            : liveWindows;
+
+        foreach (var w in targets)
+        {
+            w.ShowInTaskbar = true;
+            w.Show();
+            if (_hiddenStates.TryGetValue(w, out var saved))
+            {
+                if (saved.State == WindowState.Maximized)
+                {
+                    w.WindowState = WindowState.Maximized;
+                }
+                else
+                {
+                    w.WindowState = WindowState.Normal;
+                    w.Left = saved.Bounds.Left;
+                    w.Top = saved.Bounds.Top;
+                    w.Width = saved.Bounds.Width;
+                    w.Height = saved.Bounds.Height;
+                }
+                if (saved.WasFullScreen) w.EnterFullScreenForBossKey();
+            }
+            else if (w.WindowState == WindowState.Minimized)
+            {
+                w.WindowState = WindowState.Normal;
+            }
+        }
+        _hiddenStates.Clear();
+
+        toFocus = (toFocus is not null && liveWindows.Contains(toFocus)) ? toFocus : targets.LastOrDefault();
+        if (toFocus is not null)
+        {
+            toFocus.Activate();
+            ForceForeground(toFocus);
+        }
+    }
+
+    public void NoteExternallyShown()
+    {
+        if (!_hiddenByBossKey) return;
+        if (WorkspaceWindowRegistry.Shared.Windows.Any(w => w.IsVisible))
+        {
+            _hiddenByBossKey = false;
+            foreach (var w in _hiddenStates.Keys)
+            {
+                try { w.ShowInTaskbar = true; } catch { }
+            }
+            _hiddenStates.Clear();
+            CleanupTray();
+        }
+    }
+
+    private void EnsureTrayIcon()
+    {
+        if (_trayIcon is not null) return;
+        try
+        {
+            System.Drawing.Icon? extracted = null;
+            var exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+            if (!string.IsNullOrWhiteSpace(exePath))
+                extracted = System.Drawing.Icon.ExtractAssociatedIcon(exePath);
+            _ownedTrayIcon = extracted;
+            _trayIcon = new System.Windows.Forms.NotifyIcon
+            {
+                Icon = extracted ?? System.Drawing.SystemIcons.Application,
+                Text = "GerbeePDF（老板键已隐藏，双击显示）",
+                Visible = true,
+            };
+            var menu = new System.Windows.Forms.ContextMenuStrip();
+            menu.Items.Add("显示窗口", null, (_, _) => Application.Current?.Dispatcher.BeginInvoke(ShowAll));
+            menu.Items.Add("退出 GerbeePDF", null, (_, _) => Application.Current?.Dispatcher.BeginInvoke(() =>
+            {
+                ShowAll();
+                foreach (var w in WorkspaceWindowRegistry.Shared.Windows.ToList())
+                {
+                    w.Close();
+                }
+            }));
+            _trayIcon.ContextMenuStrip = menu;
+            _trayIcon.DoubleClick += (_, _) => Application.Current?.Dispatcher.BeginInvoke(ShowAll);
+        }
+        catch
+        {
+            CleanupTray();
+        }
+    }
+
+    private void CleanupTray()
+    {
+        if (_trayIcon is not null)
+        {
+            try
+            {
+                _trayIcon.Visible = false;
+                _trayIcon.ContextMenuStrip?.Dispose();
+                _trayIcon.Dispose();
+            }
+            catch { }
+            _trayIcon = null;
+        }
+        if (_ownedTrayIcon is not null)
+        {
+            try { _ownedTrayIcon.Dispose(); } catch { }
+            _ownedTrayIcon = null;
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    private static void ForceForeground(Window window)
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(window).Handle;
+            if (hwnd != IntPtr.Zero) SetForegroundWindow(hwnd);
+        }
+        catch { }
+    }
+
+    public void Dispose()
+    {
+        if (_initialized)
+        {
+            CommandShortcutService.Local.Changed -= OnShortcutConfigChanged;
+            _initialized = false;
+        }
+        CleanupTray();
+        _hiddenStates.Clear();
+        _hotKey.Dispose();
+    }
+}
+
+/// <summary>
+/// 兼容保留单窗显隐类（主流程已由 <see cref="BossKeyCoordinator"/> 统一接管）。
 /// </summary>
 public sealed class WindowVisibilityController : IDisposable
 {

@@ -28,7 +28,9 @@ internal static class BatchPrintDialog
 
         var rows = new List<Row>();
         var pendingPaths = new List<(Row Row, string Path)>();
-        var inspectRunning = false;
+        Row? inspectingRow = null;
+        var passwordUnlockingCount = 0;
+        var showingInvalidNotice = false;
         var closed = false;
         Button startBtn = null!;
 
@@ -106,7 +108,7 @@ internal static class BatchPrintDialog
 
         int PendingCount()
         {
-            return pendingPaths.Count + (inspectRunning ? 1 : 0);
+            return pendingPaths.Count + (inspectingRow is not null ? 1 : 0) + passwordUnlockingCount;
         }
 
         void UpdateSummary()
@@ -121,7 +123,7 @@ internal static class BatchPrintDialog
                 progressBar.Visibility = Visibility.Visible;
                 progressText.Visibility = Visibility.Visible;
                 var total = Math.Max(1, rows.Count);
-                var done = rows.Count - remaining;
+                var done = Math.Max(0, rows.Count - remaining);
                 progressBar.Value = done * 100.0 / total;
                 progressText.Text = $"正在读取页数 {done}/{total}…";
             }
@@ -130,11 +132,17 @@ internal static class BatchPrintDialog
                 progressBar.Visibility = Visibility.Collapsed;
                 progressText.Visibility = Visibility.Collapsed;
             }
-            var invalid = rows.Count(r => !r.Source.IsValid && pendingPaths.All(p => p.Row != r));
+            var invalid = rows.Count(r => !r.Source.IsValid && !ReferenceEquals(r, inspectingRow) && pendingPaths.All(p => p.Row != r));
             if (invalid > 0)
             {
+                showingInvalidNotice = true;
                 noticeText.Foreground = new SolidColorBrush(Color.FromRgb(180, 100, 0));
                 noticeText.Text = $"其中 {invalid} 个文件无法读取或已加密，不会参与打印（可点「输入密码…」解锁或移除）。";
+            }
+            else if (showingInvalidNotice)
+            {
+                showingInvalidNotice = false;
+                noticeText.Text = "";
             }
             startBtn.IsEnabled = plan.CanPrint && remaining == 0;
             startBtn.Content = plan.CanPrint && remaining == 0 ? $"开始打印（{plan.TotalPages} 页）" : "开始打印";
@@ -202,17 +210,26 @@ internal static class BatchPrintDialog
                         {
                             var pw = CoreToolDialogs.ShowPasswordDialog(win, source.DisplayName, retryWrong: source.Password is not null);
                             if (pw is null) return;
-                            var updated = BatchPrintPlan.InspectSource(source.Path, pw);
-                            if (updated.IsValid)
-                            {
-                                row.Source = updated;
-                            }
-                            else
-                            {
-                                row.Source = updated with { Password = pw, NeedsPassword = true };
-                            }
-                            RebuildRows();
+                            passwordUnlockingCount++;
                             UpdateSummary();
+                            var targetPath = source.Path;
+                            Task.Run(() =>
+                            {
+                                var updated = BatchPrintPlan.InspectSource(targetPath, pw);
+                                win.Dispatcher.BeginInvoke(() =>
+                                {
+                                    passwordUnlockingCount = Math.Max(0, passwordUnlockingCount - 1);
+                                    if (closed) return;
+                                    if (rows.Contains(row))
+                                    {
+                                        row.Source = updated.IsValid
+                                            ? updated
+                                            : updated with { Password = pw, NeedsPassword = true };
+                                        RebuildRows();
+                                    }
+                                    UpdateSummary();
+                                });
+                            });
                         };
                         errRow.Children.Add(pwBtn);
                     }
@@ -319,21 +336,21 @@ internal static class BatchPrintDialog
 
         void Pump()
         {
-            if (inspectRunning) return;
+            if (inspectingRow is not null) return;
             if (pendingPaths.Count == 0)
             {
                 UpdateSummary();
                 return;
             }
-            inspectRunning = true;
             var (row, path) = pendingPaths[0];
             pendingPaths.RemoveAt(0);
+            inspectingRow = row;
             Task.Run(() =>
             {
                 var source = BatchPrintPlan.InspectSource(path);
                 win.Dispatcher.BeginInvoke(() =>
                 {
-                    inspectRunning = false;
+                    inspectingRow = null;
                     if (closed) return;
                     if (rows.Contains(row))
                     {
@@ -459,7 +476,7 @@ internal static class BatchPrintDialog
         startBtn = DialogHelpers.MakePrimaryButton("开始打印", (_, _) =>
         {
             var plan = new BatchPrintPlan(rows.Select(r => r.Source).ToList());
-            if (!plan.CanPrint || pendingPaths.Count > 0)
+            if (!plan.CanPrint || PendingCount() > 0)
             {
                 MessageBox.Show(win, "请先添加至少 1 个可打印的 PDF 或图片，并等待页数读取完成。", "批量打印",
                     MessageBoxButton.OK, MessageBoxImage.Information);

@@ -91,7 +91,8 @@ public static class PdfDocumentOperations
     public static void Merge(
         IReadOnlyList<(string InputPath, string? Password)> inputs,
         string outputPath,
-        Action<double>? progress = null)
+        Action<double>? progress = null,
+        bool allowRasterFallback = false)
     {
         if (inputs.Count == 0)
         {
@@ -119,10 +120,18 @@ public static class PdfDocumentOperations
                 }
                 else
                 {
-                    using var src = OpenPdfSharp(path, PdfDocumentOpenMode.Import, password);
-                    for (var p = 0; p < src.PageCount; p++)
+                    try
                     {
-                        output.AddPage(src.Pages[p]);
+                        using var src = OpenPdfSharp(path, PdfDocumentOpenMode.Import, password);
+                        for (var p = 0; p < src.PageCount; p++)
+                        {
+                            output.AddPage(src.Pages[p]);
+                        }
+                    }
+                    catch (Exception) when (allowRasterFallback)
+                    {
+                        // W-15：PDFsharp 6.2.4 不支持 AES-256 或带权限锁的 PDF 导入；批量打印回退 PDFium 200 DPI 栅格化嵌入
+                        AddPdfPagesViaPdfiumFallback(output, path, password, streamsToDispose);
                     }
                 }
 
@@ -142,6 +151,35 @@ public static class PdfDocumentOperations
             {
                 s.Dispose();
             }
+        }
+    }
+
+    private static void AddPdfPagesViaPdfiumFallback(
+        PdfDocument doc,
+        string pdfPath,
+        string? password,
+        List<MemoryStream> streams)
+    {
+        var bytes = File.ReadAllBytes(pdfPath);
+        var dims = PdfRenderService.GetAllPageDimensions(pdfPath, password);
+        for (var p = 0; p < dims.Count; p++)
+        {
+            var dim = dims[p];
+            var rendered = PdfRenderService.RenderPageToBgra(bytes, p, dpi: 200, false, false, 3200, password);
+            var bs = PdfRenderService.ToFrozenBitmapSource(rendered, 96.0);
+            var embedStream = new MemoryStream();
+            var encoder = new JpegBitmapEncoder { QualityLevel = 90 };
+            encoder.Frames.Add(BitmapFrame.Create(bs));
+            encoder.Save(embedStream);
+            embedStream.Position = 0;
+            streams.Add(embedStream);
+
+            var page = doc.AddPage();
+            page.Width = XUnit.FromPoint(Math.Max(36, dim.WidthPt));
+            page.Height = XUnit.FromPoint(Math.Max(36, dim.HeightPt));
+            using var gfx = XGraphics.FromPdfPage(page);
+            using var ximg = XImage.FromStream(embedStream);
+            gfx.DrawImage(ximg, 0, 0, page.Width.Point, page.Height.Point);
         }
     }
 

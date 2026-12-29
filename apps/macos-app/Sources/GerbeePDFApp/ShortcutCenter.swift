@@ -118,12 +118,17 @@ final class BossKeyHotKeyManager {
 
 // MARK: - 老板键窗口显隐状态机（AppKit）
 
-/// 维护「老板键隐藏 / 显示」状态：隐藏用 NSApp.hide（⏎ 恢复顺序：deminiaturize → unhide → activate → makeKeyAndOrderFront）。
+/// 维护「老板键隐藏 / 显示」状态：隐藏时记录当时可见窗口，恢复时只恢复这些窗口，不复活已关闭窗口（M-08）。
 @MainActor
 final class WindowVisibilityController {
     static let shared = WindowVisibilityController()
 
+    private struct WeakWindow {
+        weak var window: NSWindow?
+    }
+
     private(set) var isBossKeyHidden = false
+    private var hiddenWindows: [WeakWindow] = []
 
     /// 老板键切换：可见 → 隐藏；隐藏 / 最小化 → 恢复并激活。
     func toggle() {
@@ -135,36 +140,51 @@ final class WindowVisibilityController {
     }
 
     func hideAll() {
+        // 仅记录隐藏前真实可见且未最小化的非面板窗口，避免恢复时把已关闭的设置/主窗口拉回来
+        hiddenWindows = NSApp.orderedWindows
+            .filter { $0.isVisible && !$0.isMiniaturized && $0.canBecomeKey && !($0 is NSPanel) }
+            .map { WeakWindow(window: $0) }
         isBossKeyHidden = true
         NSApp.hide(nil)
     }
 
     func showMainWindow() {
         isBossKeyHidden = false
-        for window in NSApp.windows {
-            if window.isMiniaturized { window.deminiaturize(nil) }
-        }
         NSApp.unhide(nil)
         NSApp.activate(ignoringOtherApps: true)
-        var restored = false
-        for window in NSApp.windows where window.canBecomeKey && !(window is NSPanel) {
-            window.makeKeyAndOrderFront(nil)
-            restored = true
+        let targets = hiddenWindows.compactMap(\.window)
+        hiddenWindows.removeAll()
+        if !targets.isEmpty {
+            // 倒序恢复，保持原前后 Z 序（targets[0] 为原最前窗口）
+            for window in targets.reversed() {
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.orderFront(nil)
+            }
+            targets.first?.makeKeyAndOrderFront(nil)
+            return
         }
-        if !restored {
-            // 没有主窗口（极少数情况）：把最后一个可显示窗口拉出来
-            NSApp.windows.first { $0.canBecomeKey }?.makeKeyAndOrderFront(nil)
+        // 兜底（外部最小化/隐藏触发恢复）：只恢复工作区中存活的窗口
+        let liveWorkspaceWindows = WorkspaceCoordinator.shared.windows.compactMap(\.nsWindow)
+        if let first = liveWorkspaceWindows.first {
+            for w in liveWorkspaceWindows.reversed() {
+                if w.isMiniaturized { w.deminiaturize(nil) }
+                w.orderFront(nil)
+            }
+            first.makeKeyAndOrderFront(nil)
+        } else {
+            WorkspaceCoordinator.shared.restoreMainWindowIfNeeded()
         }
     }
 
     /// 系统事件同步：Dock 点击 / applicationDidUnhide 等外部恢复时清掉隐藏标记。
     func noteExternallyShown() {
         isBossKeyHidden = false
+        hiddenWindows.removeAll()
     }
 
     private func appIsHiddenOrMinimized() -> Bool {
         if NSApp.isHidden { return true }
-        let candidates = NSApp.windows.filter { $0.canBecomeKey && !($0 is NSPanel) }
+        let candidates = WorkspaceCoordinator.shared.windows.compactMap(\.nsWindow)
         if candidates.isEmpty { return false }
         return candidates.allSatisfy { $0.isMiniaturized || !$0.isVisible }
     }
@@ -225,6 +245,23 @@ final class ShortcutCenter: ObservableObject {
                 self?.refreshMenuKeyEquivalents()
             }
         }
+        // 单一全局检查更新监听：避免每个窗口重复触发 updater.check()（M-03）
+        NotificationCenter.default.addObserver(forName: .gerbeeCheckUpdate, object: nil, queue: .main) { _ in
+            Task { @MainActor in
+                AppEnvironment.shared.modalWindowID = WorkspaceCoordinator.shared.keyWindowModel.id
+                UpdateChecker.shared.check()
+            }
+        }
+    }
+
+    /// 录制期间临时暂停 Carbon 老板键，避免按下原老板键时把应用隐藏（M-07）。
+    func pauseBossKeyForRecording() {
+        bossKeyManager.unregister()
+    }
+
+    /// 录制结束后恢复 Carbon 老板键。
+    func resumeBossKeyAfterRecording() {
+        reapplyBossKey()
     }
 
     /// 依据当前 store 重新注册 / 注销老板键并刷新状态。
@@ -257,12 +294,24 @@ final class ShortcutCenter: ObservableObject {
 
     @discardableResult
     func setBossKey(_ chord: CommandShortcut?, replaceConflicts: Bool = false) -> ShortcutMutationResult {
+        // 先备份旧快照：若 Carbon 注册被其他应用占用/失败，立即回滚，不覆盖旧可用老板键（M-07）
+        let oldSnapshot = store.snapshot
         let result = store.setBossKey(chord, replaceConflicts: replaceConflicts)
-        if result == .success {
-            persistAndNotify()
-            reapplyBossKey()
+        guard result == .success else { return result }
+        if let chord {
+            let reg = bossKeyManager.register(chord)
+            if let failure = reg.failureMessage {
+                store.restoreSnapshot(oldSnapshot)
+                if let oldBossKey = oldSnapshot.bossKey { _ = bossKeyManager.register(oldBossKey) }
+                bossKeyStatusMessage = failure
+                return .invalid(reason: failure)
+            }
+        } else {
+            bossKeyManager.unregister()
         }
-        return result
+        bossKeyStatusMessage = nil
+        persistAndNotify()
+        return .success
     }
 
     func clearBossKey() {
@@ -322,23 +371,18 @@ final class ShortcutCenter: ObservableObject {
         if def?.requiresDocument == true, state.document == nil || state.needsPassword {
             return false
         }
-        // 已在「更多」面板打开时：先关面板再延迟 0.35s 执行目标工具（复用 MetadataSheet.openTool 约定）
+        // 已在「更多」面板打开时：先关面板再延迟 0.35s 在原标签上执行目标工具（避免切标签串台，M-09）
         if state.showMetadataSheet, let def, def.morePanelOrder != nil || def.sheetFlag != nil || def.id == .moreClearMetadata {
             state.showMetadataSheet = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.performDirect(id)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak state] in
+                guard let state else { return }
+                if let def = CommandRegistry.definition(for: id), def.requiresDocument,
+                   state.document == nil || state.needsPassword { return }
+                _ = ShortcutExecutor.perform(id, state: state)
             }
             return true
         }
         return ShortcutExecutor.perform(id, state: state)
-    }
-
-    /// 直接执行（不再经过更多面板延迟）。
-    private func performDirect(_ id: CommandID) {
-        guard let state = currentAppState() else { _ = ShortcutExecutor.performGlobal(id); return }
-        if let def = CommandRegistry.definition(for: id), def.requiresDocument,
-           state.document == nil || state.needsPassword { return }
-        _ = ShortcutExecutor.perform(id, state: state)
     }
 
     // MARK: 本地 keyDown 监听（唯一本地调度通道）
@@ -404,10 +448,27 @@ final class ShortcutCenter: ObservableObject {
     }
 
     /// 把文本编辑组合直接转发给当前文本框（避免菜单 keyEquivalent 误触发功能动作）。
+    /// 注意：NSTextView.responds(to: undo:/redo:) 返回 false，撤销/重做必须直接走 undoManager（M-02）。
     private func forwardTextEditingChord(_ chord: CommandShortcut) {
         guard let responder = NSApp.keyWindow?.firstResponder else { return }
         let key = chord.key.uppercased()
         let mods = chord.modifiers
+        if mods == [.command] && key == "Z" {
+            if let tv = responder as? NSTextView, let um = tv.undoManager {
+                if um.canUndo { um.undo() }
+                return
+            }
+            NSApp.sendAction(Selector(("undo:")), to: nil, from: self)
+            return
+        }
+        if (mods == [.command, .shift] && key == "Z") || (mods == [.command] && key == "Y") {
+            if let tv = responder as? NSTextView, let um = tv.undoManager {
+                if um.canRedo { um.redo() }
+                return
+            }
+            NSApp.sendAction(Selector(("redo:")), to: nil, from: self)
+            return
+        }
         let selector: Selector?
         if mods == [.command] {
             switch key {
@@ -415,8 +476,6 @@ final class ShortcutCenter: ObservableObject {
             case "C": selector = #selector(NSText.copy(_:))
             case "V": selector = #selector(NSText.paste(_:))
             case "X": selector = #selector(NSText.cut(_:))
-            case "Z": selector = Selector(("undo:"))
-            case "Y": selector = Selector(("redo:"))
             case "LEFT": selector = #selector(NSResponder.moveToBeginningOfLine(_:))
             case "RIGHT": selector = #selector(NSResponder.moveToEndOfLine(_:))
             case "UP": selector = #selector(NSResponder.moveToBeginningOfParagraph(_:))
@@ -425,15 +484,18 @@ final class ShortcutCenter: ObservableObject {
             }
         } else if mods == [.command, .shift] {
             switch key {
-            case "Z": selector = NSSelectorFromString("redo:")
             case "V": selector = NSSelectorFromString("pasteAsPlainText:")
             default: selector = nil
             }
         } else {
             selector = nil
         }
-        guard let selector, responder.responds(to: selector) else { return }
-        NSApp.sendAction(selector, to: responder, from: self)
+        guard let selector else { return }
+        if responder.responds(to: selector) {
+            NSApp.sendAction(selector, to: responder, from: self)
+        } else {
+            NSApp.sendAction(selector, to: nil, from: self)
+        }
     }
 
     /// 文本输入框自身的标准编辑组合（⌘A/C/V/X/Z/⇧⌘Z/⌘Y 等）：即使与自定义动作绑定相同，也优先文本编辑。
@@ -466,10 +528,11 @@ final class ShortcutCenter: ObservableObject {
 
 @MainActor
 enum SettingsPresenter {
-    /// 打开设置窗口（菜单 / 工具栏 / 快捷键统一入口）：定位到「快捷键」Tab 并弹出设置面板。
+    /// 打开设置窗口（菜单 / 工具栏 / 快捷键统一入口）：定位到「快捷键」Tab 并弹出设置面板（M-14）。
     static func open() {
+        AppEnvironment.shared.requestedSettingsTab = "shortcuts"
         NotificationCenter.default.post(name: .gerbeeOpenSettings, object: "shortcuts")
-        AppEnvironment.shared.showSettings = true
+        AppEnvironment.shared.present(\.showSettings)
     }
 }
 
@@ -477,30 +540,42 @@ enum SettingsPresenter {
 
 @MainActor
 enum ShortcutExecutor {
-    /// 无活动标签（主窗口空态）时仍可执行的应用级动作（不依赖具体文档标签）。
+    /// 无活动标签（主窗口空态）时仍可执行的应用级动作（不依赖具体文档标签，M-04）。
     static func performGlobal(_ id: CommandID) -> Bool {
         switch id {
         case .fileOpen:
             OpenPanel.openDocuments(for: nil)
             return true
         case .fileImportDocument:
-            AppEnvironment.shared.showImportSheet = true
+            AppEnvironment.shared.present(\.showImportSheet)
+            return true
+        case .fileBatchPrint:
+            AppEnvironment.shared.present(\.showBatchPrintSheet)
+            return true
+        case .fileMerge:
+            AppEnvironment.shared.present(\.showMergeSheet)
+            return true
+        case .fileRename:
+            AppEnvironment.shared.present(\.showRenameSheet)
+            return true
+        case .fileRepair:
+            AppEnvironment.shared.present(\.showRepairSheet)
+            return true
+        case .appBatchWorkflow:
+            AppEnvironment.shared.present(\.showWorkflowBatchSheet)
             return true
         case .appSettings:
             SettingsPresenter.open()
             return true
         case .appAbout:
-            AppEnvironment.shared.showAbout = true
+            AppEnvironment.shared.present(\.showAbout)
             return true
         case .appCheckUpdate:
             NotificationCenter.default.post(name: .gerbeeCheckUpdate, object: nil)
             return true
         case .appFinderMenu:
-            AppEnvironment.shared.showFinderGuide = true
+            AppEnvironment.shared.present(\.showFinderGuide)
             return true
-        case .appBatchWorkflow, .fileMerge, .fileRename, .filePrint, .fileRepair:
-            // 这些面板挂在具体标签的 AppState 上；无标签时不执行（菜单项本身也被 disabled 约束）
-            return false
         default:
             return false
         }
@@ -536,7 +611,7 @@ enum ShortcutExecutor {
             state.showBatchPrintSheet = true
         case .fileImportDocument:
             if state.document != nil { state.showImportSheet = true }
-            else { AppEnvironment.shared.showImportSheet = true }
+            else { AppEnvironment.shared.present(\.showImportSheet) }
         case .fileRepair:
             state.showRepairSheet = true
 
@@ -729,11 +804,11 @@ enum ShortcutExecutor {
         case .appSettings:
             SettingsPresenter.open()
         case .appAbout:
-            AppEnvironment.shared.showAbout = true
+            AppEnvironment.shared.present(\.showAbout)
         case .appCheckUpdate:
             NotificationCenter.default.post(name: .gerbeeCheckUpdate, object: nil)
         case .appFinderMenu:
-            AppEnvironment.shared.showFinderGuide = true
+            AppEnvironment.shared.present(\.showFinderGuide)
         case .appAiAssistant:
             guard state.document != nil else { return false }
             state.showAIAssistantSheet = true

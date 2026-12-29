@@ -165,7 +165,7 @@ public enum PrintService {
             let tmp = FileManager.default.temporaryDirectory
                 .appendingPathComponent("gerbee-print-\(UUID().uuidString).pdf")
             do {
-                _ = try PrintPreparation.preparePDF(url: url, config: config, outputURL: tmp, password: currentPassword)
+                _ = try PrintPreparation.preparePDF(url: url, config: config, outputURL: tmp, password: password ?? currentPassword)
                 if let preparedDoc = PDFDocument(url: tmp) {
                     view.document = preparedDoc
                 }
@@ -202,10 +202,11 @@ public enum PrintService {
         }
     }
 
-    /// 打印已构建好的 PDF 文档（带系统打印面板）。
+    /// 打印已构建好的 PDF 文档（带系统打印面板）。返回是否成功拉起打印操作。
+    @discardableResult
     public static func print(document: PDFDocument, jobTitle: String? = nil,
                              scalingMode: PDFPrintScalingMode = .pageScaleToFit,
-                             config: PrintConfig? = nil, applyLayout: Bool = true) {
+                             config: PrintConfig? = nil, applyLayout: Bool = true) -> Bool {
         let info = NSPrintInfo.shared.copy() as! NSPrintInfo
         info.horizontalPagination = .fit
         info.verticalPagination = .fit
@@ -240,7 +241,9 @@ public enum PrintService {
             op.showsPrintPanel = true
             op.showsProgressPanel = true
             op.run()
+            return true
         }
+        return false
     }
 
     /// 打印文件路径的 PDF。
@@ -257,8 +260,16 @@ public enum PrintService {
     /// - 临时文件同时登记到退出兜底清单，由 `applicationWillTerminate` 调用 `cleanupPendingBatchTemporaries()` 清理。
     public static func printBatchTemporaryPDF(at url: URL, jobTitle: String) {
         pendingBatchTemporaries.append(url)
-        if let doc = PDFDocument(url: url) {
-            print(document: doc, jobTitle: jobTitle)
+        var started = false
+        if let doc = PDFDocument(url: url), doc.pageCount > 0 {
+            started = print(document: doc, jobTitle: jobTitle)
+        }
+        if !started {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "无法打开系统打印面板"
+            alert.informativeText = "批量打印临时文件读取或初始化打印任务失败，请检查打印机配置后重试。"
+            alert.runModal()
         }
         scheduleTemporaryCleanup(url)
         DispatchQueue.main.asyncAfter(deadline: .now() + 180) {

@@ -336,4 +336,24 @@ public sealed class ShortcutTests
         Assert.Equal(0x0001u | 0x0002u | 0x0004u, chord.Win32Modifiers);
         Assert.Equal(0x48, chord.VirtualKey);
     }
+
+    [Fact]
+    public void FixedTabAndSearchKeysAreReservedOnWindows()
+    {
+        var svc = new CommandShortcutService(new MemoryStorage());
+        var fixedChords = new[]
+        {
+            KeyCatalog.FromToken("T", ShortcutModifiers.Control)!,
+            KeyCatalog.FromToken("W", ShortcutModifiers.Control)!,
+            KeyCatalog.FromToken("Tab", ShortcutModifiers.Control)!,
+            KeyCatalog.FromToken("Tab", ShortcutModifiers.Control | ShortcutModifiers.Shift)!,
+            KeyCatalog.FromToken("F3", ShortcutModifiers.None)!,
+            KeyCatalog.FromToken("F3", ShortcutModifiers.Shift)!,
+        };
+        foreach (var chord in fixedChords)
+        {
+            var res = svc.SetBinding(chord, CommandId.FileMerge);
+            Assert.Equal(ShortcutMutationStatus.Invalid, res.Status);
+        }
+    }
 }
