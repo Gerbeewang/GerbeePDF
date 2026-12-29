@@ -407,7 +407,7 @@ internal static class BatchPrintDialog
             var dlg = new Microsoft.Win32.OpenFileDialog
             {
                 Title = "选择要批量打印的 PDF 或图片",
-                Filter = "PDF 与图片 (*.pdf;*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp)|*.pdf;*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp|PDF 文件 (*.pdf)|*.pdf|图片文件 (*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp)|*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp|所有文件 (*.*)|*.*",
+                Filter = "PDF 与图片 (*.pdf;*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.ico;*.avif)|*.pdf;*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.ico;*.avif|PDF 文件 (*.pdf)|*.pdf|图片文件 (*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.ico;*.avif)|*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.ico;*.avif|所有文件 (*.*)|*.*",
                 Multiselect = true
             };
             if (dlg.ShowDialog(win) == true) AddPaths(dlg.FileNames);

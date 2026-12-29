@@ -406,8 +406,8 @@ struct EmptyStateView: View {
                 Button("批量重命名…") { state.showRenameSheet = true }
                 Button("批量打印…") { state.showBatchPrintSheet = true }
             }
-            Text("支持一次打开多个文件（各开一个标签）；也可把 PDF / JPG / PNG 拖到这里，或从访达右键菜单选择 GerbeePDF")
-                .font(.footnote).foregroundStyle(.tertiary)
+            Text("支持 PDF、图片（JPG/PNG/HEIC/WebP/TIFF/BMP/GIF/ICO/AVIF/SVG）及 Office / CSV / Markdown / HTML 拖入自动转 PDF")
+                .font(.footnote).foregroundStyle(.tertiary).multilineTextAlignment(.center)
             if let err = state.openError {
                 Text(err).foregroundStyle(.red).font(.callout)
             }
@@ -449,13 +449,16 @@ enum OpenPanel {
     @MainActor
     static func openDocuments(for window: WorkspaceWindowModel?) {
         let panel = NSOpenPanel()
-        var types: [UTType] = [.pdf, .image, .html, .rtf, .plainText]
-        for ext in ["md", "markdown", "docx", "doc", "odt"] {
-            if let t = UTType(filenameExtension: ext) { types.append(t) }
+        var types: [UTType] = [.pdf, .image, .html, .rtf, .plainText, .commaSeparatedText]
+        for ext in [
+            "heic", "heif", "webp", "tif", "tiff", "bmp", "gif", "ico", "avif", "svg",
+            "md", "markdown", "docx", "doc", "odt", "ppt", "pptx", "xls", "xlsx", "csv"
+        ] {
+            if let t = UTType(filenameExtension: ext), !types.contains(t) { types.append(t) }
         }
         panel.allowedContentTypes = types
         panel.allowsMultipleSelection = true
-        panel.message = "选择 PDF 或图片文件（可多选，每份文件各开一个标签）"
+        panel.message = "选择 PDF、图片或 Office 文档（可多选，每份文件各开一个标签）"
         if panel.runModal() == .OK, !panel.urls.isEmpty {
             WorkspaceCoordinator.shared.openDocuments(panel.urls, in: window)
         }

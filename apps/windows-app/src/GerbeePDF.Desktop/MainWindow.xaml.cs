@@ -424,7 +424,7 @@ public partial class MainWindow : FluentWindow
         var dlg = new OpenFileDialog
         {
             Title = "打开新标签：PDF、图片或可导入文档",
-            Filter = "所有支持文件 (*.pdf;*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff;*.webp;*.md;*.txt;*.html;*.htm;*.rtf;*.docx;*.doc;*.odt)|*.pdf;*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff;*.webp;*.md;*.txt;*.html;*.htm;*.rtf;*.docx;*.doc;*.odt|PDF 文件 (*.pdf)|*.pdf|图片文件 (*.jpg;*.jpeg;*.png;*.bmp;*.webp)|*.jpg;*.jpeg;*.png;*.bmp;*.webp|所有文件 (*.*)|*.*",
+            Filter = "所有支持文件 (*.pdf;*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.tif;*.tiff;*.bmp;*.gif;*.ico;*.avif;*.svg;*.doc;*.docx;*.rtf;*.odt;*.ppt;*.pptx;*.xls;*.xlsx;*.csv;*.md;*.markdown;*.txt;*.html;*.htm)|*.pdf;*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.tif;*.tiff;*.bmp;*.gif;*.ico;*.avif;*.svg;*.doc;*.docx;*.rtf;*.odt;*.ppt;*.pptx;*.xls;*.xlsx;*.csv;*.md;*.markdown;*.txt;*.html;*.htm|PDF 文件 (*.pdf)|*.pdf|图片文件 (*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.tif;*.tiff;*.bmp;*.gif;*.ico;*.avif;*.svg)|*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.tif;*.tiff;*.bmp;*.gif;*.ico;*.avif;*.svg|Office 与文档 (*.doc;*.docx;*.ppt;*.pptx;*.xls;*.xlsx;*.csv;*.rtf;*.odt;*.md;*.txt;*.html;*.htm)|*.doc;*.docx;*.ppt;*.pptx;*.xls;*.xlsx;*.csv;*.rtf;*.odt;*.md;*.txt;*.html;*.htm|所有文件 (*.*)|*.*",
             Multiselect = true
         };
         if (dlg.ShowDialog(this) != true) return;
@@ -1102,7 +1102,7 @@ public partial class MainWindow : FluentWindow
         var dlg = new OpenFileDialog
         {
             Title = "打开 PDF、图片或可导入文档",
-            Filter = "所有支持文件 (*.pdf;*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff;*.webp;*.md;*.txt;*.html;*.htm;*.rtf;*.docx;*.doc;*.odt)|*.pdf;*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff;*.webp;*.md;*.txt;*.html;*.htm;*.rtf;*.docx;*.doc;*.odt|PDF 文件 (*.pdf)|*.pdf|图片文件 (*.jpg;*.jpeg;*.png;*.bmp;*.webp)|*.jpg;*.jpeg;*.png;*.bmp;*.webp|所有文件 (*.*)|*.*",
+            Filter = "所有支持文件 (*.pdf;*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.tif;*.tiff;*.bmp;*.gif;*.ico;*.avif;*.svg;*.doc;*.docx;*.rtf;*.odt;*.ppt;*.pptx;*.xls;*.xlsx;*.csv;*.md;*.markdown;*.txt;*.html;*.htm)|*.pdf;*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.tif;*.tiff;*.bmp;*.gif;*.ico;*.avif;*.svg;*.doc;*.docx;*.rtf;*.odt;*.ppt;*.pptx;*.xls;*.xlsx;*.csv;*.md;*.markdown;*.txt;*.html;*.htm|PDF 文件 (*.pdf)|*.pdf|图片文件 (*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.tif;*.tiff;*.bmp;*.gif;*.ico;*.avif;*.svg)|*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.tif;*.tiff;*.bmp;*.gif;*.ico;*.avif;*.svg|Office 与文档 (*.doc;*.docx;*.ppt;*.pptx;*.xls;*.xlsx;*.csv;*.rtf;*.odt;*.md;*.txt;*.html;*.htm)|*.doc;*.docx;*.ppt;*.pptx;*.xls;*.xlsx;*.csv;*.rtf;*.odt;*.md;*.txt;*.html;*.htm|所有文件 (*.*)|*.*",
             Multiselect = true
         };
         if (dlg.ShowDialog(this) != true) return;
@@ -1214,6 +1214,11 @@ public partial class MainWindow : FluentWindow
             }
             else
             {
+                var ext = Path.GetExtension(filePath);
+                var msg = $"不支持的文件格式：{displayName}（{(string.IsNullOrEmpty(ext) ? "无扩展名" : ext)}）。\n支持 PDF、常见图片（JPG/PNG/HEIC/HEIF/WebP/TIFF/BMP/GIF/ICO/AVIF/SVG）及 Office/CSV/RTF/MD/TXT/HTML 文档。";
+                SetStatus($"不支持的格式：{displayName}", AppStatusKind.Error);
+                ShowToast($"不支持的格式：{displayName}", showUndo: false, isError: true);
+                MessageBox.Show(this, msg, "不支持的文件格式", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return false;
             }
 
@@ -5059,16 +5064,16 @@ public partial class MainWindow : FluentWindow
             WinMotion.AnimateColor(_dropDashBrush, WinUiTokens.BrandBlue, WinUiTokens.StateMs);
             WelcomeDropTitle.Text = "松开即可打开（多份文件将各自成标签）";
             WelcomeDropTitle.Foreground = WinUiTokens.BrandBlueBrush;
-            WelcomeDropSub.Text = "支持 PDF / JPG / PNG / Word / Markdown / HTML";
+            WelcomeDropSub.Text = "支持 PDF、图片（HEIC/WebP/TIFF/BMP/GIF 等）及 Office 文档（自动检测 LibreOffice）";
             WinMotion.StartBreathOpacity(WelcomeDropIconBadge, 0.65, 1.0, 900);
         }
         else
         {
             WinMotion.AnimateColor(_dropBgBrush, Color.FromRgb(0xFA, 0xFC, 0xFF), WinUiTokens.StateMs);
             WinMotion.AnimateColor(_dropDashBrush, Color.FromRgb(0xCB, 0xD5, 0xE1), WinUiTokens.StateMs);
-            WelcomeDropTitle.Text = "拖拽 PDF、图片或 Word / Markdown / HTML 到此窗口";
+            WelcomeDropTitle.Text = "拖拽 PDF、图片或 Office / 文档到此窗口";
             WelcomeDropTitle.Foreground = WinUiTokens.TextPrimaryBrush;
-            WelcomeDropSub.Text = "打开多份文件各自成标签 · 合并请点「合并」";
+            WelcomeDropSub.Text = "支持 PDF、图片（JPG/PNG/HEIC/WebP/TIFF 等）及 Office / CSV / MD / HTML";
             WinMotion.StopOpacityAnimation(WelcomeDropIconBadge, 1.0, WinUiTokens.StateMs);
         }
     }

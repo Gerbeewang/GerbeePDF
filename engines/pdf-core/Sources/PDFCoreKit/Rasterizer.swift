@@ -109,22 +109,100 @@ public extension PDFPage {
 
 /// 图片文件读取与页面构造辅助。
 public enum ImageSupport {
-    private static let supportedExtensions: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "bmp", "gif", "webp"]
+    private static let supportedExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "bmp", "gif", "webp", "ico", "avif", "svg"
+    ]
 
     public static func isSupportedImage(_ url: URL) -> Bool {
         supportedExtensions.contains(url.pathExtension.lowercased())
     }
 
+    public static func isMultiPageTiff(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return (ext == "tif" || ext == "tiff") && frameCount(of: url) > 1
+    }
+
+    /// 返回图片文件包含的帧/页数量（多页 TIFF 返回实际页数，SVG/失败返回 1 或 0）。
+    public static func frameCount(of url: URL) -> Int {
+        if url.pathExtension.lowercased() == "svg" {
+            return FileManager.default.fileExists(atPath: url.path) ? 1 : 0
+        }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return 0 }
+        return CGImageSourceGetCount(src)
+    }
+
     /// 加载 CGImage（未应用 EXIF 方向）。
     public static func loadCGImage(from url: URL) -> CGImage? {
+        if url.pathExtension.lowercased() == "svg" {
+            return loadSVGImage(from: url)
+        }
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(src, 0, nil)
+        let idx = url.pathExtension.lowercased() == "ico" ? largestFrameIndex(in: src) : 0
+        return CGImageSourceCreateImageAtIndex(src, idx, nil)
+    }
+
+    private static func largestFrameIndex(in src: CGImageSource) -> Int {
+        let count = CGImageSourceGetCount(src)
+        guard count > 1 else { return 0 }
+        var bestIdx = 0
+        var bestArea = 0
+        for i in 0..<count {
+            if let props = CGImageSourceCopyPropertiesAtIndex(src, i, nil) as? [CFString: Any],
+               let w = props[kCGImagePropertyPixelWidth] as? Int,
+               let h = props[kCGImagePropertyPixelHeight] as? Int {
+                let area = w * h
+                if area > bestArea {
+                    bestArea = area
+                    bestIdx = i
+                }
+            }
+        }
+        return bestIdx
+    }
+
+    /// 使用 macOS 原生 CoreSVG/NSImage 渲染 SVG 到白底 CGImage（不依赖外部引擎）。
+    private static func loadSVGImage(from url: URL) -> CGImage? {
+        guard let nsImg = NSImage(contentsOf: url) else { return nil }
+        var size = nsImg.size
+        if size.width <= 0 || size.height <= 0 {
+            size = CGSize(width: 800, height: 600)
+        }
+        // 小尺寸 SVG 放大到清晰分辨率（上限 4096）
+        let maxSide = max(size.width, size.height)
+        let scale: CGFloat = maxSide < 800 ? min(4.0, 1200.0 / max(1, maxSide)) : 1.0
+        let pxW = max(1, Int(round(min(4096, size.width * scale))))
+        let pxH = max(1, Int(round(min(4096, size.height * scale))))
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+        let prev = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        nsImg.draw(in: CGRect(x: 0, y: 0, width: pxW, height: pxH),
+                   from: .zero,
+                   operation: .sourceOver,
+                   fraction: 1.0)
+        NSGraphicsContext.current = prev
+        return ctx.makeImage()
     }
 
     /// 图片的物理尺寸（pt，72dpi 基准，应用 EXIF 方向）。
     public static func imagePixelSize(_ url: URL) -> CGSize? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+        if url.pathExtension.lowercased() == "svg" {
+            guard let img = NSImage(contentsOf: url), img.size.width > 0, img.size.height > 0 else { return nil }
+            return img.size
+        }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let idx = url.pathExtension.lowercased() == "ico" ? largestFrameIndex(in: src) : 0
+        guard let props = CGImageSourceCopyPropertiesAtIndex(src, idx, nil) as? [CFString: Any],
               let w = props[kCGImagePropertyPixelWidth] as? CGFloat,
               let h = props[kCGImagePropertyPixelHeight] as? CGFloat else { return nil }
         let orientation = props[kCGImagePropertyOrientation] as? Int ?? 1
@@ -143,11 +221,59 @@ public enum ImageSupport {
     /// 复用的 CoreImage 上下文（CIContext 创建开销大，不应每次调用都新建）。
     private static let sharedCIContext = CIContext(options: nil)
 
-    public static func orientedCGImage(from url: URL) -> CGImage? {
-        if let ci = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]),
-           let cg = sharedCIContext.createCGImage(ci, from: ci.extent) {
-            return cg
+    public static func orientedCGImage(from url: URL, frameIndex: Int? = nil) -> CGImage? {
+        let ext = url.pathExtension.lowercased()
+        if ext == "svg" {
+            return loadSVGImage(from: url)
         }
-        return loadCGImage(from: url)
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let count = CGImageSourceGetCount(src)
+        guard count > 0 else { return nil }
+        let idx = frameIndex ?? (ext == "ico" ? largestFrameIndex(in: src) : 0)
+        guard idx >= 0, idx < count else { return nil }
+
+        // 单帧且未指定 frameIndex 时沿用 CIImage(contentsOf:) 快速路径
+        if frameIndex == nil && idx == 0 {
+            if let ci = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]),
+               let cg = sharedCIContext.createCGImage(ci, from: ci.extent) {
+                return cg
+            }
+            return CGImageSourceCreateImageAtIndex(src, 0, nil)
+        }
+
+        guard let raw = CGImageSourceCreateImageAtIndex(src, idx, nil) else { return nil }
+        if let props = CGImageSourceCopyPropertiesAtIndex(src, idx, nil) as? [CFString: Any],
+           let orientRaw = props[kCGImagePropertyOrientation] as? Int32,
+           orientRaw != 1,
+           let cgOrient = CGImagePropertyOrientation(rawValue: UInt32(orientRaw)) {
+            let ci = CIImage(cgImage: raw).oriented(cgOrient)
+            if let rotated = sharedCIContext.createCGImage(ci, from: ci.extent) {
+                return rotated
+            }
+        }
+        return raw
+    }
+
+    /// 返回图片对应的全部帧（多页 TIFF 返回全部页，ICO 返回最大帧，GIF 取首帧，SVG 渲染为单图）。
+    public static func orientedCGImages(from url: URL) -> [CGImage] {
+        let ext = url.pathExtension.lowercased()
+        if ext == "svg" {
+            return loadSVGImage(from: url).map { [$0] } ?? []
+        }
+        if ext == "tif" || ext == "tiff" {
+            let count = frameCount(of: url)
+            guard count > 1 else {
+                return orientedCGImage(from: url).map { [$0] } ?? []
+            }
+            var frames: [CGImage] = []
+            frames.reserveCapacity(count)
+            for i in 0..<count {
+                if let img = orientedCGImage(from: url, frameIndex: i) {
+                    frames.append(img)
+                }
+            }
+            return frames
+        }
+        return orientedCGImage(from: url).map { [$0] } ?? []
     }
 }

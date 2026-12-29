@@ -102,6 +102,8 @@ final class WorkspaceWindowModel: ObservableObject, Identifiable {
     let id = UUID()
     @Published var tabs: [DocumentTab] = []
     @Published var activeTabID: UUID?
+    /// 后台拖入转换图片 / Office 文档时的轻量进度提示（Issue #34）。
+    @Published var importProgressMessage: String?
     weak var nsWindow: NSWindow?
     /// 主窗口标记（SwiftUI 单 `Window` 场景创建的那个窗口）
     let isMain: Bool
@@ -293,54 +295,98 @@ final class WorkspaceCoordinator: ObservableObject {
     }
 
     /// 打开多个文件：每个可打开文件创建一个标签（不再自动合并）。
-    /// 依次处理图片/文档转换，不支持的文件跳过并在活动标签上提示。
+    /// 支持扩展图片（含多页 TIFF、ICO、SVG、HEIC、WebP 等）与 Office 文档（自动检测 LibreOffice），
+    /// 转换期间显示 Loading Toast，失败/不支持时给出明确原因。
     func openDocuments(_ urls: [URL], in window: WorkspaceWindowModel? = nil) {
         guard !urls.isEmpty else { return }
         let target = window ?? keyWindowModel
         let batch = urls
         Task { @MainActor [weak self] in
             guard let self else { return }
-            var skipped: [String] = []
+            var failures: [(String, String)] = []
             var firstOpened: DocumentTab?
-            for url in batch {
+            defer { target.importProgressMessage = nil }
+
+            for (idx, url) in batch.enumerated() {
+                let name = url.lastPathComponent
                 guard FileManager.default.fileExists(atPath: url.path) else {
-                    skipped.append(url.lastPathComponent); continue
+                    failures.append((name, "文件不存在"))
+                    continue
                 }
-                if ImageSupport.isSupportedImage(url) {
+                let ext = url.pathExtension.lowercased()
+                if ext == "pdf" {
+                    let tab = self.openFile(url, in: target, activate: false)
+                    if let tab {
+                        firstOpened = firstOpened ?? tab
+                    } else {
+                        failures.append((name, "无法打开（文件可能已损坏）"))
+                    }
+                } else if ImageSupport.isSupportedImage(url) {
+                    target.importProgressMessage = batch.count > 1
+                        ? "正在转换图片 (\(idx + 1)/\(batch.count))：\(name)…"
+                        : "正在转换图片：\(name)…"
                     let tmp = FileManager.default.temporaryDirectory
                         .appendingPathComponent("gerbee-\(UUID().uuidString)-\(url.deletingPathExtension().lastPathComponent).pdf")
-                    do {
-                        try PDFPageBuilder.writeImagePDF(images: [url], outputURL: tmp)
-                        let tab = self.openFile(tmp, in: target, activate: false, displayName: url.lastPathComponent)
+                    let res: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                        do {
+                            try PDFPageBuilder.writeImagePDF(images: [url], outputURL: tmp)
+                            return .success(())
+                        } catch {
+                            return .failure(error)
+                        }
+                    }.value
+                    switch res {
+                    case .success:
+                        let tab = self.openFile(tmp, in: target, activate: false, displayName: name)
                         if let tab { firstOpened = firstOpened ?? tab }
-                    } catch {
-                        skipped.append(url.lastPathComponent)
+                        else { failures.append((name, "生成的临时 PDF 无法打开")) }
+                    case .failure(let err):
+                        failures.append((name, err.localizedDescription))
                     }
-                } else if url.pathExtension.lowercased() == "pdf" {
-                    let tab = self.openFile(url, in: target, activate: false)
-                    if let tab { firstOpened = firstOpened ?? tab } else { skipped.append(url.lastPathComponent) }
                 } else if PDFImportService.isSupported(url) {
+                    target.importProgressMessage = batch.count > 1
+                        ? "正在转换文档 (\(idx + 1)/\(batch.count))：\(name)…"
+                        : "正在转换文档：\(name)…"
                     let tmp = FileManager.default.temporaryDirectory
                         .appendingPathComponent("gerbee-\(UUID().uuidString)-\(url.deletingPathExtension().lastPathComponent)-转换.pdf")
-                    do {
-                        _ = try PDFImportService.importToPDF(inputURL: url, outputURL: tmp)
-                        let tab = self.openFile(tmp, in: target, activate: false, displayName: url.lastPathComponent)
+                    let res: Result<Int, Error> = await Task.detached(priority: .userInitiated) {
+                        do {
+                            let pages = try PDFImportService.importToPDF(
+                                inputURL: url,
+                                outputURL: tmp,
+                                options: PDFImportService.Options(useLibreOffice: true)
+                            )
+                            return .success(pages)
+                        } catch {
+                            return .failure(error)
+                        }
+                    }.value
+                    switch res {
+                    case .success:
+                        let tab = self.openFile(tmp, in: target, activate: false, displayName: name)
                         if let tab { firstOpened = firstOpened ?? tab }
-                    } catch {
-                        skipped.append(url.lastPathComponent)
+                        else { failures.append((name, "转换后的 PDF 无法打开")) }
+                    case .failure(let err):
+                        failures.append((name, err.localizedDescription))
                     }
                 } else {
-                    skipped.append(url.lastPathComponent)
+                    failures.append((name, "不支持的文件格式（.\(ext.isEmpty ? "无扩展名" : ext)）"))
                 }
             }
             if let first = firstOpened {
                 target.activeTabID = first.id
                 target.rebindActiveTabObserver()
             }
-            if !skipped.isEmpty {
-                let msg = "已跳过无法打开的文件：\(skipped.joined(separator: "、"))"
-                if let active = target.activeTab {
-                    active.state.toast = msg
+            if !failures.isEmpty {
+                let detail = failures.map { "\($0.0)：\($0.1)" }.joined(separator: "\n")
+                let title = failures.count == 1 ? "无法打开 \(failures[0].0)" : "有 \(failures.count) 个文件未能打开"
+                if firstOpened == nil {
+                    WorkStatusPresenter.showError("\(title)\n\n\(detail)", in: target)
+                } else if let active = target.activeTab {
+                    active.state.toast = failures.count == 1
+                        ? "未能打开 \(failures[0].0)：\(failures[0].1)"
+                        : "已跳过 \(failures.count) 个文件，点击查看原因"
+                    active.state.errorMessage = "\(title)\n\n\(detail)"
                 }
             }
         }
@@ -720,6 +766,22 @@ struct WorkspaceShellView: View {
                         .environmentObject(updater)
                 }
             }
+            if let importMsg = windowModel.importProgressMessage {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(importMsg).font(.callout)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(radius: 10)
+                    .padding(.bottom, 26)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
             // 无标签时展示兜底状态执行的后台任务进度（例如空态导入/合并/修复）
             if windowModel.activeTab == nil && fallbackState.isBusy {
                 Color.black.opacity(0.2).ignoresSafeArea()
@@ -871,8 +933,8 @@ struct ShellEmptyStateView: View {
                 Button("批量重命名…") { env.present(\.showRenameSheet) }
                 Button("批量打印…") { env.present(\.showBatchPrintSheet) }
             }
-            Text("也可以把 PDF / JPG / PNG 拖到这里，或从访达右键菜单选择 GerbeePDF")
-                .font(.footnote).foregroundStyle(.tertiary)
+            Text("支持 PDF、图片（JPG/PNG/HEIC/WebP/TIFF/BMP/GIF/ICO/AVIF/SVG）及 Office / CSV / Markdown / HTML 拖入自动转 PDF")
+                .font(.footnote).foregroundStyle(.tertiary).multilineTextAlignment(.center)
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

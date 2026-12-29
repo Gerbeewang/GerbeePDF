@@ -693,7 +693,7 @@ public static class OutputNaming
 {
     private static readonly HashSet<string> SupportedImageExts = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp"
+        ".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".ico", ".avif"
     };
 
     public static bool IsSupportedImage(string path) =>

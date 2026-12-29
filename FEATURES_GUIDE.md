@@ -8,7 +8,7 @@
 
 | 功能 | 怎么使用（使用教程） |
 |---|---|
-| 打开 PDF / 图片 | 工具栏点「打开」，或按 `⌘O` 选择文件；也可以把 PDF / JPG / PNG 拖进窗口，或在 Finder 里对文件右键 → 用 GerbeePDF 打开。密码加密的 PDF 会弹出解锁框，输入打开密码后点「解锁」。 |
+| 打开 PDF / 图片 / Office | 工具栏点「打开」，或按 `⌘O` / `Ctrl+O` 选择文件；也可以把 PDF、图片（JPG / PNG / HEIC / HEIF / WebP / 多页 TIFF / BMP / GIF / ICO / AVIF / SVG）或 Office / 文档（DOC / DOCX / PPT / PPTX / XLS / XLSX / CSV / RTF / ODT / MD / TXT / HTML）直接拖进窗口，或在访达/资源管理器右键 → 用 GerbeePDF 打开。多页 TIFF 自动展开全部页，ICO 取最大帧，GIF 取首帧；Office 高保真转换优先检测本机 LibreOffice（未安装时 CSV / RTF / MD / TXT / HTML 等走内置离线排版，PPT/Excel 等给出安装引导提示）。 |
 | 阅读与翻页 | 打开后中间是连续滚动阅读区。点左侧缩略图可跳到对应页；上方「视图」切换「阅读 / 组织」两种模式。 |
 | 全文搜索 | 右上角搜索框输入关键词，会实时显示命中数与匹配片段，自动跳到第一处匹配位置；按 `⌘G` 跳到下一处、`⇧⌘G` 跳到上一处（也可点标题栏的上下箭头）。 |
 | 缩略图浏览 | 左侧侧栏显示每页缩略图（大文档按需异步渲染），滚动时自动虚拟加载。 |

@@ -584,11 +584,13 @@ public static class PdfExtrasService
         return total == 0 ? 0.0 : (double)different / total;
     }
 
-    // MARK: - 文档导入转 PDF（TXT / Markdown / HTML / RTF / DOCX / DOC / ODT）
+    // MARK: - 文档导入转 PDF（TXT / Markdown / HTML / RTF / DOCX / DOC / ODT / PPT / PPTX / XLS / XLSX / CSV / SVG）
 
     private static readonly HashSet<string> SupportedImportExts = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".txt", ".text", ".md", ".markdown", ".html", ".htm", ".xhtml", ".rtf", ".docx", ".doc", ".odt"
+        ".txt", ".text", ".md", ".markdown", ".html", ".htm", ".xhtml",
+        ".rtf", ".docx", ".doc", ".odt",
+        ".ppt", ".pptx", ".xls", ".xlsx", ".csv", ".svg"
     };
 
     public static bool IsSupportedImportDocument(string path) =>
@@ -606,14 +608,21 @@ public static class PdfExtrasService
         options ??= new ImportDocumentOptions();
         var ext = Path.GetExtension(inputPath).ToLowerInvariant();
 
-        // 若本机装有 LibreOffice 且导入 .doc/.docx/.odt/.rtf，优先走高保真无头转换；否则走纯本地内置排版引擎
-        if (ext is ".doc" or ".odt")
+        // 若本机装有 LibreOffice 且导入 Office 文档或 SVG，优先走高保真无头转换
+        if (ext is ".doc" or ".docx" or ".odt" or ".ppt" or ".pptx" or ".xls" or ".xlsx" or ".svg")
         {
             var soffice = FindLibreOfficeExecutable();
             if (soffice is not null && TryConvertWithLibreOffice(soffice, inputPath, outputPath, "pdf"))
             {
                 progress?.Invoke(1.0);
                 return PdfRenderService.GetPageCount(outputPath);
+            }
+            if (ext is ".doc" or ".ppt" or ".pptx" or ".xls" or ".xlsx" or ".svg")
+            {
+                var hint = soffice is null
+                    ? $"转换 {ext} 文件需要本机安装免费开源的 LibreOffice（https://www.libreoffice.org）。安装后直接拖入即可自动转 PDF。"
+                    : $"LibreOffice 转换 {Path.GetFileName(inputPath)} 失败，请确认文件未损坏且未加密。";
+                throw new PdfEngineException(hint);
             }
         }
 
@@ -624,6 +633,7 @@ public static class PdfExtrasService
             ".rtf" => ParsePlainBlocks(StripRtfToText(ReadTextAutoEncoding(inputPath))),
             ".docx" => ParseDocxBlocks(inputPath),
             ".odt" => ParseOdtBlocks(inputPath),
+            ".csv" => ParseCsvBlocks(ReadTextAutoEncoding(inputPath)),
             _ => ParsePlainBlocks(ReadTextAutoEncoding(inputPath))
         };
 
@@ -633,6 +643,62 @@ public static class PdfExtrasService
         }
 
         return RenderBlocksToPdf(blocks, outputPath, options, progress);
+    }
+
+    private static List<TextBlock> ParseCsvBlocks(string raw)
+    {
+        var list = new List<TextBlock>();
+        foreach (var line in raw.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
+        {
+            var cols = ParseCsvLine(line);
+            list.Add(new TextBlock(string.Join("  |  ", cols), 0.92, list.Count == 0, false, true, 0, 4));
+        }
+        return list;
+    }
+
+    private static List<string> ParseCsvLine(string line)
+    {
+        var result = new List<string>();
+        var current = new StringBuilder();
+        var inQuotes = false;
+        for (var i = 0; i < line.Length; i++)
+        {
+            var ch = line[i];
+            if (inQuotes)
+            {
+                if (ch == '"')
+                {
+                    if (i + 1 < line.Length && line[i + 1] == '"')
+                    {
+                        current.Append('"');
+                        i++;
+                    }
+                    else
+                    {
+                        inQuotes = false;
+                    }
+                }
+                else
+                {
+                    current.Append(ch);
+                }
+            }
+            else if (ch == '"')
+            {
+                inQuotes = true;
+            }
+            else if (ch == ',')
+            {
+                result.Add(current.ToString());
+                current.Clear();
+            }
+            else
+            {
+                current.Append(ch);
+            }
+        }
+        result.Add(current.ToString());
+        return result;
     }
 
     private static string ReadTextAutoEncoding(string path)
@@ -1003,6 +1069,19 @@ public static class PdfExtrasService
         {
             if (File.Exists(c)) return c;
         }
+        var pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrEmpty(pathEnv))
+        {
+            foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                try
+                {
+                    var candidate = Path.Combine(dir.Trim(), "soffice.exe");
+                    if (File.Exists(candidate)) return candidate;
+                }
+                catch { }
+            }
+        }
         return null;
     }
 
@@ -1017,13 +1096,21 @@ public static class PdfExtrasService
                 FileName = sofficePath,
                 Arguments = $"--headless --convert-to {targetExt} --outdir \"{tmpDir}\" \"{inputPath}\"",
                 CreateNoWindow = true,
-                UseShellExecute = false
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
             };
             using var proc = Process.Start(psi);
-            if (proc is null || !proc.WaitForExit(120_000) || proc.ExitCode != 0)
+            if (proc is null) return false;
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(120_000))
             {
+                try { proc.Kill(entireProcessTree: true); } catch { }
                 return false;
             }
+            Task.WaitAll([stdoutTask, stderrTask], 2000);
+            if (proc.ExitCode != 0) return false;
             var produced = Directory.EnumerateFiles(tmpDir, $"*.{targetExt}").FirstOrDefault();
             if (produced is null) return false;
             var dir = Path.GetDirectoryName(outputPath);

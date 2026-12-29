@@ -421,7 +421,7 @@ internal static class LayoutAndExtrasDialogs
             var dlg = new OpenFileDialog
             {
                 Title = "选择要转为 PDF 的文档",
-                Filter = "支持导入的文档 (*.md;*.markdown;*.txt;*.html;*.htm;*.rtf;*.docx;*.doc;*.odt)|*.md;*.markdown;*.txt;*.html;*.htm;*.rtf;*.docx;*.doc;*.odt|所有文件 (*.*)|*.*"
+                Filter = "支持导入的文档 (*.doc;*.docx;*.odt;*.rtf;*.ppt;*.pptx;*.xls;*.xlsx;*.csv;*.svg;*.md;*.markdown;*.txt;*.html;*.htm)|*.doc;*.docx;*.odt;*.rtf;*.ppt;*.pptx;*.xls;*.xlsx;*.csv;*.svg;*.md;*.markdown;*.txt;*.html;*.htm|所有文件 (*.*)|*.*"
             };
             if (dlg.ShowDialog(win) == true)
             {
@@ -464,7 +464,7 @@ internal static class LayoutAndExtrasDialogs
 
         win.Content = DialogHelpers.CreatePinnedDialogLayout(
             "导入文档并转为 PDF",
-            "支持 Markdown (.md)、HTML、Word (.docx/.doc/.odt)、RTF、纯文本 (.txt)，离线排版为矢量 PDF。",
+            "支持 Word (.doc/.docx/.odt)、PPT (.ppt/.pptx)、Excel (.xls/.xlsx/.csv)、SVG、Markdown、HTML、RTF 与纯文本（复杂 Office 文档自动检测本机 LibreOffice）。",
             body, [cancel, go]);
         win.ShowDialog();
         return result;

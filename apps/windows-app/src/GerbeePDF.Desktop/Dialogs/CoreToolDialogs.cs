@@ -99,7 +99,7 @@ internal static class CoreToolDialogs
             var dlg = new OpenFileDialog
             {
                 Title = "选择要合并的 PDF 或图片",
-                Filter = "PDF 与图片 (*.pdf;*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff;*.webp)|*.pdf;*.jpg;*.jpeg;*.png;*.bmp;*.tif;*.tiff;*.webp|所有文件 (*.*)|*.*",
+                Filter = "PDF 与图片 (*.pdf;*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.ico;*.avif)|*.pdf;*.jpg;*.jpeg;*.png;*.heic;*.heif;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.ico;*.avif|所有文件 (*.*)|*.*",
                 Multiselect = true
             };
             if (dlg.ShowDialog(win) == true)

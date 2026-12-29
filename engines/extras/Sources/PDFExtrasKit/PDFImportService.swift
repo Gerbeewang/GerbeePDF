@@ -20,6 +20,8 @@ public enum PDFImportService {
     public enum SourceKind: String, CaseIterable, Sendable {
         case html
         case word
+        case presentation
+        case spreadsheet
         case rtf
         case text
         case markdown
@@ -29,10 +31,12 @@ public enum PDFImportService {
             switch self {
             case .html: return "HTML 网页文件"
             case .word: return "Word 文档（.doc/.docx/.odt）"
+            case .presentation: return "PowerPoint 演示文稿（.ppt/.pptx）"
+            case .spreadsheet: return "表格（.xls/.xlsx/.csv）"
             case .rtf: return "RTF 富文本"
             case .text: return "纯文本（.txt）"
             case .markdown: return "Markdown（.md）"
-            case .image: return "图片（PNG/JPG/HEIC/TIFF 等）"
+            case .image: return "图片（PNG/JPG/HEIC/WebP/TIFF/BMP/GIF/ICO/AVIF/SVG）"
             }
         }
     }
@@ -93,8 +97,11 @@ public enum PDFImportService {
 
     /// 支持导入的扩展名。
     public static let supportedExtensions: Set<String> = [
-        "html", "htm", "xhtml", "doc", "docx", "odt", "rtf", "rtfd", "txt", "text", "md", "markdown",
-        "png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "bmp", "gif", "webp",
+        "html", "htm", "xhtml",
+        "doc", "docx", "odt", "rtf", "rtfd",
+        "ppt", "pptx", "xls", "xlsx", "csv",
+        "txt", "text", "md", "markdown",
+        "png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "bmp", "gif", "webp", "ico", "avif", "svg",
     ]
 
     public static func isSupported(_ url: URL) -> Bool {
@@ -106,23 +113,34 @@ public enum PDFImportService {
         switch url.pathExtension.lowercased() {
         case "html", "htm", "xhtml": return .html
         case "doc", "docx", "odt", "rtf", "rtfd": return .word
+        case "ppt", "pptx": return .presentation
+        case "xls", "xlsx", "csv": return .spreadsheet
         case "md", "markdown": return .markdown
-        case "png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "bmp", "gif", "webp": return .image
+        case "png", "jpg", "jpeg", "heic", "heif", "tif", "tiff", "bmp", "gif", "webp", "ico", "avif", "svg": return .image
         default: return .text
         }
     }
 
-    /// 把单个文档转为 PDF（图片 → PDF；HTML 可按 WebKit 高保真或文本回退；Word 可选 LibreOffice）。
+    /// 把单个文档转为 PDF（支持多页 TIFF、Word/PPT/Excel 优先 LibreOffice、CSV/RTF/MD/HTML/TXT 内置离线排版）。
     public static func importToPDF(inputURL: URL, outputURL: URL, options: Options = Options(),
                                    progress: ProgressHandler? = nil) throws -> Int {
         guard FileManager.default.fileExists(atPath: inputURL.path) else {
             throw PDFEngineError.fileNotFound(inputURL.path)
         }
+        let ext = inputURL.pathExtension.lowercased()
         let k = kind(for: inputURL)
-        // 图片 → PDF（复用 PDFPageBuilder 或按图片适配纸张）
-        if k == .image,
-           let img = ImageSupport.orientedCGImage(from: inputURL) {
-            try imageToPDF(image: img, inputURL: inputURL, outputURL: outputURL, options: options)
+        // 图片 → PDF（支持多页 TIFF、ICO 最大帧、GIF 首帧、SVG/HEIC/WebP/BMP/AVIF）
+        if k == .image {
+            let frames = ImageSupport.orientedCGImages(from: inputURL)
+            guard !frames.isEmpty else {
+                throw PDFEngineError.cannotOpen("无法解码图片（可能格式不受当前系统支持或文件已损坏）：\(inputURL.lastPathComponent)")
+            }
+            if frames.count > 1 {
+                try PDFPageBuilder.writeImagePDF(images: [inputURL], outputURL: outputURL)
+                progress?(1.0)
+                return frames.count
+            }
+            try imageToPDF(image: frames[0], inputURL: inputURL, outputURL: outputURL, options: options)
             progress?(1.0)
             return 1
         }
@@ -159,12 +177,19 @@ public enum PDFImportService {
             // 极端兜底：读回输出文件页数
             if let d = PDFDocument(url: outputURL), d.pageCount > 0 { return d.pageCount }
         }
-        // Word：LibreOffice 高保真（可选外部依赖）
-        if k == .word && options.useLibreOffice {
+        // Office 文档（.doc/.docx/.odt/.ppt/.pptx/.xls/.xlsx）：检测到 LibreOffice 时优先无损静默转换
+        let isLibreOfficeCandidate = ["doc", "docx", "odt", "ppt", "pptx", "xls", "xlsx"].contains(ext)
+        if isLibreOfficeCandidate && options.useLibreOffice {
             if let lo = WordExporter.findLibreOffice() {
                 try convertWithLibreOffice(inputURL: inputURL, outputURL: outputURL, libreOffice: lo, progress: progress)
                 if let d = PDFDocument(url: outputURL), d.pageCount > 0 { return d.pageCount }
             }
+        }
+        // PPT/Excel 无法走 macOS NSAttributedString 原生排版：未安装 LibreOffice 时给出清晰引导
+        if ["ppt", "pptx", "xls", "xlsx"].contains(ext) {
+            throw PDFEngineError.unsupported(
+                "转换 .\(ext) 文档需要本机安装免费开源的 LibreOffice（https://www.libreoffice.org）。安装后直接拖入即可自动转 PDF。"
+            )
         }
         let attributed = try loadAttributedString(from: inputURL, options: options)
         let pageCount = try paginateToPDF(attributed, outputURL: outputURL, options: options, progress: progress)
@@ -298,6 +323,18 @@ public enum PDFImportService {
         case "odt":
             return try parseRichText(data: Data(contentsOf: url), documentType: .openDocument, fallbackPlain: url, options: options)
 
+        case "csv":
+            let encoding = detectEncoding(of: url)
+            guard let raw = try? String(contentsOf: url, encoding: encoding) else {
+                throw PDFEngineError.cannotOpen(url.lastPathComponent)
+            }
+            let lines = raw.replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map { parseCSVLine(String($0)).joined(separator: "  |  ") }
+                .joined(separator: "\n")
+            return plainAttributed(lines.isEmpty ? " " : lines, options: options)
+
         default:
             // 兜底尝试按普通文本读取
             guard let raw = try? String(contentsOf: url, encoding: .utf8) else {
@@ -336,6 +373,41 @@ public enum PDFImportService {
             .foregroundColor: NSColor.black,
             .paragraphStyle: style,
         ])
+    }
+
+    private static func parseCSVLine(_ line: String) -> [String] {
+        var result: [String] = []
+        var current = ""
+        var inQuotes = false
+        let chars = Array(line)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if inQuotes {
+                if ch == "\"" {
+                    if i + 1 < chars.count && chars[i + 1] == "\"" {
+                        current.append("\"")
+                        i += 1
+                    } else {
+                        inQuotes = false
+                    }
+                } else {
+                    current.append(ch)
+                }
+            } else {
+                if ch == "\"" {
+                    inQuotes = true
+                } else if ch == "," {
+                    result.append(current)
+                    current = ""
+                } else {
+                    current.append(ch)
+                }
+            }
+            i += 1
+        }
+        result.append(current)
+        return result
     }
 
     private static func detectEncoding(of url: URL) -> String.Encoding {

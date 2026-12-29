@@ -116,7 +116,7 @@ public static class PdfDocumentOperations
 
                 if (OutputNaming.IsSupportedImage(path))
                 {
-                    AddImageAsPage(output, path, streamsToDispose);
+                    AddImagePages(output, path, streamsToDispose);
                 }
                 else
                 {
@@ -186,40 +186,84 @@ public static class PdfDocumentOperations
     public static void ConvertImageToPdf(string imagePath, string outputPath) =>
         Merge([imagePath], outputPath);
 
-    private static void AddImageAsPage(PdfDocument doc, string imagePath, List<MemoryStream> streams)
+    private static void AddImagePages(PdfDocument doc, string imagePath, List<MemoryStream> streams)
     {
         var raw = File.ReadAllBytes(imagePath);
-        using var decodeStream = new MemoryStream(raw);
-        var decoder = BitmapDecoder.Create(decodeStream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-        var frame = decoder.Frames[0];
-        var dpiX = frame.DpiX > 10 ? frame.DpiX : 96.0;
-        var dpiY = frame.DpiY > 10 ? frame.DpiY : 96.0;
-        var widthPt = frame.PixelWidth * 72.0 / dpiX;
-        var heightPt = frame.PixelHeight * 72.0 / dpiY;
-
-        // 统一转为标准 PNG/JPEG 内存流供 PDFsharp 嵌入（兼容 WebP/TIFF/BMP 等所有 WIC 格式）
         var ext = Path.GetExtension(imagePath).ToLowerInvariant();
-        MemoryStream embedStream;
-        if (ext is ".jpg" or ".jpeg")
-        {
-            embedStream = new MemoryStream(raw);
-        }
-        else
-        {
-            embedStream = new MemoryStream();
-            var png = new PngBitmapEncoder();
-            png.Frames.Add(BitmapFrame.Create(frame));
-            png.Save(embedStream);
-            embedStream.Position = 0;
-        }
-        streams.Add(embedStream);
+        var fileName = Path.GetFileName(imagePath);
 
-        var page = doc.AddPage();
-        page.Width = XUnit.FromPoint(Math.Max(36, widthPt));
-        page.Height = XUnit.FromPoint(Math.Max(36, heightPt));
-        using var gfx = XGraphics.FromPdfPage(page);
-        using var ximg = XImage.FromStream(embedStream);
-        gfx.DrawImage(ximg, 0, 0, page.Width.Point, page.Height.Point);
+        BitmapDecoder decoder;
+        var decodeStream = new MemoryStream(raw);
+        try
+        {
+            decoder = BitmapDecoder.Create(decodeStream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+        }
+        catch (Exception ex) when (ex is NotSupportedException or FileFormatException or IOException or System.Runtime.InteropServices.COMException)
+        {
+            decodeStream.Dispose();
+            if (ext is ".heic" or ".heif" or ".avif")
+            {
+                throw new PdfEngineException(
+                    $"当前 Windows 系统缺少 {ext.ToUpperInvariant()} 解码器（可在 Microsoft Store 安装免费的「HEIF 图像扩展」或「AV1 视频扩展」后重试）：{fileName}", ex);
+            }
+            throw new PdfEngineException($"无法解码图片（文件可能已损坏或格式不受当前系统支持）：{fileName}", ex);
+        }
+
+        using (decodeStream)
+        {
+            if (decoder.Frames.Count == 0)
+            {
+                throw new PdfEngineException($"图片不包含有效帧：{fileName}");
+            }
+
+            // 多页 TIFF 展开全部页；ICO 取分辨率最大帧；GIF 取首帧；其他取首帧
+            IReadOnlyList<BitmapFrame> framesToAdd;
+            if (ext is ".tif" or ".tiff" && decoder.Frames.Count > 1)
+            {
+                framesToAdd = decoder.Frames.ToList();
+            }
+            else if (ext == ".ico" && decoder.Frames.Count > 1)
+            {
+                var largest = decoder.Frames.OrderByDescending(f => (long)f.PixelWidth * f.PixelHeight).First();
+                framesToAdd = [largest];
+            }
+            else
+            {
+                framesToAdd = [decoder.Frames[0]];
+            }
+
+            var isSingleJpeg = ext is ".jpg" or ".jpeg" && framesToAdd.Count == 1;
+            foreach (var frame in framesToAdd)
+            {
+                var dpiX = frame.DpiX > 10 ? frame.DpiX : 96.0;
+                var dpiY = frame.DpiY > 10 ? frame.DpiY : 96.0;
+                var widthPt = frame.PixelWidth * 72.0 / dpiX;
+                var heightPt = frame.PixelHeight * 72.0 / dpiY;
+
+                // 统一转为标准 PNG/JPEG 内存流供 PDFsharp 嵌入（兼容 HEIC/HEIF/WebP/TIFF/BMP/GIF/ICO/AVIF 等 WIC 格式）
+                MemoryStream embedStream;
+                if (isSingleJpeg)
+                {
+                    embedStream = new MemoryStream(raw);
+                }
+                else
+                {
+                    embedStream = new MemoryStream();
+                    var png = new PngBitmapEncoder();
+                    png.Frames.Add(BitmapFrame.Create(frame));
+                    png.Save(embedStream);
+                    embedStream.Position = 0;
+                }
+                streams.Add(embedStream);
+
+                var page = doc.AddPage();
+                page.Width = XUnit.FromPoint(Math.Max(36, widthPt));
+                page.Height = XUnit.FromPoint(Math.Max(36, heightPt));
+                using var gfx = XGraphics.FromPdfPage(page);
+                using var ximg = XImage.FromStream(embedStream);
+                gfx.DrawImage(ximg, 0, 0, page.Width.Point, page.Height.Point);
+            }
+        }
     }
 
     /// <summary>拆分 PDF（每页 / 每 N 页 / 自定义页范围分组），支持新建独立子文件夹。</summary>
@@ -471,7 +515,7 @@ public static class PdfDocumentOperations
                 var before = outDoc.PageCount;
                 if (OutputNaming.IsSupportedImage(extPath))
                 {
-                    AddImageAsPage(outDoc, extPath, streams);
+                    AddImagePages(outDoc, extPath, streams);
                 }
                 else
                 {
