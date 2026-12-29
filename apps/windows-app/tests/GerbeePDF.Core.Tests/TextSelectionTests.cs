@@ -228,7 +228,11 @@ public sealed class TextSelectionTests : IDisposable
         Assert.True(layout.Lines.Count >= 2);
         Assert.Contains("HELLO", layout.RawText);
         Assert.Contains("WORLD", layout.RawText);
-        Assert.Contains("中", layout.RawText);
+        Assert.Contains("ABC", layout.RawText);
+        if (WindowsCjkFontResolver.HasCjkFontInstalled())
+        {
+            Assert.Contains("中", layout.RawText);
+        }
         // 英文按空白拆词
         Assert.True(layout.Words.Count >= 4);
         // 复制整页文本时行间有换行

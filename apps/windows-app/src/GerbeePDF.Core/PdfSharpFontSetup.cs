@@ -47,6 +47,23 @@ public sealed class WindowsCjkFontResolver : IFontResolver
         }
     }
 
+    private static readonly string[] CjkCandidateFonts =
+    [
+        "Deng.ttf", "simhei.ttf", "simfang.ttf", "simkai.ttf",
+        "msyh.ttc", "simsun.ttc", "msjh.ttc", "YuGothR.ttc"
+    ];
+
+    /// <summary>当前系统是否安装了可用的 CJK 字体（英文 Windows Server CI 可能未预装中文字体）。</summary>
+    public static bool HasCjkFontInstalled()
+    {
+        var fontsDir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
+        if (string.IsNullOrWhiteSpace(fontsDir) || !Directory.Exists(fontsDir))
+        {
+            fontsDir = @"C:\Windows\Fonts";
+        }
+        return CjkCandidateFonts.Any(name => File.Exists(Path.Combine(fontsDir, name)));
+    }
+
     private WindowsCjkFontResolver()
     {
         var fontsDir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
@@ -57,19 +74,21 @@ public sealed class WindowsCjkFontResolver : IFontResolver
 
         _regularPath = FindFirst(fontsDir,
             "Deng.ttf", "simhei.ttf", "simfang.ttf", "simkai.ttf",
+            "msyh.ttc", "simsun.ttc", "msjh.ttc", "YuGothR.ttc",
             "segoeui.ttf", "arial.ttf", "calibri.ttf", "tahoma.ttf");
 
         _boldPath = FindFirst(fontsDir,
             "Dengb.ttf", "simhei.ttf", "Deng.ttf",
+            "msyhbd.ttc", "msyh.ttc", "simsun.ttc",
             "segoeuib.ttf", "arialbd.ttf", "calibrib.ttf", "tahomabd.ttf");
 
         _italicPath = FindFirst(fontsDir,
-            "simkai.ttf", "Deng.ttf",
+            "simkai.ttf", "Deng.ttf", "msyh.ttc", "simsun.ttc",
             "segoeuii.ttf", "ariali.ttf", "calibrii.ttf");
 
         _monoPath = FindFirst(fontsDir,
             "consola.ttf", "cour.ttf", "lucon.ttf",
-            "Deng.ttf", "arial.ttf");
+            "Deng.ttf", "msyh.ttc", "arial.ttf");
     }
 
     private static string FindFirst(string dir, params string[] candidates)
@@ -159,7 +178,7 @@ public sealed class WindowsCjkFontResolver : IFontResolver
             }
 
             var fallback = dyn.IsBoldStyle ? _boldPath : (dyn.IsItalicStyle ? _italicPath : _regularPath);
-            return File.Exists(fallback) ? File.ReadAllBytes(fallback) : null;
+            return LoadTrueTypeBytes(fallback);
         }
 
         var path = faceName switch
@@ -170,7 +189,18 @@ public sealed class WindowsCjkFontResolver : IFontResolver
             _ => _regularPath
         };
 
-        return File.Exists(path) ? File.ReadAllBytes(path) : null;
+        return LoadTrueTypeBytes(path);
+    }
+
+    private static byte[]? LoadTrueTypeBytes(string path, int faceIndex = 0)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+        var raw = File.ReadAllBytes(path);
+        if (IsTtcHeader(raw))
+        {
+            return TryExtractTrueTypeFromTtc(raw, faceIndex, out var extracted) ? extracted : null;
+        }
+        return raw;
     }
 
     private FontResolverInfo? TryResolveInstalledWpfFont(string familyName, bool isBold, bool isItalic)

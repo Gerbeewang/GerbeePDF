@@ -37,7 +37,7 @@ public sealed class BatchPrintTests : IDisposable
             lines.Add("");
             for (var k = 0; k < 20; k++)
             {
-                lines.Add($"第 {i} 页 填充行 {k + 1}：GerbeePDF 批量打印测试文本。");
+                lines.Add($"P{i}R{k + 1} 第{i}页 行{k + 1}：GerbeePDF 批量打印。");
             }
         }
         File.WriteAllText(md, string.Join("\n", lines));
@@ -195,11 +195,17 @@ public sealed class BatchPrintTests : IDisposable
             // 改用每页唯一的第几页标记 + 图片页无文本标记校验），第 6/7 页为图片（无文本）
             var texts = PdfRenderService.ExtractText(tmp);
             Assert.Equal(7, texts.Count);
+            var hasCjk = WindowsCjkFontResolver.HasCjkFontInstalled();
             var pageTextCount = 0;
             for (var i = 0; i < 5; i++)
             {
-                Assert.Contains("GerbeePDF 批量打印测试文本", texts[i].Text, StringComparison.Ordinal);
-                Assert.Contains($"第 {i + 1} 页 填充行 1", texts[i].Text, StringComparison.Ordinal);
+                Assert.Contains("GerbeePDF", texts[i].Text, StringComparison.Ordinal);
+                Assert.Contains($"P{i + 1}R", texts[i].Text, StringComparison.Ordinal);
+                if (hasCjk)
+                {
+                    Assert.Contains($"第{i + 1}页", texts[i].Text, StringComparison.Ordinal);
+                    Assert.Contains("批量打印", texts[i].Text, StringComparison.Ordinal);
+                }
                 pageTextCount++;
             }
             Assert.Equal(5, pageTextCount);
@@ -282,11 +288,16 @@ public sealed class BatchPrintTests : IDisposable
         {
             Assert.Equal(4, PdfRenderService.GetPageCount(tmp));
             var texts = PdfRenderService.ExtractText(tmp);
-            // 顺序：plain2(1 页) → encPdf(1 页) → encPdf2(2 页)；用每页唯一填充行验证
-            Assert.Contains("第 1 页 填充行 1", texts[0].Text);
-            Assert.Contains("第 1 页 填充行 1", texts[1].Text);
-            Assert.Contains("第 1 页 填充行 1", texts[2].Text);
-            Assert.Contains("第 2 页 填充行 1", texts[3].Text);
+            // 顺序：plain2(1 页) → encPdf(1 页) → encPdf2(2 页)；兼容英文 CI 无中文字体环境
+            Assert.Contains("P1R", texts[0].Text);
+            Assert.Contains("P1R", texts[1].Text);
+            Assert.Contains("P1R", texts[2].Text);
+            Assert.Contains("P2R", texts[3].Text);
+            if (WindowsCjkFontResolver.HasCjkFontInstalled())
+            {
+                Assert.Contains("第1页", texts[0].Text);
+                Assert.Contains("第2页", texts[3].Text);
+            }
         }
         finally
         {
