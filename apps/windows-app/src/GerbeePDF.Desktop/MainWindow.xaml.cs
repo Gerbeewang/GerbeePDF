@@ -16,6 +16,7 @@ using GerbeePDF.Core;
 using GerbeePDF.Core.TextSelection;
 using GerbeePDF.Desktop.Controls;
 using GerbeePDF.Desktop.Dialogs;
+using GerbeePDF.Desktop.Ui;
 using GerbeePDF.Ocr;
 using Microsoft.Win32;
 using Wpf.Ui.Controls;
@@ -174,6 +175,20 @@ public partial class MainWindow : FluentWindow
     private readonly List<(UIElement Element, double Width)> _toolbarItemWidths = new();
     private bool _toolbarMeasured;
     private bool _updatingOverflow;
+    private bool? _prevHasDocumentForAnim;
+    private bool _prevOrganizerModeForSlider;
+
+    // 拖拽区高亮与防抖计时器
+    private readonly DispatcherTimer _dragLeaveTimer;
+    private bool _isDragOverActive;
+    private readonly SolidColorBrush _dropBgBrush = new(Color.FromRgb(0xFA, 0xFC, 0xFF));
+    private readonly SolidColorBrush _dropDashBrush = new(Color.FromRgb(0xCB, 0xD5, 0xE1));
+    private readonly SolidColorBrush _statusDotBrush = new(WinUiTokens.StatusReady);
+
+    // 底部非遮挡 Toast 提示条
+    private readonly DispatcherTimer _toastHideTimer;
+    private bool _toastVisible;
+    private readonly List<Button> _welcomeCardButtons = new();
 
     // 全屏恢复状态
     private bool _isFullScreen;
@@ -187,8 +202,33 @@ public partial class MainWindow : FluentWindow
         InitializeComponent();
         ClampWindowToWorkArea();
         var mode = GerbeeAppInfo.IsPortableMode() ? "便携版 (Portable)" : "安装版 (Installed)";
+        TitleBarVersionText.Text = $"v{GerbeeAppInfo.Version}";
         WelcomeVersionText.Text = $"版本 v{GerbeeAppInfo.Version} · Windows x64 · {mode}";
         StatusRightText.Text = $"v{GerbeeAppInfo.Version} · {mode}";
+
+        WelcomeDropBg.Background = _dropBgBrush;
+        WelcomeDropDash.Stroke = _dropDashBrush;
+        StatusDot.Fill = _statusDotBrush;
+
+        _dragLeaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(85) };
+        _dragLeaveTimer.Tick += (_, _) =>
+        {
+            _dragLeaveTimer.Stop();
+            SetDropZoneActive(false);
+        };
+
+        _toastHideTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(3000) };
+        _toastHideTimer.Tick += (_, _) =>
+        {
+            _toastHideTimer.Stop();
+            HideToast();
+        };
+
+        MoreToolsOverlay.ToolSelected += DispatchMoreTool;
+        var toolCount = MoreToolsCatalog.BuildAll().Count;
+        WelcomeFooterHint.Text = $"支持快捷键 Ctrl+O 打开文件 · 点击工具栏「更多」或 Ctrl+K 查看全部 {toolCount} 项 PDF 工具";
+        BuildWelcomeCards();
+        WireToolbarButtonMotion();
 
         _hudHideTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1600) };
         _hudHideTimer.Tick += (_, _) =>
@@ -499,7 +539,7 @@ public partial class MainWindow : FluentWindow
             DocSubBar.Visibility = Visibility.Collapsed;
             TabBarBorder.Visibility = Workspace.Tabs.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             Title = "GerbeePDF";
-            AppTitleBar.Title = "GerbeePDF";
+            TitleBarDocText.Text = "";
             SidebarColumn.Width = new GridLength(0);
             SidebarPanel.Visibility = Visibility.Collapsed;
             SidebarSplitter.Visibility = Visibility.Collapsed;
@@ -1290,7 +1330,9 @@ public partial class MainWindow : FluentWindow
             ActiveTab?.NotifyStateChanged();
             ReloadActiveSnapshot(preservePageIndex: true);
             RebuildTabStrip();
-            SetStatus($"已撤销：{label}（还可撤销 {_session.UndoStepsAvailable} 步）");
+            var msg = $"已撤销：{label}（还可撤销 {_session.UndoStepsAvailable} 步）";
+            SetStatus(msg);
+            ShowToast(msg, showUndo: _session.CanUndo);
         }
     }
 
@@ -1307,7 +1349,9 @@ public partial class MainWindow : FluentWindow
             ActiveTab?.NotifyStateChanged();
             ReloadActiveSnapshot(preservePageIndex: true);
             RebuildTabStrip();
-            SetStatus($"已重做：{label}");
+            var msg = $"已重做：{label}";
+            SetStatus(msg);
+            ShowToast(msg, showUndo: _session.CanUndo);
         }
     }
 
@@ -1336,7 +1380,8 @@ public partial class MainWindow : FluentWindow
             tab.NotifyStateChanged();
             if (ReferenceEquals(tab, ActiveTab)) UpdateChromeState();
             RebuildTabStrip();
-            SetStatus($"已保存到：{target}");
+            SetStatus($"已保存到：{target}", AppStatusKind.Saved);
+            ShowToast($"已保存：{Path.GetFileName(target)}", showUndo: false);
             return true;
         }
         catch (Exception ex)
@@ -1355,6 +1400,7 @@ public partial class MainWindow : FluentWindow
         WorkspaceView.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
         DocSubBar.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
 
+        var docBtns = new[] { BtnSplit, BtnExportImages, BtnCompress, BtnAnnotate, BtnEditText, BtnPrint, BtnSaveAs };
         BtnSplit.IsEnabled = has;
         BtnExportImages.IsEnabled = has;
         BtnCompress.IsEnabled = has;
@@ -1367,36 +1413,61 @@ public partial class MainWindow : FluentWindow
         BtnSave.IsEnabled = has && (_session.HasUnsavedChanges || _session.SaveTargetPath is null);
         BtnSaveAs.IsEnabled = has;
 
-        BtnSave.Content = _session.HasUnsavedChanges ? "● 保存" : "保存";
-        BtnSave.Foreground = _session.HasUnsavedChanges
-            ? new SolidColorBrush(Color.FromRgb(0, 103, 192))
-            : new SolidColorBrush(Color.FromRgb(30, 35, 43));
-        BtnSave.FontWeight = _session.HasUnsavedChanges ? FontWeights.Bold : FontWeights.Normal;
+        // 400ms 悬停禁用原因气泡（已开启 ToolTipService.ShowOnDisabled）
+        BtnSplit.ToolTip = has ? "拆分 PDF" : "打开 PDF 后可用";
+        BtnExportImages.ToolTip = has ? "导出页面为图片" : "打开 PDF 后可用";
+        BtnCompress.ToolTip = has ? "压缩 PDF 体积" : "打开 PDF 后可用";
+        BtnAnnotate.ToolTip = has ? "添加批注" : "打开 PDF 后可用";
+        BtnEditText.ToolTip = has ? "交互式编辑 PDF 已有文字与字体" : "打开 PDF 后可用";
+        BtnPrint.ToolTip = has ? "打印或 N 合 1 拼版打印" : "打开 PDF 后可用";
+        BtnModeOrganizer.ToolTip = has ? "组织视图（多列缩略图网格）" : "打开 PDF 后可用";
+        BtnUndo.ToolTip = !has ? "打开 PDF 后可用" : (_session.CanUndo ? $"撤销：{_session.NextUndoLabel} (Ctrl+Z)" : "当前暂无可撤销步骤");
+        BtnRedo.ToolTip = !has ? "打开 PDF 后可用" : (_session.CanRedo ? $"重做：{_session.NextRedoLabel} (Ctrl+Shift+Z)" : "当前暂无可重做步骤");
+        BtnSave.ToolTip = !has ? "打开 PDF 后可用" : (_session.HasUnsavedChanges ? "保存修改（有未保存变更）" : "保存 PDF");
+        BtnSaveAs.ToolTip = has ? "另存为新 PDF" : "打开 PDF 后可用";
+
+        // 文档打开/关闭时平滑过渡工具栏透明度（150ms），避免闪烁
+        var docStateChanged = _prevHasDocumentForAnim.HasValue && _prevHasDocumentForAnim.Value != has;
+        foreach (var b in docBtns)
+        {
+            var targetOp = b.IsEnabled ? 1.0 : 0.48;
+            if (docStateChanged) WinMotion.AnimateDouble(b, OpacityProperty, targetOp, WinUiTokens.StateMs, allowSubtleWhenReduced: true);
+            else b.Opacity = targetOp;
+        }
+        BtnUndo.Opacity = BtnUndo.IsEnabled ? 1.0 : 0.48;
+        BtnRedo.Opacity = BtnRedo.IsEnabled ? 1.0 : 0.48;
+        BtnSave.Opacity = BtnSave.IsEnabled ? 1.0 : 0.48;
+        _prevHasDocumentForAnim = has;
+
+        SaveDirtyDot.Visibility = _session.HasUnsavedChanges ? Visibility.Visible : Visibility.Collapsed;
 
         BtnEditText.Background = _isTextEditMode
-            ? new SolidColorBrush(Color.FromRgb(216, 233, 250))
+            ? new SolidColorBrush(Color.FromRgb(0xDB, 0xEA, 0xFE))
             : Brushes.Transparent;
         BtnEditText.BorderBrush = _isTextEditMode
-            ? new SolidColorBrush(Color.FromRgb(0, 103, 192))
+            ? WinUiTokens.BrandBlueBorderBrush
             : Brushes.Transparent;
-        BtnEditText.FontWeight = _isTextEditMode ? FontWeights.SemiBold : FontWeights.Normal;
+        BtnEditText.FontWeight = _isTextEditMode ? FontWeights.SemiBold : FontWeights.Medium;
 
         BtnHandTool.Background = _isHandPanMode
-            ? new SolidColorBrush(Color.FromRgb(216, 233, 250))
+            ? new SolidColorBrush(Color.FromRgb(0xDB, 0xEA, 0xFE))
             : Brushes.Transparent;
         BtnHandTool.BorderBrush = _isHandPanMode
-            ? new SolidColorBrush(Color.FromRgb(0, 103, 192))
+            ? WinUiTokens.BrandBlueBorderBrush
             : Brushes.Transparent;
         BtnHandTool.FontWeight = _isHandPanMode ? FontWeights.SemiBold : FontWeights.Normal;
 
         var inReader = !_isOrganizerMode && !_isTextEditMode;
-        BtnModeReader.Background = inReader ? Brushes.White : Brushes.Transparent;
-        BtnModeReader.FontWeight = inReader ? FontWeights.SemiBold : FontWeights.Normal;
-        BtnModeOrganizer.Background = (_isOrganizerMode && !_isTextEditMode) ? Brushes.White : Brushes.Transparent;
-        BtnModeOrganizer.FontWeight = (_isOrganizerMode && !_isTextEditMode) ? FontWeights.SemiBold : FontWeights.Normal;
+        var isOrgActive = _isOrganizerMode && !_isTextEditMode;
+        BtnModeReader.Foreground = inReader ? WinUiTokens.TextPrimaryBrush : WinUiTokens.TextSecondaryBrush;
+        BtnModeReader.FontWeight = inReader ? FontWeights.SemiBold : FontWeights.Medium;
+        BtnModeOrganizer.Foreground = isOrgActive ? WinUiTokens.TextPrimaryBrush : WinUiTokens.TextSecondaryBrush;
+        BtnModeOrganizer.FontWeight = isOrgActive ? FontWeights.SemiBold : FontWeights.Medium;
+        UpdateModeSlider(animate: _prevOrganizerModeForSlider != isOrgActive);
+        _prevOrganizerModeForSlider = isOrgActive;
 
         ReaderScrollViewer.Visibility = inReader ? Visibility.Visible : Visibility.Collapsed;
-        OrganizerPanel.Visibility = (_isOrganizerMode && !_isTextEditMode) ? Visibility.Visible : Visibility.Collapsed;
+        OrganizerPanel.Visibility = isOrgActive ? Visibility.Visible : Visibility.Collapsed;
         TextEditorControl.Visibility = _isTextEditMode ? Visibility.Visible : Visibility.Collapsed;
         if (!inReader)
         {
@@ -1409,7 +1480,9 @@ public partial class MainWindow : FluentWindow
             ? $"{(_session.HasUnsavedChanges ? "● " : "")}{_session.DisplayFileName} — GerbeePDF"
             : "GerbeePDF";
         Title = titleDoc;
-        AppTitleBar.Title = titleDoc;
+        TitleBarDocText.Text = has && activeTab is not null
+            ? $"{(_session.HasUnsavedChanges ? "● " : "")}{_session.DisplayFileName}"
+            : "";
 
         BtnZoomMenu.Content = $"{(int)Math.Round(_zoom * 100)}% ▾";
         TotalPagesText.Text = $"/ {_pageCount} 页";
@@ -3665,7 +3738,9 @@ public partial class MainWindow : FluentWindow
             if (ReferenceEquals(tab, ActiveTab))
             {
                 ReloadActiveSnapshot(preservePageIndex: true);
-                SetStatus(customDoneMessage ?? $"已完成：{actionLabel}（已暂存，按 Ctrl+Z 撤销、Ctrl+S 保存）");
+                var msg = customDoneMessage ?? $"已完成：{actionLabel}";
+                SetStatus(msg + "（Ctrl+Z 撤销、Ctrl+S 保存）");
+                ShowToast($"{msg} · Ctrl+Z 撤销", showUndo: tab.Session.CanUndo);
             }
             else
             {
@@ -3878,6 +3953,8 @@ public partial class MainWindow : FluentWindow
                 tab.NotifyStateChanged();
                 if (ReferenceEquals(tab, ActiveTab)) ReloadActiveSnapshot(preservePageIndex: true);
                 SetStatus($"精确压缩：{ByteSizeFormatter.Format(sr.OriginalBytes)} → {ByteSizeFormatter.Format(sr.FinalBytes)}（误差 {sr.ErrorPercent:+0.0;-0.0;0}%）· {sr.Message}");
+                if (ReferenceEquals(tab, ActiveTab))
+                    ShowToast($"已精确压缩至 {ByteSizeFormatter.Format(sr.FinalBytes)}", showUndo: tab.Session.CanUndo);
                 RebuildTabStrip();
             });
             return;
@@ -3898,6 +3975,8 @@ public partial class MainWindow : FluentWindow
             var msg = $"压缩：{ByteSizeFormatter.Format(r.OriginalBytes)} → {ByteSizeFormatter.Format(r.CompressedBytes)}（节省 {r.SavedPercent:F1}%）";
             if (!string.IsNullOrEmpty(r.Note)) msg += " · " + r.Note;
             SetStatus(msg);
+            if (ReferenceEquals(tab, ActiveTab))
+                ShowToast($"已压缩（节省 {r.SavedPercent:F1}%）", showUndo: tab.Session.CanUndo);
             RebuildTabStrip();
         });
     }
@@ -4073,9 +4152,8 @@ public partial class MainWindow : FluentWindow
 
     private void OnMoreToolsClick(object sender, RoutedEventArgs e)
     {
-        var act = MoreAndEnhancementDialogs.ShowMoreToolsDialog(this, _session.HasDocument);
-        if (act is null) return;
-        DispatchMoreTool(act.Value);
+        if (MoreToolsOverlay.IsOpen) MoreToolsOverlay.CloseAnimated();
+        else MoreToolsOverlay.Open(_session.HasDocument);
     }
 
     private void DispatchMoreTool(MoreToolAction action)
@@ -4493,6 +4571,7 @@ public partial class MainWindow : FluentWindow
     {
         EnsureToolbarItemWidths(force: true);
         UpdateResponsiveLayout();
+        UpdateModeSlider(animate: false);
     }
 
     private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e) => UpdateResponsiveLayout();
@@ -4552,10 +4631,16 @@ public partial class MainWindow : FluentWindow
         {
             SidebarColumn.MaxWidth = Math.Max(110, ActualWidth * 0.36);
 
-            var compactWelcome = ActualWidth < 620 || ActualHeight < 520;
-            WelcomeCard.Padding = compactWelcome ? new Thickness(18, 18, 18, 18) : new Thickness(36, 30, 36, 30);
-            WelcomeCard.Margin = compactWelcome ? new Thickness(10) : new Thickness(16);
-            WelcomeDropZone.Padding = compactWelcome ? new Thickness(14, 12, 14, 12) : new Thickness(28, 22, 28, 22);
+            var compactWelcome = ActualWidth < 640 || ActualHeight < 560;
+            WelcomeCard.Padding = compactWelcome ? new Thickness(20, 20, 20, 20) : new Thickness(44, 36, 44, 36);
+            WelcomeDropContent.Margin = compactWelcome ? new Thickness(14, 14, 14, 14) : new Thickness(28, 24, 28, 24);
+            WelcomeCardsGrid.Columns = ActualWidth switch
+            {
+                < 490 => 1,
+                < 660 => 2,
+                _ => 3
+            };
+            UpdateModeSlider(animate: false);
         }
     }
 
@@ -4717,9 +4802,10 @@ public partial class MainWindow : FluentWindow
             if (child is Button btn)
             {
                 FlushSeparator();
+                var label = btn.Tag as string ?? btn.Content as string ?? "";
                 var item = new MenuItem
                 {
-                    Header = btn.Content,
+                    Header = label,
                     IsEnabled = btn.IsEnabled,
                     ToolTip = btn.ToolTip
                 };
@@ -4805,6 +4891,18 @@ public partial class MainWindow : FluentWindow
             return;
         }
 
+        // 二级「全部 PDF 工具」全局快捷键 Ctrl+K
+        if (ctrl && !shift && !alt && e.Key == Key.K)
+        {
+            OnMoreToolsClick(this, new RoutedEventArgs());
+            e.Handled = true;
+            return;
+        }
+        if (MoreToolsOverlay.IsOpen)
+        {
+            return;
+        }
+
         // #30 标签页固定导航键（与 #28 可自定义快捷键共存：已在 WinReserved 保留，绝不拦截带 Alt 的组合）
         if (ctrl && !alt)
         {
@@ -4865,11 +4963,24 @@ public partial class MainWindow : FluentWindow
         {
             e.Effects = DragDropEffects.Copy;
             e.Handled = true;
+            _dragLeaveTimer.Stop();
+            if (!_session.HasDocument) SetDropZoneActive(true);
+        }
+    }
+
+    private void OnWindowDragLeave(object sender, DragEventArgs e)
+    {
+        if (_isDragOverActive)
+        {
+            _dragLeaveTimer.Stop();
+            _dragLeaveTimer.Start();
         }
     }
 
     private void OnWindowDrop(object sender, DragEventArgs e)
     {
+        _dragLeaveTimer.Stop();
+        SetDropZoneActive(false);
         if (_isDraggingPagesSession || e.Data.GetDataPresent("GerbeePageDragList"))
         {
             e.Handled = true;
@@ -4907,7 +5018,281 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    // MARK: - 通用异步忙碌进度条
+    // MARK: - 通用异步任务（克制的细线进度条 + 状态点，取代阻塞整窗的模态遮罩）
+
+    private enum AppStatusKind { Ready, Busy, Saved, Error }
+
+    private void WireToolbarButtonMotion()
+    {
+        foreach (UIElement el in MainToolbarItems.Children)
+        {
+            if (el is Button b) WinMotion.AttachPressScale(b, 0.98);
+        }
+        WinMotion.AttachPressScale(BtnAbout, 0.98);
+        WinMotion.AttachPressScale(BtnToolbarOverflow, 0.96);
+    }
+
+    private void UpdateModeSlider(bool animate)
+    {
+        if (ModeSliderThumb is null || BtnModeReader is null || BtnModeOrganizer is null) return;
+        var isOrg = _isOrganizerMode && !_isTextEditMode;
+        var targetX = isOrg ? Math.Max(0, BtnModeReader.ActualWidth) : 0;
+        if (targetX == 0 && isOrg && ModeSwitchHost.ActualWidth > 0)
+            targetX = ModeSwitchHost.ActualWidth / 2.0;
+
+        if (animate && !WinUiTokens.ReduceMotion)
+            WinMotion.AnimateDouble(ModeSliderX, TranslateTransform.XProperty, targetX, WinUiTokens.SegmentMs);
+        else
+        {
+            ModeSliderX.BeginAnimation(TranslateTransform.XProperty, null);
+            ModeSliderX.X = targetX;
+        }
+    }
+
+    private void SetDropZoneActive(bool active)
+    {
+        if (_isDragOverActive == active) return;
+        _isDragOverActive = active;
+        if (active)
+        {
+            WinMotion.AnimateColor(_dropBgBrush, WinUiTokens.BrandBlueSoft, WinUiTokens.StateMs);
+            WinMotion.AnimateColor(_dropDashBrush, WinUiTokens.BrandBlue, WinUiTokens.StateMs);
+            WelcomeDropTitle.Text = "松开即可打开（多份文件将各自成标签）";
+            WelcomeDropTitle.Foreground = WinUiTokens.BrandBlueBrush;
+            WelcomeDropSub.Text = "支持 PDF / JPG / PNG / Word / Markdown / HTML";
+            WinMotion.StartBreathOpacity(WelcomeDropIconBadge, 0.65, 1.0, 900);
+        }
+        else
+        {
+            WinMotion.AnimateColor(_dropBgBrush, Color.FromRgb(0xFA, 0xFC, 0xFF), WinUiTokens.StateMs);
+            WinMotion.AnimateColor(_dropDashBrush, Color.FromRgb(0xCB, 0xD5, 0xE1), WinUiTokens.StateMs);
+            WelcomeDropTitle.Text = "拖拽 PDF、图片或 Word / Markdown / HTML 到此窗口";
+            WelcomeDropTitle.Foreground = WinUiTokens.TextPrimaryBrush;
+            WelcomeDropSub.Text = "打开多份文件各自成标签 · 合并请点「合并」";
+            WinMotion.StopOpacityAnimation(WelcomeDropIconBadge, 1.0, WinUiTokens.StateMs);
+        }
+    }
+
+    private void BuildWelcomeCards()
+    {
+        WelcomeCardsGrid.Children.Clear();
+        _welcomeCardButtons.Clear();
+
+        var specs = new (string Title, string Sub, string Icon, bool Primary, RoutedEventHandler Click)[]
+        {
+            ("打开 PDF / 图片", "浏览本地文件", WinIcons.Folder, true, OnOpenClick),
+            ("合并多个文件", "多文档合成一份", WinIcons.Layers, false, OnMergeClick),
+            ("批量重命名", "按规则快速命名", WinIcons.EditPen, false, OnRenameClick),
+            ("批量打印", "队列一键输出", WinIcons.Printer, false, OnBatchPrintClick),
+            ("导入文档转 PDF", "Word / MD / HTML", WinIcons.ImportDoc, false, OnImportDocumentClick),
+            ("修复损坏 PDF", "尝试恢复异常文档", WinIcons.Wrench, false, OnRepairClick),
+        };
+
+        foreach (var spec in specs)
+        {
+            var card = MakeWelcomeCard(spec.Title, spec.Sub, spec.Icon, spec.Primary, spec.Click);
+            card.PreviewKeyDown += OnWelcomeCardPreviewKeyDown;
+            WelcomeCardsGrid.Children.Add(card);
+            _welcomeCardButtons.Add(card);
+        }
+    }
+
+    private static Button MakeWelcomeCard(string title, string sub, string iconPath, bool primary, RoutedEventHandler onClick)
+    {
+        var shadowOpacity = primary ? 0.24 : 0.04;
+        var shadowEffect = new System.Windows.Media.Effects.DropShadowEffect
+        {
+            BlurRadius = primary ? 16 : 12,
+            ShadowDepth = primary ? 4 : 2,
+            Opacity = shadowOpacity,
+            Color = primary ? WinUiTokens.BrandBlue : Color.FromRgb(0x0F, 0x17, 0x2A)
+        };
+        var borderBrush = new SolidColorBrush(primary ? WinUiTokens.BrandBlue : Color.FromRgb(0xE5, 0xEA, 0xF2));
+        var bgBrush = new SolidColorBrush(primary ? WinUiTokens.BrandBlue : Colors.White);
+
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var badge = WinIcons.MakeIconBadge(
+            iconPath,
+            primary ? Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF) : WinUiTokens.BrandBlueSoft,
+            primary ? Colors.White : WinUiTokens.BrandBlue,
+            boxSize: 38,
+            iconSize: 18,
+            cornerRadius: 10);
+        Grid.SetColumn(badge, 0);
+        row.Children.Add(badge);
+
+        var textStack = new StackPanel { Margin = new Thickness(12, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+        textStack.Children.Add(new TextBlock
+        {
+            Text = title,
+            FontSize = 13.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = primary ? Brushes.White : WinUiTokens.TextPrimaryBrush,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        textStack.Children.Add(new TextBlock
+        {
+            Text = sub,
+            FontSize = 11.5,
+            Foreground = primary ? WinUiTokens.Freeze(new SolidColorBrush(Color.FromArgb(0xDC, 0xFF, 0xFF, 0xFF))) : WinUiTokens.TextMutedBrush,
+            Margin = new Thickness(0, 2, 0, 0),
+            TextTrimming = TextTrimming.CharacterEllipsis
+        });
+        Grid.SetColumn(textStack, 1);
+        row.Children.Add(textStack);
+
+        var chevron = WinIcons.MakeIcon(
+            WinIcons.ChevronRight,
+            primary ? WinUiTokens.Freeze(new SolidColorBrush(Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF))) : WinUiTokens.Freeze(new SolidColorBrush(Color.FromRgb(0xCB, 0xD5, 0xE1))),
+            15, 2.0);
+        chevron.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(chevron, 2);
+        row.Children.Add(chevron);
+
+        // 独立兄弟阴影层 + 内容层（避免 ShaderEffect 包裹文字）
+        var host = new Grid();
+        var shadowLayer = new Border { CornerRadius = new CornerRadius(14), Background = bgBrush, Effect = shadowEffect, IsHitTestVisible = false };
+        var contentLayer = new Border
+        {
+            CornerRadius = new CornerRadius(14),
+            Background = bgBrush,
+            BorderBrush = borderBrush,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(16, 14, 14, 14),
+            Child = row
+        };
+        host.Children.Add(shadowLayer);
+        host.Children.Add(contentLayer);
+
+        var lift = new TranslateTransform(0, 0);
+        var press = new ScaleTransform(1.0, 1.0);
+        var tg = new TransformGroup();
+        tg.Children.Add(press);
+        tg.Children.Add(lift);
+
+        var btn = new Button
+        {
+            Margin = new Thickness(0, 0, 12, 12),
+            MinHeight = 70,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Cursor = Cursors.Hand,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            VerticalContentAlignment = VerticalAlignment.Stretch,
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = tg,
+            FocusVisualStyle = WinUiTokens.CreateFocusRingStyle(new CornerRadius(14)),
+            Content = host
+        };
+
+        var templateFactory = new FrameworkElementFactory(typeof(ContentPresenter));
+        btn.Template = new ControlTemplate(typeof(Button)) { VisualTree = templateFactory };
+
+        btn.MouseEnter += (_, _) =>
+        {
+            if (!WinUiTokens.ReduceMotion)
+                WinMotion.AnimateDouble(lift, TranslateTransform.YProperty, -2.0, WinUiTokens.MicroMs);
+            if (primary)
+                WinMotion.AnimateColor(bgBrush, WinUiTokens.BrandBlueHover, WinUiTokens.MicroMs);
+            else
+                WinMotion.AnimateColor(borderBrush, WinUiTokens.BorderHover, WinUiTokens.MicroMs);
+            WinMotion.AnimateDouble(shadowEffect, System.Windows.Media.Effects.DropShadowEffect.OpacityProperty, primary ? 0.34 : 0.11, WinUiTokens.MicroMs);
+        };
+        btn.MouseLeave += (_, _) =>
+        {
+            WinMotion.AnimateDouble(lift, TranslateTransform.YProperty, 0.0, WinUiTokens.MicroMs);
+            WinMotion.AnimateDouble(press, ScaleTransform.ScaleXProperty, 1.0, 100);
+            WinMotion.AnimateDouble(press, ScaleTransform.ScaleYProperty, 1.0, 100);
+            if (primary)
+                WinMotion.AnimateColor(bgBrush, WinUiTokens.BrandBlue, WinUiTokens.MicroMs);
+            else
+                WinMotion.AnimateColor(borderBrush, Color.FromRgb(0xE5, 0xEA, 0xF2), WinUiTokens.MicroMs);
+            WinMotion.AnimateDouble(shadowEffect, System.Windows.Media.Effects.DropShadowEffect.OpacityProperty, shadowOpacity, WinUiTokens.MicroMs);
+        };
+        btn.PreviewMouseLeftButtonDown += (_, _) =>
+        {
+            if (WinUiTokens.ReduceMotion) return;
+            WinMotion.AnimateDouble(press, ScaleTransform.ScaleXProperty, 0.98, 100);
+            WinMotion.AnimateDouble(press, ScaleTransform.ScaleYProperty, 0.98, 100);
+        };
+        btn.PreviewMouseLeftButtonUp += (_, _) =>
+        {
+            WinMotion.AnimateDouble(press, ScaleTransform.ScaleXProperty, 1.0, 120);
+            WinMotion.AnimateDouble(press, ScaleTransform.ScaleYProperty, 1.0, 120);
+        };
+        btn.Click += onClick;
+        return btn;
+    }
+
+    private void OnWelcomeCardPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (sender is not Button cur) return;
+        var idx = _welcomeCardButtons.IndexOf(cur);
+        if (idx < 0) return;
+        var cols = Math.Max(1, WelcomeCardsGrid.Columns);
+        var next = e.Key switch
+        {
+            Key.Right => idx + 1,
+            Key.Left => idx - 1,
+            Key.Down => idx + cols,
+            Key.Up => idx - cols,
+            _ => -1
+        };
+        if (next >= 0 && next < _welcomeCardButtons.Count)
+        {
+            _welcomeCardButtons[next].Focus();
+            e.Handled = true;
+        }
+    }
+
+    private void ShowToast(string message, bool showUndo = false, bool isError = false)
+    {
+        _toastHideTimer.Stop();
+        ToastText.Text = message;
+        ToastDot.Fill = WinUiTokens.Freeze(new SolidColorBrush(isError ? WinUiTokens.StatusError : WinUiTokens.StatusReady));
+        ToastUndoBtn.Visibility = showUndo ? Visibility.Visible : Visibility.Collapsed;
+        ToastBanner.Visibility = Visibility.Visible;
+        _toastVisible = true;
+
+        if (WinUiTokens.ReduceMotion)
+        {
+            ToastBanner.Opacity = 1.0;
+            ToastTranslate.Y = 0.0;
+        }
+        else
+        {
+            ToastBanner.Opacity = 0.0;
+            ToastTranslate.Y = 10.0;
+            WinMotion.AnimateDouble(ToastBanner, OpacityProperty, 1.0, WinUiTokens.OverlayInMs);
+            WinMotion.AnimateDouble(ToastTranslate, TranslateTransform.YProperty, 0.0, WinUiTokens.OverlayInMs);
+        }
+        _toastHideTimer.Start();
+    }
+
+    private void HideToast()
+    {
+        if (!_toastVisible) return;
+        _toastVisible = false;
+        _toastHideTimer.Stop();
+        WinMotion.AnimateDouble(ToastBanner, OpacityProperty, 0.0, WinUiTokens.OverlayOutMs, onCompleted: () =>
+        {
+            if (!_toastVisible) ToastBanner.Visibility = Visibility.Collapsed;
+        });
+        WinMotion.AnimateDouble(ToastTranslate, TranslateTransform.YProperty, 6.0, WinUiTokens.OverlayOutMs);
+    }
+
+    private void OnToastMouseEnter(object sender, MouseEventArgs e) => _toastHideTimer.Stop();
+    private void OnToastMouseLeave(object sender, MouseEventArgs e) { if (_toastVisible) _toastHideTimer.Start(); }
+
+    private void OnToastUndoClick(object sender, RoutedEventArgs e)
+    {
+        HideToast();
+        if (_session.CanUndo) OnUndoClick(this, new RoutedEventArgs());
+    }
 
     private async Task<T?> RunBusyTaskAsync<T>(string title, Func<Action<double>, Task<T>> work)
     {
@@ -4924,10 +5309,12 @@ public partial class MainWindow : FluentWindow
     {
         if (_isBusy) return;
         _isBusy = true;
-        BusyTitleText.Text = title;
-        BusyProgressBar.Value = 0;
-        BusyPercentText.Text = "0%";
-        BusyOverlay.Visibility = Visibility.Visible;
+        SlimProgressBar.Value = 0;
+        SlimProgressBar.IsIndeterminate = true;
+        SlimProgressBar.Visibility = Visibility.Visible;
+        StatusProgressText.Text = "处理中…";
+        StatusProgressText.Visibility = Visibility.Visible;
+        SetStatus(title, AppStatusKind.Busy);
 
         try
         {
@@ -4936,23 +5323,52 @@ public partial class MainWindow : FluentWindow
                 var pct = Math.Clamp(p * 100.0, 0.0, 100.0);
                 Dispatcher.BeginInvoke(() =>
                 {
-                    BusyProgressBar.Value = pct;
-                    BusyPercentText.Text = $"{(int)Math.Round(pct)}%";
+                    if (!_isBusy) return;
+                    SlimProgressBar.IsIndeterminate = false;
+                    SlimProgressBar.Value = pct;
+                    StatusProgressText.Text = $"{(int)Math.Round(pct)}%";
                 });
             };
             var result = await work(report);
-            BusyOverlay.Visibility = Visibility.Collapsed;
+            SlimProgressBar.Visibility = Visibility.Collapsed;
+            SlimProgressBar.IsIndeterminate = false;
+            StatusProgressText.Visibility = Visibility.Collapsed;
             _isBusy = false;
             onSuccess(result);
         }
         catch (Exception ex)
         {
-            BusyOverlay.Visibility = Visibility.Collapsed;
+            SlimProgressBar.Visibility = Visibility.Collapsed;
+            SlimProgressBar.IsIndeterminate = false;
+            StatusProgressText.Visibility = Visibility.Collapsed;
             _isBusy = false;
             MessageBox.Show(this, ex.Message, "操作失败", MessageBoxButton.OK, MessageBoxImage.Error);
-            SetStatus($"失败：{ex.Message}");
+            SetStatus($"失败：{ex.Message}", AppStatusKind.Error);
+            ShowToast($"操作失败：{ex.Message}", showUndo: false, isError: true);
         }
     }
 
-    private void SetStatus(string msg) => StatusLeftText.Text = msg;
+    private void SetStatus(string msg)
+    {
+        var kind = msg.StartsWith("失败") || msg.StartsWith("错误") ? AppStatusKind.Error
+            : msg.StartsWith("已保存") ? AppStatusKind.Saved
+            : msg.StartsWith("正在") ? AppStatusKind.Busy
+            : AppStatusKind.Ready;
+        SetStatus(msg, kind);
+    }
+
+    private void SetStatus(string msg, AppStatusKind kind)
+    {
+        StatusLeftText.Text = msg;
+        var color = kind switch
+        {
+            AppStatusKind.Busy => WinUiTokens.StatusBusy,
+            AppStatusKind.Saved => WinUiTokens.StatusSaved,
+            AppStatusKind.Error => WinUiTokens.StatusError,
+            _ => WinUiTokens.StatusReady
+        };
+        WinMotion.AnimateColor(_statusDotBrush, color, WinUiTokens.StateMs);
+        if (kind == AppStatusKind.Busy) WinMotion.StartBreathOpacity(StatusDot, 0.45, 1.0, 700);
+        else WinMotion.StopOpacityAnimation(StatusDot, 1.0, WinUiTokens.StateMs);
+    }
 }
