@@ -161,7 +161,7 @@ public struct RichMediaPageDraft: Sendable {
 
 public enum RichMediaError: LocalizedError {
     case unsupportedFormat(String)
-    case fileTooLarge(Int64)
+    case fileTooLarge(Int64) // 保留以兼容旧枚举签名，业务路径已移除 512MB 上限
     case targetNotFound
     case invalidPage
     case missingPayload(String)
@@ -170,7 +170,7 @@ public enum RichMediaError: LocalizedError {
         switch self {
         case .unsupportedFormat(let msg): return msg
         case .fileTooLarge(let size):
-            return String(format: "文件过大（%.1f MB）。单文件内嵌上限为 512 MB，请压缩后再试。", Double(size) / 1024.0 / 1024.0)
+            return String(format: "文件写入受存储空间限制（%.1f MB）。", Double(size) / 1024.0 / 1024.0)
         case .targetNotFound: return "未找到绑定的目标富媒体对象，请先重新选择目标。"
         case .invalidPage: return "页码无效"
         case .missingPayload(let name): return "找不到内嵌媒体数据：\(name)"

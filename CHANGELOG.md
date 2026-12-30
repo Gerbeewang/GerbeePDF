@@ -2,6 +2,36 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.5.1 — 2026-12-30
+
+### 中文（`[双端]` · 富媒体 Bug 修复与体验升级：无限视频大小 / 居中播放与页内控制条 / 精准移动缩放 / 封面引导与选帧）
+- **移除 512 MB 视频体积上限（双端流式读写）**：重构 `PDFIncrementalUpdater` / `PdfIncrementalUpdater` 支持 `FileByteSource`、`fileStream` 与 64 位偏移量（超 4 GB 自动切换 `/W [1 8 2]` 交叉引用表），嵌入和读取任意大小的视频/音频/3D 文件均不再爆内存或受 `512 MB` / `2 GB` 限制；同时移除了 `inflateFlateData` 中隐藏的 `512 MB` 解压上限。
+- **播放器界面与点击热区统一重做（双端）**：
+  - 移除阅读态右上角旧版「▶ 播放视频」小角标，改为**点击视频中间蓝色播放按钮或视频卡片任意区域直接播放**；
+  - 统一将**视频标题栏移至顶部**（同步更新 PDF `/AP /N` 外观流、编辑卡片、内联播放器与全屏窗口）；
+  - 底部提供完整控制条：**进度条、播放/暂停/重播、快退/快进 10 秒、倍速（`0.5×`–`3.0×`）、静音/音量滑块、全屏按钮**。
+- **Windows 阅读态改为页内播放（不再一点击就弹窗）**：点击播放直接在 PDF 页面内嵌 `InlineRichMediaPlayerControl` 播放，方便边讲解边播放；仅在用户主动点击「全屏」按钮或双击视频画面时才打开全屏播放窗口，退出全屏无缝交还当前帧与播放状态；缩放页面时自动保留正在播放的内联播放器。
+- **修复 Windows 跨电脑 / x86 缺失播放按钮与黑蓝占位封面**：
+  - 取消阅读态 `ListObjects` 的静默吞错 `catch { }`，增加 `%LOCALAPPDATA%\GerbeePDF\logs\richmedia.log` 诊断日志与错误 Toast 提示；
+  - `FileByteSource` 使用 `FileShare.ReadWrite | FileShare.Delete`，`PdfRenderService` 改用 `FPDF_LoadDocument`（中文长路径自动走 8.3 短路径或硬链接，>1.5 GB 不再因 `AllocHGlobal` 溢出或 OOM 失败）；
+  - 封面提取由 `ShellThumbnailHelper` 升级为 WinRT `MediaComposition` 真实视频帧智能采样（避开纯黑帧），并为旧版缺失 `/Im0` 封面的 PDF 后台自动补提取真实画面。
+- **修复移动与缩放不精准问题（双端）**：
+  - macOS 修复缩放手柄 `.position().contentShape(Circle().scale(2.5))` 覆盖整张卡片导致拖动被 `w` 手柄劫持的 Bug，改用 8 个 `20×20pt` 独立热区手柄（不裁切）、`@GestureState` 追踪、悬停光标、等比缩放开关（`Shift` 临时切换）、属性栏 `X`/`Y`/`W`/`H` 精确数值、实时 `X, Y · W × H pt` 坐标 HUD 与方向键微调（`1pt` / `Shift` `10pt`）；
+  - Windows 改为原地更新选中框与手柄（不再在 `MouseDown` 重建 `Canvas` 打断鼠标捕获），补齐 `20×20` 独立热区手柄、等比缩放开关、坐标 HUD 与方向键微调。
+- **默认真实视频封面 + 暂停严格停留当前帧（双端）**：自动避开黑帧抽取真实静帧作为封面；暂停与播放结束严格保持当前/末帧显示（macOS `actionAtItemEnd = .pause` + 容差视口判断，Windows `MediaEnded` 调 `Pause()` 且不再 `Stop()` 重置）。
+- **上传视频后新增「设置视频封面」引导弹窗（双端）**：支持①**从视频选帧**（展开视频并带进度条、`±0.1s` / `±1s` 精确微调与播放/暂停）、②**上传自定义封面图片**（JPG / PNG / HEIC / WebP 等自动转码 JPEG）、③直接使用自动提取的默认封面；编辑器与属性栏也新增「更换封面…」入口。
+- **版本同步**：统一版本号升至 `1.5.1`（Build 23）。
+
+### English (`[Dual-Platform]` · Rich Media Bug Fixes & UX Upgrade: Unlimited Video Size / Center Play & Inline Controls / Precise Transform / Guided Cover Picker)
+- **Removed 512 MB video size limit (streaming I/O on both platforms)**: Added file-backed streaming `FileByteSource`, `fileStream` objects, and 64-bit offsets (auto-switching xref streams to `/W [1 8 2]` past 4 GB) in both `PDFIncrementalUpdater` and `PdfIncrementalUpdater`, and removed the hidden 512 MB cap in `inflateFlateData`.
+- **Unified play trigger & control bar layout (both platforms)**: Removed the old top-right play badge so clicking the **centered blue play button / video card** starts playback directly. Moved the **title bar to the TOP** across PDF `/AP /N` appearance streams, editor cards, inline players, and fullscreen windows, with a full bottom control bar (**scrubber, play/pause/replay, ±10s, `0.5×`–`3.0×` speed, mute/volume, fullscreen**).
+- **Windows inline playback (no popup on play)**: Clicking play in Windows reader mode now mounts `InlineRichMediaPlayerControl` directly inside the PDF page (surviving zooms); the fullscreen window opens only when clicking Fullscreen or double-clicking the video, handing the exact frame and playback state back on close.
+- **Fixed missing play button on other x86 Windows machines**: Eliminated silent `catch { }` around reader `ListObjects`, added diagnostics to `%LOCALAPPDATA%\GerbeePDF\logs\richmedia.log` plus visible error toasts, switched `FileByteSource` to `FileShare.ReadWrite | FileShare.Delete`, moved `PdfRenderService` to `FPDF_LoadDocument` (with 8.3 short path / hardlink handling for non-ASCII paths), and replaced `ShellThumbnailHelper` with WinRT `MediaComposition` real-frame sampling plus background poster recovery for legacy PDFs missing `/Im0`.
+- **Fixed inaccurate move & resize (both platforms)**: Fixed macOS `.position().contentShape(Circle().scale(2.5))` intercepting drags and Windows rebuilding the overlay `Canvas` during `MouseDown` (breaking `CaptureMouse()`). Both platforms now use unclipped `20×20` hit boxes, aspect-ratio lock (`Shift` toggle), `X`/`Y`/`W`/`H` numeric fields, live transform HUD, and arrow-key micro-nudging (`1pt` / `Shift+Arrow 10pt`).
+- **Real video cover frame & pause holds current frame (both platforms)**: Smart non-black frame sampling provides real covers by default; pausing or reaching video end strictly holds the current/final frame without snapping back to the cover.
+- **Guided video cover picker after upload (both platforms)**: Added a cover picker dialog triggered on video upload and via "Change Cover…" in the inspector, offering **(1) Pick still frame from video** (with scrubber, `±0.1s` / `±1s` stepping, and play/pause), **(2) Upload custom cover image**, or using the auto-extracted default cover.
+- **Version alignment**: bumped unified version to `1.5.1` (Build 23).
+
 ## v1.5.0 — 2026-12-30
 
 ### 中文（`[双端]` · 新增功能：富媒体独立编辑通道 — 3D / 按钮 / 声音 / 视频）

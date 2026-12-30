@@ -254,6 +254,68 @@ final class RichMediaAppRegressionTests: XCTestCase {
         state.dispose()
     }
 
+    @MainActor
+    func testReaderOverlayVideoCenterHitTestWithoutCornerBadge() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gerbee-rm-video-hit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let basePDF = tmpDir.appendingPathComponent("base.pdf")
+        let outPDF = tmpDir.appendingPathComponent("with-vid.pdf")
+        try makeSinglePagePDF(to: basePDF)
+
+        let fakeMP4 = tmpDir.appendingPathComponent("sample.mp4")
+        try Data("ftypisom".utf8 + Data(repeating: 1, count: 1024)).write(to: fakeMP4)
+
+        let vid = RichMediaObject(
+            id: "vid-center-hit",
+            kind: .video,
+            pageIndex: 0,
+            rect: CGRect(x: 100, y: 260, width: 280, height: 160),
+            title: "居中点击播放视频",
+            fileName: "sample.mp4",
+            mimeType: "video/mp4",
+            sourceFileURL: fakeMP4
+        )
+        let draft = RichMediaPageDraft(objectsByPage: [0: [vid]], modifiedPageIndices: [0])
+        _ = try PDFRichMediaService.applyDraft(draft, to: basePDF, outputURL: outPDF)
+
+        let state = AppState()
+        state.open(url: outPDF)
+        let doc = try XCTUnwrap(state.document)
+
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 612, height: 792))
+        let pdfView = PDFView(frame: host.bounds)
+        pdfView.document = doc
+        pdfView.autoScales = false
+        pdfView.scaleFactor = 1.0
+        host.addSubview(pdfView)
+
+        let overlay = RichMediaReaderOverlayView(frame: host.bounds)
+        host.addSubview(overlay)
+        overlay.bind(pdfView: pdfView, state: state)
+        overlay.refresh()
+
+        let page = try XCTUnwrap(doc.page(at: 0))
+        let pdfR = PDFRichMediaService.pdfRect(fromDisplayRect: vid.rect, page: page)
+        let viewR = pdfView.convert(pdfR, from: page)
+        let centerInHost = pdfView.convert(NSPoint(x: viewR.midX, y: viewR.midY), to: host)
+        let outsideInHost = pdfView.convert(NSPoint(x: max(2, viewR.minX - 24), y: viewR.midY), to: host)
+
+        for _ in 0..<40 {
+            try await Task.sleep(nanoseconds: 25_000_000)
+            overlay.refresh()
+            if overlay.hitTest(centerInHost) === overlay { break }
+        }
+        XCTAssertTrue(overlay.hitTest(centerInHost) === overlay, "视频中间蓝色播放按钮区域必须可点击命中")
+        XCTAssertNil(overlay.hitTest(outsideInHost), "视频区域外必须穿透给 PDFView 正常选字")
+        XCTAssertTrue(overlay.subviews.isEmpty, "阅读态未播放时不应再挂载右上角旧版播放角标子视图")
+
+        overlay.teardown()
+        state.dispose()
+    }
+
     // MARK: - Helpers
 
     private func makeSinglePagePDF(to url: URL) throws {

@@ -85,6 +85,90 @@ public static class PdfRenderService
             }
         }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetShortPathNameW(string lpszLongPath, System.Text.StringBuilder lpszShortPath, uint cchBuffer);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CreateHardLinkW(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes);
+
+        private static string TryGetAsciiPath(string path)
+        {
+            if (path.All(c => c <= 127)) return path;
+            try
+            {
+                var sb = new System.Text.StringBuilder(1024);
+                var len = GetShortPathNameW(path, sb, (uint)sb.Capacity);
+                if (len > 0 && len < sb.Capacity)
+                {
+                    var shortPath = sb.ToString();
+                    if (shortPath.All(c => c <= 127)) return shortPath;
+                }
+            }
+            catch { }
+            return path;
+        }
+
+        /// <summary>优先通过 FPDF_LoadDocument 流式直读磁盘（支持多 GB 视频 PDF，零内存峰值）；失败且 <=1.5GB 时回退内存加载。</summary>
+        public static PdfiumDocumentHandle OpenFile(string filePath, string? password)
+        {
+            EnsureInitialized();
+            lock (PdfiumSync)
+            {
+                var candidate = TryGetAsciiPath(filePath);
+                if (candidate.All(c => c <= 127))
+                {
+                    var doc = fpdfview.FPDF_LoadDocument(candidate, password);
+                    if (doc is not null)
+                    {
+                        return new PdfiumDocumentHandle(IntPtr.Zero, doc);
+                    }
+                    var err = fpdfview.FPDF_GetLastError();
+                    if (err == FpdfErrPassword)
+                    {
+                        if (string.IsNullOrEmpty(password)) throw new PdfPasswordRequiredException();
+                        throw new PdfWrongPasswordException();
+                    }
+                }
+                var fi = new FileInfo(filePath);
+                if (!fi.Exists) throw new FileNotFoundException("未找到指定的 PDF 文件。", filePath);
+                if (fi.Length > 1536L * 1024L * 1024L)
+                {
+                    // 为含中文路径的超大 PDF (>1.5GB) 优先在同盘创建 ASCII 硬链接（免管理员权限，瞬时完成）
+                    var rootDir = Path.GetPathRoot(filePath) ?? @"C:\";
+                    var linkDir = Path.Combine(rootDir, "GerbeePDF-tmp-view");
+                    try
+                    {
+                        Directory.CreateDirectory(linkDir);
+                        var linkPath = Path.Combine(linkDir, $"v-{Guid.NewGuid():N}.pdf");
+                        var linked = CreateHardLinkW(linkPath, filePath, IntPtr.Zero);
+                        if (!linked)
+                        {
+                            File.CreateSymbolicLink(linkPath, filePath);
+                        }
+                        var docLink = fpdfview.FPDF_LoadDocument(linkPath, password);
+                        if (docLink is not null)
+                        {
+                            return new PdfiumDocumentHandle(IntPtr.Zero, docLink, linkPath);
+                        }
+                        try { File.Delete(linkPath); } catch { }
+                    }
+                    catch { }
+                    throw new PdfEngineException("无法直接流式打开含非 ASCII 路径的超大 PDF（超过 1.5 GB），请将文件移至纯英文路径后重试。");
+                }
+                var bytes = File.ReadAllBytes(filePath);
+                return OpenLocked(bytes, password);
+            }
+        }
+
+        private string? _tempLinkToDelete;
+
+        private PdfiumDocumentHandle(IntPtr memory, FpdfDocumentT document, string? tempLinkToDelete = null)
+        {
+            _memory = memory;
+            Document = document;
+            _tempLinkToDelete = tempLinkToDelete;
+        }
+
         private static PdfiumDocumentHandle OpenLocked(byte[] pdfBytes, string? password)
         {
             var ptr = Marshal.AllocHGlobal(pdfBytes.Length);
@@ -122,6 +206,11 @@ public static class PdfRenderService
                 {
                     Marshal.FreeHGlobal(_memory);
                     _memory = IntPtr.Zero;
+                }
+                if (_tempLinkToDelete is not null)
+                {
+                    try { File.Delete(_tempLinkToDelete); } catch { }
+                    _tempLinkToDelete = null;
                 }
             }
         }
@@ -261,39 +350,42 @@ public static class PdfRenderService
             return (false, false);
         }
 
-        var bytes = File.ReadAllBytes(filePath);
-        EnsureInitialized();
-        lock (PdfiumSync)
+        // 先用流式 PdfIncrementalUpdater 快速检测 /Encrypt（零内存峰值，兼容任意中文路径与多 GB 文件）
+        bool? updaterSawEncrypt = null;
+        try
         {
-            var ptr = Marshal.AllocHGlobal(bytes.Length);
-            try
-            {
-                Marshal.Copy(bytes, 0, ptr, bytes.Length);
-                var doc = fpdfview.FPDF_LoadMemDocument(ptr, bytes.Length, null);
-                if (doc is null)
-                {
-                    var err = fpdfview.FPDF_GetLastError();
-                    if (err == FpdfErrPassword)
-                    {
-                        return (true, true);
-                    }
-                    return (false, false);
-                }
+            using var up = new PdfIncrementalUpdater(filePath);
+            updaterSawEncrypt = false;
+        }
+        catch (InvalidDataException ex) when (ex.Message.Contains("已加密", StringComparison.Ordinal))
+        {
+            updaterSawEncrypt = true;
+        }
+        catch
+        {
+            updaterSawEncrypt = null;
+        }
 
-                try
-                {
-                    var secRev = fpdfview.FPDF_GetSecurityHandlerRevision(doc);
-                    return (secRev >= 0, false);
-                }
-                finally
-                {
-                    fpdfview.FPDF_CloseDocument(doc);
-                }
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(ptr);
-            }
+        if (updaterSawEncrypt == false) return (false, false);
+
+        // 若已加密或快速扫描不确定，则经由 PDFium 流式打开判定是否需要密码
+        try
+        {
+            using var handle = PdfiumDocumentHandle.OpenFile(filePath, null);
+            var secRev = fpdfview.FPDF_GetSecurityHandlerRevision(handle.Document);
+            return (secRev >= 0 || updaterSawEncrypt == true, false);
+        }
+        catch (PdfPasswordRequiredException)
+        {
+            return (true, true);
+        }
+        catch (PdfWrongPasswordException)
+        {
+            return (true, true);
+        }
+        catch
+        {
+            return (updaterSawEncrypt == true, false);
         }
     }
 
@@ -304,8 +396,12 @@ public static class PdfRenderService
             throw new FileNotFoundException("未找到指定的 PDF 文件。", filePath);
         }
 
-        var bytes = File.ReadAllBytes(filePath);
-        return GetPageCount(bytes, password);
+        EnsureInitialized();
+        lock (PdfiumSync)
+        {
+            using var handle = PdfiumDocumentHandle.OpenFile(filePath, password);
+            return fpdfview.FPDF_GetPageCount(handle.Document);
+        }
     }
 
     public static int GetPageCount(byte[] pdfBytes, string? password = null)
@@ -313,8 +409,23 @@ public static class PdfRenderService
 
     public static PageDimensionInfo GetPageDimensions(string filePath, int pageIndex, string? password = null)
     {
-        var bytes = File.ReadAllBytes(filePath);
-        return GetPageDimensions(bytes, pageIndex, password);
+        EnsureInitialized();
+        lock (PdfiumSync)
+        {
+            using var handle = PdfiumDocumentHandle.OpenFile(filePath, password);
+            var count = fpdfview.FPDF_GetPageCount(handle.Document);
+            if (pageIndex < 0 || pageIndex >= count) throw new ArgumentOutOfRangeException(nameof(pageIndex));
+            var page = fpdfview.FPDF_LoadPage(handle.Document, pageIndex)
+                ?? throw new PdfEngineException($"无法加载第 {pageIndex + 1} 页。");
+            try
+            {
+                return new PageDimensionInfo(fpdfview.FPDF_GetPageWidth(page), fpdfview.FPDF_GetPageHeight(page));
+            }
+            finally
+            {
+                fpdfview.FPDF_ClosePage(page);
+            }
+        }
     }
 
     public static PageDimensionInfo GetPageDimensions(byte[] pdfBytes, int pageIndex, string? password = null)
@@ -345,8 +456,33 @@ public static class PdfRenderService
 
     public static IReadOnlyList<PageDimensionInfo> GetAllPageDimensions(string filePath, string? password = null)
     {
-        var bytes = File.ReadAllBytes(filePath);
-        return GetAllPageDimensions(bytes, password);
+        EnsureInitialized();
+        lock (PdfiumSync)
+        {
+            using var handle = PdfiumDocumentHandle.OpenFile(filePath, password);
+            var count = fpdfview.FPDF_GetPageCount(handle.Document);
+            var list = new List<PageDimensionInfo>(count);
+            for (var i = 0; i < count; i++)
+            {
+                var page = fpdfview.FPDF_LoadPage(handle.Document, i);
+                if (page is null)
+                {
+                    list.Add(new PageDimensionInfo(595.28, 841.89));
+                    continue;
+                }
+                try
+                {
+                    list.Add(new PageDimensionInfo(
+                        fpdfview.FPDF_GetPageWidth(page),
+                        fpdfview.FPDF_GetPageHeight(page)));
+                }
+                finally
+                {
+                    fpdfview.FPDF_ClosePage(page);
+                }
+            }
+            return list;
+        }
     }
 
     public static IReadOnlyList<PageDimensionInfo> GetAllPageDimensions(byte[] pdfBytes, string? password = null)
@@ -464,8 +600,20 @@ public static class PdfRenderService
         string? password = null,
         bool renderAnnotations = true)
     {
-        var bytes = File.ReadAllBytes(filePath);
-        return RenderPageToBgra(bytes, pageIndex, dpi, transparentBackground, grayscale, maxPixelDimension, password, renderAnnotations);
+        EnsureInitialized();
+        lock (PdfiumSync)
+        {
+            using var handle = PdfiumDocumentHandle.OpenFile(filePath, password);
+            return RenderPageOnDocumentLocked(
+                handle.Document,
+                pageIndex,
+                dpi,
+                grayscale,
+                renderAnnotations,
+                maxPixelDimension,
+                transparentBackground,
+                ensureOpaqueAlpha: !transparentBackground);
+        }
     }
 
     public static RenderedBitmapData RenderPageToBgra(
@@ -488,6 +636,42 @@ public static class PdfRenderService
                 maxPixelDimension,
                 transparentBackground,
                 ensureOpaqueAlpha: !transparentBackground));
+    }
+
+    /// <summary>按文件路径流式顺序渲染所有页（支持任意 GB 级视频 PDF，零整文件内存拷贝）。</summary>
+    public static void RenderPagesSequentiallyFromFile(
+        string filePath,
+        int pageCount,
+        double dpi,
+        int? maxPixelDimension,
+        string? password,
+        bool renderAnnotations,
+        Action<int, BitmapSource> onPageRendered,
+        CancellationToken ct = default)
+    {
+        using var handle = PdfiumDocumentHandle.OpenFile(filePath, password);
+        for (int p = 0; p < pageCount; p++)
+        {
+            if (ct.IsCancellationRequested) return;
+            RenderedBitmapData data;
+            try
+            {
+                data = RenderPageOnDocument(
+                    handle.Document,
+                    p,
+                    dpi,
+                    grayscale: false,
+                    renderAnnotations: renderAnnotations,
+                    maxPixelDimension: maxPixelDimension,
+                    transparentBackground: false,
+                    ensureOpaqueAlpha: true);
+            }
+            catch (OperationCanceledException) { return; }
+            catch { continue; }
+            if (ct.IsCancellationRequested) return;
+            var bmp = ToFrozenBitmapSource(data, 96.0);
+            onPageRendered(p, bmp);
+        }
     }
 
     /// <summary>

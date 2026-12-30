@@ -10,7 +10,6 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using GerbeePDF.Core;
 using GerbeePDF.Desktop.Dialogs;
-using GerbeePDF.Desktop.Ui;
 
 namespace GerbeePDF.Desktop.Controls;
 
@@ -28,23 +27,30 @@ public partial class RichMediaWorkspaceControl : UserControl
     private readonly Dictionary<int, Grid> _pageCanvases = new();
     private readonly Dictionary<int, FrameworkElement> _pageContainers = new();
     private readonly Dictionary<int, BitmapSource> _pageBackgrounds = new();
+    private readonly Dictionary<string, BitmapImage> _fallbackPosters = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _fallbackPosterRequested = new(StringComparer.Ordinal);
+
     private RichMediaObjectInfo? _selected;
     private RichMediaKind _activeTool = RichMediaKind.Select;
     private CancellationTokenSource? _loadCts;
 
     private bool _suppressEvents;
-    private MediaElement? _inlinePlayer;
-    private Grid? _inlinePlayerHost;
-    private string? _inlinePlayerObjectId;
-    private string? _inlineTempPath;
+    private bool _lockAspectRatio = true;
 
-    // 拖动/缩放状态
+    private InlineRichMediaPlayerControl? _inlinePlayer;
+    private Border? _inlinePlayerHost;
+    private string? _inlinePlayerObjectId;
+    private RichMediaObjectInfo? _inlinePlayerObj;
+
+    // 拖动/缩放状态（不重建 Canvas，原地更新选择框与手柄，首下即拖不丢鼠标捕获！）
     private bool _isDragging;
     private Point _dragStartMouse;
     private double _dragOrigX, _dragOrigY;
     private bool _isResizing;
     private string _resizeHandleKey = "se";
     private double _resizeStartX, _resizeStartY, _resizeStartW, _resizeStartH;
+    private Border? _transformHud;
+    private TextBlock? _transformHudText;
 
     public event Action<RichMediaPageDraft, bool>? ApplyRequested;
     public event Action? ExitRequested;
@@ -61,7 +67,6 @@ public partial class RichMediaWorkspaceControl : UserControl
             ActionCombo.Items.Add(new ActionItem(a));
         }
         Unloaded += (_, _) => StopInlinePlayer();
-
     }
 
     private sealed record ActionItem(RichMediaButtonAction Action)
@@ -94,6 +99,8 @@ public partial class RichMediaWorkspaceControl : UserControl
         _selected = null;
         _activeTool = RichMediaKind.Select;
         _pageBackgrounds.Clear();
+        _fallbackPosters.Clear();
+        _fallbackPosterRequested.Clear();
 
         _objectsByPage.Clear();
         _modifiedPages.Clear();
@@ -123,7 +130,11 @@ public partial class RichMediaWorkspaceControl : UserControl
             {
                 if (!loadFromDisk) return null;
                 try { return PdfRichMediaService.ListObjects(path, pw); }
-                catch { return new List<RichMediaObjectInfo>(); }
+                catch (Exception ex)
+                {
+                    PdfRichMediaService.LogDiagnostic($"Workspace ListObjects failed for {path}: {ex}");
+                    return new List<RichMediaObjectInfo>();
+                }
             }, ct);
 
             await dispatcher.InvokeAsync(() =>
@@ -144,19 +155,18 @@ public partial class RichMediaWorkspaceControl : UserControl
                     RebuildAllObjectLayers();
                     UpdateStatusBar();
                 }
+                ScheduleMissingFallbackPosters(ct);
             });
 
-            // 仅读取一次 PDF 字节并复用单一 PDFium 句柄顺序渲染纯页面底图（renderAnnotations=false），消除 O(N²) 加载
+            // 流式渲染纯页面矢量底图（renderAnnotations=false，不把整份多 GB PDF 读入内存）
             var totalPages = _pageCount;
             try
             {
                 await Task.Run(() =>
                 {
                     if (ct.IsCancellationRequested || !File.Exists(path)) return;
-                    var pdfBytes = File.ReadAllBytes(path);
-                    if (ct.IsCancellationRequested) return;
-                    PdfRenderService.RenderPagesSequentially(
-                        pdfBytes,
+                    PdfRenderService.RenderPagesSequentiallyFromFile(
+                        path,
                         totalPages,
                         dpi: 110,
                         maxPixelDimension: 2600,
@@ -176,12 +186,48 @@ public partial class RichMediaWorkspaceControl : UserControl
                 }, ct);
             }
             catch (OperationCanceledException) { }
-            catch { }
+            catch (Exception ex)
+            {
+                PdfRichMediaService.LogDiagnostic($"Workspace RenderPagesSequentiallyFromFile failed: {ex.Message}");
+            }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine("RichMedia load error: " + ex);
+            PdfRichMediaService.LogDiagnostic($"RichMedia load error: {ex}");
+        }
+    }
+
+    private void ScheduleMissingFallbackPosters(CancellationToken ct)
+    {
+        var path = _activePath;
+        var pw = _password;
+        var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+        foreach (var obj in _objectsByPage.Values.SelectMany(x => x))
+        {
+            if (obj.Kind != RichMediaKind.Video || obj.PosterJpeg != null) continue;
+            if (!_fallbackPosterRequested.Add(obj.Id)) continue;
+            var captured = obj.Clone();
+            _ = Task.Run(() =>
+            {
+                if (ct.IsCancellationRequested) return;
+                try
+                {
+                    var mediaPath = !string.IsNullOrEmpty(captured.SourceFilePath) && File.Exists(captured.SourceFilePath)
+                        ? captured.SourceFilePath!
+                        : PdfRichMediaService.MaterializePlayableFile(captured, path, pw);
+                    var jpg = VideoPosterHelper.TryExtractDefaultPosterJpeg(mediaPath, 640);
+                    var bmp = VideoPosterHelper.LoadBitmapFromBytes(jpg);
+                    if (bmp == null || ct.IsCancellationRequested) return;
+                    _ = dispatcher.InvokeAsync(() =>
+                    {
+                        if (ct.IsCancellationRequested) return;
+                        _fallbackPosters[captured.Id] = bmp;
+                        UpdateObjectCardVisualInPlace(captured.PageIndex, captured.Id);
+                    });
+                }
+                catch { }
+            }, ct);
         }
     }
 
@@ -189,9 +235,7 @@ public partial class RichMediaWorkspaceControl : UserControl
     {
         target.Clear();
         foreach (var kv in _objectsByPage)
-        {
             target[kv.Key] = kv.Value.Select(o => o.Clone()).ToList();
-        }
         modifiedPages.Clear();
         foreach (var m in _modifiedPages) modifiedPages.Add(m);
         zoom = _editorZoom;
@@ -209,6 +253,8 @@ public partial class RichMediaWorkspaceControl : UserControl
         _password = password;
         _modifiedPages.Clear();
         _pageBackgrounds.Clear();
+        _fallbackPosters.Clear();
+        _fallbackPosterRequested.Clear();
         UpdateStatusBar();
         DirtyStateChanged?.Invoke(false);
         if (IsLoaded && IsVisible) _ = LoadObjectsAndPagesAsync(ct, true);
@@ -219,6 +265,8 @@ public partial class RichMediaWorkspaceControl : UserControl
         StopInlinePlayer();
         _objectsByPage.Clear();
         _modifiedPages.Clear();
+        _fallbackPosters.Clear();
+        _fallbackPosterRequested.Clear();
         _selected = null;
         _activeTool = RichMediaKind.Select;
         DirtyStateChanged?.Invoke(false);
@@ -238,7 +286,6 @@ public partial class RichMediaWorkspaceControl : UserControl
     }
 
     public void ZoomIn() => StepZoom(1.25);
-
     public void ZoomOut() => StepZoom(1.0 / 1.25);
 
     public void ResetZoom()
@@ -271,7 +318,7 @@ public partial class RichMediaWorkspaceControl : UserControl
         if (kind != RichMediaKind.Select)
         {
             _selected = null;
-            RefreshSelectionVisuals();
+            UpdateAllSelectionVisualsInPlace();
             RefreshInspector();
         }
         UpdateToolbarVisuals();
@@ -331,13 +378,14 @@ public partial class RichMediaWorkspaceControl : UserControl
                 Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)),
                 Margin = new Thickness(2, 0, 0, 4)
             };
-            var pageCanvas = new Grid();
+            var pageCanvas = new Grid { ClipToBounds = false };
             pageCanvas.MouseLeftButtonDown += (s, e) => OnPageCanvasBackgroundClick(e, pageIdx);
             var card = new Border
             {
                 Background = Brushes.White,
                 BorderBrush = new SolidColorBrush(Color.FromRgb(0xC8, 0xCF, 0xD9)),
                 BorderThickness = new Thickness(1),
+                ClipToBounds = false,
                 Child = pageCanvas
             };
             var container = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 18) };
@@ -360,6 +408,7 @@ public partial class RichMediaWorkspaceControl : UserControl
             UpdatePageBackgroundVisual(pIdx);
         }
         RebuildAllObjectLayers();
+        RepositionInlinePlayerIfAny();
         UpdateStatusBar();
     }
 
@@ -368,17 +417,27 @@ public partial class RichMediaWorkspaceControl : UserControl
         if (!_pageCanvases.TryGetValue(pageIndex, out var canvas)) return;
         if (_pageBackgrounds.TryGetValue(pageIndex, out var bmp))
         {
-            // 底图大小与来源同步更新为当前画布大小
             foreach (var child in canvas.Children)
             {
                 if (child is Image existingImg && Equals(existingImg.Tag, "RMBackground"))
                 {
                     existingImg.Source = bmp;
-                    existingImg.Width = canvas.Width; existingImg.Height = canvas.Height;
+                    existingImg.Width = canvas.Width;
+                    existingImg.Height = canvas.Height;
                     return;
                 }
             }
-            var img = new Image { Source = bmp, Stretch = Stretch.Fill, Width = canvas.Width, Height = canvas.Height, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Tag = "RMBackground", IsHitTestVisible = false };
+            var img = new Image
+            {
+                Source = bmp,
+                Stretch = Stretch.Fill,
+                Width = canvas.Width,
+                Height = canvas.Height,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                Tag = "RMBackground",
+                IsHitTestVisible = false
+            };
             canvas.Children.Insert(0, img);
         }
     }
@@ -392,14 +451,20 @@ public partial class RichMediaWorkspaceControl : UserControl
 
     private Canvas BuildOverlayCanvas(int pageIndex)
     {
-        StopInlinePlayer();
-        var overlay = new Canvas { Width = _pageCanvases[pageIndex].Width, Height = _pageCanvases[pageIndex].Height, Background = Brushes.Transparent, Tag = "RMOverlay" };
         var canvas = _pageCanvases[pageIndex];
         for (int i = canvas.Children.Count - 1; i >= 0; i--)
         {
             if (canvas.Children[i] is Canvas c && Equals(c.Tag, "RMOverlay"))
                 canvas.Children.RemoveAt(i);
         }
+        var overlay = new Canvas
+        {
+            Width = canvas.Width,
+            Height = canvas.Height,
+            Background = Brushes.Transparent,
+            ClipToBounds = false,
+            Tag = "RMOverlay"
+        };
         canvas.Children.Add(overlay);
         return overlay;
     }
@@ -413,99 +478,153 @@ public partial class RichMediaWorkspaceControl : UserControl
             {
                 foreach (var obj in list) AddObjectVisual(overlay, obj, pIdx);
             }
+            // 若当前正在预览播放的对象属于此页，把活着的播放器重新挂载进去（不停止/不回封面！）
+            if (_inlinePlayerHost != null && _inlinePlayerObj?.PageIndex == pIdx)
+            {
+                if (_inlinePlayerHost.Parent is Panel oldP) oldP.Children.Remove(_inlinePlayerHost);
+                overlay.Children.Add(_inlinePlayerHost);
+                RepositionInlinePlayerIfAny();
+            }
         }
     }
 
     private Rect FrameInCanvas(Rect ptRect, int pageIndex)
     {
-        var (pw, ph) = DisplaySizeOf(pageIndex);
-        // ptRect 左下原点 -> Canvas 左上原点
+        var (_, ph) = DisplaySizeOf(pageIndex);
         return new Rect(ptRect.X * _editorZoom, (ph - ptRect.Y - ptRect.Height) * _editorZoom, ptRect.Width * _editorZoom, ptRect.Height * _editorZoom);
     }
 
     private void AddObjectVisual(Canvas overlay, RichMediaObjectInfo obj, int pageIndex)
     {
         var r = FrameInCanvas(new Rect(obj.X, obj.Y, obj.Width, obj.Height), pageIndex);
-        var isSel = ReferenceEquals(_selected, obj) || (_selected != null && _selected.Id == obj.Id);
-        if (isSel && _selected != obj) _selected = obj;
+        var isSel = _selected != null && _selected.Id == obj.Id;
+        if (isSel && !ReferenceEquals(_selected, obj)) _selected = obj;
 
         var wrapper = new Grid
         {
             Width = r.Width,
             Height = r.Height,
+            ClipToBounds = false,
+            Cursor = Cursors.SizeAll,
             Tag = obj.Id
         };
         Canvas.SetLeft(wrapper, r.X);
         Canvas.SetTop(wrapper, r.Y);
 
         var card = BuildObjectCard(obj);
+        if (card is FrameworkElement cardFe) cardFe.Tag = "RMCard";
         wrapper.Children.Add(card);
 
-        if (isSel)
+        var selBorder = new Border
         {
-            Panel.SetZIndex(wrapper, 50);
-            AddResizeHandles(wrapper, obj, pageIndex, overlay);
-        }
-        else
-        {
-            Panel.SetZIndex(wrapper, 10);
-        }
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0x25, 0x63, 0xEB)),
+            BorderThickness = new Thickness(2),
+            CornerRadius = new CornerRadius(obj.Kind == RichMediaKind.Button ? 8 : 10),
+            IsHitTestVisible = false,
+            Visibility = isSel ? Visibility.Visible : Visibility.Collapsed,
+            Tag = "RMSelectionBorder"
+        };
+        wrapper.Children.Add(selBorder);
+        Panel.SetZIndex(wrapper, isSel ? 50 : 10);
+
+        AddResizeHandles(wrapper, obj, pageIndex, overlay, isSel);
 
         wrapper.MouseLeftButtonDown += (s, e) => OnObjectMouseLeftDown(e, obj, pageIndex, wrapper);
-        wrapper.PreviewMouseLeftButtonUp += OnDragRelease;
         wrapper.MouseMove += OnDragMove;
-        wrapper.LostMouseCapture += (_, _) => { _isDragging = false; };
+        wrapper.PreviewMouseLeftButtonUp += OnDragRelease;
+        wrapper.LostMouseCapture += (_, _) =>
+        {
+            _isDragging = false;
+            HideTransformHud();
+        };
         wrapper.MouseRightButtonUp += (s, e) => OnObjectContextMenu(obj, e);
         wrapper.ContextMenu = BuildObjectContextMenu(obj);
 
         overlay.Children.Add(wrapper);
     }
 
-    private static UIElement BuildObjectCard(RichMediaObjectInfo obj)
+    private void UpdateObjectCardVisualInPlace(int pageIndex, string objectId)
+    {
+        var overlay = FindOverlayCanvas(pageIndex);
+        if (overlay == null) return;
+        var wrapper = FindObjectWrapper(overlay, objectId);
+        if (wrapper == null) return;
+        var obj = _objectsByPage.GetValueOrDefault(pageIndex)?.FirstOrDefault(o => o.Id == objectId);
+        if (obj == null) return;
+
+        for (int i = wrapper.Children.Count - 1; i >= 0; i--)
+        {
+            if (wrapper.Children[i] is FrameworkElement fe && Equals(fe.Tag, "RMCard"))
+            {
+                wrapper.Children.RemoveAt(i);
+            }
+        }
+        var card = BuildObjectCard(obj);
+        if (card is FrameworkElement cardFe) cardFe.Tag = "RMCard";
+        wrapper.Children.Insert(0, card);
+    }
+
+    private UIElement BuildObjectCard(RichMediaObjectInfo obj)
     {
         switch (obj.Kind)
         {
             case RichMediaKind.Video:
             {
                 var grid = new Grid { ClipToBounds = true };
+                var radius = new CornerRadius(10);
                 grid.Children.Add(new Border
                 {
                     Background = new LinearGradientBrush(Color.FromRgb(0x1A, 0x23, 0x3D), Color.FromRgb(0x2E, 0x3C, 0x61), 45),
-                    CornerRadius = new CornerRadius(10)
+                    CornerRadius = radius
                 });
-                if (obj.PosterJpeg != null)
+                BitmapImage? posterBmp = obj.PosterJpeg != null
+                    ? VideoPosterHelper.LoadBitmapFromBytes(obj.PosterJpeg)
+                    : _fallbackPosters.GetValueOrDefault(obj.Id);
+                if (posterBmp != null)
                 {
-                    var bmp = LoadBitmapFromBytes(obj.PosterJpeg);
-                    if (bmp != null)
-                    {
-                        grid.Children.Add(new Image { Source = bmp, Stretch = Stretch.UniformToFill, Opacity = 0.85 });
-                    }
+                    grid.Children.Add(new Image { Source = posterBmp, Stretch = Stretch.UniformToFill });
                 }
-                // 居中播放圆钮
+
+                // 顶部标题栏（去掉底部标题条与右上角多余小按钮）
+                var topBar = new Border
+                {
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Padding = new Thickness(9, 5, 9, 8),
+                    Background = new LinearGradientBrush(Color.FromArgb(190, 0, 0, 0), Color.FromArgb(0, 0, 0, 0), 90),
+                    Child = new TextBlock
+                    {
+                        Text = string.IsNullOrEmpty(obj.Title) ? Path.GetFileName(obj.FileName) : obj.Title,
+                        Foreground = Brushes.White,
+                        FontSize = 11.5,
+                        FontWeight = FontWeights.SemiBold,
+                        TextTrimming = TextTrimming.CharacterEllipsis
+                    }
+                };
+                grid.Children.Add(topBar);
+
+                // 居中蓝色播放大按钮（编辑态中本身是拖动目标，双击播放预览）
                 var playRing = new Border
                 {
-                    Width = 44, Height = 44,
-                    CornerRadius = new CornerRadius(22),
-                    Background = new SolidColorBrush(Color.FromArgb(230, 0x25, 0x63, 0xEB)),
+                    Width = 46, Height = 46,
+                    CornerRadius = new CornerRadius(23),
+                    Background = new SolidColorBrush(Color.FromArgb(235, 0x25, 0x63, 0xEB)),
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(220, 255, 255, 255)),
+                    BorderThickness = new Thickness(1),
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 8, 0, 0),
                     Child = new TextBlock { Text = "▶", Foreground = Brushes.White, FontSize = 18, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(3, 0, 0, 0) }
                 };
                 grid.Children.Add(playRing);
 
-                var bottomBar = new Border
+                return new Border
                 {
-                    VerticalAlignment = VerticalAlignment.Bottom,
-                    Background = new SolidColorBrush(Color.FromArgb(150, 0, 0, 0)),
-                    Padding = new Thickness(8, 4, 8, 4),
-                    Child = new TextBlock
-                    {
-                        Text = string.IsNullOrEmpty(obj.Title) ? Path.GetFileName(obj.FileName) : obj.Title,
-                        Foreground = Brushes.White, FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis
-                    }
+                    CornerRadius = radius,
+                    BorderBrush = new SolidColorBrush(Color.FromArgb(110, 255, 255, 255)),
+                    BorderThickness = new Thickness(1),
+                    ClipToBounds = true,
+                    Child = grid
                 };
-                grid.Children.Add(bottomBar);
-                return new Border { CornerRadius = new CornerRadius(10), BorderBrush = new SolidColorBrush(Color.FromArgb(90, 255, 255, 255)), BorderThickness = new Thickness(1), Child = grid };
             }
 
             case RichMediaKind.Sound:
@@ -558,14 +677,8 @@ public partial class RichMediaWorkspaceControl : UserControl
             case RichMediaKind.Button:
             {
                 Color color;
-                try
-                {
-                    color = ColorConverter.ConvertFromString(obj.FillColorHex) is Color c ? c : Color.FromRgb(0x25, 0x63, 0xEB);
-                }
-                catch
-                {
-                    color = Color.FromRgb(0x25, 0x63, 0xEB);
-                }
+                try { color = ColorConverter.ConvertFromString(obj.FillColorHex) is Color c ? c : Color.FromRgb(0x25, 0x63, 0xEB); }
+                catch { color = Color.FromRgb(0x25, 0x63, 0xEB); }
                 return new Border
                 {
                     CornerRadius = new CornerRadius(8),
@@ -591,48 +704,50 @@ public partial class RichMediaWorkspaceControl : UserControl
         }
     }
 
-    private static BitmapImage? LoadBitmapFromBytes(byte[] bytes)
-    {
-        try
-        {
-            var bmp = new BitmapImage();
-            using var ms = new MemoryStream(bytes);
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.StreamSource = ms;
-            bmp.EndInit();
-            bmp.Freeze();
-            return bmp;
-        }
-        catch { return null; }
-    }
+    // MARK: - 选中与 8 向精准缩放手柄（20×20 命中热区，原地显示/隐藏不销毁对象！）
 
-    // MARK: - 选中与缩放手柄
-
-    private void AddResizeHandles(Grid wrapper, RichMediaObjectInfo obj, int pageIndex, Canvas overlay)
+    private void AddResizeHandles(Grid wrapper, RichMediaObjectInfo obj, int pageIndex, Canvas overlay, bool visible)
     {
         var handles = new[] { "nw", "n", "ne", "e", "se", "s", "sw", "w" };
+        const double hitSize = 20;
+        const double dotSize = 10;
         foreach (var key in handles)
         {
-            var h = new Border
+            var dot = new Border
             {
-                Width = 10, Height = 10,
+                Width = dotSize, Height = dotSize,
                 Background = Brushes.White,
                 BorderBrush = new SolidColorBrush(Color.FromRgb(0x25, 0x63, 0xEB)),
-                BorderThickness = new Thickness(1.5),
-                CornerRadius = new CornerRadius(5),
+                BorderThickness = new Thickness(1.8),
+                CornerRadius = new CornerRadius(dotSize / 2),
+                IsHitTestVisible = false
+            };
+            var hit = new Grid
+            {
+                Width = hitSize,
+                Height = hitSize,
+                Background = Brushes.Transparent,
                 Cursor = key switch { "n" or "s" => Cursors.SizeNS, "e" or "w" => Cursors.SizeWE, "nw" or "se" => Cursors.SizeNWSE, _ => Cursors.SizeNESW },
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                Visibility = visible ? Visibility.Visible : Visibility.Collapsed,
                 Tag = key
             };
+            hit.Children.Add(dot);
+            Panel.SetZIndex(hit, 90);
             var pos = HandleAnchor(key, wrapper.Width, wrapper.Height);
-            h.HorizontalAlignment = HorizontalAlignment.Left;
-            h.VerticalAlignment = VerticalAlignment.Top;
-            h.Margin = new Thickness(pos.X - 5, pos.Y - 5, 0, 0);
-            h.MouseLeftButtonDown += (s, e) => OnHandleMouseDown(e, key, obj, pageIndex, h);
-            h.MouseMove += (s, e) => OnResizeMove(e, obj, pageIndex, overlay);
-            h.PreviewMouseLeftButtonUp += (s, e) => OnResizeUp(e);
-            h.LostMouseCapture += (_, _) => { _isResizing = false; };
-            wrapper.Children.Add(h);
+            hit.Margin = new Thickness(pos.X - hitSize / 2, pos.Y - hitSize / 2, 0, 0);
+
+            var capturedKey = key;
+            hit.MouseLeftButtonDown += (s, e) => OnHandleMouseDown(e, capturedKey, obj, pageIndex, hit);
+            hit.MouseMove += (s, e) => OnResizeMove(e, obj, pageIndex, overlay);
+            hit.PreviewMouseLeftButtonUp += (s, e) => OnResizeUp(e);
+            hit.LostMouseCapture += (_, _) =>
+            {
+                _isResizing = false;
+                HideTransformHud();
+            };
+            wrapper.Children.Add(hit);
         }
     }
 
@@ -643,7 +758,29 @@ public partial class RichMediaWorkspaceControl : UserControl
         return new Point(x, y);
     }
 
-    private void OnObjectMouseLeftDown(MouseButtonEventArgs e, RichMediaObjectInfo obj, int pageIndex, UIElement wrapper)
+    private void UpdateAllSelectionVisualsInPlace()
+    {
+        foreach (var (pIdx, _) in _pageCanvases)
+        {
+            var overlay = FindOverlayCanvas(pIdx);
+            if (overlay == null) continue;
+            foreach (UIElement el in overlay.Children)
+            {
+                if (el is not Grid g || g.Tag is not string id) continue;
+                var isSel = _selected != null && _selected.Id == id;
+                Panel.SetZIndex(g, isSel ? 50 : 10);
+                foreach (UIElement child in g.Children)
+                {
+                    if (child is Border b && Equals(b.Tag, "RMSelectionBorder"))
+                        b.Visibility = isSel ? Visibility.Visible : Visibility.Collapsed;
+                    else if (child is Grid h && h.Tag is string hk && hk is "nw" or "n" or "ne" or "e" or "se" or "s" or "sw" or "w")
+                        h.Visibility = isSel ? Visibility.Visible : Visibility.Collapsed;
+                }
+            }
+        }
+    }
+
+    private void OnObjectMouseLeftDown(MouseButtonEventArgs e, RichMediaObjectInfo obj, int pageIndex, Grid wrapper)
     {
         e.Handled = true;
         if (_activeTool != RichMediaKind.Select)
@@ -658,35 +795,32 @@ public partial class RichMediaWorkspaceControl : UserControl
 
         if (!wasSelected)
         {
-            RefreshSelectionVisuals();
+            // 原地刷新选框与手柄，绝不销毁重建 wrapper 或中断鼠标捕获！
+            UpdateAllSelectionVisualsInPlace();
         }
         RefreshInspector();
 
         if (isDouble && wasSelected)
         {
             _isDragging = false;
-            ReleaseMouseCaptureIfAny(e);
-            HandleDoubleClick(obj, pageIndex);
+            ReleaseMouseCaptureIfAny();
+            HandleDoubleClick(obj);
             return;
         }
 
         Focus();
-
-        // 在选区刷新完成后再对当前 live wrapper 捕获鼠标，确保拖动事件不断开
-        var canvas = FindOverlayCanvas(pageIndex);
-        if (canvas != null)
+        var overlay = FindOverlayCanvas(pageIndex);
+        if (overlay != null)
         {
-            var liveWrapper = FindObjectWrapper(canvas, obj.Id) ?? wrapper;
-            _dragStartMouse = e.GetPosition(canvas);
+            _dragStartMouse = e.GetPosition(overlay);
             _dragOrigX = obj.X;
             _dragOrigY = obj.Y;
             _isDragging = true;
-            liveWrapper.CaptureMouse();
+            wrapper.CaptureMouse();
         }
     }
 
-
-    private static void ReleaseMouseCaptureIfAny(MouseEventArgs e)
+    private static void ReleaseMouseCaptureIfAny()
     {
         if (Mouse.Captured is UIElement u) u.ReleaseMouseCapture();
     }
@@ -704,6 +838,9 @@ public partial class RichMediaWorkspaceControl : UserControl
         _selected.X = Math.Clamp(_dragOrigX + dxPt, 0, Math.Max(0, pw - _selected.Width));
         _selected.Y = Math.Clamp(_dragOrigY - dyPt, 0, Math.Max(0, ph - _selected.Height));
         PositionObjectWrapper(overlay, _selected);
+        UpdateInspectorInputsOnly();
+        ShowTransformHud(overlay, _selected);
+        RepositionInlinePlayerIfAny();
     }
 
     private void OnDragRelease(object sender, MouseEventArgs e)
@@ -711,11 +848,11 @@ public partial class RichMediaWorkspaceControl : UserControl
         if (_isDragging)
         {
             _isDragging = false;
-            ReleaseMouseCaptureIfAny(e);
+            ReleaseMouseCaptureIfAny();
+            HideTransformHud();
             if (_selected != null)
             {
-                // 只有位置真正变化才标脏，纯点选不改变 PDF
-                var changed = Math.Abs(_selected.X - _dragOrigX) > 0.5 || Math.Abs(_selected.Y - _dragOrigY) > 0.5;
+                var changed = Math.Abs(_selected.X - _dragOrigX) > 0.25 || Math.Abs(_selected.Y - _dragOrigY) > 0.25;
                 if (changed) MarkPageDirty(_selected.PageIndex);
             }
         }
@@ -727,7 +864,10 @@ public partial class RichMediaWorkspaceControl : UserControl
         _isResizing = true;
         _resizeHandleKey = key;
         _selected = obj;
-        _resizeStartX = obj.X; _resizeStartY = obj.Y; _resizeStartW = obj.Width; _resizeStartH = obj.Height;
+        _resizeStartX = obj.X;
+        _resizeStartY = obj.Y;
+        _resizeStartW = obj.Width;
+        _resizeStartH = obj.Height;
         if (FindOverlayCanvas(pageIndex) is { } canvas)
         {
             _dragStartMouse = e.GetPosition(canvas);
@@ -740,23 +880,76 @@ public partial class RichMediaWorkspaceControl : UserControl
         if (!_isResizing || !ReferenceEquals(obj, _selected) || Mouse.LeftButton != MouseButtonState.Pressed) return;
         var cur = e.GetPosition(overlay);
         var dxPt = (cur.X - _dragStartMouse.X) / _editorZoom;
-        var dyPt = (cur.Y - _dragStartMouse.Y) / _editorZoom; // 画布向下为正
+        var dyPt = (cur.Y - _dragStartMouse.Y) / _editorZoom;
         var (pw, ph) = DisplaySizeOf(pageIndex);
 
-        var minX = _resizeStartX; var maxX = _resizeStartX + _resizeStartW;
-        var minY = _resizeStartY; var maxY = _resizeStartY + _resizeStartH;
+        const double minW = 24, minH = 16;
+        var minX = _resizeStartX;
+        var maxX = _resizeStartX + _resizeStartW;
+        var minY = _resizeStartY;
+        var maxY = _resizeStartY + _resizeStartH;
 
-        if (_resizeHandleKey.Contains('w')) minX = Math.Clamp(_resizeStartX + dxPt, 0, maxX - 20);
-        if (_resizeHandleKey.Contains('e')) maxX = Math.Clamp(_resizeStartX + _resizeStartW + dxPt, minX + 20, pw);
-        // 上边手柄 (n) 增加 maxY（PDF Y 向上）
-        if (_resizeHandleKey == "n" || _resizeHandleKey == "nw" || _resizeHandleKey == "ne")
-            maxY = Math.Clamp(_resizeStartY + _resizeStartH - dyPt, minY + 16, ph);
-        if (_resizeHandleKey == "s" || _resizeHandleKey == "sw" || _resizeHandleKey == "se")
-            minY = Math.Clamp(_resizeStartY - dyPt, 0, maxY - 16);
+        if (_resizeHandleKey.Contains('w')) minX = Math.Clamp(_resizeStartX + dxPt, 0, maxX - minW);
+        if (_resizeHandleKey.Contains('e')) maxX = Math.Clamp(_resizeStartX + _resizeStartW + dxPt, minX + minW, pw);
+        if (_resizeHandleKey.Contains('n')) maxY = Math.Clamp(_resizeStartY + _resizeStartH - dyPt, minY + minH, ph);
+        if (_resizeHandleKey.Contains('s')) minY = Math.Clamp(_resizeStartY - dyPt, 0, maxY - minH);
 
-        obj.X = minX; obj.Y = minY; obj.Width = maxX - minX; obj.Height = maxY - minY;
+        var shiftDown = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift);
+        var keepRatio = obj.Kind != RichMediaKind.Button && (_lockAspectRatio != shiftDown);
+        var isCorner = _resizeHandleKey.Length == 2;
+        if (keepRatio && isCorner && _resizeStartW > 0 && _resizeStartH > 0)
+        {
+            var aspect = _resizeStartW / _resizeStartH;
+            var w = maxX - minX;
+            var h = maxY - minY;
+            var dwRel = Math.Abs(w - _resizeStartW) / Math.Max(1, _resizeStartW);
+            var dhRel = Math.Abs(h - _resizeStartH) / Math.Max(1, _resizeStartH);
+            if (dwRel >= dhRel)
+            {
+                var targetH = Math.Max(minH, w / aspect);
+                if (_resizeHandleKey.Contains('n'))
+                {
+                    h = Math.Min(targetH, ph - minY);
+                    w = h * aspect;
+                    maxY = minY + h;
+                }
+                else
+                {
+                    h = Math.Min(targetH, maxY);
+                    w = h * aspect;
+                    minY = maxY - h;
+                }
+                if (_resizeHandleKey.Contains('w')) minX = Math.Max(0, maxX - w);
+                else maxX = Math.Min(pw, minX + w);
+            }
+            else
+            {
+                var targetW = Math.Max(minW, h * aspect);
+                if (_resizeHandleKey.Contains('w'))
+                {
+                    w = Math.Min(targetW, maxX);
+                    h = w / aspect;
+                    minX = maxX - w;
+                }
+                else
+                {
+                    w = Math.Min(targetW, pw - minX);
+                    h = w / aspect;
+                    maxX = minX + w;
+                }
+                if (_resizeHandleKey.Contains('n')) maxY = Math.Min(ph, minY + h);
+                else minY = Math.Max(0, maxY - h);
+            }
+        }
+
+        obj.X = Math.Clamp(minX, 0, Math.Max(0, pw - minW));
+        obj.Y = Math.Clamp(minY, 0, Math.Max(0, ph - minH));
+        obj.Width = Math.Clamp(maxX - minX, minW, pw - obj.X);
+        obj.Height = Math.Clamp(maxY - minY, minH, ph - obj.Y);
         PositionObjectWrapper(overlay, obj);
         UpdateInspectorInputsOnly();
+        ShowTransformHud(overlay, obj);
+        RepositionInlinePlayerIfAny();
     }
 
     private void OnResizeUp(MouseEventArgs e)
@@ -764,14 +957,52 @@ public partial class RichMediaWorkspaceControl : UserControl
         if (_isResizing)
         {
             _isResizing = false;
-            ReleaseMouseCaptureIfAny(e);
+            ReleaseMouseCaptureIfAny();
+            HideTransformHud();
             if (_selected != null)
             {
                 MarkPageDirty(_selected.PageIndex);
-                RefreshSelectionVisuals();
                 RefreshInspector();
             }
         }
+    }
+
+    private void ShowTransformHud(Canvas overlay, RichMediaObjectInfo obj)
+    {
+        if (_transformHud == null || _transformHudText == null)
+        {
+            _transformHudText = new TextBlock
+            {
+                Foreground = Brushes.White,
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold
+            };
+            _transformHud = new Border
+            {
+                Background = new SolidColorBrush(Color.FromArgb(205, 15, 23, 42)),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(7, 3, 7, 3),
+                IsHitTestVisible = false,
+                Child = _transformHudText
+            };
+            Panel.SetZIndex(_transformHud, 200);
+        }
+        if (!ReferenceEquals(_transformHud.Parent, overlay))
+        {
+            if (_transformHud.Parent is Panel oldP) oldP.Children.Remove(_transformHud);
+            overlay.Children.Add(_transformHud);
+        }
+        _transformHudText.Text = $"X {obj.X:0}, Y {obj.Y:0}  ·  {obj.Width:0} × {obj.Height:0} pt";
+        var r = FrameInCanvas(new Rect(obj.X, obj.Y, obj.Width, obj.Height), obj.PageIndex);
+        Canvas.SetLeft(_transformHud, Math.Max(0, r.X));
+        Canvas.SetTop(_transformHud, Math.Max(0, r.Y - 26));
+        _transformHud.Visibility = Visibility.Visible;
+    }
+
+    private void HideTransformHud()
+    {
+        if (_transformHud != null) _transformHud.Visibility = Visibility.Collapsed;
     }
 
     private static Grid? FindObjectWrapper(Canvas overlay, string objectId)
@@ -795,22 +1026,17 @@ public partial class RichMediaWorkspaceControl : UserControl
         Canvas.SetTop(g, r.Y);
         foreach (UIElement child in g.Children)
         {
-            if (child is Border h && h.Tag is string handleKey)
+            if (child is Grid h && h.Tag is string handleKey && handleKey is "nw" or "n" or "ne" or "e" or "se" or "s" or "sw" or "w")
             {
                 var pos = HandleAnchor(handleKey, g.Width, g.Height);
-                h.Margin = new Thickness(pos.X - 5, pos.Y - 5, 0, 0);
+                h.Margin = new Thickness(pos.X - h.Width / 2, pos.Y - h.Height / 2, 0, 0);
             }
         }
     }
 
     private void RefreshSelectionVisuals()
     {
-        foreach (var (pIdx, canvas) in _pageCanvases)
-        {
-            var list = _objectsByPage.TryGetValue(pIdx, out var l) ? l : new List<RichMediaObjectInfo>();
-            var overlay = BuildOverlayCanvas(pIdx);
-            foreach (var obj in list) AddObjectVisual(overlay, obj, pIdx);
-        }
+        RebuildAllObjectLayers();
     }
 
     private Canvas? FindOverlayCanvas(int pageIndex)
@@ -838,7 +1064,7 @@ public partial class RichMediaWorkspaceControl : UserControl
         if (_activeTool == RichMediaKind.Select)
         {
             _selected = null;
-            RefreshSelectionVisuals();
+            UpdateAllSelectionVisualsInPlace();
             RefreshInspector();
             return;
         }
@@ -893,10 +1119,8 @@ public partial class RichMediaWorkspaceControl : UserControl
             case RichMediaKind.Video:
             case RichMediaKind.Sound:
             case RichMediaKind.ThreeD:
-            {
                 AddMediaFromDialog(tool, pageIndex, pdfX, pdfY);
                 break;
-            }
         }
     }
 
@@ -905,30 +1129,42 @@ public partial class RichMediaWorkspaceControl : UserControl
         var owner = Window.GetWindow(this);
         var (path, error) = RichMediaDialogs.PickMediaFile(owner, kind);
         if (error != null) { BannerText.Text = error; return; }
-        if (string.IsNullOrEmpty(path)) { return; }
+        if (string.IsNullOrEmpty(path)) return;
 
         var fi = new FileInfo(path);
-        if (fi.Length > PdfRichMediaService.MaxEmbeddedFileBytes)
-        {
-            BannerText.Text = $"文件过大（{fi.Length / 1024.0 / 1024.0:F1} MB），单文件上限 512 MB。";
-            return;
-        }
-
         var (pw, ph) = DisplaySizeOf(pageIndex);
         double w = kind switch { RichMediaKind.ThreeD => 220, RichMediaKind.Sound => 200, _ => 300 };
         double h = kind switch { RichMediaKind.ThreeD => 200, RichMediaKind.Sound => 60, _ => 190 };
         byte[]? poster = null;
+
         if (kind == RichMediaKind.Video)
         {
-            poster = TryCaptureVideoPoster(path);
-            // 若提取到宽高比可用，微调高度
+            poster = VideoPosterHelper.TryExtractDefaultPosterJpeg(path, 960);
             if (poster != null)
             {
-                var bmp = LoadBitmapFromBytes(poster);
+                var bmp = VideoPosterHelper.LoadBitmapFromBytes(poster);
                 if (bmp != null && bmp.PixelWidth > 0)
                 {
                     var ratio = bmp.PixelHeight / (double)bmp.PixelWidth;
-                    h = Math.Clamp(w * ratio, 90, 260);
+                    w = ratio > 1.2 ? 200 : 300;
+                    h = Math.Clamp(w * ratio, 90, 320);
+                }
+            }
+            // 需求 6：上传视频后弹出「设置视频封面」引导窗（自己上传图片 或 展开视频拖动进度条选静帧）
+            if (!VideoPosterPickerDialog.Show(owner, path, poster, isNewVideo: true, out var chosenPoster))
+            {
+                BannerText.Text = "已取消添加视频";
+                return;
+            }
+            poster = chosenPoster ?? poster;
+            if (poster != null)
+            {
+                var bmp = VideoPosterHelper.LoadBitmapFromBytes(poster);
+                if (bmp != null && bmp.PixelWidth > 0 && bmp.PixelHeight > 0)
+                {
+                    var ratio = bmp.PixelHeight / (double)bmp.PixelWidth;
+                    w = ratio > 1.2 ? Math.Min(220, pw * 0.6) : Math.Min(300, pw * 0.8);
+                    h = Math.Clamp(w * ratio, 90, Math.Min(340, ph * 0.6));
                 }
             }
         }
@@ -960,20 +1196,26 @@ public partial class RichMediaWorkspaceControl : UserControl
         BannerText.Text = $"已添加{kind.DisplayName()}到第 {pageIndex + 1} 页草稿，点「应用修改」或 Ctrl+S 写入 PDF";
     }
 
-    private static byte[]? TryCaptureVideoPoster(string path)
+    private void OnChangePosterClick(object sender, RoutedEventArgs e)
     {
-        try
+        if (_selected == null || _selected.Kind != RichMediaKind.Video) return;
+        var mediaPath = ResolvePlayableFile(_selected);
+        if (string.IsNullOrEmpty(mediaPath)) return;
+        var defaultPoster = _selected.PosterJpeg ?? VideoPosterHelper.TryExtractDefaultPosterJpeg(mediaPath, 960);
+        if (VideoPosterPickerDialog.Show(Window.GetWindow(this), mediaPath, defaultPoster, isNewVideo: false, out var chosen))
         {
-            // Windows 原生 Shell 缩略图提取（避免额外第三方包），失败返回 null（使用蓝色播放外观）
-            var shellThumb = ShellThumbnailHelper.TryGetThumbnailJpeg(path, 640);
-            return shellThumb;
+            _selected.PosterJpeg = chosen;
+            var bmp = VideoPosterHelper.LoadBitmapFromBytes(chosen);
+            if (bmp != null) _fallbackPosters[_selected.Id] = bmp;
+            UpdateObjectCardVisualInPlace(_selected.PageIndex, _selected.Id);
+            MarkPageDirty(_selected.PageIndex);
+            BannerText.Text = "已更新视频封面，点「应用修改」或 Ctrl+S 写入 PDF";
         }
-        catch { return null; }
     }
 
     // MARK: - 双击与右键菜单
 
-    private void HandleDoubleClick(RichMediaObjectInfo obj, int pageIndex)
+    private void HandleDoubleClick(RichMediaObjectInfo obj)
     {
         switch (obj.Kind)
         {
@@ -1005,7 +1247,6 @@ public partial class RichMediaWorkspaceControl : UserControl
         if (RichMediaDialogs.ShowButtonEditor(Window.GetWindow(this), obj, _objectsByPage.Values.SelectMany(x => x).ToList(), _pageCount, out var edited))
         {
             ReplaceDraftObject(edited);
-            if (!string.IsNullOrEmpty(edited.SourceFilePath)) { }
             MarkPageDirty(edited.PageIndex);
             RefreshSelectionVisuals();
             RefreshInspector();
@@ -1051,6 +1292,12 @@ public partial class RichMediaWorkspaceControl : UserControl
             playItem.Click += (_, _) => PlayInline(obj);
             menu.Items.Add(playItem);
         }
+        if (obj.Kind == RichMediaKind.Video)
+        {
+            var coverItem = new MenuItem { Header = "更换封面…" };
+            coverItem.Click += (_, _) => { _selected = obj; OnChangePosterClick(this, new RoutedEventArgs()); };
+            menu.Items.Add(coverItem);
+        }
         if (obj.Kind == RichMediaKind.ThreeD)
         {
             var viewItem = new MenuItem { Header = "查看 / 提取 3D 模型" };
@@ -1077,7 +1324,9 @@ public partial class RichMediaWorkspaceControl : UserControl
             obj.X = Math.Max(0, (pw - obj.Width) / 2);
             obj.Y = Math.Max(0, (ph - obj.Height) / 2);
             MarkPageDirty(obj.PageIndex);
-            RefreshSelectionVisuals();
+            var overlay = FindOverlayCanvas(obj.PageIndex);
+            if (overlay != null) PositionObjectWrapper(overlay, obj);
+            UpdateInspectorInputsOnly();
         };
         menu.Items.Add(centerItem);
 
@@ -1091,7 +1340,7 @@ public partial class RichMediaWorkspaceControl : UserControl
     private void OnObjectContextMenu(RichMediaObjectInfo obj, MouseButtonEventArgs e)
     {
         _selected = obj;
-        RefreshSelectionVisuals();
+        UpdateAllSelectionVisualsInPlace();
         RefreshInspector();
     }
 
@@ -1107,93 +1356,92 @@ public partial class RichMediaWorkspaceControl : UserControl
         BannerText.Text = "已移除对象（点「应用修改」或 Ctrl+S 生效）";
     }
 
-    // MARK: - 原位 MediaElement 播放
+    // MARK: - 统一原位播放器（主动点击全屏才弹窗全屏）
 
     private void PlayInline(RichMediaObjectInfo obj)
     {
         var mediaPath = ResolvePlayableFile(obj);
         if (mediaPath == null) return;
+        if (_inlinePlayerObjectId == obj.Id && _inlinePlayer != null)
+        {
+            _inlinePlayer.TogglePlayPause();
+            return;
+        }
         StopInlinePlayer();
 
         var overlay = FindOverlayCanvas(obj.PageIndex);
-        if (overlay == null)
-        {
-            PdfRichMediaService.CleanupPlaybackTempFile(mediaPath);
-            return;
-        }
-        var r = FrameInCanvas(new Rect(obj.X, obj.Y, obj.Width, obj.Height), obj.PageIndex);
+        if (overlay == null) return;
 
-        if (obj.Kind == RichMediaKind.Sound)
+        var ctrl = new InlineRichMediaPlayerControl();
+        var host = new Border
         {
-            r.Width = Math.Max(r.Width, 220);
-            r.Height = Math.Max(r.Height, 70);
-        }
-        else
-        {
-            r.Width = Math.Max(r.Width, 280);
-            r.Height = Math.Max(r.Height, 180);
-        }
-
-        var playerW = Math.Min(r.Width, Math.Max(80, overlay.Width));
-        var playerH = Math.Min(r.Height, Math.Max(60, overlay.Height));
-        var left = Math.Clamp(r.X, 0, Math.Max(0, overlay.Width - playerW));
-        var top = Math.Clamp(r.Y, 0, Math.Max(0, overlay.Height - playerH));
-
-        var host = new Grid
-        {
-            Width = playerW,
-            Height = playerH,
-            Background = Brushes.Black
+            CornerRadius = new CornerRadius(8),
+            ClipToBounds = true,
+            Background = Brushes.Black,
+            BorderBrush = new SolidColorBrush(Color.FromArgb(90, 255, 255, 255)),
+            BorderThickness = new Thickness(1),
+            Child = ctrl
         };
         host.MouseLeftButtonDown += (_, e) => e.Handled = true;
-        Panel.SetZIndex(host, 90);
-        Canvas.SetLeft(host, left);
-        Canvas.SetTop(host, top);
+        Panel.SetZIndex(host, 120);
 
-        var media = new MediaElement
+        ctrl.CloseRequested += StopInlinePlayer;
+        ctrl.FullscreenRequested += () =>
         {
-            LoadedBehavior = MediaState.Manual,
-            UnloadedBehavior = MediaState.Close,
-            Stretch = Stretch.Uniform
+            if (_inlinePlayer == null || _inlinePlayerObj == null) return;
+            var snap = _inlinePlayer.CaptureState();
+            _inlinePlayer.PausePlayback();
+            var fs = new FloatingMediaPlayerWindow(
+                _inlinePlayerObj.Title,
+                _inlinePlayer.MediaPath,
+                _inlinePlayerObj.Kind == RichMediaKind.Sound,
+                snap)
+            { Owner = Window.GetWindow(this) };
+            fs.ShowDialog();
+            if (fs.FinalState != null && _inlinePlayer != null)
+            {
+                _inlinePlayer.ApplyState(fs.FinalState);
+            }
         };
-        media.MediaFailed += (_, e) =>
-        {
-            var msg = e.ErrorException?.Message ?? "当前系统不支持此媒体格式的解码";
-            BannerText.Text = $"内嵌预览失败：{msg}";
-            StopInlinePlayer();
-            MessageBox.Show(Window.GetWindow(this), $"内嵌预览播放失败：\n{msg}\n\n退出富媒体模式后，可在阅读视图点击播放并使用「外部播放器打开」。", "富媒体预览", MessageBoxButton.OK, MessageBoxImage.Warning);
-        };
-        media.Source = new Uri(mediaPath, UriKind.Absolute);
-        host.Children.Add(media);
-
-        var closeBtn = new Button
-        {
-            Content = "✕",
-            Width = 24, Height = 24,
-            HorizontalAlignment = HorizontalAlignment.Right,
-            VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, 4, 4, 0),
-            Background = new SolidColorBrush(Color.FromArgb(160, 0, 0, 0)),
-            Foreground = Brushes.White,
-            BorderThickness = new Thickness(0),
-            Cursor = Cursors.Hand
-        };
-        closeBtn.Click += (_, _) => StopInlinePlayer();
-        host.Children.Add(closeBtn);
 
         overlay.Children.Add(host);
-        _inlinePlayer = media;
+        _inlinePlayer = ctrl;
         _inlinePlayerHost = host;
         _inlinePlayerObjectId = obj.Id;
-        _inlineTempPath = mediaPath;
-        media.Play();
+        _inlinePlayerObj = obj;
+        RepositionInlinePlayerIfAny();
+        ctrl.Load(obj.Title, mediaPath, obj.Kind == RichMediaKind.Sound, isFullscreenMode: false);
+    }
+
+    private void RepositionInlinePlayerIfAny()
+    {
+        if (_inlinePlayerHost == null || _inlinePlayerObj == null) return;
+        var overlay = FindOverlayCanvas(_inlinePlayerObj.PageIndex);
+        if (overlay == null) return;
+        var r = FrameInCanvas(new Rect(_inlinePlayerObj.X, _inlinePlayerObj.Y, _inlinePlayerObj.Width, _inlinePlayerObj.Height), _inlinePlayerObj.PageIndex);
+        double minW = _inlinePlayerObj.Kind == RichMediaKind.Sound ? 330 : 396;
+        double minH = _inlinePlayerObj.Kind == RichMediaKind.Sound ? 116 : 238;
+        var maxW = EditorScrollViewer.ActualWidth > 160 ? EditorScrollViewer.ActualWidth - 32 : Math.Max(minW, overlay.Width);
+        var maxH = EditorScrollViewer.ActualHeight > 120 ? EditorScrollViewer.ActualHeight - 32 : Math.Max(minH, overlay.Height);
+        var playerW = Math.Min(Math.Max(r.Width, minW), Math.Max(minW, maxW));
+        var playerH = Math.Min(Math.Max(r.Height, minH), Math.Max(minH, maxH));
+        var left = playerW <= overlay.Width
+            ? Math.Clamp(r.X, 0, Math.Max(0, overlay.Width - playerW))
+            : r.X + (r.Width - playerW) / 2.0;
+        var top = playerH <= overlay.Height
+            ? Math.Clamp(r.Y, 0, Math.Max(0, overlay.Height - playerH))
+            : r.Y + (r.Height - playerH) / 2.0;
+        _inlinePlayerHost.Width = playerW;
+        _inlinePlayerHost.Height = playerH;
+        Canvas.SetLeft(_inlinePlayerHost, left);
+        Canvas.SetTop(_inlinePlayerHost, top);
     }
 
     private void StopInlinePlayer()
     {
         if (_inlinePlayer != null)
         {
-            try { _inlinePlayer.Stop(); _inlinePlayer.Close(); _inlinePlayer.Source = null; } catch { }
+            _inlinePlayer.DisposePlayer();
             _inlinePlayer = null;
         }
         if (_inlinePlayerHost != null && _inlinePlayerHost.Parent is Panel p)
@@ -1202,12 +1450,10 @@ public partial class RichMediaWorkspaceControl : UserControl
         }
         _inlinePlayerHost = null;
         _inlinePlayerObjectId = null;
-        var tmp = _inlineTempPath;
-        _inlineTempPath = null;
-        PdfRichMediaService.CleanupPlaybackTempFile(tmp);
+        _inlinePlayerObj = null;
     }
 
-    // MARK: - Inspector 与键盘快捷键
+    // MARK: - Inspector 与键盘微调
 
     private void RefreshInspector()
     {
@@ -1216,8 +1462,8 @@ public partial class RichMediaWorkspaceControl : UserControl
             InspectorPanel.Visibility = Visibility.Collapsed;
             EmptyHintPanel.Visibility = Visibility.Visible;
             HintText.Text = _activeTool == RichMediaKind.Select
-                ? "提示：点击页面上的视频/音频/3D/按钮选中对象后可拖动或缩放；双击按钮可配置动作，双击媒体可原地播放。"
-                : $"已选择「{_activeTool.ToolbarTitle()}」：在下方页面空白处点击即可放置（按 Esc 切回「选择对象」）。";
+                ? "拖动对象任意位置即可移动，拖 8 个圆点精确缩放（按住 Shift 临时切换等比），方向键微调 1pt；双击视频预览播放。"
+                : $"已选择「{_activeTool.ToolbarTitle()}」：在下方页面点击即可放置（按 Esc 切回「选择对象」）。";
             return;
         }
 
@@ -1232,8 +1478,13 @@ public partial class RichMediaWorkspaceControl : UserControl
         {
             if (item is ActionItem ai && ai.Action == _selected.ButtonAction) ActionCombo.SelectedItem = item;
         }
+        XInput.Text = ((int)Math.Round(_selected.X)).ToString(CultureInfo.InvariantCulture);
+        YInput.Text = ((int)Math.Round(_selected.Y)).ToString(CultureInfo.InvariantCulture);
         WidthInput.Text = ((int)Math.Round(_selected.Width)).ToString(CultureInfo.InvariantCulture);
         HeightInput.Text = ((int)Math.Round(_selected.Height)).ToString(CultureInfo.InvariantCulture);
+        BtnLockRatio.Visibility = _selected.Kind != RichMediaKind.Button ? Visibility.Visible : Visibility.Collapsed;
+        BtnLockRatio.IsChecked = _lockAspectRatio;
+        BtnChangePoster.Visibility = _selected.Kind == RichMediaKind.Video ? Visibility.Visible : Visibility.Collapsed;
         BtnPlayPreview.Visibility = _selected.Kind is RichMediaKind.Video or RichMediaKind.Sound ? Visibility.Visible : Visibility.Collapsed;
         BtnViewModel.Visibility = _selected.Kind == RichMediaKind.ThreeD ? Visibility.Visible : Visibility.Collapsed;
         _suppressEvents = false;
@@ -1243,9 +1494,17 @@ public partial class RichMediaWorkspaceControl : UserControl
     {
         if (_selected == null) return;
         _suppressEvents = true;
+        XInput.Text = ((int)Math.Round(_selected.X)).ToString(CultureInfo.InvariantCulture);
+        YInput.Text = ((int)Math.Round(_selected.Y)).ToString(CultureInfo.InvariantCulture);
         WidthInput.Text = ((int)Math.Round(_selected.Width)).ToString(CultureInfo.InvariantCulture);
         HeightInput.Text = ((int)Math.Round(_selected.Height)).ToString(CultureInfo.InvariantCulture);
         _suppressEvents = false;
+    }
+
+    private void OnLockRatioClick(object sender, RoutedEventArgs e)
+    {
+        _lockAspectRatio = BtnLockRatio.IsChecked == true;
+        BtnLockRatio.Content = _lockAspectRatio ? "🔒" : "🔓";
     }
 
     private void OnTitleInputChanged(object sender, RoutedEventArgs e)
@@ -1253,12 +1512,22 @@ public partial class RichMediaWorkspaceControl : UserControl
         if (_suppressEvents || _selected == null) return;
         _selected.Title = TitleInput.Text;
         MarkPageDirty(_selected.PageIndex);
-        RefreshSelectionVisuals();
+        UpdateObjectCardVisualInPlace(_selected.PageIndex, _selected.Id);
     }
 
     private void OnTitleInputKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter) { OnTitleInputChanged(sender, e); e.Handled = true; }
+    }
+
+    private void OnNumericInputKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter)
+        {
+            if (sender == XInput || sender == YInput) OnPosInputChanged(sender, e);
+            else OnSizeInputChanged(sender, e);
+            e.Handled = true;
+        }
     }
 
     private void OnActionComboChanged(object sender, SelectionChangedEventArgs e)
@@ -1279,15 +1548,41 @@ public partial class RichMediaWorkspaceControl : UserControl
         }
     }
 
+    private void OnPosInputChanged(object sender, RoutedEventArgs e)
+    {
+        if (_suppressEvents || _selected == null) return;
+        var (pw, ph) = DisplaySizeOf(_selected.PageIndex);
+        if (double.TryParse(XInput.Text, out var x)) _selected.X = Math.Clamp(x, 0, Math.Max(0, pw - _selected.Width));
+        if (double.TryParse(YInput.Text, out var y)) _selected.Y = Math.Clamp(y, 0, Math.Max(0, ph - _selected.Height));
+        var overlay = FindOverlayCanvas(_selected.PageIndex);
+        if (overlay != null) PositionObjectWrapper(overlay, _selected);
+        UpdateInspectorInputsOnly();
+        MarkPageDirty(_selected.PageIndex);
+    }
+
     private void OnSizeInputChanged(object sender, RoutedEventArgs e)
     {
         if (_suppressEvents || _selected == null) return;
-        if (double.TryParse(WidthInput.Text, out var w) && w >= 20) _selected.Width = Math.Min(2000, w);
-        if (double.TryParse(HeightInput.Text, out var h) && h >= 16) _selected.Height = Math.Min(2000, h);
+        var (pw, ph) = DisplaySizeOf(_selected.PageIndex);
+        var ratio = _selected.Height / Math.Max(1, _selected.Width);
+        if (sender == WidthInput && double.TryParse(WidthInput.Text, out var w) && w >= 24)
+        {
+            _selected.Width = Math.Clamp(w, 24, pw);
+            if (_lockAspectRatio && _selected.Kind != RichMediaKind.Button)
+                _selected.Height = Math.Clamp(_selected.Width * ratio, 16, ph);
+        }
+        else if (sender == HeightInput && double.TryParse(HeightInput.Text, out var h) && h >= 16)
+        {
+            _selected.Height = Math.Clamp(h, 16, ph);
+            if (_lockAspectRatio && _selected.Kind != RichMediaKind.Button)
+                _selected.Width = Math.Clamp(_selected.Height / Math.Max(0.05, ratio), 24, pw);
+        }
+        _selected.X = Math.Clamp(_selected.X, 0, Math.Max(0, pw - _selected.Width));
+        _selected.Y = Math.Clamp(_selected.Y, 0, Math.Max(0, ph - _selected.Height));
         var overlay = FindOverlayCanvas(_selected.PageIndex);
         if (overlay != null) PositionObjectWrapper(overlay, _selected);
+        UpdateInspectorInputsOnly();
         MarkPageDirty(_selected.PageIndex);
-        RefreshSelectionVisuals();
     }
 
     private void OnEditSelectedClick(object sender, RoutedEventArgs e)
@@ -1326,13 +1621,37 @@ public partial class RichMediaWorkspaceControl : UserControl
             _activeTool = RichMediaKind.Select;
             _selected = null;
             UpdateToolbarVisuals();
-            RefreshSelectionVisuals();
+            UpdateAllSelectionVisualsInPlace();
             RefreshInspector();
             e.Handled = true;
+            return;
         }
-        else if (!inInput && (e.Key == Key.Delete || e.Key == Key.Back) && _selected != null)
+        if (inInput || _selected == null) return;
+        if (e.Key == Key.Delete || e.Key == Key.Back)
         {
             DeleteObject(_selected);
+            e.Handled = true;
+            return;
+        }
+        var step = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? 10.0 : 1.0;
+        double dx = 0, dy = 0;
+        switch (e.Key)
+        {
+            case Key.Left: dx = -step; break;
+            case Key.Right: dx = step; break;
+            case Key.Up: dy = step; break;
+            case Key.Down: dy = -step; break;
+        }
+        if (dx != 0 || dy != 0)
+        {
+            var (pw, ph) = DisplaySizeOf(_selected.PageIndex);
+            _selected.X = Math.Clamp(_selected.X + dx, 0, Math.Max(0, pw - _selected.Width));
+            _selected.Y = Math.Clamp(_selected.Y + dy, 0, Math.Max(0, ph - _selected.Height));
+            var overlay = FindOverlayCanvas(_selected.PageIndex);
+            if (overlay != null) PositionObjectWrapper(overlay, _selected);
+            UpdateInspectorInputsOnly();
+            RepositionInlinePlayerIfAny();
+            MarkPageDirty(_selected.PageIndex);
             e.Handled = true;
         }
     }
@@ -1344,8 +1663,7 @@ public partial class RichMediaWorkspaceControl : UserControl
     {
         if (!HasUnappliedChanges) return;
         StopInlinePlayer();
-        var draft = BuildDraftForApply();
-        ApplyRequested?.Invoke(draft, false);
+        ApplyRequested?.Invoke(BuildDraftForApply(), false);
     }
 
     public RichMediaPageDraft BuildDraftForApply()
@@ -1373,9 +1691,7 @@ public partial class RichMediaWorkspaceControl : UserControl
         StopInlinePlayer();
         if (HasUnappliedChanges)
         {
-            // 先异步应用，仅在写入成功后由主窗口退出富媒体模式，避免竞态与丢修改
-            var draft = BuildDraftForApply();
-            ApplyRequested?.Invoke(draft, true);
+            ApplyRequested?.Invoke(BuildDraftForApply(), true);
             return;
         }
         ExitRequested?.Invoke();

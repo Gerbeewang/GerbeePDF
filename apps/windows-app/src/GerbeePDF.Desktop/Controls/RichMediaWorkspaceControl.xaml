@@ -56,52 +56,62 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- 第 1 层：富媒体专用工具栏（与参考图一致：富媒体 | 添加 3D | 添加按钮 | 添加声音 | 添加视频 | 选择对象） -->
-        <Border Grid.Row="0" Background="White" BorderBrush="#E5EAF2" BorderThickness="0,0,0,1" Padding="14,8">
-            <DockPanel LastChildFill="False">
-                <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Border Width="4" Height="26" Background="#2EC4B6" CornerRadius="2" Margin="0,0,8,0" />
-                    <TextBlock Text="富媒体" FontSize="16" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center" Margin="0,0,14,0" />
-
-                    <Button x:Name="BtnToolThreeD" Style="{StaticResource RmToolBtn}" Content="◈  添加 3D" Click="OnToolThreeDClick" ToolTip="选择 U3D / PRC 三维模型嵌入 PDF 页面" />
-                    <Button x:Name="BtnToolButton" Style="{StaticResource RmToolBtn}" Content="▢  添加按钮" Click="OnToolButtonClick" ToolTip="在页面上放置可点击按钮（可配置播放媒体、打开链接、跳页）" />
-                    <Button x:Name="BtnToolSound" Style="{StaticResource RmToolBtn}" Content="🔊  添加声音" Click="OnToolSoundClick" ToolTip="嵌入 MP3 / WAV / M4A 音频到 PDF 页面" />
-                    <Button x:Name="BtnToolVideo" Style="{StaticResource RmToolBtn}" Content="🎞  添加视频" Click="OnToolVideoClick" ToolTip="嵌入 MP4 / MOV 视频到 PDF 页面并生成封面海报" />
-                    <Button x:Name="BtnToolSelect" Style="{StaticResource RmToolBtn}" Content="➤  选择对象" Click="OnToolSelectClick" ToolTip="点击选中富媒体对象后拖动位置、拖动手柄缩放" />
+        <!-- 第 1 层：富媒体专用工具栏（右侧缩放/应用/退出始终固定可见，左侧工具窄屏可横向滚动） -->
+        <Border Grid.Row="0" Background="White" BorderBrush="#E5EAF2" BorderThickness="0,0,0,1" Padding="10,7">
+            <DockPanel LastChildFill="True">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+                    <Button Style="{StaticResource RmBtn}" Content="−" Width="26" Padding="0,4" Margin="2,0" ToolTip="缩小画布" Click="OnZoomOutClick" />
+                    <TextBlock x:Name="ZoomText" Text="125%" Width="40" TextAlignment="Center" VerticalAlignment="Center" FontSize="11.5" Foreground="#475569" />
+                    <Button Style="{StaticResource RmBtn}" Content="＋" Width="26" Padding="0,4" Margin="2,0" ToolTip="放大画布" Click="OnZoomInClick" />
+                    <Button x:Name="BtnApply" Style="{StaticResource RmPrimaryBtn}" Margin="8,0,3,0" Padding="9,5" Content="应用修改" Click="OnApplyClick" ToolTip="把本次新增的富媒体与位置调整增量写入 PDF（保留书签与批注）" />
+                    <Button Style="{StaticResource RmBtn}" Margin="2,0,0,0" Padding="8,5" Content="退出" Click="OnExitClick" ToolTip="保存修改并退出富媒体模式返回阅读视图" />
                 </StackPanel>
 
-                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
-                    <Button Style="{StaticResource RmBtn}" Content="−" Width="28" Padding="0,4" ToolTip="缩小画布" Click="OnZoomOutClick" />
-                    <TextBlock x:Name="ZoomText" Text="125%" Width="44" TextAlignment="Center" VerticalAlignment="Center" FontSize="12" Foreground="#475569" />
-                    <Button Style="{StaticResource RmBtn}" Content="＋" Width="28" Padding="0,4" ToolTip="放大画布" Click="OnZoomInClick" />
-                    <Button x:Name="BtnApply" Style="{StaticResource RmPrimaryBtn}" Margin="12,0,4,0" Content="应用修改" Click="OnApplyClick" ToolTip="把本次新增的富媒体与位置调整增量写入 PDF（保留书签与批注）" />
-                    <Button Style="{StaticResource RmBtn}" Content="退出富媒体" Click="OnExitClick" ToolTip="保存修改并退出富媒体模式返回阅读视图" />
-                </StackPanel>
+                <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Width="4" Height="22" Background="#2EC4B6" CornerRadius="2" Margin="0,0,7,0" />
+                        <TextBlock Text="富媒体" FontSize="15" FontWeight="Bold" Foreground="#0F172A" VerticalAlignment="Center" Margin="0,0,10,0" />
+
+                        <Button x:Name="BtnToolThreeD" Style="{StaticResource RmToolBtn}" Padding="8,5" FontSize="12" Content="◈ 3D" Click="OnToolThreeDClick" ToolTip="选择 U3D / PRC 三维模型嵌入 PDF 页面" />
+                        <Button x:Name="BtnToolButton" Style="{StaticResource RmToolBtn}" Padding="8,5" FontSize="12" Content="▢ 按钮" Click="OnToolButtonClick" ToolTip="在页面上放置可点击按钮（可配置播放媒体、打开链接、跳页）" />
+                        <Button x:Name="BtnToolSound" Style="{StaticResource RmToolBtn}" Padding="8,5" FontSize="12" Content="🔊 声音" Click="OnToolSoundClick" ToolTip="嵌入 MP3 / WAV / M4A 音频到 PDF 页面" />
+                        <Button x:Name="BtnToolVideo" Style="{StaticResource RmToolBtn}" Padding="8,5" FontSize="12" Content="🎞 视频" Click="OnToolVideoClick" ToolTip="嵌入视频到 PDF 页面（不限大小）并引导选择封面" />
+                        <Button x:Name="BtnToolSelect" Style="{StaticResource RmToolBtn}" Padding="8,5" FontSize="12" Content="➤ 选择" Click="OnToolSelectClick" ToolTip="点击选中富媒体对象后拖动移动、拖 8 个圆点缩放" />
+                    </StackPanel>
+                </ScrollViewer>
             </DockPanel>
         </Border>
 
-        <!-- 第 2 层：选中对象属性 Inspector -->
+        <!-- 第 2 层：选中对象属性 Inspector（含 X/Y/W/H 数值编辑、等比锁定与更换封面） -->
         <Border Grid.Row="1" Background="#FAFBFD" BorderBrush="#E5EAF2" BorderThickness="0,0,0,1" Padding="12,6">
-            <DockPanel LastChildFill="False">
-                <StackPanel x:Name="InspectorPanel" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
-                    <TextBlock x:Name="SelectedKindBadge" Text="视频" FontWeight="SemiBold" Foreground="#2563EB" VerticalAlignment="Center" Margin="0,0,8,0" FontSize="12" />
-                    <TextBlock Text="文字" Foreground="#475569" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,0" />
-                    <TextBox x:Name="TitleInput" Width="140" Height="26" Padding="6,2" VerticalContentAlignment="Center" FontSize="12" LostFocus="OnTitleInputChanged" KeyDown="OnTitleInputKeyDown" />
-                    <TextBlock x:Name="ActionLabel" Text="动作" Foreground="#475569" VerticalAlignment="Center" FontSize="12" Margin="10,0,4,0" />
-                    <ComboBox x:Name="ActionCombo" Width="150" Height="26" VerticalContentAlignment="Center" FontSize="12" SelectionChanged="OnActionComboChanged" />
-                    <TextBlock Text="宽" Foreground="#475569" VerticalAlignment="Center" FontSize="12" Margin="10,0,4,0" />
-                    <TextBox x:Name="WidthInput" Width="52" Height="26" Padding="4,2" VerticalContentAlignment="Center" FontSize="12" LostFocus="OnSizeInputChanged" />
-                    <TextBlock Text="高" Foreground="#475569" VerticalAlignment="Center" FontSize="12" Margin="6,0,4,0" />
-                    <TextBox x:Name="HeightInput" Width="52" Height="26" Padding="4,2" VerticalContentAlignment="Center" FontSize="12" LostFocus="OnSizeInputChanged" />
-                    <Button Style="{StaticResource RmBtn}" Content="详细设置…" Margin="8,0,3,0" Click="OnEditSelectedClick" />
-                    <Button x:Name="BtnPlayPreview" Style="{StaticResource RmBtn}" Content="预览播放" Margin="3,0" Click="OnPlayPreviewClick" />
-                    <Button x:Name="BtnViewModel" Style="{StaticResource RmBtn}" Content="查看模型" Margin="3,0" Click="OnViewModelClick" />
-                    <Button Style="{StaticResource RmBtn}" Content="删除对象" Foreground="#DC2626" BorderBrush="#FECACA" Margin="3,0" Click="OnDeleteSelectedClick" />
+            <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <StackPanel x:Name="InspectorPanel" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+                        <TextBlock x:Name="SelectedKindBadge" Text="视频" FontWeight="SemiBold" Foreground="#2563EB" VerticalAlignment="Center" Margin="0,0,8,0" FontSize="12" />
+                        <TextBlock Text="文字" Foreground="#475569" VerticalAlignment="Center" FontSize="12" Margin="0,0,4,0" />
+                        <TextBox x:Name="TitleInput" Width="130" Height="26" Padding="6,2" VerticalContentAlignment="Center" FontSize="12" LostFocus="OnTitleInputChanged" KeyDown="OnTitleInputKeyDown" />
+                        <TextBlock x:Name="ActionLabel" Text="动作" Foreground="#475569" VerticalAlignment="Center" FontSize="12" Margin="8,0,4,0" />
+                        <ComboBox x:Name="ActionCombo" Width="140" Height="26" VerticalContentAlignment="Center" FontSize="12" SelectionChanged="OnActionComboChanged" />
+                        <TextBlock Text="X" Foreground="#475569" VerticalAlignment="Center" FontSize="12" Margin="8,0,3,0" />
+                        <TextBox x:Name="XInput" Width="46" Height="26" Padding="4,2" VerticalContentAlignment="Center" FontSize="12" LostFocus="OnPosInputChanged" KeyDown="OnNumericInputKeyDown" />
+                        <TextBlock Text="Y" Foreground="#475569" VerticalAlignment="Center" FontSize="12" Margin="5,0,3,0" />
+                        <TextBox x:Name="YInput" Width="46" Height="26" Padding="4,2" VerticalContentAlignment="Center" FontSize="12" LostFocus="OnPosInputChanged" KeyDown="OnNumericInputKeyDown" />
+                        <TextBlock Text="宽" Foreground="#475569" VerticalAlignment="Center" FontSize="12" Margin="6,0,3,0" />
+                        <TextBox x:Name="WidthInput" Width="46" Height="26" Padding="4,2" VerticalContentAlignment="Center" FontSize="12" LostFocus="OnSizeInputChanged" KeyDown="OnNumericInputKeyDown" />
+                        <TextBlock Text="高" Foreground="#475569" VerticalAlignment="Center" FontSize="12" Margin="5,0,3,0" />
+                        <TextBox x:Name="HeightInput" Width="46" Height="26" Padding="4,2" VerticalContentAlignment="Center" FontSize="12" LostFocus="OnSizeInputChanged" KeyDown="OnNumericInputKeyDown" />
+                        <ToggleButton x:Name="BtnLockRatio" Content="🔒" Width="26" Height="26" Margin="5,0,0,0" IsChecked="True" ToolTip="锁定宽高比（拖动角点按 Shift 临时自由缩放）" Background="White" BorderBrush="#E5EAF2" Click="OnLockRatioClick" />
+                        <Button x:Name="BtnChangePoster" Style="{StaticResource RmBtn}" Content="更换封面…" Margin="6,0,2,0" Click="OnChangePosterClick" />
+                        <Button Style="{StaticResource RmBtn}" Content="详细设置…" Margin="2,0" Click="OnEditSelectedClick" />
+                        <Button x:Name="BtnPlayPreview" Style="{StaticResource RmBtn}" Content="预览播放" Margin="2,0" Click="OnPlayPreviewClick" />
+                        <Button x:Name="BtnViewModel" Style="{StaticResource RmBtn}" Content="查看模型" Margin="2,0" Click="OnViewModelClick" />
+                        <Button Style="{StaticResource RmBtn}" Content="删除对象" Foreground="#DC2626" BorderBrush="#FECACA" Margin="2,0" Click="OnDeleteSelectedClick" />
+                    </StackPanel>
+                    <StackPanel x:Name="EmptyHintPanel" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock x:Name="HintText" Text="拖动对象任意位置即可移动，拖 8 个圆点精确缩放（按住 Shift 临时切换等比），方向键微调 1pt；双击视频预览播放。" Foreground="#475569" FontSize="12" />
+                    </StackPanel>
                 </StackPanel>
-                <StackPanel x:Name="EmptyHintPanel" Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock x:Name="HintText" Text="提示：点击页面上的视频/音频/3D/按钮选中对象后可拖动或缩放；双击按钮可配置动作，双击媒体可原地播放。" Foreground="#475569" FontSize="12" TextWrapping="Wrap" />
-                </StackPanel>
-            </DockPanel>
+            </ScrollViewer>
         </Border>
 
         <!-- 第 3 层：连续滚动多页富媒体编辑画布 -->
@@ -110,7 +120,7 @@
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Auto"
                       Background="#EEF2F7">
-            <StackPanel x:Name="PagesStack" HorizontalAlignment="Center" Margin="24,18,24,40" />
+            <StackPanel x:Name="PagesStack" HorizontalAlignment="Center" Margin="32,20,32,48" />
         </ScrollViewer>
 
         <!-- 第 4 层：底部状态栏 -->
@@ -120,6 +130,7 @@
                 <TextBlock x:Name="StatusText" Text="富媒体草稿已与文档同步" FontSize="12" Foreground="#475569" VerticalAlignment="Center" />
                 <TextBlock x:Name="CountText" Text="" FontSize="12" Foreground="#64748B" Margin="14,0,0,0" VerticalAlignment="Center" />
                 <TextBlock x:Name="BannerText" Text="" FontSize="12" Foreground="#2563EB" Margin="14,0,0,0" VerticalAlignment="Center" />
+                <TextBlock Text=" · 方向键微调 1pt（Shift 10pt）" FontSize="11" Foreground="#94A3B8" Margin="10,0,0,0" VerticalAlignment="Center" />
             </StackPanel>
         </Border>
     </Grid>

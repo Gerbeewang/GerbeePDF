@@ -246,6 +246,12 @@ public static class PdfRichMediaAppearance
             ["ProcSet"] = PdfVal.Arr(new[] { PdfVal.Name("PDF") })
         };
         var radius = Math.Min(10, Math.Min(w, h) * 0.06);
+        var barH = Math.Min(34, Math.Max(20, h * 0.14));
+        var barY = h - barH;
+        var padX = Math.Min(12, Math.Max(6, w * 0.04));
+        var titleFont = Math.Min(12.5, Math.Max(8, barH * 0.46));
+        var playDia = Math.Min(56, Math.Max(28, Math.Min(w, Math.Max(20, h - barH)) * 0.30));
+
         if (posterJpeg != null && TryDecodeJpegDimensions(posterJpeg, out var iw, out var ih) && iw > 0 && ih > 0)
         {
             var scale = Math.Max(w / iw, h / ih);
@@ -261,48 +267,49 @@ public static class PdfRichMediaAppearance
 
             resources["XObject"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["Im0"] = PdfVal.Ref(0) });
             resources["ProcSet"] = PdfVal.Arr(new[] { PdfVal.Name("PDF"), PdfVal.Name("ImageC") });
-            // 注意：XObject Im0 的引用在外层服务中填充真实对象号（这里用占位键标记）
             resources["__HasIm0"] = PdfVal.Bool(true);
 
-            var barH = Math.Max(20, h * 0.17);
             var sb = new System.Text.StringBuilder();
             sb.AppendLine(RoundedRect(0, 0, w, h, radius) + " W n");
             sb.AppendLine($"q {F(dw)} 0 0 {F(dh)} {F(ox)} {F(oy)} cm /Im0 Do Q");
-            sb.AppendLine("0 0 0 rg");
-            sb.AppendLine($"{F(0)} {F(0)} {F(w)} {F(barH)} re f");
+            // 顶部标题条（PDF 坐标 Y 向上，位于 [h - barH, h]）
+            sb.AppendLine("0.06 0.09 0.16 rg");
+            sb.AppendLine($"0 {F(barY)} {F(w)} {F(barH)} re f");
             if (!string.IsNullOrWhiteSpace(label))
             {
                 sb.AppendLine("1 1 1 rg");
-                sb.AppendLine(GlyphPaths(label, Math.Min(12, Math.Max(7, barH * 0.48)), w * 0.9, w / 2.0, barH / 2.0));
+                sb.AppendLine(GlyphPathsLeft(label, titleFont, Math.Max(10, w - padX * 2), padX, barY + barH / 2.0));
             }
-            sb.AppendLine(PlayTriangle(w, h, radius));
+            sb.AppendLine(PlayTriangle(w, (h - barH) / 2.0, playDia / 2.0));
             sb.AppendLine("0.85 0.88 0.93 RG 0.8 w");
             sb.AppendLine(RoundedRect(0.4, 0.4, w - 0.8, h - 0.8, radius) + " S");
             return (System.Text.Encoding.UTF8.GetBytes(sb.ToString()), resources, extras);
         }
         else
         {
-            var barH = Math.Max(20, h * 0.17);
             var sb = new System.Text.StringBuilder();
-            sb.AppendLine("0.1 0.14 0.24 rg");
-            sb.AppendLine(RoundedRect(0, 0, w, h, radius) + " f");
+            sb.AppendLine(RoundedRect(0, 0, w, h, radius) + " W n");
+            sb.AppendLine("0.10 0.14 0.24 rg");
+            sb.AppendLine($"0 0 {F(w)} {F(h)} re f");
+            // 顶部标题条
+            sb.AppendLine("0.06 0.09 0.16 rg");
+            sb.AppendLine($"0 {F(barY)} {F(w)} {F(barH)} re f");
             if (!string.IsNullOrWhiteSpace(label))
             {
-                sb.AppendLine("1 1 1 rg");
-                sb.AppendLine(GlyphPaths(label, Math.Min(12, Math.Max(7, barH * 0.48)), w * 0.9, w / 2.0, barH / 2.0));
+                sb.AppendLine("0.95 0.97 1 rg");
+                sb.AppendLine(GlyphPathsLeft(label, titleFont, Math.Max(10, w - padX * 2), padX, barY + barH / 2.0));
             }
-            sb.AppendLine(PlayTriangle(w, h, radius));
+            sb.AppendLine(PlayTriangle(w, (h - barH) / 2.0, playDia / 2.0));
             sb.AppendLine("0.55 0.68 0.95 RG 1 w");
             sb.AppendLine(RoundedRect(0.5, 0.5, w - 1, h - 1, radius) + " S");
             return (System.Text.Encoding.UTF8.GetBytes(sb.ToString()), resources, extras);
         }
     }
 
-    private static string PlayTriangle(double w, double h, double radius)
+    private static string PlayTriangle(double w, double centerY, double radius)
     {
-        var r = Math.Min(w, h) * 0.16;
-        var cx = w / 2.0; var cy = h * 0.54;
-        // 用圆角方块加三角形（纯矢量稳定）
+        var r = Math.Max(12, radius);
+        var cx = w / 2.0; var cy = centerY;
         var sb = new System.Text.StringBuilder();
         sb.AppendLine("0.15 0.39 0.92 rg");
         var circlePts = Enumerable.Range(0, 40).Select(i =>
@@ -314,6 +321,33 @@ public static class PdfRichMediaAppearance
         sb.AppendLine("1 1 1 rg");
         sb.AppendLine(Poly(new[] { (cx - r * 0.28, cy - r * 0.42), (cx - r * 0.28, cy + r * 0.42), (cx + r * 0.5, cy) }) + " f");
         return sb.ToString();
+    }
+
+    private static string GlyphPathsLeft(string text, double fontSize, double fitWidth, double leftX, double centerY)
+    {
+        try
+        {
+            var typeface = new Typeface(new FontFamily("Microsoft YaHei"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+            if (!typeface.TryGetGlyphTypeface(out var glyphTypeface))
+            {
+                typeface = new Typeface(new FontFamily("Segoe UI"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+                if (!typeface.TryGetGlyphTypeface(out glyphTypeface)) return "";
+            }
+            double advanceSum = 0;
+            foreach (var rune in text.EnumerateRunes())
+            {
+                ushort gi = glyphTypeface.CharacterToGlyphMap.TryGetValue(rune.Value, out var g) ? g : (ushort)0;
+                var advRatio = glyphTypeface.AdvanceWidths.TryGetValue(gi, out var aw) ? aw : 0.6;
+                advanceSum += advRatio * fontSize;
+            }
+            var scale = advanceSum > fitWidth && advanceSum > 0 ? fitWidth / advanceSum : 1.0;
+            var finalW = advanceSum * scale;
+            return GlyphPaths(text, fontSize, fitWidth, leftX + finalW / 2.0, centerY);
+        }
+        catch
+        {
+            return "";
+        }
     }
 
     private static bool TryDecodeJpegDimensions(byte[] jpeg, out int width, out int height)

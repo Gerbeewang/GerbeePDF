@@ -560,7 +560,13 @@ public partial class MainWindow : FluentWindow
         {
             // W-06：关闭最后一个标签时停止后台 OCR 并释放所有渲染位图与面板引用
             ResetTextSelectionForDocument(null);
-            ReaderPagesPanel.Children.Clear();
+            // 仅重建页面容器（如缩放）时先摘下内联播放器，避免销毁 MediaElement 导致播放中断或跳回封面
+        if (_activeReaderPlayerHost?.Parent is Panel prevHostParent)
+        {
+            prevHostParent.Children.Remove(_activeReaderPlayerHost);
+        }
+
+        ReaderPagesPanel.Children.Clear();
             _readerPageContainers.Clear();
             _readerHighlightLayers.Clear();
             _readerPageImages.Clear();
@@ -1761,6 +1767,12 @@ public partial class MainWindow : FluentWindow
         CancelAndDisposeCts(ref _renderCts);
         _renderCts = new CancellationTokenSource();
         var ct = _renderCts.Token;
+
+        // 仅重建页面容器（如缩放）时先摘下内联播放器，避免销毁 MediaElement 导致播放中断或跳回封面
+        if (_activeReaderPlayerHost?.Parent is Panel prevHostParent)
+        {
+            prevHostParent.Children.Remove(_activeReaderPlayerHost);
+        }
 
         ReaderPagesPanel.Children.Clear();
         _readerPageContainers.Clear();
@@ -4324,19 +4336,25 @@ public partial class MainWindow : FluentWindow
 
     private void InvalidateRichMediaReaderCache()
     {
+        StopActiveReaderPlayer();
         _richMediaReaderGeneration++;
         _richMediaReaderCache = null;
         _richMediaReaderLoading = false;
+        _readerFallbackPosters.Clear();
+        _readerFallbackPosterRequested.Clear();
     }
 
     private Canvas BuildRichMediaReaderOverlay(int pageIndex, double pageWidthPt, double pageHeightPt)
     {
-        // Background 保持 null（空白处点击自动穿透给下方文字命中层），IsHitTestVisible 默认 true 以便子按钮可正常点击
+        // Background 保持 null（空白处点击自动穿透给下方文字命中层），IsHitTestVisible 默认 true 以便子卡片与播放器可正常交互
         var canvas = new Canvas
         {
             Width = Math.Max(24, pageWidthPt * (96.0 / 72.0) * _zoom),
-            Height = Math.Max(24, pageHeightPt * (96.0 / 72.0) * _zoom)
+            Height = Math.Max(24, pageHeightPt * (96.0 / 72.0) * _zoom),
+            Tag = "RichMediaReaderCanvas"
         };
+        Panel.SetZIndex(canvas, 50);
+
         // 富媒体对象缓存：构建页面时如果已有缓存直接填，否则按代际异步加载一次
         if (_richMediaReaderCache != null)
         {
@@ -4354,36 +4372,57 @@ public partial class MainWindow : FluentWindow
                 _ = Task.Run(() =>
                 {
                     List<RichMediaObjectInfo>? list = null;
-                    try { list = PdfRichMediaService.ListObjects(path, pw); } catch { }
-                    Dispatcher.BeginInvoke(() =>
+                    Exception? loadError = null;
+                    try
+                    {
+                        list = PdfRichMediaService.ListObjects(path, pw);
+                    }
+                    catch (Exception ex)
+                    {
+                        loadError = ex;
+                        PdfRichMediaService.LogDiagnostic($"Reader ListObjects failed for '{path}': {ex}");
+                    }
+
+                    _ = Dispatcher.InvokeAsync(() =>
                     {
                         if (gen != _richMediaReaderGeneration || !ReferenceEquals(ActiveTab, capturedTab))
                         {
                             return;
                         }
                         _richMediaReaderLoading = false;
+                        if (loadError != null)
+                        {
+                            ShowToast($"读取页面富媒体失败：{loadError.Message}", isError: true);
+                        }
                         if (!_isReaderRichMediaOverlayVisible) return;
                         _richMediaReaderCache = list ?? new List<RichMediaObjectInfo>();
-                        // 刷新所有阅读页的叠层
-                        foreach (var card in _readerPageContainers)
-                        {
-                            if (card.Child is Grid st)
-                            {
-                                var rm = st.Children.OfType<Canvas>().LastOrDefault(c => Equals(c.Tag, "RichMediaReaderCanvas"));
-                                if (rm != null)
-                                {
-                                    var idx = card.Tag is int pIdx ? pIdx : -1;
-                                    rm.Children.Clear();
-                                    if (idx >= 0) PopulateRichMediaOverlay(rm, idx, 0, 0);
-                                }
-                            }
-                        }
+                        RefreshAllRichMediaReaderOverlays();
                     });
                 });
             }
         }
-        canvas.Tag = "RichMediaReaderCanvas";
         return canvas;
+    }
+
+    private void RefreshAllRichMediaReaderOverlays()
+    {
+        foreach (var card in _readerPageContainers)
+        {
+            if (card.Child is Grid st)
+            {
+                var rm = st.Children.OfType<Canvas>().LastOrDefault(c => Equals(c.Tag, "RichMediaReaderCanvas"));
+                if (rm != null)
+                {
+                    if (_activeReaderPlayerHost != null && ReferenceEquals(_activeReaderPlayerHost.Parent, rm))
+                    {
+                        rm.Children.Remove(_activeReaderPlayerHost);
+                    }
+                    rm.Children.Clear();
+                    var idx = card.Tag is int pIdx ? pIdx : -1;
+                    if (idx >= 0) PopulateRichMediaOverlay(rm, idx, 0, 0);
+                }
+            }
+        }
     }
 
     private void PopulateRichMediaOverlay(Canvas canvas, int pageIndex, double dimWPx, double dimHPx)
@@ -4394,64 +4433,443 @@ public partial class MainWindow : FluentWindow
         var dim = _pageDims[pageIndex];
         var sx = canvas.Width / Math.Max(1, dim.WidthPt);
         var sy = canvas.Height / Math.Max(1, dim.HeightPt);
+        var missingVideoPosters = new List<RichMediaObjectInfo>();
+
         foreach (var obj in items)
         {
+            var left = obj.X * sx;
+            var top = (dim.HeightPt - obj.Y - obj.Height) * sy;
+            var width = Math.Max(24, obj.Width * sx);
+            var height = Math.Max(20, obj.Height * sy);
+
             if (obj.Kind == RichMediaKind.Button)
             {
                 // 按钮：透明热区覆盖按钮区域，单击触发配置动作
                 var btnRect = new Button
                 {
-                    Width = Math.Max(24, obj.Width * sx),
-                    Height = Math.Max(20, obj.Height * sy),
+                    Width = width,
+                    Height = height,
                     Background = Brushes.Transparent,
                     BorderThickness = new Thickness(0),
                     Cursor = Cursors.Hand,
-                    Opacity = 0.01, // 透明热区，视觉完全用 /AP 外观
+                    Opacity = 0.01,
                     ToolTip = $"富媒体按钮：{obj.Title}",
                     IsHitTestVisible = true,
                     Focusable = false
                 };
                 btnRect.Click += (_, e) => { e.Handled = true; HandleReaderRichMediaClick(obj); };
-                Canvas.SetLeft(btnRect, obj.X * sx);
-                Canvas.SetTop(btnRect, (dim.HeightPt - obj.Y - obj.Height) * sy);
+                Canvas.SetLeft(btnRect, left);
+                Canvas.SetTop(btnRect, top);
                 canvas.Children.Add(btnRect);
+            }
+            else if (obj.Kind == RichMediaKind.Video)
+            {
+                var captured = obj;
+                var card = BuildReaderVideoHitCard(captured, width, height, out var needsPoster);
+                if (needsPoster) missingVideoPosters.Add(captured);
+                Canvas.SetLeft(card, left);
+                Canvas.SetTop(card, top);
+                canvas.Children.Add(card);
             }
             else
             {
-                var label = obj.Kind switch
+                var captured = obj;
+                var tip = obj.Kind switch
                 {
-                    RichMediaKind.Video => "▶ 播放视频",
-                    RichMediaKind.Sound => "🔊 播放声音",
-                    RichMediaKind.ThreeD => "🧊 3D 模型",
-                    _ => "查看附件"
+                    RichMediaKind.Sound => $"点击在页面内播放声音：{obj.Title}（{obj.FileName}）",
+                    RichMediaKind.ThreeD => $"点击预览 3D 模型：{obj.Title}（{obj.FileName}）",
+                    _ => $"点击导出附件：{obj.Title}（{obj.FileName}）"
                 };
-                var pill = new Button
+                var accent = obj.Kind == RichMediaKind.ThreeD
+                    ? Color.FromArgb(200, 0x10, 0xB9, 0x81)
+                    : Color.FromArgb(200, 0x25, 0x63, 0xEB);
+                var hoverBorder = new Border
                 {
-                    Content = label,
-                    Padding = new Thickness(6, 2, 6, 2),
-                    FontSize = 11,
-                    Foreground = Brushes.White,
-                    Background = new SolidColorBrush(Color.FromArgb(215, 0x25, 0x63, 0xEB)),
-                    BorderBrush = Brushes.White,
-                    BorderThickness = new Thickness(1),
+                    Width = width,
+                    Height = height,
+                    Background = Brushes.Transparent,
+                    BorderBrush = Brushes.Transparent,
+                    BorderThickness = new Thickness(2),
+                    CornerRadius = new CornerRadius(8),
                     Cursor = Cursors.Hand,
-                    ToolTip = $"点击播放/查看：{obj.Title}（{obj.FileName}）",
-                    IsHitTestVisible = true,
-                    Focusable = false
+                    ToolTip = tip,
+                    IsHitTestVisible = true
                 };
-                pill.Click += (_, e) => { e.Handled = true; HandleReaderRichMediaClick(obj); };
-                Canvas.SetLeft(pill, Math.Max(2, obj.X * sx + obj.Width * sx - 96));
-                Canvas.SetTop(pill, Math.Max(2, (dim.HeightPt - obj.Y - obj.Height) * sy + 4));
-                canvas.Children.Add(pill);
+                hoverBorder.MouseEnter += (_, _) => hoverBorder.BorderBrush = new SolidColorBrush(accent);
+                hoverBorder.MouseLeave += (_, _) => hoverBorder.BorderBrush = Brushes.Transparent;
+                hoverBorder.MouseLeftButtonDown += (_, e) =>
+                {
+                    e.Handled = true;
+                    HandleReaderRichMediaClick(captured);
+                };
+                Canvas.SetLeft(hoverBorder, left);
+                Canvas.SetTop(hoverBorder, top);
+                canvas.Children.Add(hoverBorder);
             }
         }
+
+        // 恢复当前页面活跃的内联播放器（如缩放导致重建页面容器时无缝衔接）
+        if (_activeReaderPlayerObj != null && _activeReaderPlayerObj.PageIndex == pageIndex && _activeReaderPlayerHost != null)
+        {
+            if (_activeReaderPlayerHost.Parent is Panel oldP && !ReferenceEquals(oldP, canvas))
+            {
+                oldP.Children.Remove(_activeReaderPlayerHost);
+            }
+            if (_activeReaderPlayerHost.Parent == null)
+            {
+                canvas.Children.Add(_activeReaderPlayerHost);
+            }
+            PositionActiveReaderPlayer(canvas, _activeReaderPlayerObj);
+        }
+
+        if (missingVideoPosters.Count > 0)
+        {
+            ScheduleReaderMissingVideoPosters(missingVideoPosters);
+        }
         _ = dimWPx; _ = dimHPx;
+    }
+
+    private FrameworkElement BuildReaderVideoHitCard(RichMediaObjectInfo obj, double width, double height, out bool needsPoster)
+    {
+        needsPoster = obj.PosterJpeg == null && !_readerFallbackPosters.ContainsKey(obj.Id);
+        var root = new Grid
+        {
+            Width = width,
+            Height = height,
+            Background = Brushes.Transparent,
+            Cursor = Cursors.Hand,
+            ClipToBounds = true,
+            ToolTip = $"点击在页面内播放视频：{obj.Title}（{obj.FileName}）"
+        };
+
+        // 旧版 PDF 缺失 /Im0 海报时，用异步抽取的真实视频帧 + 顶部标题栏覆盖暗蓝占位图
+        if (obj.PosterJpeg == null && _readerFallbackPosters.TryGetValue(obj.Id, out var fallbackBmp))
+        {
+            var bg = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                Background = new SolidColorBrush(Color.FromRgb(0x0B, 0x10, 0x20)),
+                ClipToBounds = true,
+                IsHitTestVisible = false
+            };
+            var inner = new Grid();
+            inner.Children.Add(new Image
+            {
+                Source = fallbackBmp,
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            var barH = Math.Clamp(height * 0.14, 22, 34);
+            var titleBar = new Border
+            {
+                Height = barH,
+                VerticalAlignment = VerticalAlignment.Top,
+                Background = new SolidColorBrush(Color.FromArgb(204, 0x0F, 0x17, 0x2A)),
+                Padding = new Thickness(9, 0, 9, 0),
+                Child = new TextBlock
+                {
+                    Text = string.IsNullOrWhiteSpace(obj.Title) ? (string.IsNullOrWhiteSpace(obj.FileName) ? "视频" : obj.FileName) : obj.Title,
+                    Foreground = Brushes.White,
+                    FontSize = Math.Clamp(barH * 0.44, 10, 13.5),
+                    FontWeight = FontWeights.SemiBold,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                }
+            };
+            inner.Children.Add(titleBar);
+            bg.Child = inner;
+            root.Children.Add(bg);
+        }
+
+        // 居中蓝色播放按钮（鼠标悬停高亮放大；无海报兜底帧时常驻显示，有 PDF 海报时与 /AP /N 对齐并在悬停时清晰浮现）
+        var playDiam = Math.Clamp(Math.Min(width, height) * 0.30, 32, 64);
+        var playScale = new ScaleTransform(1, 1);
+        var triSize = playDiam * 0.38;
+        var triangle = new System.Windows.Shapes.Polygon
+        {
+            Points = new PointCollection
+            {
+                new Point(0, 0),
+                new Point(triSize, triSize * 0.6),
+                new Point(0, triSize * 1.2)
+            },
+            Fill = Brushes.White,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(playDiam * 0.08, 0, 0, 0),
+            IsHitTestVisible = false
+        };
+        var hasFallback = obj.PosterJpeg == null && _readerFallbackPosters.ContainsKey(obj.Id);
+        var centerPlay = new Border
+        {
+            Width = playDiam,
+            Height = playDiam,
+            CornerRadius = new CornerRadius(playDiam / 2),
+            Background = new SolidColorBrush(Color.FromArgb(hasFallback ? (byte)235 : (byte)0, 0x25, 0x63, 0xEB)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(hasFallback ? (byte)150 : (byte)0, 255, 255, 255)),
+            BorderThickness = new Thickness(2),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = playScale,
+            Opacity = hasFallback ? 1.0 : 0.0,
+            Child = triangle,
+            IsHitTestVisible = false
+        };
+        root.Children.Add(centerPlay);
+
+        var borderHighlight = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            BorderBrush = Brushes.Transparent,
+            BorderThickness = new Thickness(2),
+            IsHitTestVisible = false
+        };
+        root.Children.Add(borderHighlight);
+
+        root.MouseEnter += (_, _) =>
+        {
+            borderHighlight.BorderBrush = new SolidColorBrush(Color.FromArgb(200, 0x3B, 0x82, 0xF6));
+            centerPlay.Background = new SolidColorBrush(Color.FromArgb(240, 0x25, 0x63, 0xEB));
+            centerPlay.BorderBrush = new SolidColorBrush(Color.FromArgb(190, 255, 255, 255));
+            centerPlay.Opacity = 1.0;
+            playScale.ScaleX = 1.08;
+            playScale.ScaleY = 1.08;
+        };
+        root.MouseLeave += (_, _) =>
+        {
+            borderHighlight.BorderBrush = Brushes.Transparent;
+            centerPlay.Opacity = hasFallback ? 1.0 : 0.0;
+            playScale.ScaleX = 1.0;
+            playScale.ScaleY = 1.0;
+        };
+        root.MouseLeftButtonDown += (_, e) =>
+        {
+            e.Handled = true;
+            HandleReaderRichMediaClick(obj);
+        };
+        return root;
+    }
+
+    private void ScheduleReaderMissingVideoPosters(List<RichMediaObjectInfo> videos)
+    {
+        var path = _session.ActiveWorkingPath;
+        var pw = _session.CurrentPassword;
+        var gen = _richMediaReaderGeneration;
+        var capturedTab = ActiveTab;
+        if (path == null || capturedTab == null) return;
+
+        foreach (var v in videos)
+        {
+            if (!_readerFallbackPosterRequested.Add(v.Id)) continue;
+            var objCopy = v;
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    var mediaPath = PdfRichMediaService.MaterializePlayableFile(objCopy, path, pw);
+                    var jpeg = Dialogs.VideoPosterHelper.TryExtractDefaultPosterJpeg(mediaPath);
+                    if (jpeg == null || jpeg.Length == 0) return;
+                    var bmp = Dialogs.VideoPosterHelper.LoadBitmapFromBytes(jpeg);
+                    if (bmp == null) return;
+                    _ = Dispatcher.InvokeAsync(() =>
+                    {
+                        if (gen != _richMediaReaderGeneration || !ReferenceEquals(ActiveTab, capturedTab)) return;
+                        _readerFallbackPosters[objCopy.Id] = bmp;
+                        RefreshAllRichMediaReaderOverlays();
+                    });
+                }
+                catch (Exception ex)
+                {
+                    PdfRichMediaService.LogDiagnostic($"Fallback poster extract failed for '{objCopy.Id}': {ex.Message}");
+                }
+            });
+        }
+    }
+
+    private Canvas? FindReaderCanvasForPage(int pageIndex)
+    {
+        foreach (var card in _readerPageContainers)
+        {
+            if (card.Tag is int idx && idx == pageIndex && card.Child is Grid st)
+            {
+                return st.Children.OfType<Canvas>().LastOrDefault(c => Equals(c.Tag, "RichMediaReaderCanvas"));
+            }
+        }
+        return null;
+    }
+
+    private void PositionActiveReaderPlayer(Canvas canvas, RichMediaObjectInfo obj)
+    {
+        if (_activeReaderPlayerHost == null || _pageDims.Count <= obj.PageIndex) return;
+        var dim = _pageDims[obj.PageIndex];
+        var sx = canvas.Width / Math.Max(1, dim.WidthPt);
+        var sy = canvas.Height / Math.Max(1, dim.HeightPt);
+        var rectW = Math.Max(24, obj.Width * sx);
+        var rectH = Math.Max(20, obj.Height * sy);
+        var rectX = obj.X * sx;
+        var rectY = (dim.HeightPt - obj.Y - obj.Height) * sy;
+
+        double minW = obj.Kind == RichMediaKind.Sound ? 330 : 396;
+        double minH = obj.Kind == RichMediaKind.Sound ? 116 : 238;
+        var viewportW = ReaderScrollViewer.ActualWidth > 160 ? ReaderScrollViewer.ActualWidth - 32 : Math.Max(minW, canvas.Width);
+        var viewportH = ReaderScrollViewer.ActualHeight > 120 ? ReaderScrollViewer.ActualHeight - 32 : Math.Max(minH, canvas.Height);
+        var playerW = Math.Min(Math.Max(rectW, minW), Math.Max(minW, viewportW));
+        var playerH = Math.Min(Math.Max(rectH, minH), Math.Max(minH, viewportH));
+        var left = playerW <= canvas.Width
+            ? Math.Clamp(rectX, 0, Math.Max(0, canvas.Width - playerW))
+            : rectX + (rectW - playerW) / 2.0;
+        var top = playerH <= canvas.Height
+            ? Math.Clamp(rectY, 0, Math.Max(0, canvas.Height - playerH))
+            : rectY + (rectH - playerH) / 2.0;
+
+        _activeReaderPlayerHost.Width = playerW;
+        _activeReaderPlayerHost.Height = playerH;
+        Canvas.SetLeft(_activeReaderPlayerHost, left);
+        Canvas.SetTop(_activeReaderPlayerHost, top);
     }
 
     private List<RichMediaObjectInfo>? _richMediaReaderCache;
     private int _richMediaReaderGeneration;
     private bool _richMediaReaderLoading;
     private bool _isReaderRichMediaOverlayVisible = true;
+    private readonly Dictionary<string, System.Windows.Media.Imaging.BitmapImage> _readerFallbackPosters = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _readerFallbackPosterRequested = new(StringComparer.Ordinal);
+
+    private Controls.InlineRichMediaPlayerControl? _activeReaderPlayer;
+    private Border? _activeReaderPlayerHost;
+    private RichMediaObjectInfo? _activeReaderPlayerObj;
+    private string? _activeReaderPlayerMediaPath;
+    private int _readerPlayerRequestSeq;
+
+    private void PlayReaderMediaInline(RichMediaObjectInfo obj)
+    {
+        var tab = ActiveTab;
+        var path = tab?.Session.ActiveWorkingPath;
+        if (tab == null || path == null) return;
+        var pw = tab.Session.CurrentPassword;
+
+        if (_activeReaderPlayer != null && _activeReaderPlayerObj?.Id == obj.Id)
+        {
+            _activeReaderPlayer.TogglePlayPause();
+            return;
+        }
+
+        StopActiveReaderPlayer();
+        var gen = _richMediaReaderGeneration;
+        var reqSeq = ++_readerPlayerRequestSeq;
+        SetStatus($"正在准备播放「{obj.Title}」…");
+
+        _ = Task.Run(() =>
+        {
+            string? mediaFile = null;
+            Exception? err = null;
+            try
+            {
+                mediaFile = PdfRichMediaService.MaterializePlayableFile(obj, path, pw);
+            }
+            catch (Exception ex)
+            {
+                err = ex;
+                PdfRichMediaService.LogDiagnostic($"MaterializePlayableFile failed for '{obj.Id}': {ex}");
+            }
+
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                if (gen != _richMediaReaderGeneration || reqSeq != _readerPlayerRequestSeq || !ReferenceEquals(ActiveTab, tab))
+                    return;
+                if (err != null || string.IsNullOrEmpty(mediaFile))
+                {
+                    SetStatus("就绪");
+                    ShowToast($"无法播放「{obj.Title}」：{err?.Message ?? "未提取到媒体文件"}", isError: true);
+                    return;
+                }
+
+                var canvas = FindReaderCanvasForPage(obj.PageIndex);
+                if (canvas == null)
+                {
+                    SetStatus("就绪");
+                    return;
+                }
+
+                MountActiveReaderPlayer(canvas, obj, mediaFile);
+                SetStatus($"正在页内播放：{obj.Title}");
+            });
+        });
+    }
+
+    private void MountActiveReaderPlayer(Canvas canvas, RichMediaObjectInfo obj, string mediaFile)
+    {
+        StopActiveReaderPlayer();
+
+        var ctrl = new Controls.InlineRichMediaPlayerControl();
+        var host = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            ClipToBounds = true,
+            Background = Brushes.Black,
+            BorderBrush = new SolidColorBrush(Color.FromArgb(110, 255, 255, 255)),
+            BorderThickness = new Thickness(1),
+            Child = ctrl
+        };
+        host.MouseLeftButtonDown += (_, e) => e.Handled = true;
+        Panel.SetZIndex(host, 120);
+
+        ctrl.CloseRequested += StopActiveReaderPlayer;
+        ctrl.FullscreenRequested += () =>
+        {
+            if (_activeReaderPlayer == null || _activeReaderPlayerObj == null || string.IsNullOrEmpty(_activeReaderPlayerMediaPath))
+                return;
+            var snap = _activeReaderPlayer.CaptureState();
+            _activeReaderPlayer.PausePlayback();
+            var fs = new FloatingMediaPlayerWindow(
+                _activeReaderPlayerObj.Title,
+                _activeReaderPlayerMediaPath,
+                _activeReaderPlayerObj.Kind == RichMediaKind.Sound,
+                snap)
+            { Owner = this };
+            _floatingPlayers.Add(fs);
+            _floatingPlayersByObjectId[_activeReaderPlayerObj.Id] = fs;
+            var objId = _activeReaderPlayerObj.Id;
+            fs.Closed += (_, _) =>
+            {
+                _floatingPlayers.Remove(fs);
+                if (_floatingPlayersByObjectId.TryGetValue(objId, out var t) && ReferenceEquals(t, fs))
+                    _floatingPlayersByObjectId.Remove(objId);
+            };
+            fs.ShowDialog();
+            if (fs.FinalState != null && _activeReaderPlayer != null)
+            {
+                _activeReaderPlayer.ApplyState(fs.FinalState);
+            }
+        };
+
+        canvas.Children.Add(host);
+        _activeReaderPlayer = ctrl;
+        _activeReaderPlayerHost = host;
+        _activeReaderPlayerObj = obj;
+        _activeReaderPlayerMediaPath = mediaFile;
+        PositionActiveReaderPlayer(canvas, obj);
+        ctrl.Load(obj.Title, mediaFile, obj.Kind == RichMediaKind.Sound, isFullscreenMode: false);
+    }
+
+    private void StopActiveReaderPlayer()
+    {
+        _readerPlayerRequestSeq++;
+        if (_activeReaderPlayer != null)
+        {
+            _activeReaderPlayer.DisposePlayer();
+            _activeReaderPlayer = null;
+        }
+        if (_activeReaderPlayerHost?.Parent is Panel p)
+        {
+            p.Children.Remove(_activeReaderPlayerHost);
+        }
+        _activeReaderPlayerHost = null;
+        _activeReaderPlayerObj = null;
+        _activeReaderPlayerMediaPath = null;
+    }
 
     private void HandleReaderRichMediaClick(RichMediaObjectInfo obj)
     {
@@ -4463,23 +4881,8 @@ public partial class MainWindow : FluentWindow
         {
             case RichMediaKind.Video:
             case RichMediaKind.Sound:
-            {
-                if (_floatingPlayersByObjectId.TryGetValue(obj.Id, out var existing))
-                {
-                    existing.ResumePlayback();
-                    break;
-                }
-                try
-                {
-                    var mediaFile = PdfRichMediaService.MaterializePlayableFile(obj, path, pw);
-                    ShowFloatingMediaPlayer(obj.Title, mediaFile, obj.Kind == RichMediaKind.Sound, obj.Id);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(this, ex.Message, "富媒体播放", MessageBoxButton.OK, MessageBoxImage.Warning);
-                }
+                PlayReaderMediaInline(obj);
                 break;
-            }
             case RichMediaKind.ThreeD:
                 Dialogs.RichMediaDialogs.ShowModelPreview(this, obj, ResolveModelExtracted(obj, path, pw));
                 break;
@@ -4568,20 +4971,7 @@ public partial class MainWindow : FluentWindow
                     ?? candidates.FirstOrDefault(o => o.PageIndex == obj.PageIndex)
                     ?? candidates.FirstOrDefault();
                 if (target == null) { ShowToast("未找到可播放的媒体对象"); break; }
-                if (_floatingPlayersByObjectId.TryGetValue(target.Id, out var existing))
-                {
-                    existing.ResumePlayback();
-                    break;
-                }
-                try
-                {
-                    var f = PdfRichMediaService.MaterializePlayableFile(target, tab.Session.ActiveWorkingPath!, tab.Session.CurrentPassword);
-                    ShowFloatingMediaPlayer(target.Title, f, target.Kind == RichMediaKind.Sound, target.Id);
-                }
-                catch (Exception ex)
-                {
-                    ShowToast($"播放媒体失败：{ex.Message}", isError: true);
-                }
+                PlayReaderMediaInline(target);
                 break;
             }
             case RichMediaButtonAction.PauseMedia:
@@ -4591,13 +4981,19 @@ public partial class MainWindow : FluentWindow
                 var target = (!string.IsNullOrEmpty(obj.TargetMediaId) ? candidates.FirstOrDefault(o => o.Id == obj.TargetMediaId) : null)
                     ?? candidates.FirstOrDefault(o => o.PageIndex == obj.PageIndex)
                     ?? candidates.FirstOrDefault();
-                if (target != null && _floatingPlayersByObjectId.TryGetValue(target.Id, out var existing))
+                if (target != null && _floatingPlayersByObjectId.TryGetValue(target.Id, out var existingFs))
                 {
-                    existing.PausePlayback();
+                    existingFs.PausePlayback();
                     ShowToast($"已暂停：{target.Title}");
                 }
-                else if (string.IsNullOrEmpty(obj.TargetMediaId) && _floatingPlayers.Count > 0)
+                else if (target != null && _activeReaderPlayer != null && _activeReaderPlayerObj?.Id == target.Id)
                 {
+                    _activeReaderPlayer.PausePlayback();
+                    ShowToast($"已暂停：{target.Title}");
+                }
+                else if (string.IsNullOrEmpty(obj.TargetMediaId) && (_activeReaderPlayer != null || _floatingPlayers.Count > 0))
+                {
+                    _activeReaderPlayer?.PausePlayback();
                     foreach (var p in _floatingPlayers) p.PausePlayback();
                     ShowToast("已暂停播放");
                 }
@@ -4614,14 +5010,27 @@ public partial class MainWindow : FluentWindow
                     var candidates = _richMediaReaderCache.Where(o => o.Kind is RichMediaKind.Video or RichMediaKind.Sound).ToList();
                     var target = (!string.IsNullOrEmpty(obj.TargetMediaId) ? candidates.FirstOrDefault(o => o.Id == obj.TargetMediaId) : null)
                         ?? candidates.FirstOrDefault(o => o.PageIndex == obj.PageIndex);
-                    if (target != null && _floatingPlayersByObjectId.TryGetValue(target.Id, out var existing))
+                    if (target != null)
                     {
-                        try { existing.Close(); } catch { }
-                        ShowToast($"已停止：{target.Title}");
-                        break;
+                        var stopped = false;
+                        if (_floatingPlayersByObjectId.TryGetValue(target.Id, out var existingFs))
+                        {
+                            try { existingFs.Close(); } catch { }
+                            stopped = true;
+                        }
+                        if (_activeReaderPlayerObj?.Id == target.Id)
+                        {
+                            StopActiveReaderPlayer();
+                            stopped = true;
+                        }
+                        if (stopped)
+                        {
+                            ShowToast($"已停止：{target.Title}");
+                            break;
+                        }
                     }
                 }
-                if (_floatingPlayers.Count > 0)
+                if (_activeReaderPlayer != null || _floatingPlayers.Count > 0)
                 {
                     StopFloatingMediaPlayers();
                     ShowToast("已停止播放");
@@ -4695,6 +5104,7 @@ public partial class MainWindow : FluentWindow
 
     private void StopFloatingMediaPlayers()
     {
+        StopActiveReaderPlayer();
         foreach (var w in _floatingPlayers.ToList())
         {
             try { w.Close(); } catch { }

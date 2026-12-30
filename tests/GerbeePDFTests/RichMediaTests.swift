@@ -741,6 +741,80 @@ final class RichMediaTests: XCTestCase {
         let emptyZlib = Data([0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01])
         XCTAssertEqual(PDFByteParser.inflateFlateData(emptyZlib), Data())
     }
+
+    // MARK: - 9. 移除 512MB 限制、流式增量写入、顶部标题栏外观、视频元数据与选帧
+
+    func testNo512MBLimitAndStreamingFileStreamRoundTrip() throws {
+        XCTAssertEqual(PDFRichMediaService.maxEmbeddedFileBytes, Int64.max, "不应保留 512MB 体积上限")
+
+        let base = try makeBasePDF(pageCount: 1)
+        // 构造一个大于 1MB 的测试媒体流以验证 FilePDFByteSource + .fileStream 写入与 copyDecodedStream 回读字节完全一致
+        let bigMedia = tmpDir.appendingPathComponent("stream_test.bin")
+        var payload = Data(count: 1_200_000)
+        payload.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for i in 0..<raw.count {
+                ptr[i] = UInt8((i * 31 + 17) & 0xFF)
+            }
+        }
+        try payload.write(to: bigMedia)
+
+        let up = try PDFIncrementalUpdater(url: base)
+        let streamRef = up.addObject(.fileStream(dict: [
+            "Type": .name("EmbeddedFile"),
+            "Subtype": .name("video/mp4"),
+            "Params": .dictionary(["Size": .integer(payload.count)])
+        ], fileURL: bigMedia, compressed: false))
+        let outURL = tmpDir.appendingPathComponent("streaming_out.pdf")
+        try up.writeIncremental(outputURL: outURL)
+        assertQPDFClean(outURL)
+
+        let reader = try PDFIncrementalUpdater(url: outURL)
+        XCTAssertEqual(reader.streamByteLength(streamRef.number), Int64(payload.count))
+        let extractedURL = tmpDir.appendingPathComponent("extracted_stream.bin")
+        XCTAssertTrue(try reader.copyDecodedStream(streamRef.number, to: extractedURL))
+        XCTAssertEqual(try Data(contentsOf: extractedURL), payload, "流式写回与流式提取字节必须完全一致")
+    }
+
+    func testVideoAppearanceTopTitleBarAndFrameExtraction() throws {
+        let mp4 = try makeSampleMP4()
+        let meta = PDFRichMediaService.videoMetadata(url: mp4)
+        XCTAssertGreaterThan(meta.duration, 0.2)
+        XCTAssertEqual(meta.naturalSize.width, 640, accuracy: 2)
+        XCTAssertEqual(meta.naturalSize.height, 360, accuracy: 2)
+
+        let frameJPEG = try XCTUnwrap(PDFRichMediaService.extractVideoFrameJPEG(url: mp4, seconds: 0.2, maxDimension: 640))
+        XCTAssertGreaterThan(frameJPEG.count, 100)
+        XCTAssertEqual(frameJPEG[0], 0xFF)
+        XCTAssertEqual(frameJPEG[1], 0xD8)
+
+        // 校验上传自定义图片转 JPEG
+        let customPNG = tmpDir.appendingPathComponent("cover.png")
+        let img = NSImage(size: NSSize(width: 320, height: 180))
+        img.lockFocus()
+        NSColor.systemOrange.setFill()
+        NSRect(x: 0, y: 0, width: 320, height: 180).fill()
+        img.unlockFocus()
+        let pngData = try XCTUnwrap(img.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) })
+        try pngData.write(to: customPNG)
+        let convertedJPEG = try XCTUnwrap(PDFRichMediaService.encodePosterImageToJPEG(url: customPNG, maxDimension: 640))
+        XCTAssertEqual(convertedJPEG[0], 0xFF)
+        XCTAssertEqual(convertedJPEG[1], 0xD8)
+
+        // 校验视频外观流：标题栏位于顶部（PDF 坐标 Y = h - barH = 154.8）而非底部 Y = 0
+        let h: CGFloat = 180
+        let w: CGFloat = 320
+        let barH = min(34, max(20, h * 0.14))
+        let expectedBarY = String(format: "%.1f", Double(h - barH))
+        let builtWithPoster = RichMediaAppearanceBuilder.buildVideoAppearance(posterJPEG: frameJPEG, width: w, height: h, label: "顶部标题测试")
+        let streamText = String(data: builtWithPoster.form.streamData, encoding: .utf8) ?? ""
+        XCTAssertTrue(streamText.contains("0.06 0.09 0.16 rg 0 \(expectedBarY)"), "视频标题栏应绘在顶部 Y=\(expectedBarY)，实际流：\(streamText.prefix(240))")
+        XCTAssertFalse(streamText.contains("0 0 \(Int(w)) \(barH) re f"), "旧版底部标题栏不应再出现")
+
+        let builtPlaceholder = RichMediaAppearanceBuilder.buildVideoAppearance(posterJPEG: nil, width: w, height: h, label: "无封面视频")
+        let phText = String(data: builtPlaceholder.form.streamData, encoding: .utf8) ?? ""
+        XCTAssertTrue(phText.contains("0 \(expectedBarY)"), "占位视频外观标题栏也应在顶部 Y=\(expectedBarY)")
+    }
 }
 
 // MARK: - App 层模式切换与保存集成

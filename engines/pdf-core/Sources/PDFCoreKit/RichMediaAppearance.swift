@@ -52,6 +52,7 @@ public enum RichMediaAppearanceBuilder {
     }
 
     /// 完整的视频海报（返回 PDF 流列表：第一个是 Form XObject 主外观流，后续是引用的图片流）
+    /// 布局：封面图铺满 + 顶部深色标题条（左对齐标题）+ 居中蓝色播放圆钮。
     public static func buildVideoAppearance(posterJPEG: Data?, width: CGFloat, height: CGFloat, label: String) -> (form: GeneratedAppearance, extraStreams: [(name: String, value: PDFValue)]) {
         let w = max(32, width), h = max(32, height)
         if let jpeg = posterJPEG, let cgImg = decodeJPEGToRGB(jpeg) {
@@ -60,14 +61,23 @@ public enum RichMediaAppearanceBuilder {
             let drawW = CGFloat(imgW) * coverScale, drawH = CGFloat(imgH) * coverScale
             let ox = (w - drawW) / 2, oy = (h - drawH) / 2
             let radius = min(10, min(w, h) * 0.06)
+            let barH = min(34, max(20, h * 0.14))
+            let barY = h - barH
             var cmd = ""
             cmd += roundedRectPath(x: 0, y: 0, w: w, h: h, radius: radius) + " W n\n"
             cmd += "q \(fmt(drawW)) 0 0 \(fmt(drawH)) \(fmt(ox)) \(fmt(oy)) cm /Im0 Do Q\n"
-            // 底部字幕遮罩条
-            cmd += "0.06 0.08 0.14 rg 0 0 \(fmt(w)) \(fmt(max(20, h * 0.17))) re f\n"
-            cmd += playTriangle(in: CGRect(x: w / 2 - min(w, h) * 0.14, y: h * 0.52 - min(w, h) * 0.14, width: min(w, h) * 0.28, height: min(w, h) * 0.28), backgroundRadius: min(w, h) * 0.18)
+            // 顶部标题条（PDF Y 向上，顶部位于 [h - barH, h]）
+            cmd += "0.06 0.09 0.16 rg 0 \(fmt(barY)) \(fmt(w)) \(fmt(barH)) re f\n"
             let labelText = label.isEmpty ? "视频" : label
-            cmd += "1 1 1 rg\n" + makeGlyphPaths(for: labelText, fontSize: min(12, max(8, h * 0.07)), fitWidth: w * 0.9)(w / 2, max(8, h * 0.08))
+            let padX = min(12, max(6, w * 0.04))
+            let fontSize = min(12.5, max(8, barH * 0.46))
+            cmd += "1 1 1 rg\n" + makeLeftAlignedGlyphPaths(for: labelText, fontSize: fontSize, fitWidth: max(10, w - padX * 2))(padX, barY + barH / 2)
+            let btnDiameter = min(56, max(28, min(w, h - barH) * 0.30))
+            let btnRadius = btnDiameter / 2
+            cmd += playTriangle(
+                in: CGRect(x: w / 2 - btnRadius, y: (h - barH) / 2 - btnRadius, width: btnDiameter, height: btnDiameter),
+                backgroundRadius: btnRadius
+            )
             cmd += "0.85 0.88 0.93 RG 0.8 w\n" + roundedRectPath(x: 0.4, y: 0.4, w: w - 0.8, h: h - 0.8, radius: radius) + " S\n"
 
             var res: [String: PDFValue] = ["ProcSet": .array([.name("PDF"), .name("ImageC")])]
@@ -206,11 +216,23 @@ public enum RichMediaAppearanceBuilder {
     }
 
     private static func videoPlaceholder(width w: CGFloat, height h: CGFloat, label: String, posterJPEG: Data?) -> GeneratedAppearance {
-        var cmd = "0.1 0.14 0.24 rg\n" + roundedRectPath(x: 0, y: 0, w: w, h: h, radius: min(10, min(w, h) * 0.06)) + " f\n"
-        cmd += playTriangle(in: CGRect(x: w * 0.3, y: h * 0.35, width: w * 0.4, height: h * 0.4), backgroundRadius: min(w, h) * 0.16)
+        let radius = min(10, min(w, h) * 0.06)
+        let barH = min(34, max(20, h * 0.14))
+        let barY = h - barH
+        var cmd = roundedRectPath(x: 0, y: 0, w: w, h: h, radius: radius) + " W n\n"
+        cmd += "0.10 0.14 0.24 rg 0 0 \(fmt(w)) \(fmt(h)) re f\n"
+        cmd += "0.06 0.09 0.16 rg 0 \(fmt(barY)) \(fmt(w)) \(fmt(barH)) re f\n"
         let text = label.isEmpty ? "视频" : label
-        cmd += "0.92 0.95 1 rg\n" + makeGlyphPaths(for: text, fontSize: min(14, max(8, h * 0.1)), fitWidth: w * 0.86)(w / 2, max(8, h * 0.12))
-        cmd += "0.55 0.68 0.95 RG 1 w\n" + roundedRectPath(x: 0.5, y: 0.5, w: w - 1, h: h - 1, radius: min(10, min(w, h) * 0.06)) + " S\n"
+        let padX = min(12, max(6, w * 0.04))
+        let fontSize = min(12.5, max(8, barH * 0.46))
+        cmd += "0.95 0.97 1 rg\n" + makeLeftAlignedGlyphPaths(for: text, fontSize: fontSize, fitWidth: max(10, w - padX * 2))(padX, barY + barH / 2)
+        let btnDiameter = min(56, max(28, min(w, h - barH) * 0.30))
+        let btnRadius = btnDiameter / 2
+        cmd += playTriangle(
+            in: CGRect(x: w / 2 - btnRadius, y: (h - barH) / 2 - btnRadius, width: btnDiameter, height: btnDiameter),
+            backgroundRadius: btnRadius
+        )
+        cmd += "0.55 0.68 0.95 RG 1 w\n" + roundedRectPath(x: 0.5, y: 0.5, w: w - 1, h: h - 1, radius: radius) + " S\n"
         return GeneratedAppearance(streamData: Data(cmd.utf8), resourcesDict: ["ProcSet": .array([.name("PDF")])])
     }
 
@@ -249,7 +271,7 @@ public enum RichMediaAppearanceBuilder {
     }
 
     /// 用 CoreText 把字符串转为可平移缩放的 PDF 填充路径生成闭包，支持中文、英文和常用符号。
-    private static func makeGlyphPaths(for text: String, fontSize: CGFloat, fitWidth: CGFloat) -> (CGFloat, CGFloat) -> String {
+    private static func buildGlyphPathData(for text: String, fontSize: CGFloat, fitWidth: CGFloat) -> (pathString: String, bounds: CGRect, scale: CGFloat) {
         let font = NSFont.boldSystemFont(ofSize: fontSize)
         let attr = NSAttributedString(string: text, attributes: [
             .font: font,
@@ -279,9 +301,24 @@ public enum RichMediaAppearanceBuilder {
                 pathString += transformPath(cgPath, scaleX: scale, scaleY: scale, offsetX: originX, offsetY: originY)
             }
         }
+        return (pathString, bounds, scale)
+    }
+
+    private static func makeGlyphPaths(for text: String, fontSize: CGFloat, fitWidth: CGFloat) -> (CGFloat, CGFloat) -> String {
+        let (pathString, bounds, scale) = buildGlyphPathData(for: text, fontSize: fontSize, fitWidth: fitWidth)
         return { centerX, centerY in
             guard !pathString.isEmpty else { return "" }
             let tx = centerX - (bounds.midX * scale)
+            let ty = centerY - (bounds.minY * scale + bounds.height * scale * 0.5)
+            return "q 1 0 0 1 \(fmt(tx)) \(fmt(ty)) cm\n\(pathString) Q\n"
+        }
+    }
+
+    private static func makeLeftAlignedGlyphPaths(for text: String, fontSize: CGFloat, fitWidth: CGFloat) -> (CGFloat, CGFloat) -> String {
+        let (pathString, bounds, scale) = buildGlyphPathData(for: text, fontSize: fontSize, fitWidth: fitWidth)
+        return { leftX, centerY in
+            guard !pathString.isEmpty else { return "" }
+            let tx = leftX - (bounds.minX * scale)
             let ty = centerY - (bounds.minY * scale + bounds.height * scale * 0.5)
             return "q 1 0 0 1 \(fmt(tx)) \(fmt(ty)) cm\n\(pathString) Q\n"
         }

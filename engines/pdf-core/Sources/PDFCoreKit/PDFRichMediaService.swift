@@ -19,7 +19,8 @@ import CryptoKit
 /// - 所有对象都带 `/AP /N` Form XObject 外观流，PDFKit、PDFium、Poppler、打印和导出图片都能一致显示。
 public enum PDFRichMediaService {
 
-    public static let maxEmbeddedFileBytes: Int64 = 512 * 1024 * 1024 // 512 MB
+    /// 已移除 512MB 单文件硬上限；仅保留常量供兼容引用（Int64.max 表示不设人为体积上限）。
+    public static let maxEmbeddedFileBytes: Int64 = Int64.max
 
     private static let safePlaybackExtensions: Set<String> = [
         "mp4", "m4v", "mov", "qt", "avi", "mkv", "webm", "mpg", "mpeg", "ogv",
@@ -166,14 +167,14 @@ public enum PDFRichMediaService {
                 throw PDFEngineError.writeFailed("解密临时副本失败")
             }
             do {
-                let up = try PDFIncrementalUpdater(data: Data(contentsOf: tmp))
+                let up = try PDFIncrementalUpdater(url: tmp)
                 return (up, tmp)
             } catch {
                 try? FileManager.default.removeItem(at: tmp)
                 throw error
             }
         }
-        let up = try PDFIncrementalUpdater(data: Data(contentsOf: fileURL))
+        let up = try PDFIncrementalUpdater(url: fileURL)
         return (up, nil)
     }
 
@@ -614,14 +615,14 @@ public enum PDFRichMediaService {
         // 若原始文件 xref 结构损坏导致增量解析失败，回退一次 PDFKit 规范化再增量
         var updater: PDFIncrementalUpdater
         do {
-            updater = try PDFIncrementalUpdater(data: Data(contentsOf: workingInputURL))
+            updater = try PDFIncrementalUpdater(url: workingInputURL)
         } catch {
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-rm-norm-\(UUID().uuidString).pdf")
             let doc = try PDFDocumentService.open(url: workingInputURL, password: password)
             guard doc.write(to: tmp) else { throw error }
             tempFiles.append(tmp)
             workingInputURL = tmp
-            updater = try PDFIncrementalUpdater(data: Data(contentsOf: workingInputURL))
+            updater = try PDFIncrementalUpdater(url: workingInputURL)
         }
 
         let pageRefs = updater.pageReferences()
@@ -1115,12 +1116,13 @@ public enum PDFRichMediaService {
     }
 
     private static func ensureEmbeddedMediaFileSpec(for obj: RichMediaObject, updater: PDFIncrementalUpdater) throws -> (filespecRef: PDFIndirectRef, data: Data, streamRef: PDFIndirectRef) {
-        // 先检查是否可以直接复用已有内嵌流（不提前解压大视频字节，不强制要求可选 /Type /EmbeddedFile，也不重复插入 "media-\(prev)"）
+        // 先检查是否可以直接复用已有内嵌流（不提前解压大视频字节，支持 stream/streamSlice/fileStream）
         let isLegacyRawSound = (obj.kind == .sound && obj.soundSampleRate != nil && obj.sourceFileURL == nil)
         if !isLegacyRawSound, obj.sourceFileURL == nil, let prev = obj.mediaStreamObjectNumber,
            let prevObj = updater.resolvedObject(prev),
-           case .stream(let sd, _, _) = prevObj {
-            let fname = obj.fileName.isEmpty ? (sd["F"]?.asString ?? "media.bin") : obj.fileName
+           prevObj.isStream {
+            let sd = prevObj.asDictionary
+            let fname = obj.fileName.isEmpty ? (sd?["F"]?.asString ?? "media.bin") : obj.fileName
             let fsRef = updater.addObject(.dictionary([
                 "Type": .name("Filespec"),
                 "F": .pdfString(fname), "UF": .pdfString(fname),
@@ -1130,13 +1132,31 @@ public enum PDFRichMediaService {
             return (fsRef, Data(), PDFIndirectRef(prev))
         }
 
-        let rawData: Data
+        // 新增本地大文件直接走 fileStream 流式写盘（零内存峰值，不设体积上限）
         if let src = obj.sourceFileURL {
-            let attrs = try? FileManager.default.attributesOfItem(atPath: src.path)
-            let sz = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-            if sz > maxEmbeddedFileBytes { throw RichMediaError.fileTooLarge(sz) }
-            rawData = try Data(contentsOf: src, options: .mappedIfSafe)
-        } else if let prev = obj.mediaStreamObjectNumber {
+            let attrs = try FileManager.default.attributesOfItem(atPath: src.path)
+            let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            let fname = obj.fileName.isEmpty ? src.lastPathComponent : obj.fileName
+            let mime = obj.mimeType.isEmpty ? mimeType(for: URL(fileURLWithPath: fname), kind: obj.kind) : obj.mimeType
+            let isCompressible = !["mp4", "mp3", "m4a", "aac", "mov", "m4v", "webm", "ogg", "flac", "avi", "mkv", "mpg", "mpeg", "ogv", "jpg", "jpeg"].contains((fname as NSString).pathExtension.lowercased())
+            let streamDict: [String: PDFValue] = [
+                "Type": .name("EmbeddedFile"),
+                "Subtype": .name(mime),
+                "Params": .dictionary(["Size": .integer(Int(sz))])
+            ]
+            let streamRef = updater.addObject(.fileStream(dict: streamDict, fileURL: src, compressed: isCompressible))
+            let fsRef = updater.addObject(.dictionary([
+                "Type": .name("Filespec"),
+                "F": .pdfString(fname), "UF": .pdfString(fname),
+                "Desc": .pdfString("Embedded media via GerbeePDF"),
+                "EF": .dictionary(["F": .ref(streamRef), "UF": .ref(streamRef)])
+            ]))
+            registerEmbeddedFileInCatalogNames(updater: updater, name: fname, filespecRef: fsRef)
+            return (fsRef, Data(), streamRef)
+        }
+
+        let rawData: Data
+        if let prev = obj.mediaStreamObjectNumber {
             guard let bytes = updater.decodedStreamBytes(prev) else {
                 throw RichMediaError.missingPayload(obj.fileName)
             }
@@ -1154,9 +1174,9 @@ public enum PDFRichMediaService {
             throw RichMediaError.missingPayload(obj.fileName)
         }
 
-        let fname = obj.fileName.isEmpty ? (obj.sourceFileURL?.lastPathComponent ?? "media.bin") : obj.fileName
+        let fname = obj.fileName.isEmpty ? "media.bin" : obj.fileName
         let mime = obj.mimeType.isEmpty ? mimeType(for: URL(fileURLWithPath: fname), kind: obj.kind) : obj.mimeType
-        let isCompressible = !["mp4", "mp3", "m4a", "aac", "mov", "m4v", "webm", "ogg", "flac", "jpg", "jpeg"].contains((fname as NSString).pathExtension.lowercased())
+        let isCompressible = !["mp4", "mp3", "m4a", "aac", "mov", "m4v", "webm", "ogg", "flac", "avi", "mkv", "mpg", "mpeg", "ogv", "jpg", "jpeg"].contains((fname as NSString).pathExtension.lowercased())
 
         // 直接传原始 mime 给 .name(mime)，由 PDFValueSerializer.encodeName 单次转义为 /video#2Fmp4
         let streamDict: [String: PDFValue] = [
@@ -1179,13 +1199,16 @@ public enum PDFRichMediaService {
         if obj.sourceFileURL == nil, let prev = obj.mediaStreamObjectNumber, updater.resolvedObject(prev) != nil {
             return PDFIndirectRef(prev, 0)
         }
-        let rawData: Data
-        if let src = obj.sourceFileURL { rawData = try Data(contentsOf: src, options: .mappedIfSafe) }
-        else if let prev = obj.mediaStreamObjectNumber { rawData = updater.decodedStreamBytes(prev) ?? Data() }
-        else { throw RichMediaError.missingPayload(obj.fileName) }
         let isPRC = (obj.modelFormat ?? (obj.mimeType.contains("prc") ? "prc" : "u3d")).lowercased() == "prc"
         let dict: [String: PDFValue] = ["Type": .name("3D"), "Subtype": .name(isPRC ? "PRC" : "U3D")]
-        return updater.addObject(.stream(dict: dict, data: rawData, compressed: true))
+        if let src = obj.sourceFileURL {
+            return updater.addObject(.fileStream(dict: dict, fileURL: src, compressed: true))
+        }
+        if let prev = obj.mediaStreamObjectNumber {
+            let rawData = updater.decodedStreamBytes(prev) ?? Data()
+            return updater.addObject(.stream(dict: dict, data: rawData, compressed: true))
+        }
+        throw RichMediaError.missingPayload(obj.fileName)
     }
 
     // MARK: - Catalog /Names /EmbeddedFiles 名称树（兼容间接对象与递归 /Kids）
@@ -1449,7 +1472,7 @@ public enum PDFRichMediaService {
 
         // 若加密 PDF 经解密副本重新编号，或调用方未带 stream 对象号，则按对象 ID 在文档中回查最新流号
         var resolvedStreamNum = obj.mediaStreamObjectNumber
-        if cleanupURL != nil || resolvedStreamNum == nil || up.decodedStreamBytes(resolvedStreamNum ?? -1) == nil {
+        if cleanupURL != nil || resolvedStreamNum == nil || up.resolvedObject(resolvedStreamNum ?? -1)?.isStream != true {
             if let doc = try? PDFDocumentService.open(url: inputURL, password: password) {
                 let pageRefs = up.pageReferences()
                 outer: for pIdx in 0..<min(doc.pageCount, pageRefs.count) {
@@ -1486,19 +1509,26 @@ public enum PDFRichMediaService {
             return outURL
         }
 
-        if let sNum = resolvedStreamNum, let data = up.decodedStreamBytes(sNum) {
+        if let sNum = resolvedStreamNum, up.resolvedObject(sNum)?.isStream == true {
             let clean = sanitizeFileName(obj.fileName.isEmpty ? "media" : obj.fileName)
             let rawExt = (clean as NSString).pathExtension.lowercased()
             let ext = safePlaybackExtensions.contains(rawExt) ? rawExt : defaultExtension(forMime: obj.mimeType, kind: obj.kind)
             let baseRaw = (clean as NSString).deletingPathExtension
-            let tag = shortContentHash(data)
+            let streamSize = up.streamByteLength(sNum) ?? obj.fileSize
+            let fileAttrs = try? FileManager.default.attributesOfItem(atPath: inputURL.path)
+            let docMtime = (fileAttrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let docSize = (fileAttrs?[.size] as? NSNumber)?.int64Value ?? 0
+            let tagInput = "\(inputURL.lastPathComponent)|\(docSize)|\(Int64(docMtime))|\(sNum)|\(streamSize)|\(obj.id)"
+            let tag = shortContentHash(Data(tagInput.utf8))
             let prefix = "\(tag)_"
             let suffix = ".\(ext)"
             let maxBaseBytes = max(8, 120 - prefix.utf8.count - suffix.utf8.count)
             let base = truncateUTF8(baseRaw.isEmpty ? "media" : baseRaw, maxBytes: maxBaseBytes)
             let outURL = tmpDir.appendingPathComponent("\(prefix)\(base)\(suffix)")
             if !FileManager.default.fileExists(atPath: outURL.path) {
-                try data.write(to: outURL, options: .atomic)
+                if try !up.copyDecodedStream(sNum, to: outURL) {
+                    throw RichMediaError.missingPayload(obj.fileName.isEmpty ? obj.title : obj.fileName)
+                }
             }
             return outURL
         }
@@ -1636,21 +1666,137 @@ public enum PDFRichMediaService {
         }
     }
 
-    /// 视频首帧海报与推荐尺寸
+    /// 获取视频时长（秒）与考虑旋转后的自然分辨率。
+    public static func videoMetadata(url: URL) -> (duration: Double, naturalSize: CGSize) {
+        let asset = AVAsset(url: url)
+        let dur = asset.duration.seconds
+        let safeDuration = (dur.isFinite && dur > 0) ? dur : 0
+        var naturalSize = CGSize(width: 320, height: 200)
+        if let track = asset.tracks(withMediaType: .video).first {
+            let t = track.naturalSize.applying(track.preferredTransform)
+            let w = abs(t.width), h = abs(t.height)
+            if w > 0 && h > 0 { naturalSize = CGSize(width: w, height: h) }
+        }
+        return (safeDuration, naturalSize)
+    }
+
+    /// 精确抓取指定时间点的视频静帧并编码为 RGB JPEG。
+    public static func extractVideoFrameJPEG(url: URL, seconds: Double, maxDimension: CGFloat = 960) -> Data? {
+        let asset = AVAsset(url: url)
+        let dur = asset.duration.seconds
+        let clampedSec: Double
+        if dur.isFinite && dur > 0 {
+            clampedSec = min(max(0, seconds), max(0, dur - 0.05))
+        } else {
+            clampedSec = max(0, seconds)
+        }
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.maximumSize = CGSize(width: maxDimension, height: maxDimension)
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = .zero
+        let time = CMTime(seconds: clampedSec, preferredTimescale: 600)
+        var cg = try? gen.copyCGImage(at: time, actualTime: nil)
+        if cg == nil {
+            gen.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+            gen.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+            cg = try? gen.copyCGImage(at: time, actualTime: nil)
+        }
+        guard let image = cg else { return nil }
+        let rep = NSBitmapImageRep(cgImage: image)
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.86])
+    }
+
+    /// 将用户选择的封面图片统一转换为标准 RGB JPEG（兼容 PNG/HEIC/WebP/BMP/TIFF 等）。
+    public static func encodePosterImageToJPEG(url: URL, maxDimension: CGFloat = 1280) -> Data? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        let iw = CGFloat(cg.width), ih = CGFloat(cg.height)
+        guard iw > 0, ih > 0 else { return nil }
+        let scale = min(1.0, maxDimension / max(iw, ih))
+        let outW = max(1, Int((iw * scale).rounded()))
+        let outH = max(1, Int((ih * scale).rounded()))
+        guard let ctx = CGContext(data: nil, width: outW, height: outH, bitsPerComponent: 8, bytesPerRow: outW * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: outW, height: outH))
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+        guard let rgb = ctx.makeImage() else { return nil }
+        let rep = NSBitmapImageRep(cgImage: rgb)
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.86])
+    }
+
+    /// 计算缩略图帧的有效信息评分（避开纯黑/纯白淡入帧）。
+    private static func frameInformativeness(_ cg: CGImage) -> (meanLuma: Double, variance: Double) {
+        let sw = 32, sh = 32
+        var px = [UInt8](repeating: 0, count: sw * sh * 4)
+        guard let ctx = CGContext(data: &px, width: sw, height: sh, bitsPerComponent: 8, bytesPerRow: sw * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else {
+            return (128, 100)
+        }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: sw, height: sh))
+        var sum = 0.0
+        var sumSq = 0.0
+        let count = Double(sw * sh)
+        for i in stride(from: 0, to: px.count, by: 4) {
+            let luma = 0.299 * Double(px[i]) + 0.587 * Double(px[i + 1]) + 0.114 * Double(px[i + 2])
+            sum += luma
+            sumSq += luma * luma
+        }
+        let mean = sum / count
+        let variance = max(0, sumSq / count - mean * mean)
+        return (mean, variance)
+    }
+
+    /// 视频智能封面帧（优先避开纯黑/纯白淡入帧）与推荐尺寸。
     public static func videoPosterAndSuggestedSize(url: URL) -> (jpeg: Data?, suggestedWidth: CGFloat, suggestedHeight: CGFloat) {
         let asset = AVAsset(url: url)
         let duration = asset.duration.seconds
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
-        gen.maximumSize = CGSize(width: 960, height: 720)
-        var time = CMTime(seconds: 0.5, preferredTimescale: 600)
-        if duration.isFinite && duration > 0 { time = CMTime(seconds: min(1.0, duration * 0.25), preferredTimescale: 600) }
+        gen.maximumSize = CGSize(width: 960, height: 960)
+        gen.requestedTimeToleranceBefore = CMTime(seconds: 0.1, preferredTimescale: 600)
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.1, preferredTimescale: 600)
+
+        var candidates: [Double] = [0.05, 0.5, 1.0, 2.0]
+        if duration.isFinite && duration > 0 {
+            candidates = [
+                min(0.1, duration * 0.02),
+                min(0.5, duration * 0.08),
+                min(1.5, duration * 0.15),
+                duration * 0.25,
+                duration * 0.5
+            ]
+        }
+        var seen = Set<Int>()
+        let uniqueCandidates = candidates.compactMap { sec -> Double? in
+            let safe = duration.isFinite && duration > 0 ? min(max(0, sec), max(0, duration - 0.05)) : max(0, sec)
+            let bucket = Int((safe * 20).rounded())
+            guard seen.insert(bucket).inserted else { return nil }
+            return safe
+        }
+
+        var chosenCG: CGImage?
+        var fallbackCG: CGImage?
+        for sec in uniqueCandidates {
+            let t = CMTime(seconds: sec, preferredTimescale: 600)
+            guard let cg = try? gen.copyCGImage(at: t, actualTime: nil) else { continue }
+            if fallbackCG == nil { fallbackCG = cg }
+            let stats = frameInformativeness(cg)
+            // 非纯黑（luma > 18）且非纯白（luma < 245）且具备一定画面细节（方差 > 25）
+            if stats.meanLuma > 18 && stats.meanLuma < 245 && stats.variance > 25 {
+                chosenCG = cg
+                break
+            }
+        }
+        let bestCG = chosenCG ?? fallbackCG
         var jpegData: Data?
         var sz = CGSize(width: 320, height: 200)
-        if let cg = try? gen.copyCGImage(at: time, actualTime: nil) {
+        if let cg = bestCG {
             sz = CGSize(width: cg.width, height: cg.height)
             let rep = NSBitmapImageRep(cgImage: cg)
-            jpegData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+            jpegData = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.86])
         } else if let track = asset.tracks(withMediaType: .video).first {
             let natural = track.naturalSize.applying(track.preferredTransform)
             let w = abs(natural.width), h = abs(natural.height)

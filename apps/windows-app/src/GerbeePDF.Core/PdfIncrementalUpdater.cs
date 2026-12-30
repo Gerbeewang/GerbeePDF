@@ -7,6 +7,189 @@ using System.Text;
 
 namespace GerbeePDF.Core;
 
+/// <summary>随机访问字节源接口（内存 byte[] 与超大文件 FileStream 统一抽象，支持 64 位偏移）。</summary>
+internal interface IPdfByteSource : IDisposable
+{
+    long Length { get; }
+    bool IsFileBacked { get; }
+    byte ReadByte(long offset);
+    byte[] ReadBytes(long offset, long length);
+    void CopyRangeTo(long offset, long length, Stream destination);
+    long FindLastOccurrence(byte[] needle, long maxScanBytes);
+}
+
+internal sealed class ArrayByteSource : IPdfByteSource
+{
+    public byte[] Data { get; }
+    public long Length => Data.Length;
+    public bool IsFileBacked => false;
+
+    public ArrayByteSource(byte[] data) => Data = data;
+
+    public byte ReadByte(long offset) => Data[offset];
+
+    public byte[] ReadBytes(long offset, long length)
+    {
+        var s = Math.Clamp(offset, 0L, Data.Length);
+        var len = Math.Clamp(length, 0L, Data.Length - s);
+        if (len == 0) return Array.Empty<byte>();
+        var outArr = new byte[(int)len];
+        Buffer.BlockCopy(Data, (int)s, outArr, 0, (int)len);
+        return outArr;
+    }
+
+    public void CopyRangeTo(long offset, long length, Stream destination)
+    {
+        var s = Math.Clamp(offset, 0L, Data.Length);
+        var len = Math.Clamp(length, 0L, Data.Length - s);
+        if (len > 0) destination.Write(Data, (int)s, (int)len);
+    }
+
+    public long FindLastOccurrence(byte[] needle, long maxScanBytes)
+    {
+        if (needle.Length == 0 || Data.Length < needle.Length) return -1;
+        var minIdx = maxScanBytes > 0 ? Math.Max(0, Data.Length - (int)Math.Min(Data.Length, maxScanBytes)) : 0;
+        for (int i = Data.Length - needle.Length; i >= minIdx; i--)
+        {
+            if (Data[i] != needle[0]) continue;
+            var ok = true;
+            for (int j = 1; j < needle.Length; j++) if (Data[i + j] != needle[j]) { ok = false; break; }
+            if (ok) return i;
+        }
+        return -1;
+    }
+
+    public void Dispose() { }
+}
+
+internal sealed class FileByteSource : IPdfByteSource
+{
+    private const int WindowSize = 128 * 1024;
+    private const int CopyBufferSize = 4 * 1024 * 1024;
+
+    private readonly FileStream _stream;
+    private readonly object _lock = new();
+    private readonly byte[] _window = new byte[WindowSize];
+    private long _windowStart = -1;
+    private int _windowCount;
+
+    public string FilePath { get; }
+    public long Length { get; }
+    public bool IsFileBacked => true;
+
+    public FileByteSource(string filePath)
+    {
+        FilePath = filePath;
+        _stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
+        Length = _stream.Length;
+    }
+
+    public byte ReadByte(long offset)
+    {
+        if (offset < 0 || offset >= Length) return 0;
+        lock (_lock)
+        {
+            if (_windowStart >= 0 && offset >= _windowStart && offset < _windowStart + _windowCount)
+                return _window[offset - _windowStart];
+            var aligned = Math.Max(0, offset - 4096);
+            _stream.Position = aligned;
+            var toRead = (int)Math.Min(WindowSize, Length - aligned);
+            var got = 0;
+            while (got < toRead)
+            {
+                var n = _stream.Read(_window, got, toRead - got);
+                if (n <= 0) break;
+                got += n;
+            }
+            _windowStart = aligned;
+            _windowCount = got;
+            var idx = offset - aligned;
+            return idx >= 0 && idx < got ? _window[idx] : (byte)0;
+        }
+    }
+
+    public byte[] ReadBytes(long offset, long length)
+    {
+        if (length <= 0 || offset < 0 || offset >= Length) return Array.Empty<byte>();
+        var toReadLong = Math.Min(length, Length - offset);
+        if (toReadLong > Array.MaxLength)
+            throw new IOException($"流对象体积过大（{toReadLong / 1024.0 / 1024.0:F1} MB），无法一次性读入内存字节数组。");
+        var toRead = (int)toReadLong;
+        lock (_lock)
+        {
+            if (_windowStart >= 0 && offset >= _windowStart && offset + toRead <= _windowStart + _windowCount)
+            {
+                var slice = new byte[toRead];
+                Buffer.BlockCopy(_window, (int)(offset - _windowStart), slice, 0, toRead);
+                return slice;
+            }
+            var buf = new byte[toRead];
+            _stream.Position = offset;
+            var got = 0;
+            while (got < toRead)
+            {
+                var n = _stream.Read(buf, got, toRead - got);
+                if (n <= 0) break;
+                got += n;
+            }
+            if (got < toRead) Array.Resize(ref buf, got);
+            return buf;
+        }
+    }
+
+    public void CopyRangeTo(long offset, long length, Stream destination)
+    {
+        if (length <= 0 || offset < 0 || offset >= Length) return;
+        var remaining = Math.Min(length, Length - offset);
+        var buf = new byte[(int)Math.Min(remaining, CopyBufferSize)];
+        var cur = offset;
+        while (remaining > 0)
+        {
+            var want = (int)Math.Min(remaining, buf.Length);
+            int got;
+            lock (_lock)
+            {
+                _stream.Position = cur;
+                got = _stream.Read(buf, 0, want);
+            }
+            if (got <= 0) break;
+            destination.Write(buf, 0, got);
+            cur += got;
+            remaining -= got;
+        }
+    }
+
+    public long FindLastOccurrence(byte[] needle, long maxScanBytes)
+    {
+        if (needle.Length == 0 || Length < needle.Length) return -1;
+        var limit = maxScanBytes > 0 ? Math.Min(Length, maxScanBytes) : Length;
+        var floorOff = Length - limit;
+        const int chunkSize = 64 * 1024;
+        var end = Length;
+        while (end > floorOff)
+        {
+            var start = Math.Max(floorOff, end - chunkSize);
+            var readEnd = Math.Min(Length, end + needle.Length);
+            var chunk = ReadBytes(start, readEnd - start);
+            if (chunk.Length >= needle.Length)
+            {
+                for (int i = chunk.Length - needle.Length; i >= 0; i--)
+                {
+                    if (chunk[i] != needle[0]) continue;
+                    var ok = true;
+                    for (int j = 1; j < needle.Length; j++) if (chunk[i + j] != needle[j]) { ok = false; break; }
+                    if (ok) return start + i;
+                }
+            }
+            if (start == floorOff) break;
+            end = start;
+        }
+        return -1;
+    }
+
+    public void Dispose() => _stream.Dispose();
+}
+
 /// <summary>PDF 间接对象引用（N G R）。</summary>
 public readonly record struct PdfIndirectRef(int Number, int Generation = 0);
 
@@ -15,7 +198,7 @@ public readonly record struct PdfIndirectRef(int Number, int Generation = 0);
 /// </summary>
 public sealed class PdfVal
 {
-    public enum ValKind { Null, Bool, Integer, Real, Name, String, HexString, Array, Dictionary, Stream, Ref }
+    public enum ValKind { Null, Bool, Integer, Real, Name, String, HexString, Array, Dictionary, Stream, FileStream, StreamSlice, Ref }
 
     public ValKind Kind { get; private init; }
     public bool BoolValue { get; private init; }
@@ -26,6 +209,9 @@ public sealed class PdfVal
     public List<PdfVal>? ArrayValue { get; private init; }
     public Dictionary<string, PdfVal>? DictValue { get; private init; }
     public byte[]? StreamData { get; private init; }
+    public string? StreamFilePath { get; private init; }
+    public long StreamFileOffset { get; private init; }
+    public long StreamFileLength { get; private init; }
     public bool CompressStream { get; private init; }
     public PdfIndirectRef RefValue { get; private init; }
 
@@ -40,9 +226,14 @@ public sealed class PdfVal
     public static PdfVal Dict(Dictionary<string, PdfVal> v) => new() { Kind = ValKind.Dictionary, DictValue = v };
     public static PdfVal Stream(Dictionary<string, PdfVal> dict, byte[] data, bool compress) =>
         new() { Kind = ValKind.Stream, DictValue = dict, StreamData = data, CompressStream = compress };
+    public static PdfVal FileStream(Dictionary<string, PdfVal> dict, string filePath, bool compress) =>
+        new() { Kind = ValKind.FileStream, DictValue = dict, StreamFilePath = filePath, CompressStream = compress };
+    public static PdfVal StreamSlice(Dictionary<string, PdfVal> dict, long fileOffset, long length) =>
+        new() { Kind = ValKind.StreamSlice, DictValue = dict, StreamFileOffset = fileOffset, StreamFileLength = length };
     public static PdfVal Ref(int number, int gen = 0) => new() { Kind = ValKind.Ref, RefValue = new PdfIndirectRef(number, gen) };
 
-    public Dictionary<string, PdfVal>? AsDict => Kind == ValKind.Dictionary || Kind == ValKind.Stream ? DictValue : null;
+    public bool IsStream => Kind is ValKind.Stream or ValKind.FileStream or ValKind.StreamSlice;
+    public Dictionary<string, PdfVal>? AsDict => (Kind == ValKind.Dictionary || IsStream) ? DictValue : null;
     public List<PdfVal>? AsArray => Kind == ValKind.Array ? ArrayValue : null;
     public string? AsName => Kind == ValKind.Name ? StrValue : null;
     public string? AsString => Kind == ValKind.String
@@ -133,7 +324,9 @@ public static class PdfValueSerializer
             case PdfVal.ValKind.Ref:
                 return $"{value.RefValue.Number} {value.RefValue.Generation} R";
             case PdfVal.ValKind.Stream:
-                // 二进制流由 SerializeObjectBytes 处理
+            case PdfVal.ValKind.FileStream:
+            case PdfVal.ValKind.StreamSlice:
+                // 二进制流由 SerializeObjectBytes / WriteObjectToStream 处理
                 return "null";
             default: return "null";
         }
@@ -164,6 +357,59 @@ public static class PdfValueSerializer
         Buffer.BlockCopy(payload, 0, outBytes, header.Length, payload.Length);
         Buffer.BlockCopy(footer, 0, outBytes, header.Length + payload.Length, footer.Length);
         return outBytes;
+    }
+
+    internal static void WriteObjectToStream(PdfVal value, Stream dest, IPdfByteSource? source)
+    {
+        if (value.Kind == PdfVal.ValKind.FileStream)
+        {
+            var dict = new Dictionary<string, PdfVal>(value.DictValue ?? new Dictionary<string, PdfVal>(StringComparer.Ordinal), StringComparer.Ordinal);
+            var filePath = value.StreamFilePath ?? throw new FileNotFoundException("缺少待嵌入流文件路径");
+            var fi = new FileInfo(filePath);
+            if (!fi.Exists) throw new FileNotFoundException("找不到待嵌入的媒体文件", filePath);
+            if (value.CompressStream && !dict.ContainsKey("Filter") && fi.Length <= 32L * 1024 * 1024)
+            {
+                var raw = File.ReadAllBytes(filePath);
+                var compressed = DeflateZlib(raw);
+                if (compressed is not null && compressed.Length > 0)
+                {
+                    dict["Filter"] = PdfVal.Name("FlateDecode");
+                    dict["Length"] = PdfVal.Int(compressed.Length);
+                    var hdrC = Encoding.UTF8.GetBytes(Serialize(PdfVal.Dict(dict)) + "\nstream\n");
+                    dest.Write(hdrC, 0, hdrC.Length);
+                    dest.Write(compressed, 0, compressed.Length);
+                    var ftrC = Encoding.ASCII.GetBytes("\nendstream");
+                    dest.Write(ftrC, 0, ftrC.Length);
+                    return;
+                }
+            }
+            dict["Length"] = PdfVal.Int(fi.Length);
+            var hdr = Encoding.UTF8.GetBytes(Serialize(PdfVal.Dict(dict)) + "\nstream\n");
+            dest.Write(hdr, 0, hdr.Length);
+            using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536))
+            {
+                var buf = new byte[4 * 1024 * 1024];
+                int n;
+                while ((n = fs.Read(buf, 0, buf.Length)) > 0) dest.Write(buf, 0, n);
+            }
+            var ftr = Encoding.ASCII.GetBytes("\nendstream");
+            dest.Write(ftr, 0, ftr.Length);
+            return;
+        }
+        if (value.Kind == PdfVal.ValKind.StreamSlice)
+        {
+            if (source is null) throw new InvalidDataException("缺少原始流字节源");
+            var dict = new Dictionary<string, PdfVal>(value.DictValue ?? new Dictionary<string, PdfVal>(StringComparer.Ordinal), StringComparer.Ordinal);
+            dict["Length"] = PdfVal.Int(value.StreamFileLength);
+            var hdr = Encoding.UTF8.GetBytes(Serialize(PdfVal.Dict(dict)) + "\nstream\n");
+            dest.Write(hdr, 0, hdr.Length);
+            source.CopyRangeTo(value.StreamFileOffset, value.StreamFileLength, dest);
+            var ftr = Encoding.ASCII.GetBytes("\nendstream");
+            dest.Write(ftr, 0, ftr.Length);
+            return;
+        }
+        var bytes = SerializeObjectBytes(value);
+        dest.Write(bytes, 0, bytes.Length);
     }
 
     public static string EncodeName(string name)
@@ -226,34 +472,46 @@ public static class PdfValueSerializer
     }
 }
 
-/// <summary>PDF 字节词法解析器（兼容间接引用 /Length、十六进制名称、UTF-16 字符串、字典/数组/流）。</summary>
+/// <summary>PDF 字节词法解析器（兼容间接引用 /Length、64 位流式文件源、十六进制名称、UTF-16 字符串、字典/数组/流）。</summary>
 public sealed class PdfByteParser
 {
-    private readonly byte[] _bytes;
-    private readonly Func<int, int?>? _resolveLengthObj;
+    private const long StreamSliceThreshold = 16L * 1024 * 1024;
+    private readonly IPdfByteSource _source;
+    private readonly Func<int, long?>? _resolveLengthObj;
     private readonly bool _skipStreamPayload;
 
-    public PdfByteParser(byte[] bytes, int position = 0, Func<int, int?>? resolveLengthObj = null, bool skipStreamPayload = false)
+    internal PdfByteParser(IPdfByteSource source, long position = 0, Func<int, long?>? resolveLengthObj = null, bool skipStreamPayload = false)
     {
-        _bytes = bytes;
+        _source = source;
         Position = position;
         _resolveLengthObj = resolveLengthObj;
         _skipStreamPayload = skipStreamPayload;
     }
 
-    public int Position { get; set; }
+    public PdfByteParser(byte[] bytes, int position = 0, Func<int, int?>? resolveLengthObj = null, bool skipStreamPayload = false)
+        : this(new ArrayByteSource(bytes), position, resolveLengthObj is null ? null : n => resolveLengthObj(n), skipStreamPayload)
+    {
+    }
+
+    public long Position { get; set; }
 
     private static bool IsWhite(byte b) => b == 0x00 || b == 0x09 || b == 0x0A || b == 0x0C || b == 0x0D || b == 0x20;
     private static bool IsDelimiter(byte b) => b == '(' || b == ')' || b == '<' || b == '>' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '%';
 
     public void SkipWhitespace()
     {
-        while (Position < _bytes.Length)
+        while (Position < _source.Length)
         {
-            if (IsWhite(_bytes[Position])) Position++;
-            else if (_bytes[Position] == '%')
+            var b = _source.ReadByte(Position);
+            if (IsWhite(b)) Position++;
+            else if (b == '%')
             {
-                while (Position < _bytes.Length && _bytes[Position] != '\n' && _bytes[Position] != '\r') Position++;
+                while (Position < _source.Length)
+                {
+                    var c = _source.ReadByte(Position);
+                    if (c == '\n' || c == '\r') break;
+                    Position++;
+                }
             }
             else break;
         }
@@ -263,10 +521,14 @@ public sealed class PdfByteParser
     {
         SkipWhitespace();
         var kb = Encoding.ASCII.GetBytes(kw);
-        if (Position + kb.Length > _bytes.Length) return false;
-        for (int i = 0; i < kb.Length; i++) if (_bytes[Position + i] != kb[i]) return false;
+        if (Position + kb.Length > _source.Length) return false;
+        for (int i = 0; i < kb.Length; i++) if (_source.ReadByte(Position + i) != kb[i]) return false;
         var after = Position + kb.Length;
-        if (after < _bytes.Length && !IsWhite(_bytes[after]) && !IsDelimiter(_bytes[after])) return false;
+        if (after < _source.Length)
+        {
+            var ab = _source.ReadByte(after);
+            if (!IsWhite(ab) && !IsDelimiter(ab)) return false;
+        }
         Position = after;
         return true;
     }
@@ -275,19 +537,23 @@ public sealed class PdfByteParser
     {
         if (maxDepth <= 0) return null;
         SkipWhitespace();
-        if (Position >= _bytes.Length) return null;
-        var b = _bytes[Position];
+        if (Position >= _source.Length) return null;
+        var b = _source.ReadByte(Position);
 
         if (b >= '0' && b <= '9')
         {
             var save = Position;
             var n1 = ReadInteger();
             SkipWhitespace();
-            if (Position < _bytes.Length && _bytes[Position] >= '0' && _bytes[Position] <= '9')
+            if (Position < _source.Length)
             {
-                var n2 = ReadInteger();
-                SkipWhitespace();
-                if (MatchKeyword("R")) return PdfVal.Ref(n1, n2);
+                var nb = _source.ReadByte(Position);
+                if (nb >= '0' && nb <= '9')
+                {
+                    var n2 = ReadInteger();
+                    SkipWhitespace();
+                    if (MatchKeyword("R")) return PdfVal.Ref(n1, n2);
+                }
             }
             Position = save;
             return ReadNumber();
@@ -297,7 +563,7 @@ public sealed class PdfByteParser
         if (b == '(') return ReadLiteralString();
         if (b == '<')
         {
-            if (Position + 1 < _bytes.Length && _bytes[Position + 1] == '<')
+            if (Position + 1 < _source.Length && _source.ReadByte(Position + 1) == '<')
                 return ReadDictionary(maxDepth - 1);
             return ReadHexString();
         }
@@ -308,8 +574,8 @@ public sealed class PdfByteParser
             while (true)
             {
                 SkipWhitespace();
-                if (Position >= _bytes.Length) break;
-                if (_bytes[Position] == ']') { Position++; break; }
+                if (Position >= _source.Length) break;
+                if (_source.ReadByte(Position) == ']') { Position++; break; }
                 var v = ParseValue(maxDepth - 1);
                 if (v != null) items.Add(v);
                 else Position++;
@@ -326,46 +592,57 @@ public sealed class PdfByteParser
     private PdfVal? ReadNumber()
     {
         var start = Position;
-        if (Position < _bytes.Length && (_bytes[Position] == '-' || _bytes[Position] == '+')) Position++;
+        if (Position < _source.Length)
+        {
+            var b0 = _source.ReadByte(Position);
+            if (b0 == '-' || b0 == '+') Position++;
+        }
         var hasDigit = false;
         var hasDot = false;
-        while (Position < _bytes.Length)
+        while (Position < _source.Length)
         {
-            var c = _bytes[Position];
+            var c = _source.ReadByte(Position);
             if (c >= '0' && c <= '9') { hasDigit = true; Position++; }
             else if (c == '.' && !hasDot) { hasDot = true; Position++; }
             else break;
         }
         if (!hasDigit) { Position = start; return null; }
-        var s = Encoding.ASCII.GetString(_bytes, start, Position - start);
+        var s = Encoding.ASCII.GetString(_source.ReadBytes(start, Position - start));
         if (hasDot && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)) return PdfVal.Real(d);
         if (long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l)) return PdfVal.Int(l);
+        if (double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var d2)) return PdfVal.Real(d2);
         return null;
     }
 
     private int ReadInteger()
     {
         var sign = 1;
-        if (Position < _bytes.Length && _bytes[Position] == '-') { sign = -1; Position++; }
-        if (Position < _bytes.Length && _bytes[Position] == '+') Position++;
-        var n = 0;
-        while (Position < _bytes.Length && _bytes[Position] >= '0' && _bytes[Position] <= '9')
+        if (Position < _source.Length)
         {
-            n = n * 10 + (_bytes[Position] - '0');
+            var b0 = _source.ReadByte(Position);
+            if (b0 == '-') { sign = -1; Position++; }
+            else if (b0 == '+') Position++;
+        }
+        var n = 0L;
+        while (Position < _source.Length)
+        {
+            var c = _source.ReadByte(Position);
+            if (c < '0' || c > '9') break;
+            if (n < 1_000_000_000_000L) n = n * 10 + (c - '0');
             Position++;
         }
-        return n * sign;
+        return (int)Math.Clamp(n * sign, int.MinValue, int.MaxValue);
     }
 
     private string ReadName()
     {
         Position++; // '/'
         var outBytes = new List<byte>();
-        while (Position < _bytes.Length)
+        while (Position < _source.Length)
         {
-            var b = _bytes[Position];
+            var b = _source.ReadByte(Position);
             if (IsWhite(b) || IsDelimiter(b)) break;
-            if (b == '#' && Position + 2 < _bytes.Length && TryHex(_bytes[Position + 1], out var hi) && TryHex(_bytes[Position + 2], out var lo))
+            if (b == '#' && Position + 2 < _source.Length && TryHex(_source.ReadByte(Position + 1), out var hi) && TryHex(_source.ReadByte(Position + 2), out var lo))
             {
                 outBytes.Add((byte)(hi * 16 + lo));
                 Position += 3;
@@ -392,13 +669,13 @@ public sealed class PdfByteParser
         Position++; // '('
         var depth = 1;
         var raw = new List<byte>();
-        while (Position < _bytes.Length && depth > 0)
+        while (Position < _source.Length && depth > 0)
         {
-            var b = _bytes[Position++];
+            var b = _source.ReadByte(Position++);
             if (b == '\\')
             {
-                if (Position >= _bytes.Length) break;
-                var esc = _bytes[Position++];
+                if (Position >= _source.Length) break;
+                var esc = _source.ReadByte(Position++);
                 switch (esc)
                 {
                     case (byte)'n': raw.Add(0x0A); break;
@@ -407,7 +684,7 @@ public sealed class PdfByteParser
                     case (byte)'b': raw.Add(0x08); break;
                     case (byte)'f': raw.Add(0x0C); break;
                     case (byte)'(': case (byte)')': case (byte)'\\': raw.Add(esc); break;
-                    case 0x0D: if (Position < _bytes.Length && _bytes[Position] == 0x0A) Position++; break;
+                    case 0x0D: if (Position < _source.Length && _source.ReadByte(Position) == 0x0A) Position++; break;
                     case 0x0A: break;
                     default:
                         if (esc >= '0' && esc <= '7')
@@ -415,10 +692,11 @@ public sealed class PdfByteParser
                             var v = esc - '0';
                             for (int k = 0; k < 2; k++)
                             {
-                                if (Position < _bytes.Length && _bytes[Position] >= '0' && _bytes[Position] <= '7')
+                                if (Position < _source.Length)
                                 {
-                                    v = v * 8 + (_bytes[Position] - '0');
-                                    Position++;
+                                    var d = _source.ReadByte(Position);
+                                    if (d >= '0' && d <= '7') { v = v * 8 + (d - '0'); Position++; }
+                                    else break;
                                 }
                             }
                             raw.Add((byte)(v & 0xFF));
@@ -435,7 +713,6 @@ public sealed class PdfByteParser
         var hasUtf16Bom = rawBytes.Length >= 2 && rawBytes[0] == 0xFE && rawBytes[1] == 0xFF;
         if (!hasUtf16Bom && rawBytes.Any(b => b > 0x7E || (b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D)))
         {
-            // 保留原始二进制字节（如二进制 /ID 字面量），防止重序列化时被错误转为 UTF-16BE <FEFF...>
             return PdfVal.HexStr(rawBytes);
         }
         return PdfVal.Str(PdfVal.DecodePdfStringBytes(rawBytes));
@@ -445,12 +722,13 @@ public sealed class PdfByteParser
     {
         Position++; // '<'
         var nibbles = new List<byte>();
-        while (Position < _bytes.Length && _bytes[Position] != '>')
+        while (Position < _source.Length)
         {
-            if (TryHex(_bytes[Position], out var h)) nibbles.Add((byte)h);
+            var b = _source.ReadByte(Position);
+            if (b == '>') { Position++; break; }
+            if (TryHex(b, out var h)) nibbles.Add((byte)h);
             Position++;
         }
-        if (Position < _bytes.Length) Position++;
         if (nibbles.Count % 2 == 1) nibbles.Add(0);
         var raw = new byte[nibbles.Count / 2];
         for (int i = 0; i < raw.Length; i++) raw[i] = (byte)(nibbles[i * 2] * 16 + nibbles[i * 2 + 1]);
@@ -464,9 +742,9 @@ public sealed class PdfByteParser
         while (true)
         {
             SkipWhitespace();
-            if (Position >= _bytes.Length) break;
-            if (_bytes[Position] == '>' && Position + 1 < _bytes.Length && _bytes[Position + 1] == '>') { Position += 2; break; }
-            if (_bytes[Position] != '/') { Position++; continue; }
+            if (Position >= _source.Length) break;
+            if (_source.ReadByte(Position) == '>' && Position + 1 < _source.Length && _source.ReadByte(Position + 1) == '>') { Position += 2; break; }
+            if (_source.ReadByte(Position) != '/') { Position++; continue; }
             var keyVal = ParseValue(maxDepth - 1);
             var key = keyVal?.AsName;
             if (string.IsNullOrEmpty(key)) { Position++; continue; }
@@ -481,8 +759,8 @@ public sealed class PdfByteParser
             {
                 return PdfVal.Stream(dict, Array.Empty<byte>(), compress: false);
             }
-            if (Position < _bytes.Length && _bytes[Position] == 0x0D) Position++;
-            if (Position < _bytes.Length && _bytes[Position] == 0x0A) Position++;
+            if (Position < _source.Length && _source.ReadByte(Position) == 0x0D) Position++;
+            if (Position < _source.Length && _source.ReadByte(Position) == 0x0A) Position++;
             var streamStart = Position;
             var streamEnd = Position;
             long? length = null;
@@ -492,52 +770,62 @@ public sealed class PdfByteParser
                 else if (lenVal.Kind == PdfVal.ValKind.Ref && _resolveLengthObj != null)
                     length = _resolveLengthObj(lenVal.RefValue.Number);
             }
-            if (length is long len && len >= 0 && streamStart + len <= _bytes.Length)
+            if (length is long len && len >= 0 && streamStart + len <= _source.Length)
             {
-                streamEnd = (int)(streamStart + len);
+                streamEnd = streamStart + len;
                 Position = streamEnd;
                 SkipWhitespace();
                 MatchKeyword("endstream");
             }
             else
             {
-                // Length 缺失或非法：向后找 endstream，并剥离紧贴 endstream 前的一个行尾（\r\n / \n / \r）
                 var marker = Encoding.ASCII.GetBytes("endstream");
                 var idx = streamStart;
-                var found = -1;
-                while (idx + marker.Length <= _bytes.Length)
+                long found = -1;
+                const int chunkSize = 64 * 1024;
+                while (idx + marker.Length <= _source.Length)
                 {
-                    if (_bytes[idx] == marker[0])
+                    var readLen = Math.Min((long)(chunkSize + marker.Length), _source.Length - idx);
+                    var chunk = _source.ReadBytes(idx, readLen);
+                    if (chunk.Length < marker.Length) break;
+                    var searchEnd = chunk.Length - marker.Length;
+                    for (int ci = 0; ci <= searchEnd; ci++)
                     {
+                        if (chunk[ci] != marker[0]) continue;
                         var ok = true;
-                        for (int j = 1; j < marker.Length; j++) if (_bytes[idx + j] != marker[j]) { ok = false; break; }
-                        if (ok) { found = idx; break; }
+                        for (int j = 1; j < marker.Length; j++) if (chunk[ci + j] != marker[j]) { ok = false; break; }
+                        if (ok) { found = idx + ci; break; }
                     }
-                    idx++;
+                    if (found >= 0) break;
+                    if (idx + readLen >= _source.Length) break;
+                    idx += chunkSize;
                 }
                 if (found < 0)
                 {
-                    Position = _bytes.Length;
-                    streamEnd = _bytes.Length;
+                    Position = _source.Length;
+                    streamEnd = _source.Length;
                 }
                 else
                 {
                     streamEnd = found;
-                    if (streamEnd > streamStart && _bytes[streamEnd - 1] == 0x0A)
+                    if (streamEnd > streamStart && _source.ReadByte(streamEnd - 1) == 0x0A)
                     {
                         streamEnd--;
-                        if (streamEnd > streamStart && _bytes[streamEnd - 1] == 0x0D) streamEnd--;
+                        if (streamEnd > streamStart && _source.ReadByte(streamEnd - 1) == 0x0D) streamEnd--;
                     }
-                    else if (streamEnd > streamStart && _bytes[streamEnd - 1] == 0x0D)
+                    else if (streamEnd > streamStart && _source.ReadByte(streamEnd - 1) == 0x0D)
                     {
                         streamEnd--;
                     }
                     Position = found + marker.Length;
                 }
             }
-            var payload = new byte[Math.Max(0, streamEnd - streamStart)];
-            if (payload.Length > 0) Buffer.BlockCopy(_bytes, streamStart, payload, 0, payload.Length);
-            // 保持原始字节与 Filter/DecodeParms 不变（compress = false）
+            var payloadLen = Math.Max(0L, streamEnd - streamStart);
+            if (_source.IsFileBacked && payloadLen > StreamSliceThreshold)
+            {
+                return PdfVal.StreamSlice(dict, streamStart, payloadLen);
+            }
+            var payload = _source.ReadBytes(streamStart, payloadLen);
             return PdfVal.Stream(dict, payload, compress: false);
         }
         return PdfVal.Dict(dict);
@@ -550,64 +838,94 @@ public sealed class PdfByteParser
 /// - 增量更新保留原文件全部原始字节、书签（Outlines）、批注、表单（AcroForm）与元数据；
 /// - 原最新段为 xref stream 时增量段也写 xref stream（避免 PDF 阅读器混合格式兼容问题）。
 /// </summary>
-public sealed class PdfIncrementalUpdater
+public sealed class PdfIncrementalUpdater : IDisposable
 {
-    private readonly byte[] _originalData;
-    private readonly Dictionary<int, (int Offset, int Gen)> _objectOffsets = new();
+    private readonly IPdfByteSource _source;
+    private readonly string? _originalFilePath;
+    private readonly Dictionary<int, (long Offset, int Gen)> _objectOffsets = new();
     private readonly Dictionary<int, (int StmNum, int Index)> _objStmLocations = new();
     private readonly Dictionary<int, Dictionary<int, PdfVal>> _expandedObjectStreams = new();
     private readonly Dictionary<int, PdfVal> _modifiedObjects = new();
     private readonly Dictionary<int, PdfVal> _newObjects = new();
     private readonly HashSet<int> _resolvingLengthObjs = new();
 
-    public byte[] OriginalData => _originalData;
+    public byte[] OriginalData => _source is ArrayByteSource arr ? arr.Data : Array.Empty<byte>();
     public PdfIndirectRef RootRef { get; private set; }
     public PdfIndirectRef? InfoRef { get; private set; }
     public int Size { get; private set; }
-    public int PrevXRefOffset { get; private set; }
+    public long PrevXRefOffset { get; private set; }
     public bool LatestXRefIsStream { get; private set; }
     public Dictionary<string, PdfVal> TrailerExtras { get; } = new(StringComparer.Ordinal);
 
     private int _nextObjectNumber;
 
-    
     public PdfIncrementalUpdater(byte[] pdfBytes)
+        : this(new ArrayByteSource(pdfBytes), null)
     {
-        _originalData = pdfBytes;
-        if (pdfBytes.Length < 16 || Encoding.ASCII.GetString(pdfBytes, 0, Math.Min(1024, pdfBytes.Length)).IndexOf("%PDF-", StringComparison.Ordinal) < 0)
-            throw new InvalidDataException("缺少 %PDF- 文件头");
-
-        var sx = FindLastOccurrence(pdfBytes, "startxref"u8.ToArray());
-        if (sx < 0) throw new InvalidDataException("未找到 startxref");
-        var p = new PdfByteParser(pdfBytes, sx + 9);
-        p.SkipWhitespace();
-        var start = p.Position;
-        while (p.Position < pdfBytes.Length && pdfBytes[p.Position] >= '0' && pdfBytes[p.Position] <= '9') p.Position++;
-        var offNum = int.Parse(Encoding.ASCII.GetString(pdfBytes, start, p.Position - start), CultureInfo.InvariantCulture);
-
-        var latestTrailer = new Dictionary<string, PdfVal>(StringComparer.Ordinal);
-        LoadXRefChain(offNum, latestTrailer);
-
-        if (!latestTrailer.TryGetValue("Root", out var rootVal) || rootVal is null)
-            throw new InvalidDataException("未找到 /Root");
-        var rootDict = ResolveObjectDict(rootVal);
-        if (rootDict == null) throw new InvalidDataException("/Root 不是字典");
-        if (rootDict.ContainsKey("Encrypt") || latestTrailer.ContainsKey("Encrypt"))
-            throw new InvalidDataException("PDF 已加密，不支持增量写入（请先解密）");
-
-        RootRef = rootVal.Kind == PdfVal.ValKind.Ref ? rootVal.RefValue : new PdfIndirectRef(FindCatalogObjectNumber(1));
-        InfoRef = latestTrailer.TryGetValue("Info", out var infoV) && infoV.Kind == PdfVal.ValKind.Ref ? infoV.RefValue : null;
-        foreach (var kv in latestTrailer) TrailerExtras[kv.Key] = kv.Value;
-        var maxKnown = Math.Max(_objectOffsets.Keys.DefaultIfEmpty(1).Max(), _objStmLocations.Keys.DefaultIfEmpty(1).Max());
-        var sizeVal = latestTrailer.TryGetValue("Size", out var szV) && szV.AsInt.HasValue ? (int)szV.AsInt.Value : maxKnown + 1;
-        Size = Math.Max(sizeVal, maxKnown + 1);
-        _nextObjectNumber = Size;
-        // 补充 trailer 中 Prev 字段的精确值
     }
 
-    // 内部计算最近的 Prev 起点（LoadXRefChain 设置）
-    private int _latestXRefOffsetField;
-    public int LatestXRefOffset => _latestXRefOffsetField;
+    /// <summary>以流式只读共享文件句柄打开任意大小 PDF（零内存拷贝，支持多 GB 视频 PDF）。</summary>
+    public PdfIncrementalUpdater(string filePath)
+        : this(new FileByteSource(filePath), filePath)
+    {
+    }
+
+    private PdfIncrementalUpdater(IPdfByteSource source, string? originalFilePath)
+    {
+        _source = source;
+        _originalFilePath = originalFilePath;
+        try
+        {
+            var headLen = Math.Min(1024L, _source.Length);
+            var headBytes = _source.ReadBytes(0, headLen);
+            if (_source.Length < 16 || Encoding.ASCII.GetString(headBytes).IndexOf("%PDF-", StringComparison.Ordinal) < 0)
+                throw new InvalidDataException("缺少 %PDF- 文件头");
+
+            var needle = "startxref"u8.ToArray();
+            var sx = _source.FindLastOccurrence(needle, 1024L * 1024L);
+            if (sx < 0) sx = _source.FindLastOccurrence(needle, 0);
+            if (sx < 0) throw new InvalidDataException("未找到 startxref");
+
+            var p = new PdfByteParser(_source, sx + 9);
+            p.SkipWhitespace();
+            var start = p.Position;
+            while (p.Position < _source.Length && p.Position - start < 24)
+            {
+                var ch = _source.ReadByte(p.Position);
+                if (ch < '0' || ch > '9') break;
+                p.Position++;
+            }
+            var offNum = long.Parse(Encoding.ASCII.GetString(_source.ReadBytes(start, p.Position - start)), CultureInfo.InvariantCulture);
+
+            var latestTrailer = new Dictionary<string, PdfVal>(StringComparer.Ordinal);
+            LoadXRefChain(offNum, latestTrailer);
+
+            if (!latestTrailer.TryGetValue("Root", out var rootVal) || rootVal is null)
+                throw new InvalidDataException("未找到 /Root");
+            var rootDict = ResolveObjectDict(rootVal);
+            if (rootDict == null) throw new InvalidDataException("/Root 不是字典");
+            if (rootDict.ContainsKey("Encrypt") || latestTrailer.ContainsKey("Encrypt"))
+                throw new InvalidDataException("PDF 已加密，不支持增量写入（请先解密）");
+
+            RootRef = rootVal.Kind == PdfVal.ValKind.Ref ? rootVal.RefValue : new PdfIndirectRef(FindCatalogObjectNumber(1));
+            InfoRef = latestTrailer.TryGetValue("Info", out var infoV) && infoV.Kind == PdfVal.ValKind.Ref ? infoV.RefValue : null;
+            foreach (var kv in latestTrailer) TrailerExtras[kv.Key] = kv.Value;
+            var maxKnown = Math.Max(_objectOffsets.Keys.DefaultIfEmpty(1).Max(), _objStmLocations.Keys.DefaultIfEmpty(1).Max());
+            var sizeVal = latestTrailer.TryGetValue("Size", out var szV) && szV.AsInt.HasValue ? (int)szV.AsInt.Value : maxKnown + 1;
+            Size = Math.Max(sizeVal, maxKnown + 1);
+            _nextObjectNumber = Size;
+        }
+        catch
+        {
+            _source.Dispose();
+            throw;
+        }
+    }
+
+    public void Dispose() => _source.Dispose();
+
+    private long _latestXRefOffsetField;
+    public long LatestXRefOffset => _latestXRefOffsetField;
 
     private PdfVal? ResolveValue(PdfVal? v)
     {
@@ -618,34 +936,22 @@ public sealed class PdfIncrementalUpdater
 
     private Dictionary<string, PdfVal>? ResolveObjectDict(PdfVal? v) => ResolveValue(v)?.AsDict;
 
-    private static int FindLastOccurrence(byte[] haystack, byte[] needle)
+    private void LoadXRefChain(long startOffset, Dictionary<string, PdfVal> latestTrailer)
     {
-        for (int i = haystack.Length - needle.Length; i >= 0; i--)
-        {
-            if (haystack[i] != needle[0]) continue;
-            var ok = true;
-            for (int j = 1; j < needle.Length; j++) if (haystack[i + j] != needle[j]) { ok = false; break; }
-            if (ok) return i;
-        }
-        return -1;
-    }
-
-    private void LoadXRefChain(int startOffset, Dictionary<string, PdfVal> latestTrailer)
-    {
-        var visited = new HashSet<int>();
+        var visited = new HashSet<long>();
         var seenObjects = new HashSet<int>();
-        int? current = startOffset;
+        long? current = startOffset;
         var firstSection = true;
-        while (current is int off && off > 0 && off < _originalData.Length && !visited.Contains(off))
+        while (current is long off && off > 0 && off < _source.Length && !visited.Contains(off))
         {
             visited.Add(off);
-            var p = new PdfByteParser(_originalData, off);
+            var p = new PdfByteParser(_source, off);
             p.SkipWhitespace();
-            var isClassic = p.Position + 4 <= _originalData.Length &&
-                _originalData[p.Position] == 'x' && _originalData[p.Position + 1] == 'r' &&
-                _originalData[p.Position + 2] == 'e' && _originalData[p.Position + 3] == 'f';
+            var isClassic = p.Position + 4 <= _source.Length &&
+                _source.ReadByte(p.Position) == 'x' && _source.ReadByte(p.Position + 1) == 'r' &&
+                _source.ReadByte(p.Position + 2) == 'e' && _source.ReadByte(p.Position + 3) == 'f';
 
-            var directEntries = new Dictionary<int, (int Offset, int Gen)>();
+            var directEntries = new Dictionary<int, (long Offset, int Gen)>();
             var objStmEntries = new Dictionary<int, (int StmNum, int Index)>();
             var freeEntries = new Dictionary<int, int>();
             Dictionary<string, PdfVal> trailerDict;
@@ -661,11 +967,10 @@ public sealed class PdfIncrementalUpdater
             {
                 try
                 {
-                    var stmDirect = new Dictionary<int, (int Offset, int Gen)>();
+                    var stmDirect = new Dictionary<int, (long Offset, int Gen)>();
                     var stmObjStm = new Dictionary<int, (int StmNum, int Index)>();
                     var stmFree = new Dictionary<int, int>();
-                    ReadXRefStreamSection((int)xso, stmDirect, stmObjStm, stmFree);
-                    // 混合 xref 模式：/XRefStm 只补充主段中缺失（非在用）的条目，不覆盖主段已有的在用条目
+                    ReadXRefStreamSection(xso, stmDirect, stmObjStm, stmFree);
                     foreach (var kv in stmDirect)
                     {
                         if (!directEntries.ContainsKey(kv.Key) && !objStmEntries.ContainsKey(kv.Key))
@@ -701,8 +1006,15 @@ public sealed class PdfIncrementalUpdater
                 LatestXRefIsStream = !isClassic;
                 firstSection = false;
             }
+            else
+            {
+                foreach (var key in new[] { "Root", "Info", "ID", "Encrypt" })
+                {
+                    if (!latestTrailer.ContainsKey(key) && trailerDict.TryGetValue(key, out var tv))
+                        latestTrailer[key] = tv;
+                }
+            }
 
-            // 按新段优先记录 seenObjects（含 type 0/1/2），防止旧 /Prev 或 ObjStm 扫描复活已释放对象或覆盖 ObjStm 条目
             foreach (var kv in directEntries)
             {
                 if (seenObjects.Add(kv.Key)) _objectOffsets[kv.Key] = kv.Value;
@@ -716,7 +1028,7 @@ public sealed class PdfIncrementalUpdater
                 if (seenObjects.Add(kv.Key)) _objectOffsets[kv.Key] = (0, kv.Value);
             }
 
-            current = trailerDict.TryGetValue("Prev", out var pv) && pv.AsInt.HasValue ? (int)pv.AsInt.Value : (int?)null;
+            current = trailerDict.TryGetValue("Prev", out var pv) && pv.AsInt.HasValue ? pv.AsInt.Value : (long?)null;
         }
 
         ExpandUnresolvedObjectStreams(seenObjects);
@@ -734,16 +1046,16 @@ public sealed class PdfIncrementalUpdater
     }
 
     private Dictionary<string, PdfVal> ReadClassicXRefSection(
-        int offset,
-        Dictionary<int, (int Offset, int Gen)> directEntries,
+        long offset,
+        Dictionary<int, (long Offset, int Gen)> directEntries,
         Dictionary<int, int> freeEntries)
     {
-        var p = new PdfByteParser(_originalData, offset + 4);
+        var p = new PdfByteParser(_source, offset + 4);
         while (true)
         {
             p.SkipWhitespace();
-            if (p.Position >= _originalData.Length) break;
-            if (p.Position + 7 <= _originalData.Length && Encoding.ASCII.GetString(_originalData, p.Position, 7) == "trailer")
+            if (p.Position >= _source.Length) break;
+            if (p.Position + 7 <= _source.Length && Encoding.ASCII.GetString(_source.ReadBytes(p.Position, 7)) == "trailer")
             {
                 p.Position += 7;
                 return p.ParseValue()?.AsDict ?? new Dictionary<string, PdfVal>(StringComparer.Ordinal);
@@ -759,10 +1071,15 @@ public sealed class PdfIncrementalUpdater
                 p.SkipWhitespace();
                 var num = firstObj + i;
                 var lineStart = p.Position;
-                while (p.Position < _originalData.Length && _originalData[p.Position] != '\n' && _originalData[p.Position] != '\r') p.Position++;
-                var line = Encoding.ASCII.GetString(_originalData, lineStart, p.Position - lineStart);
+                while (p.Position < _source.Length)
+                {
+                    var b = _source.ReadByte(p.Position);
+                    if (b == '\n' || b == '\r') break;
+                    p.Position++;
+                }
+                var line = Encoding.ASCII.GetString(_source.ReadBytes(lineStart, p.Position - lineStart));
                 var parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length >= 3 && int.TryParse(parts[0], out var o) && int.TryParse(parts[1], out var g))
+                if (parts.Length >= 3 && long.TryParse(parts[0], out var o) && int.TryParse(parts[1], out var g))
                 {
                     if (parts[2].StartsWith("n"))
                     {
@@ -775,28 +1092,31 @@ public sealed class PdfIncrementalUpdater
                         directEntries.Remove(num);
                     }
                 }
-                if (p.Position < _originalData.Length && _originalData[p.Position] == 0x0D) p.Position++;
-                if (p.Position < _originalData.Length && _originalData[p.Position] == 0x0A) p.Position++;
+                if (p.Position < _source.Length && _source.ReadByte(p.Position) == 0x0D) p.Position++;
+                if (p.Position < _source.Length && _source.ReadByte(p.Position) == 0x0A) p.Position++;
             }
         }
         throw new InvalidDataException("xref 未找到 trailer");
     }
 
     private Dictionary<string, PdfVal> ReadXRefStreamSection(
-        int offset,
-        Dictionary<int, (int Offset, int Gen)> directEntries,
+        long offset,
+        Dictionary<int, (long Offset, int Gen)> directEntries,
         Dictionary<int, (int StmNum, int Index)> objStmEntries,
         Dictionary<int, int> freeEntries)
     {
         var obj = ParseIndirectObjectAt(offset);
-        if (obj?.Kind != PdfVal.ValKind.Stream || obj.DictValue == null || obj.StreamData == null)
+        if (obj == null || !obj.IsStream || obj.DictValue == null)
             throw new InvalidDataException("xref stream 对象解析失败");
         var dict = obj.DictValue;
-        var decoded = DecodeStreamData(dict, obj.StreamData);
+        var rawStream = obj.Kind == PdfVal.ValKind.StreamSlice
+            ? _source.ReadBytes(obj.StreamFileOffset, obj.StreamFileLength)
+            : (obj.StreamData ?? Array.Empty<byte>());
+        var decoded = DecodeStreamData(dict, rawStream);
         if (decoded == null)
         {
             if (dict.ContainsKey("Filter")) throw new InvalidDataException("xref stream 解码失败（不支持或损坏的压缩过滤器）");
-            decoded = obj.StreamData;
+            decoded = rawStream;
         }
         var b = decoded;
         var wArr = ResolvedArray(dict.GetValueOrDefault("W"))?.Select(x => (int)(ResolveValue(x)?.AsInt ?? 0)).ToList();
@@ -809,14 +1129,14 @@ public sealed class PdfIncrementalUpdater
 
         var w0 = wArr[0]; var w1 = wArr[1]; var w2 = wArr[2];
         var pos = 0;
-        int ReadField(int width, int defaultVal)
+        long ReadField64(int width, long defaultVal)
         {
             if (width <= 0) return defaultVal;
             if (pos + width > b.Length) { pos = b.Length; return 0; }
-            var v = 0;
+            ulong v = 0;
             for (int i = 0; i < width; i++) v = (v << 8) | b[pos + i];
             pos += width;
-            return v;
+            return (long)v;
         }
 
         var i = 0;
@@ -829,9 +1149,9 @@ public sealed class PdfIncrementalUpdater
             for (int k = 0; k < count; k++)
             {
                 var num = startObj + k;
-                var type = ReadField(w0, 1);
-                var f2 = ReadField(w1, 0);
-                var f3 = ReadField(w2, 0);
+                var type = (int)ReadField64(w0, 1);
+                var f2 = ReadField64(w1, 0);
+                var f3 = (int)ReadField64(w2, 0);
                 if (type == 0)
                 {
                     freeEntries[num] = f3;
@@ -846,7 +1166,7 @@ public sealed class PdfIncrementalUpdater
                 }
                 else if (type == 2)
                 {
-                    objStmEntries[num] = (f2, f3);
+                    objStmEntries[num] = ((int)f2, f3);
                     freeEntries.Remove(num);
                     directEntries.Remove(num);
                 }
@@ -1021,9 +1341,14 @@ public sealed class PdfIncrementalUpdater
     private Dictionary<int, PdfVal>? LoadObjectStream(int stmNum)
     {
         if (_expandedObjectStreams.TryGetValue(stmNum, out var cached)) return cached;
-        if (RawDirectObject(stmNum) is not { Kind: PdfVal.ValKind.Stream, DictValue: { } dict, StreamData: { } data }) return null;
-        var raw = DecodeStreamData(dict, data);
+        var obj = RawDirectObject(stmNum);
+        if (obj == null || !obj.IsStream || obj.DictValue == null) return null;
+        var rawBytes = obj.Kind == PdfVal.ValKind.StreamSlice
+            ? _source.ReadBytes(obj.StreamFileOffset, obj.StreamFileLength)
+            : (obj.StreamData ?? Array.Empty<byte>());
+        var raw = DecodeStreamData(obj.DictValue, rawBytes);
         if (raw == null) return null;
+        var dict = obj.DictValue;
         if (!dict.TryGetValue("N", out var nv) || !nv.AsInt.HasValue || !dict.TryGetValue("First", out var fv) || !fv.AsInt.HasValue) return null;
         var n = (int)nv.AsInt.Value;
         var first = (int)fv.AsInt.Value;
@@ -1040,7 +1365,7 @@ public sealed class PdfIncrementalUpdater
             var start = first + nums[idx * 2 + 1];
             var end = idx + 1 < n ? first + nums[(idx + 1) * 2 + 1] : raw.Length;
             if (start < first || end < start || end > raw.Length) continue;
-            var parser = new PdfByteParser(raw[(start)..end], 0, ResolveLengthFromRawObject);
+            var parser = new PdfByteParser(raw[(start)..end], 0, n2 => (int?)ResolveLengthFromRawObject(n2));
             var val = parser.ParseValue();
             if (val != null) result[objNum] = val;
         }
@@ -1048,21 +1373,20 @@ public sealed class PdfIncrementalUpdater
         return result;
     }
 
-    private int? ResolveLengthFromRawObject(int objNum)
+    private long? ResolveLengthFromRawObject(int objNum)
     {
-        // 只读原始字节，不读增量缓存，并用 _resolvingLengthObjs 防止畸形 PDF 自引用递归
         if (!_resolvingLengthObjs.Add(objNum)) return null;
         try
         {
             if (_objectOffsets.TryGetValue(objNum, out var entry) && entry.Offset > 0)
             {
                 var obj = ParseIndirectObjectAt(entry.Offset);
-                if (obj?.AsInt is long l) return (int)l;
+                if (obj?.AsInt is long l) return l;
             }
             if (_objStmLocations.TryGetValue(objNum, out var loc))
             {
                 var stm = LoadObjectStream(loc.StmNum);
-                if (stm != null && stm.TryGetValue(objNum, out var val) && val.AsInt is long l2) return (int)l2;
+                if (stm != null && stm.TryGetValue(objNum, out var val) && val.AsInt is long l2) return l2;
             }
             return null;
         }
@@ -1078,7 +1402,6 @@ public sealed class PdfIncrementalUpdater
         foreach (var kv in directEntries)
         {
             var num = kv.Key;
-            // 仅解析对象头与字典（不拷贝流载荷），避免把 500MB 视频/图像流拷入内存
             var headerObj = ParseIndirectObjectHeaderAt(kv.Value.Offset);
             if (headerObj is { Kind: PdfVal.ValKind.Stream, DictValue: { } dict } &&
                 ((dict.TryGetValue("Type", out var t) && t.AsName == "ObjStm") ||
@@ -1100,28 +1423,28 @@ public sealed class PdfIncrementalUpdater
         }
     }
 
-    private PdfVal? ParseIndirectObjectAt(int offset)
+    private PdfVal? ParseIndirectObjectAt(long offset)
     {
-        if (offset < 0 || offset >= _originalData.Length) return null;
-        var p = new PdfByteParser(_originalData, offset, ResolveLengthFromRawObject);
+        if (offset < 0 || offset >= _source.Length) return null;
+        var p = new PdfByteParser(_source, offset, ResolveLengthFromRawObject);
         p.SkipWhitespace();
         if (p.ParseValue()?.AsInt == null) return null;
         if (p.ParseValue()?.AsInt == null) return null;
         p.SkipWhitespace();
-        if (p.Position + 3 > _originalData.Length || _originalData[p.Position] != 'o' || _originalData[p.Position + 1] != 'b' || _originalData[p.Position + 2] != 'j') return null;
+        if (p.Position + 3 > _source.Length || _source.ReadByte(p.Position) != 'o' || _source.ReadByte(p.Position + 1) != 'b' || _source.ReadByte(p.Position + 2) != 'j') return null;
         p.Position += 3;
         return p.ParseValue();
     }
 
-    private PdfVal? ParseIndirectObjectHeaderAt(int offset)
+    private PdfVal? ParseIndirectObjectHeaderAt(long offset)
     {
-        if (offset < 0 || offset >= _originalData.Length) return null;
-        var p = new PdfByteParser(_originalData, offset, ResolveLengthFromRawObject, skipStreamPayload: true);
+        if (offset < 0 || offset >= _source.Length) return null;
+        var p = new PdfByteParser(_source, offset, ResolveLengthFromRawObject, skipStreamPayload: true);
         p.SkipWhitespace();
         if (p.ParseValue()?.AsInt == null) return null;
         if (p.ParseValue()?.AsInt == null) return null;
         p.SkipWhitespace();
-        if (p.Position + 3 > _originalData.Length || _originalData[p.Position] != 'o' || _originalData[p.Position + 1] != 'b' || _originalData[p.Position + 2] != 'j') return null;
+        if (p.Position + 3 > _source.Length || _source.ReadByte(p.Position) != 'o' || _source.ReadByte(p.Position + 1) != 'b' || _source.ReadByte(p.Position + 2) != 'j') return null;
         p.Position += 3;
         return p.ParseValue();
     }
@@ -1150,11 +1473,68 @@ public sealed class PdfIncrementalUpdater
         return cur;
     }
 
+    public long? StreamByteLength(int number)
+    {
+        var obj = Object(number);
+        if (obj == null || !obj.IsStream) return null;
+        var sizeInParams = ResolvedDict(obj.DictValue?.GetValueOrDefault("Params"))?.GetValueOrDefault("Size")?.AsInt;
+        if (sizeInParams.HasValue) return sizeInParams.Value;
+        return obj.Kind switch
+        {
+            PdfVal.ValKind.StreamSlice => obj.StreamFileLength,
+            PdfVal.ValKind.FileStream when obj.StreamFilePath != null && File.Exists(obj.StreamFilePath) => new FileInfo(obj.StreamFilePath).Length,
+            PdfVal.ValKind.Stream => obj.StreamData?.LongLength ?? 0L,
+            _ => null
+        };
+    }
+
     public byte[]? DecodedStreamBytes(int number)
     {
         var obj = Object(number);
-        if (obj?.Kind != PdfVal.ValKind.Stream || obj.DictValue == null || obj.StreamData == null) return null;
-        return DecodeStreamData(obj.DictValue, obj.StreamData) ?? obj.StreamData;
+        if (obj == null || !obj.IsStream || obj.DictValue == null) return null;
+        byte[] raw;
+        if (obj.Kind == PdfVal.ValKind.StreamSlice)
+            raw = _source.ReadBytes(obj.StreamFileOffset, obj.StreamFileLength);
+        else if (obj.Kind == PdfVal.ValKind.FileStream && obj.StreamFilePath != null)
+            raw = File.ReadAllBytes(obj.StreamFilePath);
+        else if (obj.StreamData != null)
+            raw = obj.StreamData;
+        else
+            return null;
+        return DecodeStreamData(obj.DictValue, raw) ?? raw;
+    }
+
+    /// <summary>流式导出解码后的流对象到目标 Stream（无 Filter 大视频零内存峰值，支持任意 GB 级视频）。</summary>
+    public bool CopyDecodedStreamTo(int number, Stream output)
+    {
+        var obj = Object(number);
+        if (obj == null || !obj.IsStream || obj.DictValue == null) return false;
+        if (obj.Kind == PdfVal.ValKind.StreamSlice)
+        {
+            var hasFilter = obj.DictValue.TryGetValue("Filter", out var rf) && ResolveValue(rf) is { Kind: not PdfVal.ValKind.Null };
+            if (!hasFilter)
+            {
+                _source.CopyRangeTo(obj.StreamFileOffset, obj.StreamFileLength, output);
+                return true;
+            }
+            var decoded = DecodedStreamBytes(number);
+            if (decoded == null) return false;
+            output.Write(decoded, 0, decoded.Length);
+            return true;
+        }
+        if (obj.Kind == PdfVal.ValKind.FileStream && obj.StreamFilePath != null && File.Exists(obj.StreamFilePath))
+        {
+            using var fs = new FileStream(obj.StreamFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
+            fs.CopyTo(output, 4 * 1024 * 1024);
+            return true;
+        }
+        if (obj.StreamData != null)
+        {
+            var data = DecodeStreamData(obj.DictValue, obj.StreamData) ?? obj.StreamData;
+            output.Write(data, 0, data.Length);
+            return true;
+        }
+        return false;
     }
 
     public Dictionary<string, PdfVal>? ResolvedDict(PdfVal? value)
@@ -1280,133 +1660,137 @@ public sealed class PdfIncrementalUpdater
 
     public byte[] WriteIncremental(string outputPath, string? newVersion = null)
     {
-        using var ms = new MemoryStream();
-        ms.Write(_originalData, 0, _originalData.Length);
-        if (_originalData.Length == 0 || (_originalData[^1] != (byte)'\n' && _originalData[^1] != (byte)'\r'))
-            ms.WriteByte((byte)'\n');
-
-        var toWrite = new Dictionary<int, PdfVal>(_newObjects);
-        foreach (var kv in _modifiedObjects) toWrite[kv.Key] = kv.Value;
-
-        if (!string.IsNullOrWhiteSpace(newVersion))
-        {
-            var cat = new Dictionary<string, PdfVal>(ResolvedObject(RootRef.Number)?.AsDict ?? new Dictionary<string, PdfVal>(StringComparer.Ordinal), StringComparer.Ordinal);
-            cat["Version"] = PdfVal.Name(newVersion!);
-            toWrite[RootRef.Number] = PdfVal.Dict(cat);
-        }
-
-        var allOffsets = new Dictionary<int, (int Offset, int Gen)>();
-        foreach (var kv in toWrite.OrderBy(k => k.Key))
-        {
-            var gen = _objectOffsets.TryGetValue(kv.Key, out var origEntry) && origEntry.Offset > 0
-                ? Math.Clamp(origEntry.Gen, 0, 65535)
-                : 0;
-            allOffsets[kv.Key] = ((int)ms.Position, gen);
-            var header = Encoding.ASCII.GetBytes($"{kv.Key} {gen} obj\n");
-            ms.Write(header, 0, header.Length);
-            var body = PdfValueSerializer.SerializeObjectBytes(kv.Value);
-            ms.Write(body, 0, body.Length);
-            var footer = Encoding.ASCII.GetBytes("\nendobj\n");
-            ms.Write(footer, 0, footer.Length);
-        }
-
-        var maxObjNum = Math.Max(_nextObjectNumber - 1, allOffsets.Keys.DefaultIfEmpty(0).Max());
-        Size = Math.Max(Size, maxObjNum + 1);
-        var prevXRef = PrevXRefOffset;
-        var xrefOffset = (int)ms.Position;
-
-        var trailerDict = new Dictionary<string, PdfVal>(StringComparer.Ordinal)
-        {
-            ["Size"] = PdfVal.Int(Size),
-            ["Root"] = PdfVal.Ref(RootRef.Number, RootRef.Generation),
-            ["Prev"] = PdfVal.Int(prevXRef)
-        };
-        if (InfoRef.HasValue) trailerDict["Info"] = PdfVal.Ref(InfoRef.Value.Number, InfoRef.Value.Generation);
-        if (TrailerExtras.TryGetValue("ID", out var idV)) trailerDict["ID"] = idV;
-
-        if (LatestXRefIsStream)
-        {
-            var offsetsMap = new Dictionary<int, (int Offset, int Gen)>(allOffsets);
-            var xobjNum = _nextObjectNumber++;
-            offsetsMap[xobjNum] = (xrefOffset, 0);
-            Size = Math.Max(Size, xobjNum + 1);
-            trailerDict["Size"] = PdfVal.Int(Size);
-            trailerDict["Type"] = PdfVal.Name("XRef");
-
-            var idxArr = new List<PdfVal>();
-            var pairs = new List<(int Num, int Offset, int Gen)>();
-            var allN = offsetsMap.Keys.OrderBy(x => x).ToList();
-            var i = 0;
-            while (i < allN.Count)
-            {
-                var start = allN[i];
-                var end = start;
-                while (i + 1 < allN.Count && allN[i + 1] == end + 1) { i++; end = allN[i]; }
-                idxArr.Add(PdfVal.Int(start));
-                idxArr.Add(PdfVal.Int(end - start + 1));
-                for (int n = start; n <= end; n++)
-                {
-                    var entry = offsetsMap[n];
-                    pairs.Add((n, entry.Offset, entry.Gen));
-                }
-                i++;
-            }
-            using var ps = new MemoryStream();
-            foreach (var (_, offVal, genVal) in pairs)
-            {
-                var off = (uint)offVal;
-                var gen = (ushort)Math.Clamp(genVal, 0, 65535);
-                ps.WriteByte(0x01);
-                ps.WriteByte((byte)((off >> 24) & 0xFF));
-                ps.WriteByte((byte)((off >> 16) & 0xFF));
-                ps.WriteByte((byte)((off >> 8) & 0xFF));
-                ps.WriteByte((byte)(off & 0xFF));
-                ps.WriteByte((byte)((gen >> 8) & 0xFF));
-                ps.WriteByte((byte)(gen & 0xFF));
-            }
-            trailerDict["Index"] = PdfVal.Arr(idxArr);
-            trailerDict["W"] = PdfVal.Arr(new[] { PdfVal.Int(1), PdfVal.Int(4), PdfVal.Int(2) });
-
-            WriteAscii(ms, $"{xobjNum} 0 obj\n");
-            var sbytes = PdfValueSerializer.SerializeObjectBytes(PdfVal.Stream(trailerDict, ps.ToArray(), compress: true));
-            ms.Write(sbytes, 0, sbytes.Length);
-            WriteAscii(ms, $"\nendobj\nstartxref\n{xrefOffset}\n%%EOF\n");
-        }
-        else
-        {
-            var sb = new StringBuilder("xref\n");
-            var nums = allOffsets.Keys.OrderBy(x => x).ToList();
-            if (nums.Count > 0)
-            {
-                var i = 0;
-                while (i < nums.Count)
-                {
-                    var start = nums[i];
-                    var end = start;
-                    while (i + 1 < nums.Count && nums[i + 1] == end + 1) { i++; end = nums[i]; }
-                    sb.Append($"{start} {end - start + 1}\n");
-                    for (int n = start; n <= end; n++)
-                    {
-                        var entry = allOffsets[n];
-                        sb.Append($"{entry.Offset:D10} {entry.Gen:D5} n \n");
-                    }
-                    i++;
-                }
-            }
-            WriteAscii(ms, sb.ToString());
-            WriteAscii(ms, "trailer\n");
-            WriteAscii(ms, PdfValueSerializer.Serialize(PdfVal.Dict(trailerDict)));
-            WriteAscii(ms, $"\nstartxref\n{xrefOffset}\n%%EOF\n");
-        }
-
-        var result = ms.ToArray();
         var dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         var tmp = outputPath + ".gerbee-tmp-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".pdf";
         try
         {
-            File.WriteAllBytes(tmp, result);
+            using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+            {
+                _source.CopyRangeTo(0, _source.Length, fs);
+                if (_source.Length == 0 || (_source.ReadByte(_source.Length - 1) != (byte)'\n' && _source.ReadByte(_source.Length - 1) != (byte)'\r'))
+                    fs.WriteByte((byte)'\n');
+
+                var toWrite = new Dictionary<int, PdfVal>(_newObjects);
+                foreach (var kv in _modifiedObjects) toWrite[kv.Key] = kv.Value;
+
+                if (!string.IsNullOrWhiteSpace(newVersion))
+                {
+                    var cat = new Dictionary<string, PdfVal>(ResolvedObject(RootRef.Number)?.AsDict ?? new Dictionary<string, PdfVal>(StringComparer.Ordinal), StringComparer.Ordinal);
+                    cat["Version"] = PdfVal.Name(newVersion!);
+                    toWrite[RootRef.Number] = PdfVal.Dict(cat);
+                }
+
+                var allOffsets = new Dictionary<int, (long Offset, int Gen)>();
+                foreach (var kv in toWrite.OrderBy(k => k.Key))
+                {
+                    var gen = _objectOffsets.TryGetValue(kv.Key, out var origEntry) && origEntry.Offset > 0
+                        ? Math.Clamp(origEntry.Gen, 0, 65535)
+                        : 0;
+                    allOffsets[kv.Key] = (fs.Position, gen);
+                    WriteAscii(fs, $"{kv.Key} {gen} obj\n");
+                    PdfValueSerializer.WriteObjectToStream(kv.Value, fs, _source);
+                    WriteAscii(fs, "\nendobj\n");
+                }
+
+                var maxObjNum = Math.Max(_nextObjectNumber - 1, allOffsets.Keys.DefaultIfEmpty(0).Max());
+                Size = Math.Max(Size, maxObjNum + 1);
+                var prevXRef = PrevXRefOffset;
+                var xrefOffset = fs.Position;
+
+                var trailerDict = new Dictionary<string, PdfVal>(StringComparer.Ordinal)
+                {
+                    ["Size"] = PdfVal.Int(Size),
+                    ["Root"] = PdfVal.Ref(RootRef.Number, RootRef.Generation),
+                    ["Prev"] = PdfVal.Int(prevXRef)
+                };
+                if (InfoRef.HasValue) trailerDict["Info"] = PdfVal.Ref(InfoRef.Value.Number, InfoRef.Value.Generation);
+                if (TrailerExtras.TryGetValue("ID", out var idV)) trailerDict["ID"] = idV;
+
+                var maxAnyOffset = Math.Max(xrefOffset, allOffsets.Values.Select(x => x.Offset).DefaultIfEmpty(0L).Max());
+                var mustUseXRefStream = LatestXRefIsStream || maxAnyOffset > 9_999_999_999L;
+
+                if (mustUseXRefStream)
+                {
+                    var offsetsMap = new Dictionary<int, (long Offset, int Gen)>(allOffsets);
+                    var xobjNum = _nextObjectNumber++;
+                    offsetsMap[xobjNum] = (xrefOffset, 0);
+                    Size = Math.Max(Size, xobjNum + 1);
+                    trailerDict["Size"] = PdfVal.Int(Size);
+                    trailerDict["Type"] = PdfVal.Name("XRef");
+
+                    var idxArr = new List<PdfVal>();
+                    var pairs = new List<(int Num, long Offset, int Gen)>();
+                    var allN = offsetsMap.Keys.OrderBy(x => x).ToList();
+                    var i = 0;
+                    while (i < allN.Count)
+                    {
+                        var start = allN[i];
+                        var end = start;
+                        while (i + 1 < allN.Count && allN[i + 1] == end + 1) { i++; end = allN[i]; }
+                        idxArr.Add(PdfVal.Int(start));
+                        idxArr.Add(PdfVal.Int(end - start + 1));
+                        for (int n = start; n <= end; n++)
+                        {
+                            var entry = offsetsMap[n];
+                            pairs.Add((n, entry.Offset, entry.Gen));
+                        }
+                        i++;
+                    }
+                    var maxOffVal = pairs.Count > 0 ? pairs.Max(x => x.Offset) : 0L;
+                    var wOffset = maxOffVal > uint.MaxValue ? 8 : 4;
+                    using var ps = new MemoryStream();
+                    foreach (var (_, offVal, genVal) in pairs)
+                    {
+                        var u64 = (ulong)Math.Max(0L, offVal);
+                        var gen = (ushort)Math.Clamp(genVal, 0, 65535);
+                        ps.WriteByte(0x01);
+                        for (int shift = (wOffset - 1) * 8; shift >= 0; shift -= 8)
+                            ps.WriteByte((byte)((u64 >> shift) & 0xFF));
+                        ps.WriteByte((byte)((gen >> 8) & 0xFF));
+                        ps.WriteByte((byte)(gen & 0xFF));
+                    }
+                    trailerDict["Index"] = PdfVal.Arr(idxArr);
+                    trailerDict["W"] = PdfVal.Arr(new[] { PdfVal.Int(1), PdfVal.Int(wOffset), PdfVal.Int(2) });
+
+                    WriteAscii(fs, $"{xobjNum} 0 obj\n");
+                    var sbytes = PdfValueSerializer.SerializeObjectBytes(PdfVal.Stream(trailerDict, ps.ToArray(), compress: true));
+                    fs.Write(sbytes, 0, sbytes.Length);
+                    WriteAscii(fs, $"\nendobj\nstartxref\n{xrefOffset}\n%%EOF\n");
+                }
+                else
+                {
+                    var sb = new StringBuilder("xref\n");
+                    var nums = allOffsets.Keys.OrderBy(x => x).ToList();
+                    if (nums.Count > 0)
+                    {
+                        var i = 0;
+                        while (i < nums.Count)
+                        {
+                            var start = nums[i];
+                            var end = start;
+                            while (i + 1 < nums.Count && nums[i + 1] == end + 1) { i++; end = nums[i]; }
+                            sb.Append($"{start} {end - start + 1}\n");
+                            for (int n = start; n <= end; n++)
+                            {
+                                var entry = allOffsets[n];
+                                sb.Append($"{entry.Offset:D10} {entry.Gen:D5} n \n");
+                            }
+                            i++;
+                        }
+                    }
+                    WriteAscii(fs, sb.ToString());
+                    WriteAscii(fs, "trailer\n");
+                    WriteAscii(fs, PdfValueSerializer.Serialize(PdfVal.Dict(trailerDict)));
+                    WriteAscii(fs, $"\nstartxref\n{xrefOffset}\n%%EOF\n");
+                }
+            }
             File.Move(tmp, outputPath, overwrite: true);
+            if (!_source.IsFileBacked && new FileInfo(outputPath).Length <= 64L * 1024 * 1024)
+            {
+                return File.ReadAllBytes(outputPath);
+            }
+            return Array.Empty<byte>();
         }
         finally
         {
@@ -1415,7 +1799,6 @@ public sealed class PdfIncrementalUpdater
                 try { File.Delete(tmp); } catch { }
             }
         }
-        return result;
     }
 
     private static void WriteAscii(Stream s, string text)

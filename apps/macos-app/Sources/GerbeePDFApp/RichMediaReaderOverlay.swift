@@ -7,11 +7,10 @@ import PDFCoreKit
 import AVFoundation
 
 /// 阅读态富媒体交互层：
-/// 在非富媒体编辑模式下，叠放在 `PDFView` 上方的一层透明 NSView。
-/// 仅在视频/音频/3D 富媒体对象右上角放置一枚小巧的「▶」胶囊按钮（不铺满对象区域，因此 100% 不干扰文字选择、复制和批注），
-/// 点击后在该富媒体对象位置原位弹出播放器；3D 模型可点击提取/查看。
-/// 用户自建的富媒体按钮（/Widget）由 PDFView 原生显示 `/AP` 外观，本层在按钮区域提供点击热区以执行 GerbeePDF 动作，
-/// 且仅当按钮在 GerbeePDF 管理列表内时启用，避免影响原有表单按钮。
+/// - 去掉右上角独立小播放角标，改为**点击视频/音频中间蓝色播放按钮或卡片区域即可原位播放**；
+/// - 仅在富媒体对象 rect 范围内拦截鼠标事件，页面其余区域的文字选择、复制和批注 100% 不受影响；
+/// - 若旧版 PDF 中的视频缺少 /AP 封面帧（posterJPEGData == nil），后台自动提取真实视频画面覆盖显示（不改动原 PDF）；
+/// - 播放暂停或结束时严格保持当前视频帧显示，绝不因定时刷新或短暂重排跳回封面。
 @MainActor
 final class RichMediaReaderOverlayView: NSView {
     private struct FileCacheKey: Equatable {
@@ -28,8 +27,10 @@ final class RichMediaReaderOverlayView: NSView {
     private var allDocumentObjects: [RichMediaObject] = []
     private var visibleObjects: [RichMediaObject] = []
     private var refreshTimer: Timer?
-    private var badgeFrames: [(obj: RichMediaObject, frame: CGRect)] = []
+    private var objectFrames: [(obj: RichMediaObject, frame: CGRect)] = []
     private var cachedFramesByObjID: [String: CGRect] = [:]
+    private var fallbackPosters: [String: NSImage] = [:]
+    private var posterExtractionStarted = Set<String>()
     private var hoveredObjectID: String?
 
     private var inlinePlayerContainer: NSView?
@@ -62,7 +63,7 @@ final class RichMediaReaderOverlayView: NSView {
         layer?.backgroundColor = NSColor.clear.cgColor
         let tracking = NSTrackingArea(
             rect: .zero,
-            options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited],
+            options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited, .cursorUpdate],
             owner: self,
             userInfo: nil
         )
@@ -83,7 +84,6 @@ final class RichMediaReaderOverlayView: NSView {
         }
     }
 
-    /// 绑定当前视图与文档状态，注册按钮播放请求与滚动/缩放通知。
     func bind(pdfView: PDFView, state: AppState) {
         self.pdfView = pdfView
         self.state = state
@@ -124,7 +124,6 @@ final class RichMediaReaderOverlayView: NSView {
         }
     }
 
-    /// 在视图卸载 / 替换时显式释放定时器、监听与本层托管的播放器（绝不误杀其他窗口播放器）。
     func teardown() {
         refreshTimer?.invalidate()
         refreshTimer = nil
@@ -148,7 +147,9 @@ final class RichMediaReaderOverlayView: NSView {
         guard let state, !state.isRichMediaMode, !state.isTextEditMode, !state.isSelectionMode else { return }
         switch cmd.action {
         case .playMedia, .pauseMedia:
-            showPlayerOverlay(for: cmd.target)
+            if inlinePlayerObjectID != cmd.target.id || inlinePlayerContainer == nil {
+                showPlayerOverlay(for: cmd.target)
+            }
         case .stopMedia:
             if inlinePlayerObjectID == cmd.target.id {
                 stopInlinePlayer()
@@ -159,10 +160,8 @@ final class RichMediaReaderOverlayView: NSView {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        // point 位于 superview 坐标系；先转换到 self（flipped，左上原点）
         let local = convert(point, from: superview)
 
-        // 若正在显示原位播放器（直接作为 self 子视图托管，坐标系与 self 严格一致），让播放器接收事件
         if let container = inlinePlayerContainer, !container.isHidden, container.frame.contains(local) {
             return container.hitTest(local) ?? container
         }
@@ -175,48 +174,51 @@ final class RichMediaReaderOverlayView: NSView {
             return nil
         }
 
-        for entry in badgeFrames {
-            if entry.frame.width > 0 && entry.frame.height > 0 && entry.frame.insetBy(dx: -3, dy: -3).contains(local) {
-                return self
-            }
-            if entry.obj.kind == .button,
-               let btnFrame = buttonFrameOnOverlay(for: entry.obj)?.insetBy(dx: -2, dy: -2),
-               btnFrame.contains(local) {
+        for entry in objectFrames {
+            if entry.frame.width > 0 && entry.frame.height > 0 && entry.frame.contains(local) {
                 return self
             }
         }
         return nil
     }
 
-    private func buttonFrameOnOverlay(for obj: RichMediaObject) -> CGRect? {
-        cachedFramesByObjID[obj.id]
-    }
-
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        let hover = badgeFrames.first(where: {
-            $0.frame.width > 0 && $0.frame.height > 0 && $0.frame.insetBy(dx: -2, dy: -2).contains(p)
-        })?.obj.id
+        let hover = objectFrames.first(where: { $0.frame.contains(p) })?.obj.id
         if hover != hoveredObjectID {
             hoveredObjectID = hover
+            if hover != nil {
+                NSCursor.pointingHand.set()
+            } else {
+                NSCursor.arrow.set()
+            }
             needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredObjectID != nil {
+            hoveredObjectID = nil
+            NSCursor.arrow.set()
+            needsDisplay = true
+        }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if objectFrames.contains(where: { $0.frame.contains(p) }) {
+            NSCursor.pointingHand.set()
+        } else {
+            NSCursor.arrow.set()
         }
     }
 
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         guard let state = state else { return }
-        for entry in badgeFrames {
-            if entry.frame.width > 0 && entry.frame.height > 0 && entry.frame.insetBy(dx: -4, dy: -4).contains(p) {
+        for entry in objectFrames {
+            if entry.frame.contains(p) {
                 triggerObject(obj: entry.obj, state: state)
-                return
-            }
-            if entry.obj.kind == .button,
-               let bf = buttonFrameOnOverlay(for: entry.obj)?.insetBy(dx: -2, dy: -2),
-               bf.contains(p) {
-                if let msg = RichMediaPlayerController.shared.performButtonAction(entry.obj, state: state) {
-                    state.showToast(msg)
-                }
                 return
             }
         }
@@ -226,7 +228,7 @@ final class RichMediaReaderOverlayView: NSView {
         switch obj.kind {
         case .video, .sound:
             if inlinePlayerObjectID == obj.id && inlinePlayerContainer != nil {
-                stopInlinePlayer()
+                RichMediaPlayerController.shared.togglePlayPause()
             } else {
                 startInlinePlayer(for: obj, state: state)
             }
@@ -295,10 +297,14 @@ final class RichMediaReaderOverlayView: NSView {
         container.layer?.borderColor = NSColor.white.withAlphaComponent(0.3).cgColor
         container.layer?.borderWidth = 1
 
-        let hosting = NSHostingView(rootView: RichMediaPlayerView(
+        let title = obj.title.isEmpty ? (obj.fileName as NSString).lastPathComponent : obj.title
+        let hosting = NSHostingView(rootView: RichMediaInlinePlayerView(
             player: player,
+            title: title,
             isAudioOnly: obj.kind == .sound,
-            posterImage: nil
+            isFullscreenMode: false,
+            controller: RichMediaPlayerController.shared,
+            onClose: { [weak self] in self?.stopInlinePlayer() }
         ))
         hosting.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(hosting)
@@ -307,27 +313,6 @@ final class RichMediaReaderOverlayView: NSView {
             hosting.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             hosting.topAnchor.constraint(equalTo: container.topAnchor),
             hosting.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-        ])
-
-        // 右上角真实可点击关闭按钮（直接叠放在 AVPlayerView 上层并约束到右上角）
-        let closeBtn = NSButton()
-        closeBtn.translatesAutoresizingMaskIntoConstraints = false
-        closeBtn.bezelStyle = .circular
-        closeBtn.title = ""
-        closeBtn.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "关闭播放器")
-        closeBtn.contentTintColor = .white
-        closeBtn.isBordered = false
-        closeBtn.target = self
-        closeBtn.action = #selector(onCloseInlinePlayer)
-        closeBtn.wantsLayer = true
-        closeBtn.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
-        closeBtn.layer?.cornerRadius = 12
-        container.addSubview(closeBtn)
-        NSLayoutConstraint.activate([
-            closeBtn.widthAnchor.constraint(equalToConstant: 24),
-            closeBtn.heightAnchor.constraint(equalToConstant: 24),
-            closeBtn.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -6),
-            closeBtn.topAnchor.constraint(equalTo: container.topAnchor, constant: 6)
         ])
 
         addSubview(container)
@@ -340,11 +325,11 @@ final class RichMediaReaderOverlayView: NSView {
     private func inlineFrame(forOverlayRect overlayR: CGRect, isAudio: Bool) -> CGRect {
         var r = overlayR
         if isAudio {
-            r.size.width = max(220, r.width)
-            r.size.height = max(64, min(100, r.height))
+            r.size.width = max(320, r.width)
+            r.size.height = max(108, min(132, r.height))
         } else {
-            // 若视频框太小，适当放大浮层以便看清（居中在原对象位置，不超出可视区域）
-            let minW: CGFloat = 260, minH: CGFloat = 170
+            // 确保底部完整控制栏（进度条/播放暂停/快进快退/倍速/音量/全屏）不被裁切
+            let minW: CGFloat = 380, minH: CGFloat = 230
             if r.width < minW {
                 let dw = minW - r.width
                 r.origin.x -= dw / 2
@@ -356,17 +341,13 @@ final class RichMediaReaderOverlayView: NSView {
                 r.size.height = minH
             }
         }
-        let maxW = max(120, bounds.width - 16)
-        let maxH = max(64, bounds.height - 16)
+        let maxW = max(160, bounds.width - 16)
+        let maxH = max(100, bounds.height - 16)
         r.size.width = min(r.size.width, maxW)
         r.size.height = min(r.size.height, maxH)
         r.origin.x = max(8, min(bounds.width - r.width - 8, r.origin.x))
         r.origin.y = max(8, min(bounds.height - r.height - 8, r.origin.y))
         return r
-    }
-
-    @objc private func onCloseInlinePlayer() {
-        stopInlinePlayer()
     }
 
     private func detachInlinePlayerContainer() {
@@ -396,13 +377,13 @@ final class RichMediaReaderOverlayView: NSView {
               !state.needsPassword,
               !state.isTextEditMode,
               !state.isSelectionMode else {
-            if !badgeFrames.isEmpty || !visibleObjects.isEmpty {
-                badgeFrames = []
+            if !objectFrames.isEmpty || !visibleObjects.isEmpty {
+                objectFrames = []
                 visibleObjects = []
                 cachedFramesByObjID.removeAll()
                 needsDisplay = true
             }
-            if inlinePlayerObjectID != nil || inlinePlayerContainer != nil {
+            if (inlinePlayerObjectID != nil || inlinePlayerContainer != nil) && !RichMediaPlayerController.shared.isFullscreen {
                 stopInlinePlayer()
             }
             return
@@ -422,6 +403,8 @@ final class RichMediaReaderOverlayView: NSView {
 
         if loadedCacheKey != cacheKey {
             loadedCacheKey = cacheKey
+            fallbackPosters.removeAll()
+            posterExtractionStarted.removeAll()
             loadGeneration += 1
             let gen = loadGeneration
             let pw = state.currentPassword
@@ -432,6 +415,7 @@ final class RichMediaReaderOverlayView: NSView {
                 await MainActor.run { [weak self] in
                     guard let self, self.loadGeneration == gen else { return }
                     self.allDocumentObjects = list
+                    self.scheduleMissingVideoPosters(fileURL: fileURL, password: pw, generation: gen)
                     self.recomputeVisibleGeometry()
                 }
             }
@@ -439,6 +423,22 @@ final class RichMediaReaderOverlayView: NSView {
 
         recomputeVisibleGeometry()
         _ = pdfView
+    }
+
+    private func scheduleMissingVideoPosters(fileURL: URL, password: String?, generation: Int) {
+        for obj in allDocumentObjects where obj.kind == .video && obj.posterJPEGData == nil {
+            guard posterExtractionStarted.insert(obj.id).inserted else { continue }
+            Task.detached(priority: .background) { [weak self] in
+                guard let mediaURL = try? PDFRichMediaService.materializePlayableFile(for: obj, in: fileURL, password: password) else { return }
+                let info = PDFRichMediaService.videoPosterAndSuggestedSize(url: mediaURL)
+                guard let jpeg = info.jpeg, let img = NSImage(data: jpeg) else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, self.loadGeneration == generation else { return }
+                    self.fallbackPosters[obj.id] = img
+                    self.needsDisplay = true
+                }
+            }
+        }
     }
 
     private func recomputeVisibleGeometry() {
@@ -462,15 +462,18 @@ final class RichMediaReaderOverlayView: NSView {
 
         visibleObjects = allDocumentObjects.filter { visiblePageIndices.contains($0.pageIndex) }
 
-        // 同步原位播放器位置（随滚动/缩放跟随，若所在页滚出可视区则平滑关闭）
+        // 同步原位播放器位置（宽容边缘检测，避免暂停时因短暂重排/微小滚动误销毁回到封面！）
         if let container = inlinePlayerContainer, let activeObj = inlinePlayerObject {
-            if let page = doc.page(at: activeObj.pageIndex),
-               visiblePageIndices.contains(activeObj.pageIndex),
-               RichMediaPlayerController.shared.activeObjectID == activeObj.id {
+            if RichMediaPlayerController.shared.isFullscreen {
+                container.isHidden = true
+            } else if let page = doc.page(at: activeObj.pageIndex),
+                      RichMediaPlayerController.shared.activeObjectID == activeObj.id {
+                container.isHidden = false
                 let pdfR = PDFRichMediaService.pdfRect(fromDisplayRect: activeObj.rect, page: page)
                 let vR = pdfView.convert(pdfR, from: page)
                 let localR = convertRectFromPDFView(vR)
-                if localR.intersects(bounds) {
+                let expandedBounds = bounds.insetBy(dx: -80, dy: -160)
+                if localR.intersects(expandedBounds) {
                     let targetR = inlineFrame(forOverlayRect: localR, isAudio: activeObj.kind == .sound)
                     if container.frame != targetR {
                         container.frame = targetR
@@ -478,8 +481,8 @@ final class RichMediaReaderOverlayView: NSView {
                 } else {
                     stopInlinePlayer()
                 }
-            } else {
-                stopInlinePlayer()
+            } else if RichMediaPlayerController.shared.activeObjectID != activeObj.id {
+                detachInlinePlayerContainer()
             }
         }
 
@@ -492,22 +495,15 @@ final class RichMediaReaderOverlayView: NSView {
             let localR = convertRectFromPDFView(vR)
             guard localR.intersects(bounds) else { continue }
             newCached[obj.id] = localR
-            let badgeW: CGFloat = obj.kind == .button ? 0 : 30
-            let badgeH: CGFloat = 22
-            if badgeW > 0 {
-                let badgeFrame = CGRect(x: localR.maxX - badgeW - 4, y: localR.minY + 4, width: badgeW, height: badgeH)
-                frames.append((obj, badgeFrame))
-            } else {
-                frames.append((obj, .zero))
-            }
+            frames.append((obj, localR))
         }
 
-        let changed = frames.count != badgeFrames.count
-            || zip(frames, badgeFrames).contains { $0.0.id != $1.0.id || $0.1 != $1.1 }
+        let changed = frames.count != objectFrames.count
+            || zip(frames, objectFrames).contains { $0.0.id != $1.0.id || $0.1 != $1.1 }
             || newCached != cachedFramesByObjID
 
         cachedFramesByObjID = newCached
-        badgeFrames = frames
+        objectFrames = frames
         if changed {
             needsDisplay = true
         }
@@ -528,33 +524,100 @@ final class RichMediaReaderOverlayView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        for (obj, frame) in badgeFrames where frame.width > 0 && frame.height > 0 {
-            let hovered = hoveredObjectID == obj.id || inlinePlayerObjectID == obj.id
-            let bgColor = hovered ? NSColor.systemBlue : NSColor.black.withAlphaComponent(0.72)
-            let path = NSBezierPath(roundedRect: frame, xRadius: 11, yRadius: 11)
-            bgColor.setFill()
-            path.fill()
+        for (obj, frame) in objectFrames where frame.width > 8 && frame.height > 8 {
+            // 若该对象当前正由原位播放器显示，跳过封面绘制
+            if inlinePlayerObjectID == obj.id && inlinePlayerContainer != nil && !RichMediaPlayerController.shared.isFullscreen {
+                continue
+            }
+            let hovered = hoveredObjectID == obj.id
 
-            NSColor.white.setFill()
-            if obj.kind == .sound {
-                let cx = frame.midX - 5, cy = frame.midY
-                let tri = NSBezierPath()
-                tri.move(to: NSPoint(x: cx - 3, y: cy - 2.5))
-                tri.line(to: NSPoint(x: cx + 0.5, y: cy - 2.5))
-                tri.line(to: NSPoint(x: cx + 4, y: cy - 5.5))
-                tri.line(to: NSPoint(x: cx + 4, y: cy + 5.5))
-                tri.line(to: NSPoint(x: cx + 0.5, y: cy + 2.5))
-                tri.line(to: NSPoint(x: cx - 3, y: cy + 2.5))
-                tri.close()
-                tri.fill()
-            } else {
-                let tri = NSBezierPath()
-                tri.move(to: NSPoint(x: frame.midX - 3, y: frame.midY - 4.5))
-                tri.line(to: NSPoint(x: frame.midX - 3, y: frame.midY + 4.5))
-                tri.line(to: NSPoint(x: frame.midX + 4, y: frame.midY))
-                tri.close()
-                tri.fill()
+            if obj.kind == .video {
+                let radius = min(10, min(frame.width, frame.height) * 0.06)
+                let clipPath = NSBezierPath(roundedRect: frame, xRadius: radius, yRadius: radius)
+
+                // 若原 PDF 没有嵌入封面帧，用后台提取到的真实视频画面 + 顶部标题栏 + 居中播放按钮覆盖显示
+                if obj.posterJPEGData == nil, let posterImg = fallbackPosters[obj.id] {
+                    NSGraphicsContext.saveGraphicsState()
+                    clipPath.addClip()
+                    drawAspectFillImage(posterImg, in: frame)
+                    NSColor.black.withAlphaComponent(0.14).setFill()
+                    frame.fill()
+                    // 顶部标题栏（isFlipped == true，顶部位于 minY）
+                    let barH = min(34, max(20, frame.height * 0.14))
+                    let barRect = CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: barH)
+                    NSColor.black.withAlphaComponent(0.68).setFill()
+                    barRect.fill()
+                    let title = obj.title.isEmpty ? (obj.fileName as NSString).lastPathComponent : obj.title
+                    let attrs: [NSAttributedString.Key: Any] = [
+                        .font: NSFont.boldSystemFont(ofSize: min(12.5, max(8.5, barH * 0.45))),
+                        .foregroundColor: NSColor.white
+                    ]
+                    let str = NSAttributedString(string: title, attributes: attrs)
+                    str.draw(in: barRect.insetBy(dx: 10, dy: max(2, (barH - str.size().height) / 2)))
+                    drawCenterPlayButton(in: frame, topBarHeight: barH, hovered: hovered)
+                    NSGraphicsContext.restoreGraphicsState()
+                } else if hovered {
+                    // 已有 PDF /AP 封面时：仅在悬停时高亮边框和居中播放按钮（点击中间蓝色按钮即可直接播放）
+                    NSGraphicsContext.saveGraphicsState()
+                    clipPath.addClip()
+                    NSColor.black.withAlphaComponent(0.10).setFill()
+                    frame.fill()
+                    let barH = min(34, max(20, frame.height * 0.14))
+                    drawCenterPlayButton(in: frame, topBarHeight: barH, hovered: true)
+                    NSGraphicsContext.restoreGraphicsState()
+
+                    NSColor.controlAccentColor.withAlphaComponent(0.85).setStroke()
+                    clipPath.lineWidth = 2
+                    clipPath.stroke()
+                }
+            } else if hovered && (obj.kind == .sound || obj.kind == .threeD) {
+                let radius = min(10, min(frame.width, frame.height) * 0.08)
+                let path = NSBezierPath(roundedRect: frame, xRadius: radius, yRadius: radius)
+                NSColor.controlAccentColor.withAlphaComponent(0.10).setFill()
+                path.fill()
+                NSColor.controlAccentColor.withAlphaComponent(0.85).setStroke()
+                path.lineWidth = 1.8
+                path.stroke()
             }
         }
+    }
+
+    private func drawCenterPlayButton(in frame: CGRect, topBarHeight: CGFloat, hovered: Bool) {
+        let contentH = max(20, frame.height - topBarHeight)
+        let d = min(56, max(30, min(frame.width, contentH) * 0.30)) * (hovered ? 1.07 : 1.0)
+        let cx = frame.midX
+        let cy = frame.minY + topBarHeight + contentH / 2
+        let circleRect = CGRect(x: cx - d / 2, y: cy - d / 2, width: d, height: d)
+        let circle = NSBezierPath(ovalIn: circleRect)
+        NSColor.systemBlue.withAlphaComponent(hovered ? 0.98 : 0.92).setFill()
+        circle.fill()
+        NSColor.white.withAlphaComponent(0.9).setStroke()
+        circle.lineWidth = hovered ? 1.5 : 0.8
+        circle.stroke()
+
+        let tri = NSBezierPath()
+        let r = d / 2
+        let tx = cx + r * 0.06
+        tri.move(to: NSPoint(x: tx - r * 0.30, y: cy - r * 0.38))
+        tri.line(to: NSPoint(x: tx - r * 0.30, y: cy + r * 0.38))
+        tri.line(to: NSPoint(x: tx + r * 0.44, y: cy))
+        tri.close()
+        NSColor.white.setFill()
+        tri.fill()
+    }
+
+    private func drawAspectFillImage(_ image: NSImage, in rect: CGRect) {
+        let imgSize = image.size
+        guard imgSize.width > 0, imgSize.height > 0 else { return }
+        let scale = max(rect.width / imgSize.width, rect.height / imgSize.height)
+        let drawW = imgSize.width * scale
+        let drawH = imgSize.height * scale
+        let drawRect = CGRect(
+            x: rect.midX - drawW / 2,
+            y: rect.midY - drawH / 2,
+            width: drawW,
+            height: drawH
+        )
+        image.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0, respectFlipped: true, hints: nil)
     }
 }

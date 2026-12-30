@@ -711,4 +711,54 @@ public sealed class RichMediaTests : IDisposable
         }
         Assert.False(File.Exists(playPath));
     }
+
+    [Fact]
+    public void No512MBLimit_StreamingFileStreamAndTopTitleAppearance()
+    {
+        Assert.Equal(long.MaxValue, PdfRichMediaService.MaxEmbeddedFileBytes);
+
+        // 流式增量写盘 + FileStream 嵌入 + CopyDecodedStreamTo 回读校验
+        var basePdf = MakeBasePdf(1);
+        var binPath = Path.Combine(_dir, "stream_payload.bin");
+        var payload = new byte[1_200_000];
+        for (int i = 0; i < payload.Length; i++) payload[i] = (byte)((i * 37 + 11) & 0xFF);
+        File.WriteAllBytes(binPath, payload);
+
+        var outPdf = Path.Combine(_dir, "streaming_out.pdf");
+        PdfIndirectRef streamRef;
+        using (var up = new PdfIncrementalUpdater(basePdf))
+        {
+            streamRef = up.AddObject(PdfVal.FileStream(new Dictionary<string, PdfVal>(StringComparer.Ordinal)
+            {
+                ["Type"] = PdfVal.Name("EmbeddedFile"),
+                ["Subtype"] = PdfVal.Name("video/mp4"),
+                ["Params"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["Size"] = PdfVal.Int(payload.Length) })
+            }, binPath, compress: false));
+            up.WriteIncremental(outPdf);
+        }
+
+        AssertPdfSharpOpens(outPdf, 1);
+        Assert.False(PdfRenderService.CheckEncryptionStatus(outPdf).IsEncrypted);
+
+        var extractedPath = Path.Combine(_dir, "extracted_stream.bin");
+        using (var reader = new PdfIncrementalUpdater(outPdf))
+        {
+            Assert.Equal(payload.Length, reader.StreamByteLength(streamRef.Number));
+            using (var dst = File.Create(extractedPath))
+            {
+                Assert.True(reader.CopyDecodedStreamTo(streamRef.Number, dst));
+            }
+        }
+        Assert.Equal(payload, File.ReadAllBytes(extractedPath));
+
+        // 验证视频外观流：顶部标题栏（barY = h - barH = 154.8）而非旧版底部标题栏
+        var w = 320.0;
+        var h = 180.0;
+        var barH = Math.Min(34, Math.Max(20, h * 0.14));
+        var expectedBarY = (h - barH).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture);
+        var (formBytes, _, _) = PdfRichMediaAppearance.VideoAppearance(posterJpeg: null, w, h, "顶部标题");
+        var formText = Encoding.UTF8.GetString(formBytes);
+        Assert.Contains($"0 {expectedBarY}", formText);
+        Assert.DoesNotContain($"0 0 {w} {barH.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} re f", formText);
+    }
 }

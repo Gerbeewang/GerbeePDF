@@ -239,18 +239,12 @@ public static class RichMediaDialogs
         panel.Children.Add(pathLabel);
 
         string? pickedPath = updated.SourceFilePath;
-        var btnPick = new Button { Content = "选择其他媒体文件替换…", HorizontalAlignment = HorizontalAlignment.Left, Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 0, 12) };
+        var btnPick = new Button { Content = "选择其他媒体文件替换…", HorizontalAlignment = HorizontalAlignment.Left, Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 0, 8) };
         btnPick.Click += (_, _) =>
         {
             var (path, _) = PickMediaFile(win, updated.Kind);
             if (!string.IsNullOrEmpty(path))
             {
-                var fi = new FileInfo(path);
-                if (fi.Length > PdfRichMediaService.MaxEmbeddedFileBytes)
-                {
-                    MessageBox.Show(win, $"文件过大（{fi.Length / 1024.0 / 1024.0:F1} MB），单文件上限 512 MB。", "文件过大", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
                 pickedPath = path;
                 fileBox.Text = Path.GetFileName(path);
                 if (string.IsNullOrWhiteSpace(titleBox.Text)) titleBox.Text = Path.GetFileNameWithoutExtension(path);
@@ -258,6 +252,26 @@ public static class RichMediaDialogs
             }
         };
         panel.Children.Add(btnPick);
+
+        byte[]? editedPoster = updated.PosterJpeg;
+        if (updated.Kind == RichMediaKind.Video)
+        {
+            var btnPoster = new Button { Content = "更换封面 / 从视频选静帧…", HorizontalAlignment = HorizontalAlignment.Left, Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(0, 0, 0, 12) };
+            btnPoster.Click += (_, _) =>
+            {
+                var vidPath = (!string.IsNullOrEmpty(pickedPath) && File.Exists(pickedPath)) ? pickedPath : null;
+                if (vidPath == null)
+                {
+                    MessageBox.Show(win, "请先在画布属性栏中点「更换封面…」从已保存文档中选取静帧，或先选择本地视频文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
+                    return;
+                }
+                if (VideoPosterPickerDialog.Show(win, vidPath, editedPoster, isNewVideo: false, out var chosen))
+                {
+                    editedPoster = chosen;
+                }
+            };
+            panel.Children.Add(btnPoster);
+        }
 
         var btnRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
         var ok = new Button { Content = "确定", Width = 84, Height = 30, Background = new SolidColorBrush(Color.FromRgb(0x25, 0x63, 0xEB)), Foreground = Brushes.White, BorderThickness = new Thickness(0), IsDefault = true };
@@ -267,21 +281,17 @@ public static class RichMediaDialogs
             updated.Title = titleBox.Text.Trim();
             updated.FileName = string.IsNullOrWhiteSpace(fileBox.Text) ? Path.GetFileName(pickedPath ?? updated.FileName) : fileBox.Text.Trim();
             updated.AutoActivate = chkAuto.IsChecked == true;
+            updated.PosterJpeg = editedPoster;
             if (!string.IsNullOrEmpty(pickedPath) && pickedPath != source.SourceFilePath)
             {
                 var fi = new FileInfo(pickedPath);
-                if (fi.Length > PdfRichMediaService.MaxEmbeddedFileBytes)
-                {
-                    MessageBox.Show(win, $"文件过大（{fi.Length / 1024.0 / 1024.0:F1} MB），单文件上限 512 MB。", "文件过大", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
                 updated.SourceFilePath = pickedPath;
                 updated.FileSize = fi.Length;
                 updated.MimeType = PdfRichMediaService.MimeTypeFor(pickedPath, updated.Kind);
                 updated.ModelFormat = updated.Kind == RichMediaKind.ThreeD ? Path.GetExtension(pickedPath).TrimStart('.').ToLowerInvariant() : updated.ModelFormat;
-                if (updated.Kind == RichMediaKind.Video)
+                if (updated.Kind == RichMediaKind.Video && editedPoster == source.PosterJpeg)
                 {
-                    updated.PosterJpeg = ShellThumbnailHelper.TryGetThumbnailJpeg(pickedPath, 640);
+                    updated.PosterJpeg = VideoPosterHelper.TryExtractDefaultPosterJpeg(pickedPath, 960);
                 }
             }
             win.DialogResult = true;

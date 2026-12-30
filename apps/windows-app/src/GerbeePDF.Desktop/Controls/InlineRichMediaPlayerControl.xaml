@@ -1,0 +1,105 @@
+<UserControl x:Class="GerbeePDF.Desktop.Controls.InlineRichMediaPlayerControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="Black"
+             ClipToBounds="True">
+    <Grid>
+        <!-- 视频/音频播放画面（UnloadedBehavior=Manual，暂停与移动绝不清空当前帧） -->
+        <MediaElement x:Name="MediaPlayer"
+                      LoadedBehavior="Manual"
+                      UnloadedBehavior="Manual"
+                      ScrubbingEnabled="True"
+                      Stretch="Uniform"
+                      MediaOpened="OnMediaOpened"
+                      MediaEnded="OnMediaEnded"
+                      MediaFailed="OnMediaFailed"
+                      MouseLeftButtonDown="OnSurfaceMouseLeftButtonDown" />
+
+        <!-- 音频封面背景 -->
+        <Border x:Name="AudioCoverPanel" Background="#161E33" Visibility="Collapsed" MouseLeftButtonDown="OnSurfaceMouseLeftButtonDown">
+            <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                <TextBlock Text="♫" FontSize="40" Foreground="#93C5FD" HorizontalAlignment="Center" Margin="0,0,0,6" />
+                <TextBlock x:Name="AudioStateText" Text="音频播放中" Foreground="#CBD5E1" FontSize="12" HorizontalAlignment="Center" />
+            </StackPanel>
+        </Border>
+
+        <!-- 解码错误兜底提示 -->
+        <Border x:Name="ErrorPanel" Background="#D90F172A" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="14,10" CornerRadius="8" MaxWidth="340">
+            <StackPanel>
+                <TextBlock x:Name="ErrorText" Text="无法解码当前媒体格式" Foreground="#FDE047" FontSize="12" TextWrapping="Wrap" TextAlignment="Center" Margin="0,0,0,8" />
+                <Button Content="用外部播放器打开" Padding="10,4" Background="#2563EB" Foreground="White" BorderThickness="0" Cursor="Hand" HorizontalAlignment="Center" Click="OnOpenExternalClick" />
+            </StackPanel>
+        </Border>
+
+        <!-- 顶部标题栏 -->
+        <Border VerticalAlignment="Top" Padding="10,6">
+            <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                    <GradientStop Color="#C8000000" Offset="0" />
+                    <GradientStop Color="#48000000" Offset="0.65" />
+                    <GradientStop Color="#00000000" Offset="1" />
+                </LinearGradientBrush>
+            </Border.Background>
+            <DockPanel LastChildFill="True">
+                <Button x:Name="BtnClose" DockPanel.Dock="Right" Content="✕" Width="26" Height="24" Padding="0" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Background="#66000000" Foreground="White" BorderThickness="0" Cursor="Hand" FontSize="11.5" ToolTip="关闭播放器" Click="OnCloseClick" />
+                <TextBlock x:Name="TitleText" Text="视频" Foreground="White" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
+            </DockPanel>
+        </Border>
+
+        <!-- 下方完整控制栏（进度条 / 播放暂停 / 快退快进 / 倍速 / 音量 / 全屏） -->
+        <Border x:Name="BottomBar" VerticalAlignment="Bottom" Padding="10,8,10,6">
+            <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                    <GradientStop Color="#00000000" Offset="0" />
+                    <GradientStop Color="#B8000000" Offset="0.4" />
+                    <GradientStop Color="#E6000000" Offset="1" />
+                </LinearGradientBrush>
+            </Border.Background>
+            <StackPanel>
+                <!-- 第 1 行：进度条 + 时间戳 -->
+                <Grid Margin="0,0,0,4">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="CurrentTimeText" Grid.Column="0" Text="00:00" Foreground="#F1F5F9" FontSize="10.5" FontFamily="Consolas" VerticalAlignment="Center" Margin="0,0,6,0" />
+                    <Slider x:Name="PositionSlider"
+                            Grid.Column="1"
+                            Minimum="0"
+                            Maximum="1"
+                            VerticalAlignment="Center"
+                            IsMoveToPointEnabled="True"
+                            PreviewMouseLeftButtonDown="OnSliderDragStart"
+                            PreviewMouseLeftButtonUp="OnSliderDragEnd"
+                            LostMouseCapture="OnSliderLostMouseCapture"
+                            Thumb.DragStarted="OnSliderThumbDragStarted"
+                            Thumb.DragCompleted="OnSliderThumbDragCompleted" />
+                    <TextBlock x:Name="TotalTimeText" Grid.Column="2" Text="00:00" Foreground="#CBD5E1" FontSize="10.5" FontFamily="Consolas" VerticalAlignment="Center" Margin="6,0,0,0" />
+                </Grid>
+
+                <!-- 第 2 行：功能按钮 -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="BtnPlayPause" Content="❚❚" Width="28" Height="24" Padding="0" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Background="#2563EB" Foreground="White" BorderThickness="0" FontSize="11" Cursor="Hand" ToolTip="暂停 / 播放" Click="OnPlayPauseClick" />
+                        <Button Content="↺10" Width="38" Height="24" Padding="0" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Margin="5,0,0,0" Background="#40FFFFFF" Foreground="White" BorderThickness="0" FontSize="10.5" Cursor="Hand" ToolTip="快退 10 秒" Click="OnRewindClick" />
+                        <Button Content="10↻" Width="38" Height="24" Padding="0" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Margin="4,0,0,0" Background="#40FFFFFF" Foreground="White" BorderThickness="0" FontSize="10.5" Cursor="Hand" ToolTip="快进 10 秒" Click="OnForwardClick" />
+                        <Button x:Name="BtnSpeed" Content="1.0×" MinWidth="42" Height="24" Padding="5,0" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Margin="5,0,0,0" Background="#40FFFFFF" Foreground="White" BorderThickness="0" FontSize="10.5" FontFamily="Consolas" Cursor="Hand" ToolTip="切换播放倍速" Click="OnSpeedClick" />
+                    </StackPanel>
+
+                    <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="BtnMute" Content="🔊" Width="28" Height="24" Padding="0" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Background="Transparent" Foreground="White" BorderThickness="0" FontSize="12" Cursor="Hand" ToolTip="静音 / 取消静音" Click="OnMuteClick" />
+                        <Slider x:Name="VolumeSlider" Width="56" Minimum="0" Maximum="1" Value="0.85" VerticalAlignment="Center" Margin="2,0,6,0" IsMoveToPointEnabled="True" ValueChanged="OnVolumeSliderChanged" ToolTip="调整音量" />
+                        <Button x:Name="BtnFullscreen" Content="⛶" Width="28" Height="24" Padding="0" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Background="#40FFFFFF" Foreground="White" BorderThickness="0" FontSize="13" Cursor="Hand" ToolTip="全屏播放" Click="OnFullscreenClick" />
+                    </StackPanel>
+                </Grid>
+            </StackPanel>
+        </Border>
+    </Grid>
+</UserControl>

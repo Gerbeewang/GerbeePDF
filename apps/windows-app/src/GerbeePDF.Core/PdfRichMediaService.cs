@@ -17,7 +17,22 @@ namespace GerbeePDF.Core;
 /// </summary>
 public static class PdfRichMediaService
 {
-    public const long MaxEmbeddedFileBytes = 512L * 1024 * 1024;
+    /// 已移除 512MB 单文件硬上限；仅保留常量供兼容引用（long.MaxValue 表示不设人为体积上限）。
+    public const long MaxEmbeddedFileBytes = long.MaxValue;
+
+    /// <summary>记录富媒体诊断日志到 %LOCALAPPDATA%\GerbeePDF\logs\richmedia.log（永不抛异常）。</summary>
+    public static void LogDiagnostic(string message)
+    {
+        try
+        {
+            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GerbeePDF", "logs");
+            Directory.CreateDirectory(dir);
+            var file = Path.Combine(dir, "richmedia.log");
+            var line = $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] {message}{Environment.NewLine}";
+            File.AppendAllText(file, line, Encoding.UTF8);
+        }
+        catch { }
+    }
 
     private static readonly HashSet<string> SafeMediaExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -253,16 +268,25 @@ public static class PdfRichMediaService
         if (PdfRenderService.CheckEncryptionStatus(pdfPath).IsEncrypted)
         {
             var tmpDec = DecryptToTempPdf(pdfPath, password);
-            try { return ListObjects(File.ReadAllBytes(tmpDec)); }
+            try
+            {
+                using var decUpdater = new PdfIncrementalUpdater(tmpDec);
+                return ListObjects(decUpdater);
+            }
             finally { try { File.Delete(tmpDec); } catch { } }
         }
-        var data = File.ReadAllBytes(pdfPath);
-        return ListObjects(data);
+        using var updater = new PdfIncrementalUpdater(pdfPath);
+        return ListObjects(updater);
     }
 
     public static List<RichMediaObjectInfo> ListObjects(byte[] pdfBytes)
     {
-        var updater = new PdfIncrementalUpdater(pdfBytes);
+        using var updater = new PdfIncrementalUpdater(pdfBytes);
+        return ListObjects(updater);
+    }
+
+    private static List<RichMediaObjectInfo> ListObjects(PdfIncrementalUpdater updater)
+    {
         var pageRefs = updater.PageReferences();
         var result = new List<RichMediaObjectInfo>();
 
@@ -304,7 +328,7 @@ public static class PdfRichMediaService
         {
             if (item.Kind == PdfVal.ValKind.Ref)
             {
-                var d = updater.Object(item.RefValue.Number)?.AsDict;
+                var d = updater.ResolvedObject(item.RefValue.Number)?.AsDict;
                 if (d != null) list.Add((item.RefValue.Number, d));
             }
             else if (item.AsDict is { } d) list.Add((-1, d));
@@ -677,7 +701,7 @@ public static class PdfRichMediaService
                 workingInput = tempDecrypted;
             }
 
-            var updater = new PdfIncrementalUpdater(File.ReadAllBytes(workingInput));
+            using var updater = new PdfIncrementalUpdater(workingInput);
             var pageRefs = updater.PageReferences();
             var pageCount = pageRefs.Count;
             if (pageCount == 0) throw new InvalidOperationException("PDF 没有页面");
@@ -796,12 +820,15 @@ public static class PdfRichMediaService
             if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
             tmpOut = outputPath + ".tmp-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".pdf";
             var writtenBytes = updater.WriteIncremental(tmpOut, "1.7");
-            // 校验内存字节可被解析（无需二次从磁盘回读）
-            _ = new PdfIncrementalUpdater(writtenBytes).PageReferences();
+            // 流式校验输出文件结构可被解析（无需把多 GB PDF 读入内存）
+            using (var checkUp = new PdfIncrementalUpdater(tmpOut))
+            {
+                _ = checkUp.PageReferences();
+            }
             File.Move(tmpOut, outputPath, overwrite: true);
             tmpOut = null;
 
-            return ListObjects(writtenBytes);
+            return ListObjects(outputPath, password: null);
         }
         finally
         {
@@ -1188,8 +1215,8 @@ public static class PdfRichMediaService
 
     private static (PdfIndirectRef FilespecRef, int StreamNum) EnsureEmbeddedMediaFileSpec(RichMediaObjectInfo obj, PdfIncrementalUpdater updater)
     {
-        // 若已有嵌入流且未更换本地源文件，直接复用旧流（移动/缩放绝不重复嵌入大视频！）
-        if (string.IsNullOrEmpty(obj.SourceFilePath) && obj.MediaStreamObjectNumber is int prev && updater.Object(prev) is { Kind: PdfVal.ValKind.Stream } prevStream)
+        // 若已有嵌入流且未更换本地源文件，直接复用旧流（支持 Stream / StreamSlice / FileStream）
+        if (string.IsNullOrEmpty(obj.SourceFilePath) && obj.MediaStreamObjectNumber is int prev && updater.Object(prev) is { IsStream: true })
         {
             var fnamePrev = string.IsNullOrEmpty(obj.FileName) ? "media.bin" : obj.FileName;
             var fsPrev = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
@@ -1200,15 +1227,28 @@ public static class PdfRichMediaService
             return (fsPrev, prev);
         }
 
-        byte[] rawData;
+        // 新增本地大文件直接走 FileStream 流式写盘（零内存峰值，不设体积上限）
         if (!string.IsNullOrEmpty(obj.SourceFilePath))
         {
             var info = new FileInfo(obj.SourceFilePath!);
             if (!info.Exists) throw new FileNotFoundException("找不到待嵌入的媒体文件", obj.SourceFilePath);
-            if (info.Length > MaxEmbeddedFileBytes) throw new InvalidOperationException($"文件过大（{info.Length / 1024.0 / 1024.0:F1} MB），单文件上限为 512 MB。");
-            rawData = File.ReadAllBytes(obj.SourceFilePath!);
+            var fnameSrc = !string.IsNullOrEmpty(obj.FileName) ? obj.FileName : Path.GetFileName(obj.SourceFilePath!);
+            var mimeSrc = string.IsNullOrEmpty(obj.MimeType) ? MimeTypeFor(fnameSrc, obj.Kind) : obj.MimeType;
+            var compressSrc = !new[] { ".mp4", ".mp3", ".m4a", ".aac", ".mov", ".m4v", ".webm", ".ogg", ".flac", ".avi", ".mkv", ".mpg", ".mpeg", ".ogv", ".jpg", ".jpeg" }.Contains(Path.GetExtension(fnameSrc).ToLowerInvariant());
+            var sRefSrc = AddFileStreamObject(updater, mimeSrc, info.Length, obj.SourceFilePath!, compressSrc);
+            var fsRefSrc = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>(StringComparer.Ordinal)
+            {
+                ["Type"] = PdfVal.Name("Filespec"),
+                ["F"] = PdfVal.Str(fnameSrc), ["UF"] = PdfVal.Str(fnameSrc),
+                ["Desc"] = PdfVal.Str("Embedded media via GerbeePDF"),
+                ["EF"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["F"] = PdfVal.Ref(sRefSrc.Number), ["UF"] = PdfVal.Ref(sRefSrc.Number) })
+            }));
+            RegisterEmbeddedFileInCatalogNames(updater, fnameSrc, fsRefSrc);
+            return (fsRefSrc, sRefSrc.Number);
         }
-        else if (obj.MediaStreamObjectNumber is int sNum)
+
+        byte[] rawData;
+        if (obj.MediaStreamObjectNumber is int sNum)
         {
             rawData = updater.DecodedStreamBytes(sNum) ?? throw new InvalidDataException("无法解码原有内嵌媒体流");
         }
@@ -1217,14 +1257,13 @@ public static class PdfRichMediaService
             throw new InvalidDataException("缺少内嵌媒体数据");
         }
 
-        var fname = !string.IsNullOrEmpty(obj.FileName) ? obj.FileName : (obj.SourceFilePath != null ? Path.GetFileName(obj.SourceFilePath!) : "media.bin");
+        var fname = !string.IsNullOrEmpty(obj.FileName) ? obj.FileName : "media.bin";
         var mime = string.IsNullOrEmpty(obj.MimeType) ? MimeTypeFor(fname, obj.Kind) : obj.MimeType;
-        var isCompressible = !new[] { ".mp4", ".mp3", ".m4a", ".aac", ".mov", ".m4v", ".webm", ".ogg", ".flac", ".jpg", ".jpeg" }.Contains(Path.GetExtension(fname).ToLowerInvariant());
+        var isCompressible = !new[] { ".mp4", ".mp3", ".m4a", ".aac", ".mov", ".m4v", ".webm", ".ogg", ".flac", ".avi", ".mkv", ".mpg", ".mpeg", ".ogv", ".jpg", ".jpeg" }.Contains(Path.GetExtension(fname).ToLowerInvariant());
 
         var sRef = updater.AddObject(PdfVal.Stream(new Dictionary<string, PdfVal>(StringComparer.Ordinal)
         {
             ["Type"] = PdfVal.Name("EmbeddedFile"),
-            // PdfValueSerializer.EncodeName 会自动将 "/" 编码为 "#2F"，此处直接传原始 MIME，避免双重转义成 #232F
             ["Subtype"] = PdfVal.Name(mime),
             ["Params"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["Size"] = PdfVal.Int(rawData.Length) })
         }, rawData, compress: isCompressible));
@@ -1240,21 +1279,33 @@ public static class PdfRichMediaService
         return (fsRef, sRef.Number);
     }
 
+    private static PdfIndirectRef AddFileStreamObject(PdfIncrementalUpdater updater, string mime, long size, string filePath, bool compress) =>
+        updater.AddObject(PdfVal.FileStream(new Dictionary<string, PdfVal>(StringComparer.Ordinal)
+        {
+            ["Type"] = PdfVal.Name("EmbeddedFile"),
+            ["Subtype"] = PdfVal.Name(mime),
+            ["Params"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["Size"] = PdfVal.Int(size) })
+        }, filePath, compress));
+
     private static PdfIndirectRef EnsureThreeDStream(RichMediaObjectInfo obj, PdfIncrementalUpdater updater)
     {
         if (string.IsNullOrEmpty(obj.SourceFilePath) && obj.MediaStreamObjectNumber is int prev && updater.Object(prev) != null)
             return new PdfIndirectRef(prev, 0);
 
-        byte[] rawData;
-        if (!string.IsNullOrEmpty(obj.SourceFilePath)) rawData = File.ReadAllBytes(obj.SourceFilePath!);
-        else if (obj.MediaStreamObjectNumber is int prevFallback) rawData = updater.DecodedStreamBytes(prevFallback) ?? Array.Empty<byte>();
-        else throw new InvalidDataException("缺少 3D 模型文件");
-
         var fmt = (obj.ModelFormat ?? (obj.MimeType.Contains("prc") ? "prc" : "u3d")).ToLowerInvariant();
-        return updater.AddObject(PdfVal.Stream(new Dictionary<string, PdfVal>
+        var dict = new Dictionary<string, PdfVal>
         {
             ["Type"] = PdfVal.Name("3D"), ["Subtype"] = PdfVal.Name(fmt == "prc" ? "PRC" : "U3D")
-        }, rawData, compress: true));
+        };
+        if (!string.IsNullOrEmpty(obj.SourceFilePath))
+            return updater.AddObject(PdfVal.FileStream(dict, obj.SourceFilePath!, compress: true));
+
+        if (obj.MediaStreamObjectNumber is int prevFallback)
+        {
+            var rawData = updater.DecodedStreamBytes(prevFallback) ?? Array.Empty<byte>();
+            return updater.AddObject(PdfVal.Stream(dict, rawData, compress: true));
+        }
+        throw new InvalidDataException("缺少 3D 模型文件");
     }
 
     private static void CollectNameTreeEntries(
@@ -1536,11 +1587,19 @@ public static class PdfRichMediaService
                 workingPath = tempDecrypted;
             }
 
-            var updater = new PdfIncrementalUpdater(File.ReadAllBytes(workingPath));
+            using var updater = new PdfIncrementalUpdater(workingPath);
             var tmpDir = Path.Combine(Path.GetTempPath(), "GerbeeRichMediaPlay");
             Directory.CreateDirectory(tmpDir);
 
-            if (obj.Kind == RichMediaKind.Sound && obj.SoundSampleRate.HasValue && obj.MediaStreamObjectNumber is int pcmNum)
+            // 若解密后对象号变化，或调用方未带 stream 号，按 ID 回查最新对象号
+            var streamObjNum = obj.MediaStreamObjectNumber;
+            if (tempDecrypted != null || !streamObjNum.HasValue || updater.Object(streamObjNum.Value) is not { IsStream: true })
+            {
+                var found = ListObjects(updater).FirstOrDefault(o => o.Id == obj.Id);
+                if (found?.MediaStreamObjectNumber is int refreshedNum) streamObjNum = refreshedNum;
+            }
+
+            if (obj.Kind == RichMediaKind.Sound && obj.SoundSampleRate.HasValue && streamObjNum is int pcmNum)
             {
                 var pcm = updater.DecodedStreamBytes(pcmNum);
                 if (pcm != null)
@@ -1551,22 +1610,39 @@ public static class PdfRichMediaService
                 }
             }
 
-            if (obj.MediaStreamObjectNumber is int streamNum)
+            if (streamObjNum is int streamNum && updater.Object(streamNum) is { IsStream: true })
             {
-                var bytes = updater.DecodedStreamBytes(streamNum);
-                if (bytes != null)
+                var rawLeaf = Path.GetFileName(string.IsNullOrEmpty(obj.FileName) ? "media" : obj.FileName);
+                var clean = SanitizeFileName(string.IsNullOrEmpty(rawLeaf) ? "media" : rawLeaf);
+                var ext = Path.GetExtension(clean);
+                if (!IsSafeMediaExtension(ext)) ext = DefaultExtensionForMime(obj.MimeType, obj.Kind);
+                var baseName = Path.GetFileNameWithoutExtension(clean).Trim('.', ' ');
+                if (string.IsNullOrEmpty(baseName)) baseName = "media";
+                if (baseName.Length > 64) baseName = baseName[..64];
+                var fi = new FileInfo(workingPath);
+                var streamLen = updater.StreamByteLength(streamNum) ?? obj.FileSize;
+                var hashBytes = System.Security.Cryptography.SHA256.HashData(
+                    Encoding.UTF8.GetBytes($"{fi.Name}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}|{streamNum}|{streamLen}|{obj.Id}"));
+                var tag = Convert.ToHexString(hashBytes.AsSpan(0, 6)).ToLowerInvariant();
+                var outPath = Path.Combine(tmpDir, $"{tag}_{baseName}{ext}");
+                if (!File.Exists(outPath) || new FileInfo(outPath).Length == 0)
                 {
-                    var rawLeaf = Path.GetFileName(string.IsNullOrEmpty(obj.FileName) ? "media" : obj.FileName);
-                    var clean = SanitizeFileName(string.IsNullOrEmpty(rawLeaf) ? "media" : rawLeaf);
-                    var ext = Path.GetExtension(clean);
-                    if (!IsSafeMediaExtension(ext)) ext = DefaultExtensionForMime(obj.MimeType, obj.Kind);
-                    var baseName = Path.GetFileNameWithoutExtension(clean).Trim('.', ' ');
-                    if (string.IsNullOrEmpty(baseName)) baseName = "media";
-                    if (baseName.Length > 64) baseName = baseName[..64];
-                    var outPath = Path.Combine(tmpDir, $"{Guid.NewGuid().ToString("N")[..8]}_{baseName}{ext}");
-                    File.WriteAllBytes(outPath, bytes);
-                    return outPath;
+                    var partPath = outPath + ".part-" + Guid.NewGuid().ToString("N")[..6];
+                    try
+                    {
+                        using (var outFs = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+                        {
+                            if (!updater.CopyDecodedStreamTo(streamNum, outFs))
+                                throw new InvalidDataException("无法解码或导出内嵌媒体流。");
+                        }
+                        File.Move(partPath, outPath, overwrite: true);
+                    }
+                    finally
+                    {
+                        if (File.Exists(partPath)) { try { File.Delete(partPath); } catch { } }
+                    }
                 }
+                return outPath;
             }
             throw new FileNotFoundException("无法从 PDF 中提取该富媒体的嵌入文件（若尚未点应用修改，请先应用修改）。");
         }
@@ -1578,15 +1654,18 @@ public static class PdfRichMediaService
 
     public static string MaterializeStreamByObjectNumber(int streamObjNumber, string extension, string pdfPath)
     {
-        var updater = new PdfIncrementalUpdater(File.ReadAllBytes(pdfPath));
-        var bytes = updater.DecodedStreamBytes(streamObjNumber) ?? throw new InvalidDataException("无法解码指定流");
+        using var updater = new PdfIncrementalUpdater(pdfPath);
         var tmpDir = Path.Combine(Path.GetTempPath(), "GerbeeRichMediaPlay");
         Directory.CreateDirectory(tmpDir);
         var safeExt = IsSafeMediaExtension(extension)
             ? (extension.Trim().StartsWith('.') ? extension.Trim() : "." + extension.Trim())
             : ".bin";
         var outPath = Path.Combine(tmpDir, $"stream_{streamObjNumber}_{Guid.NewGuid().ToString("N")[..6]}{safeExt}");
-        File.WriteAllBytes(outPath, bytes);
+        using (var outFs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None, 65536))
+        {
+            if (!updater.CopyDecodedStreamTo(streamObjNumber, outFs))
+                throw new InvalidDataException("无法解码指定流");
+        }
         return outPath;
     }
 
