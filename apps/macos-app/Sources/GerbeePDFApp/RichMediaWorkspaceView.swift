@@ -7,40 +7,63 @@ import PDFKit
 import PDFCoreKit
 import AVFoundation
 
+// MARK: - CropBox ∩ MediaBox 显示坐标工具（与 PDFRichMediaService 严格一致）
+
+private func richMediaEffectiveBox(for page: PDFPage) -> PDFDisplayBox {
+    let media = page.bounds(for: .mediaBox)
+    let crop = page.bounds(for: .cropBox)
+    let inter = crop.intersection(media)
+    return (!inter.isNull && !inter.isEmpty && inter.width > 0.5 && inter.height > 0.5) ? .cropBox : .mediaBox
+}
+
+private func richMediaDisplaySize(for page: PDFPage?) -> CGSize {
+    guard let page else { return CGSize(width: 595, height: 842) }
+    let box = richMediaEffectiveBox(for: page)
+    let b = page.bounds(for: box)
+    let r = b.applying(page.transform(for: box))
+    return CGSize(width: max(1, abs(r.width)), height: max(1, abs(r.height)))
+}
+
 /// 富媒体独立编辑通道（对标 Adobe Acrobat「富媒体」编辑工具栏）：
 /// - 顶部独立富媒体工具条：添加 3D / 添加按钮 / 添加声音 / 添加视频 / 选择对象，以及应用修改 / 退出富媒体；
-/// - 中间画布按 PDF 显示坐标渲染纯页面矢量底图（不含批注，拖动无残影）+ 富媒体对象外观与选中/缩放手柄；
-/// - 所有修改先存为会话草稿，点「应用富媒体修改」（或 ⌘S 保存前自动提交）一次性增量写入 PDF，
+/// - 中间画布按 PDF 显示坐标（CropBox ∩ MediaBox）渲染纯页面矢量底图（不含批注，拖动无残影）+ 富媒体对象外观与选中/缩放手柄；
+/// - 所有修改保存在 AppState 会话草稿中，切标签不丢失；点「应用修改」（或 ⌘S 保存前自动提交）一次性增量写入 PDF，
 ///   接入现有撤销/重做、未保存标记与 ⌘S 原子落盘。
 struct RichMediaWorkspaceView: View {
     let doc: PDFDocument
     @EnvironmentObject var state: AppState
+    @ObservedObject private var playerController = RichMediaPlayerController.shared
 
-    @State private var objectsByPage: [Int: [RichMediaObject]] = [:]
-    @State private var modifiedPages: Set<Int> = []
-    @State private var isLoading = true
-    @State private var loadError: String?
+    private var objectsByPage: [Int: [RichMediaObject]] {
+        get { state.richMediaObjectsByPage }
+        nonmutating set { state.richMediaObjectsByPage = newValue }
+    }
+    private var modifiedPages: Set<Int> {
+        get { state.richMediaModifiedPages }
+        nonmutating set { state.richMediaModifiedPages = newValue }
+    }
+    private var editorZoom: CGFloat {
+        get { state.richMediaEditorZoom }
+        nonmutating set { state.richMediaEditorZoom = newValue }
+    }
+
+    @State private var isLoading = false
     @State private var isApplying = false
-    @State private var editorZoom: CGFloat = 1.25
     @State private var statusBanner: String?
 
     // 拖动/缩放临时状态
     @State private var dragStartRect: CGRect?
     @State private var resizeStartRect: CGRect?
     @State private var editingObject: RichMediaObject?
-    @State private var editingSourceURL: URL?
     @State private var showDeleteConfirm = false
-    @State private var showDiscardAlert = false
     @State private var show3DPreviewFor: RichMediaObject?
-
-    // 按钮放置时的默认动作设置（添加按钮弹小窗选择动作）
-    @State private var pendingButtonPlacement: (pageIndex: Int, atPoint: CGPoint)?
+    @State private var keyMonitor: Any?
 
     private var currentPageIndex: Int {
         min(max(0, state.currentPageIndex), max(0, doc.pageCount - 1))
     }
 
-    private var hasDirtyDraft: Bool { !modifiedPages.isEmpty }
+    private var hasDirtyDraft: Bool { state.hasUnappliedRichMediaEdits }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -52,30 +75,22 @@ struct RichMediaWorkspaceView: View {
             Divider()
             bottomStatusBar
         }
-        .task(id: state.documentURL?.path ?? "") {
-            loadObjects()
-        }
-        .onChange(of: state.currentPageIndex) { _, newPage in
-            // 若在「添加」工具模式下翻页，保持当前工具以便连续插入
-        }
-        .onChange(of: modifiedPages) { _, newVal in
-            state.isRichMediaDraftDirty = !newVal.isEmpty
+        .task(id: "\(state.documentURL?.path ?? "")-\(state.undoStack.count)-\(state.redoStack.count)") {
+            loadObjectsIfNeeded()
         }
         .onAppear {
-            state.isRichMediaDraftDirty = !modifiedPages.isEmpty
+            installKeyMonitor()
         }
         .onDisappear {
-            // 若只是临时隐藏且存在未保存草稿，保留 isRichMediaDraftDirty 提示；
-            // 若已退出富媒体模式则清空草稿标记
+            removeKeyMonitor()
             if !state.isRichMediaMode {
-                state.isRichMediaDraftDirty = false
+                playerController.stop(forOwnerDocumentID: state.id)
             }
         }
         .onReceive(state.notifications.publisher(for: .gerbeeRichMediaRequestSave)) { _ in
             if hasDirtyDraft {
                 applyToAllPages(afterSaveThenSaveToDisk: true)
             } else {
-                state.isRichMediaDraftDirty = false
                 state.saveDocument()
             }
         }
@@ -90,10 +105,15 @@ struct RichMediaWorkspaceView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-            RichMediaPlayerController.shared.stop()
+            playerController.stop(forOwnerDocumentID: state.id)
         }
         .sheet(item: $editingObject) { obj in
-            RichMediaObjectEditorSheet(object: obj, pageCount: doc.pageCount, allObjects: objectsByPage.values.flatMap { $0 }, state: state) { updated in
+            RichMediaObjectEditorSheet(
+                object: obj,
+                pageCount: doc.pageCount,
+                allObjects: objectsByPage.values.flatMap { $0 },
+                state: state
+            ) { updated in
                 applyEditedObject(updated)
             }
         }
@@ -101,30 +121,71 @@ struct RichMediaWorkspaceView: View {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) { deleteSelected() }
         } message: {
-            Text("删除后点「应用富媒体修改」或 ⌘S 写入文件，应用前可按 ⌘Z 撤销。")
+            Text("删除后点「应用修改」或 ⌘S 写入文件，应用后可按 ⌘Z 撤销。")
         }
         .sheet(item: $show3DPreviewFor) { obj in
             RichMedia3DPreviewSheet(obj: obj, fileURL: state.documentURL, password: state.currentPassword)
         }
-        .alert("放弃未应用的富媒体修改？", isPresented: $showDiscardAlert) {
-            Button("继续编辑", role: .cancel) {}
-            Button("放弃修改并退出", role: .destructive) {
-                modifiedPages.removeAll()
-                objectsByPage.removeAll()
-                RichMediaPlayerController.shared.stop()
-                state.isRichMediaMode = false
-                state.richMediaActiveTool = .select
+    }
+
+    // MARK: - 键盘监听（Delete 删除选中对象 / Esc 取消选择，不劫持文本框编辑）
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            MainActor.assumeIsolated {
+                guard state.isRichMediaMode,
+                      editingObject == nil,
+                      show3DPreviewFor == nil,
+                      !showDeleteConfirm else {
+                    return event
+                }
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                if !mods.intersection([.command, .control, .option]).isEmpty {
+                    return event
+                }
+                if isTextFieldFocused() {
+                    return event
+                }
+                // Esc (53)
+                if event.keyCode == 53 {
+                    if state.richMediaActiveTool != .select || state.richMediaSelectedObjectID != nil {
+                        state.richMediaActiveTool = .select
+                        state.richMediaSelectedObjectID = nil
+                        return nil
+                    }
+                    return event
+                }
+                // Delete / Backspace (51) 或 ForwardDelete (117)
+                if (event.keyCode == 51 || event.keyCode == 117), state.richMediaSelectedObjectID != nil {
+                    showDeleteConfirm = true
+                    return nil
+                }
+                return event
             }
-        } message: {
-            Text("当前有 \(modifiedPages.count) 页的富媒体修改尚未应用。未应用前 ⌘Z 不会回退这些草稿修改。")
         }
     }
 
-    // MARK: - 顶部富媒体专用工具栏（与截图一致）
+    private func removeKeyMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+    }
+
+    private func isTextFieldFocused() -> Bool {
+        guard let responder = NSApp.keyWindow?.firstResponder else { return false }
+        if responder is NSTextView { return true }
+        if let view = responder as? NSView {
+            return view.isKind(of: NSTextField.self) || view.enclosingScrollView?.documentView is NSTextView
+        }
+        return false
+    }
+
+    // MARK: - 顶部富媒体专用工具栏
 
     private var richMediaToolBar: some View {
         HStack(spacing: 6) {
-            // 左侧青色竖条 + 富媒体标题
             RoundedRectangle(cornerRadius: 1)
                 .fill(Color(red: 0.18, green: 0.75, blue: 0.72))
                 .frame(width: 4, height: 26)
@@ -157,14 +218,7 @@ struct RichMediaWorkspaceView: View {
             .help("把本次新增的 3D、按钮、声音、视频与位置调整一次性写入 PDF（保留原书签与批注）")
 
             Button {
-                if hasDirtyDraft {
-                    // 自动应用未落盘草稿再退出（保证按 ⌘S 不丢用户修改）
-                    applyToAllPages(exitAfter: true)
-                } else {
-                    RichMediaPlayerController.shared.stop()
-                    state.isRichMediaMode = false
-                    state.richMediaActiveTool = .select
-                }
+                _ = state.confirmLeaveRichMediaModeIfNeeded()
             } label: {
                 Label("退出富媒体", systemImage: "xmark")
             }
@@ -334,7 +388,6 @@ struct RichMediaWorkspaceView: View {
                 }
             }
             Spacer(minLength: 0)
-            // 缩放控件
             Button { editorZoom = max(0.5, editorZoom / 1.2) } label: { Image(systemName: "minus.magnifyingglass") }.buttonStyle(.borderless)
             Text("\(Int((editorZoom * 100).rounded()))%").font(.caption.monospacedDigit()).frame(width: 40)
             Button { editorZoom = min(4.0, editorZoom * 1.2) } label: { Image(systemName: "plus.magnifyingglass") }.buttonStyle(.borderless)
@@ -377,28 +430,17 @@ struct RichMediaWorkspaceView: View {
                         proxy.scrollTo(newVal, anchor: .top)
                     }
                 }
-                .onKeyPress(keys: [.delete, .deleteForward, .escape]) { press in
-                    if press.key == .escape {
-                        state.richMediaActiveTool = .select
-                        state.richMediaSelectedObjectID = nil
-                        return .handled
-                    }
-                    if state.richMediaSelectedObjectID != nil {
-                        showDeleteConfirm = true
-                        return .handled
-                    }
-                    return .ignored
-                }
             }
         }
     }
 
     private func pageCanvasView(pageIndex: Int) -> some View {
         let page = doc.page(at: pageIndex)
-        let dispSize = page?.gerbeeDisplaySize ?? CGSize(width: 595, height: 842)
+        let dispSize = richMediaDisplaySize(for: page)
         let pageW = dispSize.width * editorZoom
         let pageH = dispSize.height * editorZoom
         let pageObjects = objectsByPage[pageIndex] ?? []
+        let coordSpaceName = "rmPage-\(pageIndex)"
 
         return VStack(spacing: 4) {
             HStack {
@@ -408,8 +450,8 @@ struct RichMediaWorkspaceView: View {
             }
             .frame(width: pageW)
             ZStack(alignment: .topLeading) {
-                // 纯页面内容矢量底图（不含批注）
-                PurePageVectorBackdrop(page: doc.page(at: pageIndex))
+                // 纯页面内容矢量底图（按 CropBox ∩ MediaBox 绘制，不含批注，拖动无残影）
+                PurePageVectorBackdrop(page: page)
                     .frame(width: pageW, height: pageH)
                     .background(Color.white)
                     .shadow(color: Color.black.opacity(0.12), radius: 6, x: 0, y: 2)
@@ -422,22 +464,25 @@ struct RichMediaWorkspaceView: View {
                         handleCanvasTap(pageIndex: pageIndex, locationInView: location, displaySize: dispSize)
                     }
 
-                // 渲染富媒体对象（非选中对象）
+                // 渲染富媒体对象
                 ForEach(pageObjects) { obj in
-                    objectOverlayView(obj: obj, displaySize: dispSize)
+                    objectOverlayView(obj: obj, displaySize: dispSize, coordSpaceName: coordSpaceName)
                 }
 
-                // 正在预览播放的媒体播放器原位浮层
-                if let activeObj = RichMediaPlayerController.shared.activeObject,
+                // 正在预览播放的媒体播放器原位浮层（仅显示当前文档所属播放器）
+                if let activeObj = playerController.activeObject,
+                   playerController.ownerDocumentID == state.id,
                    activeObj.pageIndex == pageIndex,
-                   let player = RichMediaPlayerController.shared.player {
+                   let player = playerController.player {
                     let p = frameRect(for: activeObj.rect, in: dispSize, scale: editorZoom)
+                    let overlayW = max(160, p.width)
+                    let overlayH = max(80, p.height)
                     ZStack(alignment: .topTrailing) {
                         RichMediaPlayerView(player: player, isAudioOnly: activeObj.kind == .sound, posterImage: nil)
-                            .frame(width: max(160, p.width), height: max(80, p.height))
+                            .frame(width: overlayW, height: overlayH)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                         Button {
-                            RichMediaPlayerController.shared.stop()
+                            playerController.stop(forOwnerDocumentID: state.id)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: 18))
@@ -447,17 +492,18 @@ struct RichMediaWorkspaceView: View {
                         .buttonStyle(.plain)
                         .padding(6)
                     }
-                    .offset(x: min(p.minX, max(0, pageW - max(160, p.width))), y: min(p.minY, max(0, pageH - max(80, p.height))))
+                    .offset(x: min(p.minX, max(0, pageW - overlayW)), y: min(p.minY, max(0, pageH - overlayH)))
                     .zIndex(100)
                 }
             }
             .frame(width: pageW, height: pageH)
+            .coordinateSpace(name: coordSpaceName)
             .clipped()
         }
     }
 
     @ViewBuilder
-    private func objectOverlayView(obj: RichMediaObject, displaySize: CGSize) -> some View {
+    private func objectOverlayView(obj: RichMediaObject, displaySize: CGSize, coordSpaceName: String) -> some View {
         let p = frameRect(for: obj.rect, in: displaySize, scale: editorZoom)
         let isSel = state.richMediaSelectedObjectID == obj.id
 
@@ -468,7 +514,6 @@ struct RichMediaWorkspaceView: View {
                 .frame(width: p.width, height: p.height)
 
             if isSel {
-                // 在对象左上角坐标系内直接绘制 8 个手柄（不依赖 overlay 外部对齐）
                 let hs: CGFloat = 9
                 let corners: [(String, CGFloat, CGFloat)] = [
                     ("nw", 0, 0), ("n", 0.5, 0), ("ne", 1, 0),
@@ -482,8 +527,8 @@ struct RichMediaWorkspaceView: View {
                         .frame(width: hs, height: hs)
                         .position(x: p.width * fx, y: p.height * fy)
                         .contentShape(Circle().scale(2.5))
-                        .gesture(
-                            DragGesture(minimumDistance: 1, coordinateSpace: .local)
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 1, coordinateSpace: .named(coordSpaceName))
                                 .onChanged { value in
                                     let pageIdx = obj.pageIndex
                                     updateDraftObject(obj.id, pageIndex: pageIdx) { current in
@@ -494,7 +539,6 @@ struct RichMediaWorkspaceView: View {
                                         var minX = sRect.minX, maxX = sRect.maxX, minY = sRect.minY, maxY = sRect.maxY
                                         if key.contains("w") { minX = min(maxX - 24, max(0, sRect.minX + dx)) }
                                         if key.contains("e") { maxX = max(minX + 24, min(displaySize.width, sRect.maxX + dx)) }
-                                        // 视图顶部手柄（n, nw, ne）对应 PDF maxY 增大
                                         if key == "n" || key == "nw" || key == "ne" {
                                             maxY = min(displaySize.height, max(minY + 16, sRect.maxY - dy))
                                         }
@@ -502,7 +546,6 @@ struct RichMediaWorkspaceView: View {
                                             minY = max(0, min(maxY - 16, sRect.minY - dy))
                                         }
                                         current.rect = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-                                        modifiedPages.insert(pageIdx)
                                     }
                                 }
                                 .onEnded { _ in resizeStartRect = nil }
@@ -515,13 +558,11 @@ struct RichMediaWorkspaceView: View {
         .contentShape(Rectangle())
         .offset(x: p.minX, y: p.minY)
         .zIndex(isSel ? 50 : 10)
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 2)
+        .gesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .named(coordSpaceName))
                 .onChanged { value in
                     if resizeStartRect != nil { return }
-                    let firstSelect = state.richMediaSelectedObjectID != obj.id
                     state.richMediaSelectedObjectID = obj.id
-                    _ = firstSelect
                     updateDraftObject(obj.id, pageIndex: obj.pageIndex) { current in
                         if dragStartRect == nil { dragStartRect = current.rect }
                         let start = dragStartRect ?? current.rect
@@ -530,7 +571,6 @@ struct RichMediaWorkspaceView: View {
                         r.origin.y = start.origin.y - value.translation.height / editorZoom
                         r = clampRect(r, to: displaySize)
                         current.rect = r
-                        modifiedPages.insert(obj.pageIndex)
                     }
                 }
                 .onEnded { _ in dragStartRect = nil }
@@ -564,7 +604,6 @@ struct RichMediaWorkspaceView: View {
     }
 
     private func frameRect(for displayRect: CGRect, in pageSize: CGSize, scale: CGFloat) -> CGRect {
-        // displayRect 是左下原点，SwiftUI ZStack(topLeading) 是左上原点
         let topY = pageSize.height - displayRect.maxY
         return CGRect(x: displayRect.minX * scale, y: topY * scale, width: displayRect.width * scale, height: displayRect.height * scale)
     }
@@ -597,7 +636,7 @@ struct RichMediaWorkspaceView: View {
                 Text(statusBanner).font(.caption).foregroundStyle(Color.accentColor).lineLimit(1)
             }
             Spacer()
-            Text("⌘S 保存文档 · ⌘Z 撤销已应用修改 · Esc 切回选择对象")
+            Text("⌘S 保存文档 · ⌘Z 撤销已应用修改 · Delete 删除 · Esc 取消选中")
                 .font(.caption2).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 14).padding(.vertical, 6)
@@ -606,50 +645,41 @@ struct RichMediaWorkspaceView: View {
 
     // MARK: - 交互动作
 
-    private func loadObjects() {
+    private func loadObjectsIfNeeded() {
+        guard let fileURL = state.documentURL else {
+            isLoading = false
+            return
+        }
+        // 已针对当前文档 URL 加载过草稿（例如切标签切回）则直接沿用，保留未应用修改
+        if state.richMediaLoadedURL == fileURL {
+            isLoading = false
+            return
+        }
         isLoading = true
-        guard let fileURL = state.documentURL else { isLoading = false; return }
         let pw = state.currentPassword
-        let targetDoc = doc
         Task.detached(priority: .userInitiated) {
             let objs = (try? PDFRichMediaService.listObjects(in: fileURL, password: pw)) ?? []
             var grouped: [Int: [RichMediaObject]] = [:]
             for o in objs { grouped[o.pageIndex, default: []].append(o) }
-            // 为新对象补上视频封面（若原 PDF 没有嵌入 JPEG 海报数据到模型）
             await MainActor.run {
-                self.objectsByPage = grouped
-                self.modifiedPages = []
+                guard self.state.documentURL == fileURL else { return }
+                if !self.state.hasUnappliedRichMediaEdits {
+                    self.state.richMediaObjectsByPage = grouped
+                    self.state.richMediaModifiedPages = []
+                }
+                self.state.richMediaLoadedURL = fileURL
                 self.isLoading = false
-    
             }
         }
-    }
-
-    private func extractPosterJPEGFromPDF(fileURL: URL, pageIndex: Int, objID: String) -> Data? {
-        guard let up = try? PDFIncrementalUpdater(data: try Data(contentsOf: fileURL)) else { return nil }
-        let pages = up.pageReferences()
-        guard pageIndex >= 0, pageIndex < pages.count else { return nil }
-        guard let pageDict = up.resolvedObject(pages[pageIndex].number)?.asDictionary,
-              let annots = pageDict["Annots"]?.asArray else { return nil }
-        for a in annots {
-            guard case .ref(let ar) = a, let ad = up.object(ar.number)?.asDictionary, ad["NM"]?.asString == objID,
-                  let ap = ad["AP"]?.asDictionary else { continue }
-            let nStream: PDFValue?
-            if case .ref(let nr) = ap["N"] { nStream = up.object(nr.number) } else { nStream = ap["N"] }
-            guard case .stream(let fd, _, _) = nStream, let res = fd["Resources"]?.asDictionary, let xo = res["XObject"]?.asDictionary,
-                  case .ref(let imRef) = xo["Im0"], case .stream(let imDict, let bytes, _) = up.object(imRef.number),
-                  imDict["Filter"]?.asName == "DCTDecode" else { continue }
-            return bytes
-        }
-        return nil
     }
 
     private func selectedObjectBinding() -> Binding<RichMediaObject>? {
         guard let selID = state.richMediaSelectedObjectID else { return nil }
         for (pageIdx, list) in objectsByPage {
             if let idx = list.firstIndex(where: { $0.id == selID }) {
+                let fallback = list[idx]
                 return Binding(
-                    get: { self.objectsByPage[pageIdx]?.first(where: { $0.id == selID }) ?? objectsByPage[pageIdx]![idx] },
+                    get: { self.objectsByPage[pageIdx]?.first(where: { $0.id == selID }) ?? fallback },
                     set: { newObj in
                         self.updateDraftObject(selID, pageIndex: pageIdx) { $0 = newObj }
                     }
@@ -664,16 +694,12 @@ struct RichMediaWorkspaceView: View {
         var item = list[idx]
         transform(&item)
         list[idx] = item
-        objectsByPage[pageIndex] = list
-        modifiedPages.insert(pageIndex)
-    }
-
-    private func updateDraftObjectWithoutDirty(_ id: String, pageIndex: Int, transform: (inout RichMediaObject) -> Void) {
-        guard var list = objectsByPage[pageIndex], let idx = list.firstIndex(where: { $0.id == id }) else { return }
-        var item = list[idx]
-        transform(&item)
-        list[idx] = item
-        objectsByPage[pageIndex] = list
+        var map = objectsByPage
+        map[pageIndex] = list
+        objectsByPage = map
+        var dirty = modifiedPages
+        dirty.insert(pageIndex)
+        modifiedPages = dirty
     }
 
     private func selectTool(_ tool: RichMediaToolMode) {
@@ -687,7 +713,7 @@ struct RichMediaWorkspaceView: View {
         let tool = state.richMediaActiveTool
         let pdfX = locationInView.x / editorZoom
         let topY = locationInView.y / editorZoom
-        let pdfY = displaySize.height - topY // 转换为左下原点
+        let pdfY = displaySize.height - topY
 
         switch tool {
         case .select:
@@ -705,8 +731,12 @@ struct RichMediaWorkspaceView: View {
                 targetMediaID: defaultTarget,
                 targetURL: "https://www.example.com"
             )
-            objectsByPage[pageIndex, default: []].append(newBtn)
-            modifiedPages.insert(pageIndex)
+            var map = objectsByPage
+            map[pageIndex, default: []].append(newBtn)
+            objectsByPage = map
+            var dirty = modifiedPages
+            dirty.insert(pageIndex)
+            modifiedPages = dirty
             state.richMediaSelectedObjectID = newBtn.id
             editingObject = newBtn
             state.richMediaActiveTool = .select
@@ -771,8 +801,12 @@ struct RichMediaWorkspaceView: View {
             modelFormat: kind == .threeD ? url.pathExtension.lowercased() : nil,
             sourceFileURL: url, posterJPEGData: posterData
         )
-        objectsByPage[pageIndex, default: []].append(obj)
-        modifiedPages.insert(pageIndex)
+        var map = objectsByPage
+        map[pageIndex, default: []].append(obj)
+        objectsByPage = map
+        var dirty = modifiedPages
+        dirty.insert(pageIndex)
+        modifiedPages = dirty
         state.richMediaSelectedObjectID = obj.id
         state.richMediaActiveTool = .select
         statusBanner = "已添加\(kind.displayName)到第 \(pageIndex + 1) 页草稿，点「应用修改」或 ⌘S 写入 PDF"
@@ -794,44 +828,79 @@ struct RichMediaWorkspaceView: View {
 
     private func playDraftObject(_ obj: RichMediaObject) {
         if let local = obj.sourceFileURL, FileManager.default.fileExists(atPath: local.path) {
-            let item = AVPlayerItem(url: local)
-            RichMediaPlayerController.shared.player = AVPlayer(playerItem: item)
-            RichMediaPlayerController.shared.activeObject = obj
-            RichMediaPlayerController.shared.activeObjectID = obj.id
-            RichMediaPlayerController.shared.player?.play()
+            playerController.playLocal(url: local, for: obj, ownerDocumentID: state.id)
             return
         }
         if let fileURL = state.documentURL {
-            RichMediaPlayerController.shared.play(obj: obj, in: fileURL, password: state.currentPassword)
+            playerController.play(obj: obj, in: fileURL, password: state.currentPassword, ownerDocumentID: state.id)
         }
     }
 
-    private func applyEditedObject(_ updated: RichMediaObject) {
-        updateDraftObject(updated.id, pageIndex: updated.pageIndex) { $0 = updated }
+    private func applyEditedObject(_ rawUpdated: RichMediaObject) {
+        var updated = rawUpdated
         if let url = updated.sourceFileURL {
-            // 新选择了媒体文件则更新文件名/大小/MIME
-            updateDraftObject(updated.id, pageIndex: updated.pageIndex) { o in
-                o.fileName = url.lastPathComponent
-                o.mimeType = PDFRichMediaService.mimeType(for: url, kind: o.kind)
-                if o.kind == .video {
-                    let info = PDFRichMediaService.videoPosterAndSuggestedSize(url: url)
-                    o.posterJPEGData = info.jpeg
-                }
+            updated.fileName = url.lastPathComponent
+            updated.mimeType = PDFRichMediaService.mimeType(for: url, kind: updated.kind)
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let sz = (attrs[.size] as? NSNumber)?.int64Value {
+                updated.fileSize = sz
             }
+            if updated.kind == .video {
+                let info = PDFRichMediaService.videoPosterAndSuggestedSize(url: url)
+                updated.posterJPEGData = info.jpeg
+            }
+        }
+
+        let targetPage = min(max(0, updated.pageIndex), max(0, doc.pageCount - 1))
+        updated.pageIndex = targetPage
+        let targetSize = richMediaDisplaySize(for: doc.page(at: targetPage))
+        updated.rect = clampRect(updated.rect, to: targetSize)
+
+        var map = objectsByPage
+        var dirty = modifiedPages
+        var oldPage: Int?
+        for (pIdx, list) in map {
+            if list.contains(where: { $0.id == updated.id }) {
+                oldPage = pIdx
+                break
+            }
+        }
+
+        if let oldPage, oldPage != targetPage {
+            map[oldPage]?.removeAll { $0.id == updated.id }
+            map[targetPage, default: []].append(updated)
+            dirty.insert(oldPage)
+            dirty.insert(targetPage)
+            objectsByPage = map
+            modifiedPages = dirty
+            state.currentPageIndex = targetPage
+        } else {
+            var list = map[targetPage] ?? []
+            if let idx = list.firstIndex(where: { $0.id == updated.id }) {
+                list[idx] = updated
+            } else {
+                list.append(updated)
+            }
+            map[targetPage] = list
+            dirty.insert(targetPage)
+            objectsByPage = map
+            modifiedPages = dirty
         }
     }
 
     private func deleteSelected() {
         guard let selID = state.richMediaSelectedObjectID else { return }
-        for (pageIdx, list) in objectsByPage where list.contains(where: { $0.id == selID }) {
-            objectsByPage[pageIdx] = list.filter { $0.id != selID }
-            modifiedPages.insert(pageIdx)
+        var map = objectsByPage
+        var dirty = modifiedPages
+        for (pageIdx, list) in map where list.contains(where: { $0.id == selID }) {
+            map[pageIdx] = list.filter { $0.id != selID }
+            dirty.insert(pageIdx)
             break
         }
+        objectsByPage = map
+        modifiedPages = dirty
         state.richMediaSelectedObjectID = nil
-        if RichMediaPlayerController.shared.activeObjectID == selID {
-            RichMediaPlayerController.shared.stop()
-        }
+        playerController.stopIfPlaying(objectID: selID, ownerDocumentID: state.id)
     }
 
     // MARK: - 提交写盘（增量更新）
@@ -840,7 +909,6 @@ struct RichMediaWorkspaceView: View {
         guard hasDirtyDraft, let inputURL = state.documentURL else { return }
         guard !isApplying else { return }
 
-        // 未修改页也带上已有对象列表（保持完整）
         var fullObjects = objectsByPage
         let modified = Array(modifiedPages).sorted()
         for p in 0..<doc.pageCount where fullObjects[p] == nil {
@@ -849,33 +917,45 @@ struct RichMediaWorkspaceView: View {
         let draft = RichMediaPageDraft(objectsByPage: fullObjects, modifiedPageIndices: Set(modified))
         let outURL = state.makeWorkingSnapshotURL(prefix: "richmedia")
         let password = state.currentPassword
+        let keepPage = currentPageIndex
         isApplying = true
-        RichMediaPlayerController.shared.stop()
+        playerController.stop(forOwnerDocumentID: state.id)
 
         Task.detached(priority: .userInitiated) {
             do {
                 _ = try PDFRichMediaService.applyDraft(draft, to: inputURL, outputURL: outURL, password: password)
+                let refreshedList = (try? PDFRichMediaService.listObjects(in: outURL, password: password))
+                var refreshedGrouped: [Int: [RichMediaObject]] = [:]
+                if let refreshedList {
+                    for o in refreshedList { refreshedGrouped[o.pageIndex, default: []].append(o) }
+                } else {
+                    for (p, list) in fullObjects {
+                        refreshedGrouped[p] = list.map { item in
+                            var copy = item
+                            copy.sourceFileURL = nil
+                            return copy
+                        }
+                    }
+                }
                 await MainActor.run {
                     self.isApplying = false
-                    self.modifiedPages = []
-                    self.state.isRichMediaDraftDirty = false
-                    self.loadObjects()
                     self.state.openEditedResult(
                         url: outURL,
                         password: password,
                         actionName: "富媒体修改",
-                        keepingPage: self.currentPageIndex,
+                        keepingPage: keepPage,
                         keepSaveTarget: true,
                         markUnsaved: true
                     )
-                    // 重新保留模式（openEditedResult 会重建 document 但保留 isRichMediaMode，因为 applyLoadedDocument 里重置了）
+                    // openEditedResult 内部会清空旧草稿缓存，之后再填入刚写入的新快照对象
+                    self.state.richMediaObjectsByPage = refreshedGrouped
+                    self.state.richMediaModifiedPages = []
+                    self.state.richMediaLoadedURL = outURL
                     self.state.isRichMediaMode = !exitAfter
                     self.state.richMediaActiveTool = .select
                     self.state.showToast(exitAfter ? "已应用富媒体修改并退出编辑" : "已写入 \(modified.count) 页的富媒体修改，按 ⌘S 保存到文件")
                     if afterSaveThenSaveToDisk {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            self.state.saveDocument()
-                        }
+                        self.state.saveDocument()
                     }
                 }
             } catch {
@@ -888,7 +968,7 @@ struct RichMediaWorkspaceView: View {
     }
 }
 
-// MARK: - 纯矢量页面底图（只画页面内容流，不画批注，拖动富媒体时无残影）
+// MARK: - 纯矢量页面底图（按 CropBox ∩ MediaBox 绘制页面内容流，不含批注，拖动富媒体无残影）
 
 private struct PurePageVectorBackdrop: NSViewRepresentable {
     let page: PDFPage?
@@ -916,13 +996,40 @@ private struct PurePageVectorBackdrop: NSViewRepresentable {
             ctx.setFillColor(NSColor.white.cgColor)
             ctx.fill(bounds)
             guard let page else { return }
-            // CGContext.drawPDFPage 只渲染页面内容流，不渲染 /Annots（已经实测确认）
             if let cgPage = page.pageRef {
-                let box = cgPage.getBoxRect(.mediaBox)
-                CGPDFPageRenderer.drawPage(cgPage, in: bounds, context: ctx)
-                _ = box
+                let media = cgPage.getBoxRect(.mediaBox)
+                let crop = cgPage.getBoxRect(.cropBox)
+                let inter = crop.intersection(media)
+                let box = (!inter.isNull && !inter.isEmpty && inter.width > 0.5 && inter.height > 0.5) ? inter : media
+                let w = abs(box.width), h = abs(box.height)
+                guard w > 0, h > 0, bounds.width > 0, bounds.height > 0 else { return }
+                let rot = CGPDFPageRenderer.normalizedRotation(Int(cgPage.rotationAngle))
+                let dispW = (rot == 90 || rot == 270) ? h : w
+                let dispH = (rot == 90 || rot == 270) ? w : h
+                let scaleX = bounds.width / dispW
+                let scaleY = bounds.height / dispH
+                ctx.saveGState()
+                ctx.clip(to: bounds)
+                ctx.translateBy(x: bounds.minX, y: bounds.minY)
+                ctx.scaleBy(x: scaleX, y: scaleY)
+                switch rot {
+                case 90:
+                    ctx.translateBy(x: 0, y: w)
+                    ctx.concatenate(CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: 0))
+                case 180:
+                    ctx.translateBy(x: w, y: h)
+                    ctx.rotate(by: .pi)
+                case 270:
+                    ctx.translateBy(x: h, y: 0)
+                    ctx.concatenate(CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 0, ty: 0))
+                default:
+                    break
+                }
+                ctx.translateBy(x: -box.minX, y: -box.minY)
+                ctx.drawPDFPage(cgPage)
+                ctx.restoreGState()
             } else {
-                page.draw(with: .mediaBox, to: ctx)
+                page.draw(with: richMediaEffectiveBox(for: page), to: ctx)
             }
         }
     }
@@ -932,6 +1039,7 @@ private struct PurePageVectorBackdrop: NSViewRepresentable {
 
 struct RichMediaObjectEditorSheet: View {
     @State var obj: RichMediaObject
+    @State private var replacementError: String?
     let pageCount: Int
     let allObjects: [RichMediaObject]
     let state: AppState
@@ -964,6 +1072,11 @@ struct RichMediaObjectEditorSheet: View {
                         Spacer()
                         Button("重新选择文件…") { pickReplacement() }
                     }
+                    if let replacementError {
+                        Text(replacementError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                 }
 
                 if obj.kind == .button {
@@ -985,7 +1098,7 @@ struct RichMediaObjectEditorSheet: View {
                             }
                         }
                     case .openURL:
-                        TextField("网址（如 https://example.com）", text: $obj.targetURL)
+                        TextField("网址（仅支持 http / https / mailto）", text: $obj.targetURL)
                     case .goToPage:
                         Picker("跳转页码", selection: $obj.targetPageIndex) {
                             ForEach(0..<max(1, pageCount), id: \.self) { idx in
@@ -993,7 +1106,17 @@ struct RichMediaObjectEditorSheet: View {
                             }
                         }
                     case .openFile:
-                        Text("点击按钮时尝试通过系统默认程序打开绑定的媒体对象（若目标不支持则播放预览）")
+                        Picker("目标附件 / 富媒体", selection: Binding(
+                            get: { obj.targetMediaID ?? "" },
+                            set: { obj.targetMediaID = $0.isEmpty ? nil : $0 }
+                        )) {
+                            Text("请选择要定位的附件…").tag("")
+                            ForEach(allObjects.filter { $0.kind != .button }) { targetObj in
+                                Text("第 \(targetObj.pageIndex + 1) 页 · \(targetObj.kind.displayName) · \(targetObj.fileName.isEmpty ? targetObj.title : targetObj.fileName)")
+                                    .tag(targetObj.id)
+                            }
+                        }
+                        Text("点击按钮时将提取附件并在访达中选中定位（出于安全考虑不会自动执行）")
                             .font(.caption).foregroundStyle(.secondary)
                     case .none:
                         EmptyView()
@@ -1026,22 +1149,37 @@ struct RichMediaObjectEditorSheet: View {
     }
 
     private func pickReplacement() {
+        replacementError = nil
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
         switch obj.kind {
         case .video:
-            panel.allowedContentTypes = [.movie]
+            panel.allowedContentTypes = ["mp4", "m4v", "mov", "avi", "mkv", "webm", "mpg"].compactMap { UTType(filenameExtension: $0) }
+            if panel.allowedContentTypes.isEmpty { panel.allowedContentTypes = [.movie] }
         case .sound:
-            panel.allowedContentTypes = [.audio]
+            panel.allowedContentTypes = ["mp3", "wav", "m4a", "aac", "aiff", "caf", "flac", "ogg"].compactMap { UTType(filenameExtension: $0) }
+            if panel.allowedContentTypes.isEmpty { panel.allowedContentTypes = [.audio] }
         case .threeD:
             panel.allowedContentTypes = [UTType(filenameExtension: "u3d"), UTType(filenameExtension: "prc")].compactMap { $0 }
         default:
             return
         }
         if panel.runModal() == .OK, let url = panel.url {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let sz = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            if sz > PDFRichMediaService.maxEmbeddedFileBytes {
+                replacementError = RichMediaError.fileTooLarge(sz).localizedDescription
+                return
+            }
             obj.sourceFileURL = url
             obj.fileName = url.lastPathComponent
             obj.mimeType = PDFRichMediaService.mimeType(for: url, kind: obj.kind)
+            obj.fileSize = sz
+            if obj.kind == .threeD {
+                obj.modelFormat = url.pathExtension.lowercased()
+            } else if obj.kind == .video {
+                obj.posterJPEGData = PDFRichMediaService.videoPosterAndSuggestedSize(url: url).jpeg
+            }
             if obj.title.isEmpty { obj.title = url.deletingPathExtension().lastPathComponent }
         }
     }
@@ -1084,7 +1222,11 @@ struct RichMedia3DPreviewSheet: View {
                 Spacer()
                 Button("提取模型到本地…") {
                     if extractedURL == nil {
-                        extractedURL = try? PDFRichMediaService.materializePlayableFile(for: obj, in: fileURL ?? URL(fileURLWithPath: "/"), password: password)
+                        if let local = obj.sourceFileURL, FileManager.default.fileExists(atPath: local.path) {
+                            extractedURL = local
+                        } else if let fileURL {
+                            extractedURL = try? PDFRichMediaService.materializePlayableFile(for: obj, in: fileURL, password: password)
+                        }
                     }
                     guard let src = extractedURL else {
                         loadError = "提取模型文件失败（请先应用修改）"

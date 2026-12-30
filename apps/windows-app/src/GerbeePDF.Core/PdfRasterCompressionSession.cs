@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 using System.IO;
-using System.Runtime.InteropServices;
+using System.Runtime.ExceptionServices;
 using System.Windows.Media.Imaging;
-using PDFiumCore;
 using PdfSharp.Drawing;
 using PdfSharp.Pdf;
-using UglyToad.PdfPig.Content;
-using PdfPigDocument = UglyToad.PdfPig.PdfDocument;
-using PdfPigParsingOptions = UglyToad.PdfPig.ParsingOptions;
 
 namespace GerbeePDF.Core;
 
@@ -34,10 +30,8 @@ internal sealed class PdfRasterCompressionSession : IDisposable
     public int PageCount { get; }
     public IReadOnlyList<PageDimensionInfo> Dimensions { get; }
 
-    private readonly List<TextWordItem>[]? _textByPage;
+    private readonly List<PdfDocumentOperations.InvisibleTextWord>[]? _textByPage;
     private bool _disposed;
-
-    private readonly record struct TextWordItem(string Text, double Left, double TopFromBottom, double FontSize);
 
     public PdfRasterCompressionSession(byte[] pdfBytes, string? password, bool keepTextLayer)
     {
@@ -50,67 +44,35 @@ internal sealed class PdfRasterCompressionSession : IDisposable
         PdfRenderService.EnsureInitialized();
         WarmUpJpegEncoder();
 
-        using var probe = PdfRenderService.PdfiumDocumentHandle.Open(pdfBytes, password);
-        var count = fpdfview.FPDF_GetPageCount(probe.Document);
-        PageCount = count;
-        var dims = new List<PageDimensionInfo>(count);
-        for (var i = 0; i < count; i++)
+        // 严格经 PdfRenderService.GetAllPageDimensions（内部持有 PdfiumSync 锁）读取全部页面尺寸
+        var rawDims = PdfRenderService.GetAllPageDimensions(pdfBytes, password);
+        PageCount = rawDims.Count;
+        var dims = new List<PageDimensionInfo>(rawDims.Count);
+        foreach (var d in rawDims)
         {
-            var page = fpdfview.FPDF_LoadPage(probe.Document, i);
-            if (page is null)
-            {
-                dims.Add(new PageDimensionInfo(595.28, 841.89));
-                continue;
-            }
-            try
-            {
-                dims.Add(new PageDimensionInfo(
-                    Math.Max(1.0, fpdfview.FPDF_GetPageWidth(page)),
-                    Math.Max(1.0, fpdfview.FPDF_GetPageHeight(page))));
-            }
-            finally
-            {
-                fpdfview.FPDF_ClosePage(page);
-            }
+            dims.Add(new PageDimensionInfo(
+                Math.Max(1.0, d.WidthPt),
+                Math.Max(1.0, d.HeightPt)));
         }
         Dimensions = dims;
 
         if (keepTextLayer)
         {
-            _textByPage = ExtractTextWords(pdfBytes, password);
+            _textByPage = ExtractTextWords(pdfBytes, password, dims);
         }
     }
 
-    private static List<TextWordItem>[] ExtractTextWords(byte[] pdfBytes, string? password)
+    private static List<PdfDocumentOperations.InvisibleTextWord>[] ExtractTextWords(
+        byte[] pdfBytes, string? password, IReadOnlyList<PageDimensionInfo> dims)
     {
-        var result = new List<TextWordItem>[0];
         try
         {
-            var opt = string.IsNullOrEmpty(password)
-                ? new PdfPigParsingOptions()
-                : new PdfPigParsingOptions { Password = password };
-            using var pig = PdfPigDocument.Open(pdfBytes, opt);
-            result = new List<TextWordItem>[pig.NumberOfPages];
-            for (var i = 0; i < pig.NumberOfPages; i++)
-            {
-                var list = new List<TextWordItem>();
-                var page = pig.GetPage(i + 1);
-                foreach (var word in page.GetWords())
-                {
-                    if (string.IsNullOrWhiteSpace(word.Text)) continue;
-                    var bb = word.BoundingBox;
-                    if (bb.Width <= 0.5 || bb.Height <= 0.5) continue;
-                    var fs = Math.Clamp(bb.Height * 0.85, 4.0, 72.0);
-                    list.Add(new TextWordItem(word.Text, bb.Left, bb.Top, fs));
-                }
-                result[i] = list;
-            }
+            return PdfRenderService.ExtractInvisibleTextWordsForCompression(pdfBytes, password, dims);
         }
         catch
         {
-            return new List<TextWordItem>[0];
+            return Array.Empty<List<PdfDocumentOperations.InvisibleTextWord>>();
         }
-        return result;
     }
 
     public long EstimatedBitmapBytes(double dpi)
@@ -200,34 +162,76 @@ internal sealed class PdfRasterCompressionSession : IDisposable
                 FullMode = System.Threading.Channels.BoundedChannelFullMode.Wait
             });
 
+        using var pipelineCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var pipelineToken = pipelineCts.Token;
+
         var consumers = Enumerable.Range(0, workers).Select(_ => Task.Run(async () =>
         {
-            while (await channel.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+            try
             {
-                while (channel.Reader.TryRead(out var item))
+                while (await channel.Reader.WaitToReadAsync(pipelineToken).ConfigureAwait(false))
                 {
-                    output[item.Index] = EncodeJpegSingle(item.Bitmap, qLevel);
+                    while (channel.Reader.TryRead(out var item))
+                    {
+                        pipelineToken.ThrowIfCancellationRequested();
+                        output[item.Index] = EncodeJpegSingle(item.Bitmap, qLevel);
+                    }
                 }
             }
-        }, ct)).ToArray();
+            catch
+            {
+                try { pipelineCts.Cancel(); } catch { }
+                throw;
+            }
+        }, CancellationToken.None)).ToArray();
 
+        Exception? producerError = null;
         try
         {
             using var renderHandle = PdfRenderService.PdfiumDocumentHandle.Open(_pdfBytes, _password);
             for (var i = 0; i < n; i++)
             {
-                ct.ThrowIfCancellationRequested();
+                pipelineToken.ThrowIfCancellationRequested();
                 var bmp = PdfRenderService.RenderPageOnDocument(renderHandle.Document, i, dpi);
-                channel.Writer.WriteAsync((i, bmp), ct).AsTask().GetAwaiter().GetResult();
+                channel.Writer.WriteAsync((i, bmp), pipelineToken).AsTask().GetAwaiter().GetResult();
                 progress?.Invoke(0.7 * (i + 1) / n);
             }
             channel.Writer.Complete();
-            Task.WhenAll(consumers).GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            producerError = ex;
+            try { pipelineCts.Cancel(); } catch { }
+            channel.Writer.TryComplete(ex);
+        }
+
+        var allConsumers = Task.WhenAll(consumers);
+        try
+        {
+            allConsumers.GetAwaiter().GetResult();
         }
         catch
         {
-            channel.Writer.TryComplete();
+            var nonCancelConsumer = allConsumers.Exception?.Flatten().InnerExceptions
+                .FirstOrDefault(e => e is not OperationCanceledException);
+            if (nonCancelConsumer is not null)
+            {
+                ExceptionDispatchInfo.Capture(nonCancelConsumer).Throw();
+            }
+            if (producerError is not null && producerError is not OperationCanceledException)
+            {
+                ExceptionDispatchInfo.Capture(producerError).Throw();
+            }
+            if (ct.IsCancellationRequested)
+            {
+                ct.ThrowIfCancellationRequested();
+            }
             throw;
+        }
+
+        if (producerError is not null)
+        {
+            ExceptionDispatchInfo.Capture(producerError).Throw();
         }
 
         progress?.Invoke(0.92);
@@ -357,8 +361,8 @@ internal sealed class PdfRasterCompressionSession : IDisposable
                             font = new XFont(WindowsCjkFontResolver.SansFamily, key / 2.0, XFontStyleEx.Regular, fontOpt);
                             fontCache[key] = font;
                         }
-                        var x = Math.Clamp(w.Left, 0, page.Width.Point);
-                        var yTop = Math.Clamp(pageH - w.TopFromBottom, 0, pageH);
+                        var x = Math.Clamp(w.DispLeft, 0, page.Width.Point);
+                        var yTop = Math.Clamp(w.DispTop, 0, pageH);
                         gfx.DrawString(w.Text, font, textBrush, new XPoint(x, yTop + w.FontSize * 0.85));
                     }
                 }

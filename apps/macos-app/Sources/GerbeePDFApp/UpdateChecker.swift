@@ -120,9 +120,104 @@ final class UpdateChecker: ObservableObject {
 
     /// 检查更新（入口）。
     func check(userInitiated: Bool = true) {
-        guard state != .checking else { return }
+        switch state {
+        case .checking, .downloading, .installing:
+            return
+        default:
+            break
+        }
         state = .checking
         Task { await fetchLatest(userInitiated: userInitiated) }
+    }
+
+    /// 校验版本号字符串：仅允许安全字符，严禁路径遍历（`..`、`/`、`\`）。
+    nonisolated static func isValidVersionString(_ version: String) -> Bool {
+        guard !version.isEmpty, version.count <= 64 else { return false }
+        if version.contains("..") || version.contains("/") || version.contains("\\") {
+            return false
+        }
+        let pattern = #"^[0-9A-Za-z][0-9A-Za-z._-]*$"#
+        return version.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// 校验 Release 展示页 URL：仅允许 `https://github.com/...` 或官方镜像站同域同端口地址。
+    nonisolated static func isAllowedReleaseHTMLURL(
+        _ url: URL,
+        mirrorBaseURL: URL = GerbeePDFInfo.mirrorBaseURL
+    ) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        if scheme == "https", host == "github.com" {
+            return true
+        }
+        if (scheme == "http" || scheme == "https"),
+           let mirrorHost = mirrorBaseURL.host?.lowercased(),
+           host == mirrorHost,
+           url.port == mirrorBaseURL.port {
+            return true
+        }
+        return false
+    }
+
+    /// 校验资产下载 URL：GitHub 源仅允许 HTTPS 的 github.com / *.githubusercontent.com；
+    /// 镜像源仅允许与 mirrorBaseURL 同主机且同端口的 http/https 地址。
+    nonisolated static func isAllowedDownloadURL(
+        _ url: URL,
+        for source: ReleaseSource,
+        mirrorBaseURL: URL = GerbeePDFInfo.mirrorBaseURL
+    ) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(), !host.isEmpty else {
+            return false
+        }
+        switch source {
+        case .github:
+            guard scheme == "https" else { return false }
+            return host == "github.com"
+                || host == "githubusercontent.com"
+                || host.hasSuffix(".githubusercontent.com")
+        case .mirror:
+            guard scheme == "http" || scheme == "https" else { return false }
+            guard let mirrorHost = mirrorBaseURL.host?.lowercased() else { return false }
+            return host == mirrorHost && url.port == mirrorBaseURL.port
+        }
+    }
+
+    /// 从 `codesign -dvv` 输出提取真实 TeamIdentifier（排除 `"not set"`）。
+    nonisolated static func extractTeamIdentifier(fromCodesignOutput output: String) -> String? {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("TeamIdentifier=") else { continue }
+            let val = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespaces)
+            if !val.isEmpty && val.lowercased() != "not set" {
+                return val
+            }
+            return nil
+        }
+        return nil
+    }
+
+    /// 读取指定 `.app` 的 TeamIdentifier（ad-hoc 签名返回 nil）。
+    nonisolated static func readTeamIdentifier(of appURL: URL) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        proc.arguments = ["-dvv", appURL.path]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            let combined = (String(data: errData, encoding: .utf8) ?? "") + "\n" + (String(data: outData, encoding: .utf8) ?? "")
+            return extractTeamIdentifier(fromCodesignOutput: combined)
+        } catch {
+            return nil
+        }
     }
 
     /// 构造国内镜像站的指定 Release 资产 URL。
@@ -184,8 +279,18 @@ final class UpdateChecker: ObservableObject {
             }
             let dto = try JSONDecoder().decode(ReleaseDTO.self, from: data)
             let latest = normalize(dto.tag_name)
+            guard isValidVersionString(latest) else {
+                throw NSError(
+                    domain: "GerbeePDFUpdate",
+                    code: 1003,
+                    userInfo: [NSLocalizedDescriptionKey: "\(source.displayName) 返回了不合法的版本号：\(dto.tag_name)"]
+                )
+            }
             let assets: [UpdateInfo.Asset] = (dto.assets ?? []).compactMap { a in
-                guard let primaryAssetURL = URL(string: a.browser_download_url) else { return nil }
+                guard let primaryAssetURL = URL(string: a.browser_download_url),
+                      isAllowedDownloadURL(primaryAssetURL, for: source, mirrorBaseURL: mirrorBaseURL) else {
+                    return nil
+                }
                 let fallback: URL?
                 if source == .github {
                     let candidate = mirrorAssetURL(tag: dto.tag_name, assetName: a.name, mirrorBase: mirrorBaseURL)
@@ -195,12 +300,20 @@ final class UpdateChecker: ObservableObject {
                 }
                 return UpdateInfo.Asset(name: a.name, downloadURL: primaryAssetURL, size: a.size, fallbackURL: fallback)
             }
+            let fallbackHTMLURL = source == .mirror ? GerbeePDFInfo.mirrorPageURL : GerbeePDFInfo.releasesURL
+            let validatedHTMLURL: URL
+            if let parsedHTML = URL(string: dto.html_url),
+               isAllowedReleaseHTMLURL(parsedHTML, mirrorBaseURL: mirrorBaseURL) {
+                validatedHTMLURL = parsedHTML
+            } else {
+                validatedHTMLURL = fallbackHTMLURL
+            }
             return UpdateInfo(
                 version: latest,
                 tagName: dto.tag_name,
                 name: dto.name ?? "v\(latest)",
                 notes: dto.body ?? "",
-                htmlURL: URL(string: dto.html_url) ?? (source == .mirror ? GerbeePDFInfo.mirrorPageURL : GerbeePDFInfo.releasesURL),
+                htmlURL: validatedHTMLURL,
                 publishedAt: ISO8601DateFormatter().date(from: dto.published_at ?? ""),
                 assets: assets,
                 source: source
@@ -383,12 +496,12 @@ final class UpdateChecker: ObservableObject {
         }
     }
 
-    /// 当前平台可用的 DMG 资产（优先 Universal）。
+    /// 当前平台可用的 DMG 资产（优先 Universal；绝不回退到 Windows .exe 或 SHA256SUMS.txt）。
     static func preferredAsset(from info: UpdateInfo) -> UpdateInfo.Asset? {
         if let universal = info.assets.first(where: { $0.name.lowercased().contains("universal") && $0.name.lowercased().hasSuffix(".dmg") }) {
             return universal
         }
-        return info.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") }) ?? info.assets.first
+        return info.assets.first(where: { $0.name.lowercased().hasSuffix(".dmg") })
     }
 
     /// 从 SHA256SUMS.txt 文本中提取指定资产名的期望 SHA-256。
@@ -418,11 +531,19 @@ final class UpdateChecker: ObservableObject {
     }
 
     private func downloadSingleURL(_ url: URL, source: ReleaseSource, info: UpdateInfo) async throws -> URL {
+        guard Self.isAllowedDownloadURL(url, for: source) else {
+            throw NSError(
+                domain: "GerbeePDFUpdate",
+                code: 1004,
+                userInfo: [NSLocalizedDescriptionKey: "下载地址未通过安全域名校验：\(url.absoluteString)"]
+            )
+        }
         let timeout: TimeInterval = (source == .github) ? Self.primaryTimeoutSeconds : 30
         let delegate = DownloadDelegate()
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = timeout
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        let cancelBox = DownloadCancelBox(session: session)
         self.activeSession = session
 
         return try await withTaskCancellationHandler {
@@ -459,20 +580,22 @@ final class UpdateChecker: ObservableObject {
                 req.timeoutInterval = timeout
                 let task = session.downloadTask(with: req)
                 self.activeDownloadTask = task
+                cancelBox.attach(task)
                 task.resume()
             }
         } onCancel: {
-            Task { @MainActor in
-                self.activeDownloadTask?.cancel()
-                self.activeSession?.invalidateAndCancel()
-            }
+            cancelBox.cancel()
         }
     }
 
     /// 下载并自动覆盖安装更新包（GitHub 优先 + 10 秒超时/失败切国内镜像 + SHA-256 + 签名校验 + 原子替换重启）。
     func download(_ info: UpdateInfo) {
+        guard Self.isValidVersionString(info.version) else {
+            state = .failed(message: "更新版本号格式不合法，已中止下载", manualURL: GerbeePDFInfo.mirrorPageURL)
+            return
+        }
         guard let asset = Self.preferredAsset(from: info) else {
-            state = .failed(message: "该 Release 没有可下载的安装包", manualURL: info.htmlURL)
+            state = .failed(message: "当前版本暂未提供 macOS 安装包", manualURL: info.htmlURL)
             return
         }
         cancelDownload()
@@ -588,6 +711,14 @@ final class UpdateChecker: ObservableObject {
                     Self.detach(mountPoint)
                     throw NSError(domain: "GerbeeUpdate", code: 4, userInfo: [NSLocalizedDescriptionKey: "新应用签名校验失败，已中止更新。"])
                 }
+                // 校验签名 TeamIdentifier 连续性（正式 Developer ID 签名包必须保持相同团队标识；本地 ad-hoc 兼容放行）
+                if let currentTeam = Self.readTeamIdentifier(of: appURL) {
+                    let candidateTeam = Self.readTeamIdentifier(of: candidateApp)
+                    guard candidateTeam == currentTeam else {
+                        Self.detach(mountPoint)
+                        throw NSError(domain: "GerbeeUpdate", code: 5, userInfo: [NSLocalizedDescriptionKey: "新应用签名团队标识与当前应用不一致，已中止更新。"])
+                    }
+                }
                 return .success(candidateApp)
             } catch {
                 return .failure(error)
@@ -680,8 +811,11 @@ final class UpdateChecker: ObservableObject {
         let replaceCmd: String
         if needAdmin {
             let inner = "rm -rf \(esc(backupPath)) && mv \(esc(targetApp.path)) \(esc(backupPath)) && /usr/bin/ditto \(esc(sourceApp.path)) \(esc(targetApp.path)) && rm -rf \(esc(backupPath)) || (rm -rf \(esc(targetApp.path)) && mv \(esc(backupPath)) \(esc(targetApp.path)) && exit 1)"
-            let appleEsc = inner.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-            replaceCmd = "/usr/bin/osascript -e \"do shell script \\\"\(appleEsc)\\\" with administrator privileges\""
+            let appleEsc = inner
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            let appleScript = "do shell script \"\(appleEsc)\" with administrator privileges"
+            replaceCmd = "/usr/bin/osascript -e \(esc(appleScript))"
         } else {
             replaceCmd = """
             rm -rf \(esc(backupPath))
@@ -763,9 +897,41 @@ final class UpdateChecker: ObservableObject {
         state = .idle
     }
 
-    /// 打开手动下载地址。
+    /// 打开手动下载地址（仅放行受信任的 GitHub / 官方镜像站地址）。
     func openManualURL(_ url: URL) {
+        guard Self.isAllowedReleaseHTMLURL(url) else { return }
         NSWorkspace.shared.open(url)
+    }
+}
+
+private final class DownloadCancelBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private let session: URLSession
+    private weak var task: URLSessionDownloadTask?
+    private var cancelled = false
+
+    init(session: URLSession) {
+        self.session = session
+    }
+
+    func attach(_ task: URLSessionDownloadTask) {
+        lock.lock()
+        self.task = task
+        let alreadyCancelled = cancelled
+        lock.unlock()
+        if alreadyCancelled {
+            task.cancel()
+            session.invalidateAndCancel()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let currentTask = task
+        lock.unlock()
+        currentTask?.cancel()
+        session.invalidateAndCancel()
     }
 }
 
@@ -812,7 +978,6 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unc
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
-            if (error as? URLError)?.code == .cancelled { return }
             onFinish?(.failure(error))
         }
     }

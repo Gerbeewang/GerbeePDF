@@ -48,7 +48,7 @@ public enum SizeTargetSolver {
             self.keepTextLayer = keepTextLayer
             self.password = password
             self.minDPI = max(36, minDPI)
-            self.maxDPI = max(minDPI, maxDPI)
+            self.maxDPI = max(self.minDPI, maxDPI)
             self.maxIterations = max(2, maxIterations)
             self.timeBudget = max(5, timeBudget)
             self.isCancelled = isCancelled
@@ -155,11 +155,11 @@ public enum SizeTargetSolver {
             iterations += 1
             progress?(min(0.9, Double(iterations) / Double(max(12, options.maxIterations * 2))))
             let q = max(0.05, min(1.0, quality))
-            let jpegs = try session.encodeJPEGs(for: level, quality: q)
+            let jpegs = try session.encodeJPEGs(for: level, quality: q, isCancelled: options.isCancelled)
             let sum = uniqueJpegBytes(jpegs)
             var bytes = Int64((sum + overhead).rounded())
             if exact || !didCalibrateOverhead {
-                let data = try session.buildPDFData(jpegs: jpegs)
+                let data = try session.buildPDFData(jpegs: jpegs, isCancelled: options.isCancelled)
                 bytes = Int64(data.count)
                 overhead = max(0, Double(data.count) - sum)
                 didCalibrateOverhead = true
@@ -224,7 +224,11 @@ public enum SizeTargetSolver {
         }
         startDPI = max(options.minDPI, min(effectiveMaxDPI, startDPI))
 
-        let startLevel = try session.renderedLevel(dpi: startDPI)
+        let refineLower = options.strictBelow
+            ? max(0, target * (1.0 - max(0.02, options.tolerancePercent / 100.0)))
+            : lowerLimit
+
+        let startLevel = try session.renderedLevel(dpi: startDPI, isCancelled: options.isCancelled)
         let initial = try searchQuality(dpi: startDPI, level: startLevel)
 
         if Double(initial.0) > upperLimit {
@@ -232,9 +236,10 @@ public enum SizeTargetSolver {
             var loD = options.minDPI, hiD = startDPI
             var bestD = options.minDPI
             for _ in 0..<8 {
+                try checkCancelled()
                 if outOfTime() || hiD - loD < 3 { break }
                 let mid = ((loD + hiD) / 2).rounded()
-                let lv = try session.renderedLevel(dpi: mid)
+                let lv = try session.renderedLevel(dpi: mid, isCancelled: options.isCancelled)
                 let r = try searchQuality(dpi: mid, level: lv)
                 if Double(r.0) <= upperLimit {
                     loD = mid
@@ -243,16 +248,17 @@ public enum SizeTargetSolver {
                     hiD = mid
                 }
             }
-            let bestLv = try session.renderedLevel(dpi: bestD)
+            let bestLv = try session.renderedLevel(dpi: bestD, isCancelled: options.isCancelled)
             _ = try searchQuality(dpi: bestD, level: bestLv)
-        } else if options.preferQuality, let bm = bestMatch, Double(bm.bytes) < lowerLimit, startDPI < effectiveMaxDPI {
-            // 初始 DPI 下 q=1 都填不满目标下限：升 DPI（保持尽量高的质量/清晰度）
+        } else if options.preferQuality, let bm = bestMatch, Double(bm.bytes) < refineLower, startDPI < effectiveMaxDPI {
+            // 初始 DPI 下 q=1 都填不满目标下限（strictBelow 下按 refineLower 判断）：升 DPI 提高清晰度
             var loD = startDPI, hiD = min(effectiveMaxDPI, startDPI * 3)
             var bestD = startDPI
             for _ in 0..<5 {
+                try checkCancelled()
                 if outOfTime() || hiD - loD < 3 { break }
                 let mid = ((loD + hiD) / 2).rounded()
-                let lv = try session.renderedLevel(dpi: mid)
+                let lv = try session.renderedLevel(dpi: mid, isCancelled: options.isCancelled)
                 let r = try searchQuality(dpi: mid, level: lv)
                 if Double(r.0) <= upperLimit {
                     loD = mid
@@ -261,7 +267,7 @@ public enum SizeTargetSolver {
                     hiD = mid
                 }
             }
-            let bestLv = try session.renderedLevel(dpi: bestD)
+            let bestLv = try session.renderedLevel(dpi: bestD, isCancelled: options.isCancelled)
             _ = try searchQuality(dpi: bestD, level: bestLv)
         }
 
@@ -271,10 +277,10 @@ public enum SizeTargetSolver {
         var finalQ = anchor.quality
 
         // 输出前用已编码 JPEG 组装一次（同时校准文本流开销），若偏出窗口再用缓存位图做局部质量精修
-        let anchorLevel = try session.renderedLevel(dpi: finalDPI)
-        let anchorJpegs = try session.encodeJPEGs(for: anchorLevel, quality: finalQ)
+        let anchorLevel = try session.renderedLevel(dpi: finalDPI, isCancelled: options.isCancelled)
+        let anchorJpegs = try session.encodeJPEGs(for: anchorLevel, quality: finalQ, isCancelled: options.isCancelled)
         let tmpFile = work.appendingPathComponent("best.pdf")
-        try session.writePDF(jpegs: anchorJpegs, to: tmpFile)
+        try session.writePDF(jpegs: anchorJpegs, to: tmpFile, isCancelled: options.isCancelled)
         var bestRealBytes = (try? fm.attributesOfItem(atPath: tmpFile.path)[.size] as? NSNumber)?.int64Value ?? Int64.max
         didCalibrateOverhead = true
         overhead = max(0, Double(bestRealBytes) - uniqueJpegBytes(anchorJpegs))
@@ -290,9 +296,6 @@ public enum SizeTargetSolver {
             return abs(Double(b1) - target) < abs(Double(b2) - target)
         }
 
-        let refineLower = options.strictBelow
-            ? max(0, target * (1.0 - min(max(1.0, options.tolerancePercent), 2.0) / 100.0))
-            : lowerLimit
         func inTargetWindow(_ b: Double) -> Bool {
             return b >= refineLower && b <= upperLimit && (!options.strictBelow || b <= target)
         }
@@ -304,12 +307,13 @@ public enum SizeTargetSolver {
             var tested: [(CGFloat, Int64)] = []
 
             func tryPoint(_ qRaw: CGFloat) throws {
+                try checkCancelled()
                 if outOfTime() { return }
                 let q = min(qMax, max(qMin, (qRaw * 10000).rounded() / 10000))
                 if tested.contains(where: { abs($0.0 - q) < 0.0004 }) { return }
                 iterations += 1
-                let jpegs = try session.encodeJPEGs(for: lvAnchor, quality: q)
-                let data = try session.buildPDFData(jpegs: jpegs)
+                let jpegs = try session.encodeJPEGs(for: lvAnchor, quality: q, isCancelled: options.isCancelled)
+                let data = try session.buildPDFData(jpegs: jpegs, isCancelled: options.isCancelled)
                 let actual = Int64(data.count)
                 overhead = max(0, Double(actual) - uniqueJpegBytes(jpegs))
                 tested.append((q, actual))
@@ -324,11 +328,13 @@ public enum SizeTargetSolver {
 
             try tryPoint(finalQ)
             for i in 0...12 {
+                try checkCancelled()
                 if inTargetWindow(Double(bestRealBytes)) || outOfTime() { break }
                 try tryPoint(qMin + (qMax - qMin) * CGFloat(i) / 12.0)
             }
 
             for round in 0..<14 {
+                try checkCancelled()
                 if !needsRefinement(bestRealBytes) || outOfTime() { break }
                 let below = tested.filter { Double($0.1) < target }.max(by: { $0.1 < $1.1 })
                 let above = tested.filter { Double($0.1) >= target }.min(by: { $0.1 < $1.1 })
@@ -347,15 +353,17 @@ public enum SizeTargetSolver {
 
             if needsRefinement(bestRealBytes), !outOfTime() {
                 for dc in [baseD * 1.04, baseD * 0.96] {
+                    try checkCancelled()
                     let d = min(effectiveMaxDPI, max(options.minDPI, dc.rounded()))
                     if abs(d - baseD) < 1 { continue }
-                    let lv2 = try session.renderedLevel(dpi: d)
+                    let lv2 = try session.renderedLevel(dpi: d, isCancelled: options.isCancelled)
                     for i in 0...14 {
+                        try checkCancelled()
                         if !needsRefinement(bestRealBytes) || outOfTime() { break }
                         iterations += 1
                         let q = min(qMax, max(qMin, qMin + (qMax - qMin) * CGFloat(i) / 14.0))
-                        let jpegs = try session.encodeJPEGs(for: lv2, quality: q)
-                        let data = try session.buildPDFData(jpegs: jpegs)
+                        let jpegs = try session.encodeJPEGs(for: lv2, quality: q, isCancelled: options.isCancelled)
+                        let data = try session.buildPDFData(jpegs: jpegs, isCancelled: options.isCancelled)
                         let actual = Int64(data.count)
                         record(Candidate(bytes: actual, dpi: d, quality: q))
                         if betterReal(actual, bestRealBytes) {
@@ -370,18 +378,73 @@ public enum SizeTargetSolver {
             }
         }
 
+        // strictBelow 模式下若精修后真实字节仍 > target 且当前 DPI > minDPI，则继续向下步进/二分 DPI 直至 <= target
+        if options.strictBelow, Double(bestRealBytes) > target, finalDPI > options.minDPI, !outOfTime() {
+            var hiD = finalDPI
+            let loD = options.minDPI
+            var probeD = max(loD, (finalDPI * 0.85).rounded())
+            for _ in 0..<8 {
+                try checkCancelled()
+                if outOfTime() { break }
+                let d = max(loD, min(hiD - 1, probeD))
+                let lv = try session.renderedLevel(dpi: d, isCancelled: options.isCancelled)
+                let jpegsLow = try session.encodeJPEGs(for: lv, quality: qMin, isCancelled: options.isCancelled)
+                let dataLow = try session.buildPDFData(jpegs: jpegsLow, isCancelled: options.isCancelled)
+                let actualLow = Int64(dataLow.count)
+                iterations += 1
+                record(Candidate(bytes: actualLow, dpi: d, quality: qMin))
+                if betterReal(actualLow, bestRealBytes) {
+                    bestRealBytes = actualLow
+                    finalDPI = d
+                    finalQ = qMin
+                    try dataLow.write(to: tmpFile, options: .atomic)
+                }
+                if Double(actualLow) <= target {
+                    var qLo = qMin, qHi = qMax
+                    for _ in 0..<6 {
+                        try checkCancelled()
+                        if outOfTime() || qHi - qLo < 0.02 { break }
+                        let qMid = ((qLo + qHi) / 2 * 100).rounded() / 100
+                        let jMid = try session.encodeJPEGs(for: lv, quality: qMid, isCancelled: options.isCancelled)
+                        let dMid = try session.buildPDFData(jpegs: jMid, isCancelled: options.isCancelled)
+                        let aMid = Int64(dMid.count)
+                        iterations += 1
+                        record(Candidate(bytes: aMid, dpi: d, quality: qMid))
+                        if Double(aMid) <= target {
+                            qLo = qMid
+                            if betterReal(aMid, bestRealBytes) {
+                                bestRealBytes = aMid
+                                finalDPI = d
+                                finalQ = qMid
+                                try dMid.write(to: tmpFile, options: .atomic)
+                            }
+                        } else {
+                            qHi = qMid
+                        }
+                    }
+                    break
+                }
+                if d <= loD { break }
+                hiD = d
+                probeD = (hiD - loD <= 2) ? loD : ((loD + hiD) / 2.0).rounded()
+            }
+        }
+
+        try checkCancelled()
+        let isSameFile = inputURL.standardizedFileURL.resolvingSymlinksInPath() == outputURL.standardizedFileURL.resolvingSymlinksInPath()
         var outputBytes = bestRealBytes
         var keptOriginal = false
         var reached: Bool
-        if fm.fileExists(atPath: outputURL.path) { try? fm.removeItem(at: outputURL) }
         if originalBytes > 0 && outputBytes >= originalBytes {
-            try fm.copyItem(at: inputURL, to: outputURL)
+            if !isSameFile {
+                try Self.atomicInstall(from: inputURL, to: outputURL, copySource: true)
+            }
             keptOriginal = true
             outputBytes = originalBytes
             finalDPI = 0; finalQ = 1
             reached = Double(originalBytes) <= upperLimit && (options.strictBelow ? Double(originalBytes) <= target : true)
         } else {
-            try fm.moveItem(at: tmpFile, to: outputURL)
+            try Self.atomicInstall(from: tmpFile, to: outputURL, copySource: false)
             outputBytes = (try? fm.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? outputBytes
             reached = options.strictBelow ? Double(outputBytes) <= target : (Double(outputBytes) >= lowerLimit && Double(outputBytes) <= upperLimit)
         }
@@ -401,5 +464,27 @@ public enum SizeTargetSolver {
                            finalBytes: outputBytes, usedDPI: finalDPI, usedQuality: finalQ, reached: reached,
                            minimumReachableBytes: minReachable, iterations: iterations, elapsed: elapsed,
                            note: note, keptOriginal: keptOriginal)
+    }
+
+    private static func atomicInstall(from source: URL, to destination: URL, copySource: Bool) throws {
+        let fm = FileManager.default
+        let dir = destination.deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let staging = dir.appendingPathComponent(".gerbee-size-stage-\(UUID().uuidString).pdf")
+        defer { try? fm.removeItem(at: staging) }
+        if copySource {
+            try fm.copyItem(at: source, to: staging)
+        } else {
+            do {
+                try fm.moveItem(at: source, to: staging)
+            } catch {
+                try fm.copyItem(at: source, to: staging)
+            }
+        }
+        if fm.fileExists(atPath: destination.path) {
+            _ = try fm.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try fm.moveItem(at: staging, to: destination)
+        }
     }
 }

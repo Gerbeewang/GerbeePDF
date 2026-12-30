@@ -63,8 +63,8 @@ public static class PdfSizeTargetSolver
 
         string SizeStr(long b) => ByteSizeFormatter.Format(b);
 
-        // 若原文件本身已满足目标窗口，直接保留原文件，避免无损画质劣化
-        if (originalBytes <= maxAcceptable && (options.StrictBelow || originalBytes <= target))
+        // 若原文件本身已满足目标上限（含容差窗口），直接保留原文件，避免无损画质劣化
+        if (originalBytes <= maxAcceptable)
         {
             CopyIfDifferent(inputPath, outputPath);
             progress?.Invoke(1.0);
@@ -90,7 +90,7 @@ public static class PdfSizeTargetSolver
                     null);
                 if (losslessRes.CompressedBytes >= minAcceptable && losslessRes.CompressedBytes <= maxAcceptable)
                 {
-                    File.Copy(losslessPath, outputPath, overwrite: true);
+                    CopyIfDifferent(losslessPath, outputPath);
                     progress?.Invoke(1.0);
                     sw.Stop();
                     return MakeResult(outputPath, originalBytes, losslessRes.CompressedBytes, options.TargetBytes, 0, 1.0, 1, sw, true, false,
@@ -214,13 +214,18 @@ public static class PdfSizeTargetSolver
             double upperDpiCap = Math.Min(maxDpiForMemory, options.PreferQuality ? 600 : 240);
             startDpi = Math.Clamp(startDpi, 36, upperDpiCap);
 
+            const double minDpi = 36.0;
+            var effectiveLower = options.StrictBelow
+                ? Math.Max(0.0, target * (1.0 - Math.Max(0.1, options.TolerancePercent) / 100.0))
+                : minAcceptable;
+
             var initial = SearchQualityAtDpi(startDpi);
 
             if (initial.minBytes > maxAcceptable)
             {
                 // 初始 DPI 下最低质量仍超标：二分 DPI 找最大可达标档位
-                double loD = 36, hiD = startDpi;
-                double bestD = 36;
+                double loD = minDpi, hiD = startDpi;
+                double bestD = minDpi;
                 for (var i = 0; i < 8; i++)
                 {
                     if (OutOfTime() || hiD - loD < 3) break;
@@ -231,9 +236,9 @@ public static class PdfSizeTargetSolver
                 }
                 SearchQualityAtDpi(bestD);
             }
-            else if (options.PreferQuality && bestAny is not null && bestAny.Value.bytes < minAcceptable)
+            else if (options.PreferQuality && bestAny is not null && bestAny.Value.bytes < effectiveLower)
             {
-                // 清晰优先且当前最优仍低于目标下限：尝试提升 DPI 利用目标预算
+                // 清晰优先且当前最优仍低于有效下限（含 StrictBelow 模式）：尝试提升 DPI 利用目标预算
                 double loD = startDpi, hiD = Math.Min(upperDpiCap, startDpi * 3);
                 double bestD = startDpi;
                 for (var i = 0; i < 5; i++)
@@ -271,23 +276,24 @@ public static class PdfSizeTargetSolver
 
             if (NeedsRefinement(bestActual) && !OutOfTime())
             {
-                // 基于已编码位图做「括号区间插值二分」：按真实字节在已测点中找 [qBelow, qAbove] 括住 target，
-                // 再在区间内加密取样（步长自适应缩小到 0.0005），绝不放过窄窗口。
-                var tested = new List<(double Q, long Bytes)>();
+                // 基于已编码位图做「整数质量档位去重 + 括号区间插值二分」（WIC QualityLevel 为 5..100 整数）
+                var testedLevels = new HashSet<int>();
+                var tested = new List<(int QLevel, double Q, long Bytes)>();
 
                 void TryPoint(double qRaw)
                 {
                     if (OutOfTime()) return;
                     ct.ThrowIfCancellationRequested();
-                    var q = Math.Clamp(Math.Round(qRaw, 4), qMin, qMax);
-                    if (tested.Any(t => Math.Abs(t.Q - q) < 0.0004)) return;
+                    var qLevel = Math.Clamp((int)Math.Round(qRaw * 100), 5, 100);
+                    if (!testedLevels.Add(qLevel)) return;
+                    var q = qLevel / 100.0;
                     iterations++;
                     var jpegs = session.EncodeJpegs(bestLevel, q, ct);
                     var data = session.BuildPdfBytes(jpegs, ct);
                     long actual = data.Length;
                     overhead = Math.Max(0, actual - jpegs.Sum(j => (double)j.Length));
                     if (actual < minEstimated) minEstimated = actual;
-                    tested.Add((q, actual));
+                    tested.Add((qLevel, q, actual));
                     if (Better(actual, bestActual))
                     {
                         bestActual = actual;
@@ -304,28 +310,33 @@ public static class PdfSizeTargetSolver
                     TryPoint(qMin + (qMax - qMin) * i / 12.0);
                 }
 
-                // 找到当前最接近目标且位于目标两侧的相邻点对做加密
+                // 找到当前最接近目标且位于目标两侧的相邻整数质量档位做加密
                 for (var round = 0; round < 14 && NeedsRefinement(bestActual) && !OutOfTime(); round++)
                 {
                     var below = tested.Where(t => t.Bytes < target).OrderByDescending(t => t.Bytes).FirstOrDefault();
                     var above = tested.Where(t => t.Bytes >= target).OrderBy(t => t.Bytes).FirstOrDefault();
-                    double nextQ;
-                    if (below.Bytes > 0 && above.Bytes > 0 && below.Q < above.Q)
+                    if (below.Bytes > 0 && above.Bytes > 0 && below.QLevel < above.QLevel)
                     {
-                        // 线性插值预估目标点 + 区间中点交替探测
+                        if (above.QLevel - below.QLevel <= 1) break;
                         var ratioQ = below.Q + (above.Q - below.Q) * ((target - below.Bytes) / Math.Max(1.0, above.Bytes - below.Bytes));
-                        nextQ = (round % 2 == 0) ? ratioQ : (below.Q + above.Q) / 2.0;
-                        if (Math.Abs(nextQ - below.Q) < 0.0004 || Math.Abs(above.Q - nextQ) < 0.0004)
+                        var candQ = (round % 2 == 0) ? ratioQ : (below.Q + above.Q) / 2.0;
+                        var candLevel = Math.Clamp((int)Math.Round(candQ * 100), below.QLevel + 1, above.QLevel - 1);
+                        if (testedLevels.Contains(candLevel))
                         {
-                            nextQ = below.Q + (above.Q - below.Q) * 0.37 * (1.0 - round * 0.06);
+                            candLevel = -1;
+                            for (var qScan = below.QLevel + 1; qScan < above.QLevel; qScan++)
+                            {
+                                if (!testedLevels.Contains(qScan)) { candLevel = qScan; break; }
+                            }
+                            if (candLevel < 0) break;
                         }
+                        TryPoint(candLevel / 100.0);
                     }
                     else
                     {
-                        var closest = tested.OrderBy(t => Math.Abs(t.Bytes - target)).First().Q;
-                        nextQ = closest + (round % 2 == 0 ? 1 : -1) * 0.003 * (round / 2 + 1);
+                        // 已扫过端点 5 与 100 仍同侧，当前 DPI 无法再逼近
+                        break;
                     }
-                    TryPoint(nextQ);
                 }
 
                 // 若因量化跳变确实无法在单一 DPI 命中，最后尝试 2 个邻近 DPI 的小范围点（复用缓存位图）
@@ -333,14 +344,17 @@ public static class PdfSizeTargetSolver
                 {
                     foreach (var dc in new[] { Math.Round(anchorDpi * 1.04), Math.Round(anchorDpi * 0.96) })
                     {
-                        var d = Math.Clamp(dc, 36, upperDpiCap);
+                        var d = Math.Clamp(dc, minDpi, upperDpiCap);
                         if (Math.Abs(d - anchorDpi) < 1) continue;
                         var lv2 = session.GetRenderedLevel(d, ct);
+                        var seenLvl2 = new HashSet<int>();
                         for (var i = 0; i <= 14 && NeedsRefinement(bestActual) && !OutOfTime(); i++)
                         {
                             ct.ThrowIfCancellationRequested();
+                            var qLevel = Math.Clamp((int)Math.Round((qMin + (qMax - qMin) * i / 14.0) * 100), 5, 100);
+                            if (!seenLvl2.Add(qLevel)) continue;
+                            var q = qLevel / 100.0;
                             iterations++;
-                            var q = Math.Clamp(qMin + (qMax - qMin) * i / 14.0, qMin, qMax);
                             var jpegs = session.EncodeJpegs(lv2, q, ct);
                             var data = session.BuildPdfBytes(jpegs, ct);
                             long actual = data.Length;
@@ -358,6 +372,72 @@ public static class PdfSizeTargetSolver
                 }
             }
 
+            // StrictBelow 兜底：若精修后仍超过目标且 DPI 高于 minDpi，则继续向下二分 DPI 直至 <= target
+            if (options.StrictBelow && bestActual > options.TargetBytes && bestActualDpi > minDpi && !OutOfTime())
+            {
+                long EvalExactAt(RenderedBitmapData[] lv, double dpiVal, int qLevel)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    iterations++;
+                    var q = Math.Clamp(qLevel, 5, 100) / 100.0;
+                    var jpegs = session.EncodeJpegs(lv, q, ct);
+                    var data = session.BuildPdfBytes(jpegs, ct);
+                    long actual = data.Length;
+                    if (actual < minEstimated) minEstimated = actual;
+                    if (Better(actual, bestActual))
+                    {
+                        bestActual = actual;
+                        bestActualQ = q;
+                        bestActualDpi = dpiVal;
+                        File.WriteAllBytes(tmpBest, data);
+                    }
+                    return actual;
+                }
+
+                double loD = minDpi;
+                double hiD = bestActualDpi;
+                double feasibleDpi = -1;
+
+                for (var step = 0; step < 7 && hiD - loD >= 2 && !OutOfTime(); step++)
+                {
+                    var mid = Math.Clamp(Math.Floor((loD + hiD) / 2.0), minDpi, hiD - 1);
+                    var lv = session.GetRenderedLevel(mid, ct);
+                    var actualLow = EvalExactAt(lv, mid, 5);
+                    if (actualLow <= options.TargetBytes)
+                    {
+                        feasibleDpi = mid;
+                        loD = mid;
+                    }
+                    else
+                    {
+                        hiD = mid;
+                    }
+                }
+
+                if (bestActual > options.TargetBytes && !OutOfTime())
+                {
+                    var lvMin = session.GetRenderedLevel(minDpi, ct);
+                    var actualMin = EvalExactAt(lvMin, minDpi, 5);
+                    if (actualMin <= options.TargetBytes)
+                    {
+                        feasibleDpi = minDpi;
+                    }
+                }
+
+                if (feasibleDpi > 0 && !OutOfTime())
+                {
+                    var lvFeasible = session.GetRenderedLevel(feasibleDpi, ct);
+                    int qLo = 5, qHi = 100;
+                    while (qHi - qLo > 1 && !OutOfTime())
+                    {
+                        var qMid = (qLo + qHi) / 2;
+                        var actualMid = EvalExactAt(lvFeasible, feasibleDpi, qMid);
+                        if (actualMid <= options.TargetBytes) qLo = qMid;
+                        else qHi = qMid;
+                    }
+                }
+            }
+
             sw.Stop();
             if (bestActual >= originalBytes && originalBytes > 0)
             {
@@ -368,7 +448,7 @@ public static class PdfSizeTargetSolver
                     "原文件已是较小形态，栅格化后无法更小，已保留原文件");
             }
 
-            File.Copy(tmpBest, outputPath, overwrite: true);
+            CopyIfDifferent(tmpBest, outputPath);
             var finalBytes = new FileInfo(outputPath).Length;
             var finalErr = ((double)finalBytes - target) * 100.0 / target;
             var reached = IsMatch(finalBytes);

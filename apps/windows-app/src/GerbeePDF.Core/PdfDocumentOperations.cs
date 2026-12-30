@@ -161,11 +161,13 @@ public static class PdfDocumentOperations
         List<MemoryStream> streams)
     {
         var bytes = File.ReadAllBytes(pdfPath);
-        var dims = PdfRenderService.GetAllPageDimensions(pdfPath, password);
+        var dims = PdfRenderService.GetAllPageDimensions(bytes, password);
+        using var handle = PdfRenderService.PdfiumDocumentHandle.Open(bytes, password);
         for (var p = 0; p < dims.Count; p++)
         {
             var dim = dims[p];
-            var rendered = PdfRenderService.RenderPageToBgra(bytes, p, dpi: 200, false, false, 3200, password);
+            var rendered = PdfRenderService.RenderPageOnDocument(
+                handle.Document, p, dpi: 200, grayscale: false, renderAnnotations: true, maxPixelDimension: 3200);
             var bs = PdfRenderService.ToFrozenBitmapSource(rendered, 96.0);
             var embedStream = new MemoryStream();
             var encoder = new JpegBitmapEncoder { QualityLevel = 90 };
@@ -661,36 +663,60 @@ public static class PdfDocumentOperations
             var reached = true;
             var note = string.Empty;
 
-            using var session = new PdfRasterCompressionSession(pdfBytes, request.Password, request.KeepTextLayer);
-
-            for (var ci = 0; ci < candidates.Count; ci++)
+            PdfRasterCompressionSession? session = null;
+            try
             {
-                var preset = candidates[ci];
-                var attemptPath = Path.Combine(tmpDir, $"attempt-{preset}.pdf");
-                var seg = 1.0 / candidates.Count;
-                var segBase = ci * seg;
-
-                var bytes = CompressOnce(session, pdfBytes, request, preset, attemptPath, p => progress?.Invoke(segBase + p * seg));
-                if (bytes < bestBytes)
+                for (var ci = 0; ci < candidates.Count; ci++)
                 {
-                    bestBytes = bytes;
-                    bestPreset = preset;
-                    bestPath = attemptPath;
-                }
+                    var preset = candidates[ci];
+                    var attemptPath = Path.Combine(tmpDir, $"attempt-{preset}.pdf");
+                    var seg = 1.0 / candidates.Count;
+                    var segBase = ci * seg;
 
-                if (request.TargetBytes.HasValue && bytes <= request.TargetBytes.Value)
-                {
-                    bestPath = attemptPath;
-                    bestBytes = bytes;
-                    bestPreset = preset;
-                    reached = true;
-                    break;
-                }
+                    long bytes;
+                    if (preset == CompressionPreset.Lossless)
+                    {
+                        try
+                        {
+                            bytes = CompressLossless(pdfBytes, request, attemptPath, p => progress?.Invoke(segBase + p * seg));
+                        }
+                        catch (Exception) when (ci + 1 < candidates.Count)
+                        {
+                            // 无损结构重写失败且后续仍有栅格化候选档位时，跳过无损继续后续档位
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        session ??= new PdfRasterCompressionSession(pdfBytes, request.Password, request.KeepTextLayer);
+                        bytes = CompressRaster(session, preset, attemptPath, p => progress?.Invoke(segBase + p * seg));
+                    }
 
-                if (!request.TargetBytes.HasValue)
-                {
-                    break;
+                    if (bytes < bestBytes)
+                    {
+                        bestBytes = bytes;
+                        bestPreset = preset;
+                        bestPath = attemptPath;
+                    }
+
+                    if (request.TargetBytes.HasValue && bytes <= request.TargetBytes.Value)
+                    {
+                        bestPath = attemptPath;
+                        bestBytes = bytes;
+                        bestPreset = preset;
+                        reached = true;
+                        break;
+                    }
+
+                    if (!request.TargetBytes.HasValue)
+                    {
+                        break;
+                    }
                 }
+            }
+            finally
+            {
+                session?.Dispose();
             }
 
             if (request.TargetBytes.HasValue && bestBytes > request.TargetBytes.Value)
@@ -733,34 +759,36 @@ public static class PdfDocumentOperations
         }
     }
 
-    private static long CompressOnce(
-        PdfRasterCompressionSession session,
+    private static long CompressLossless(
         byte[] pdfBytes,
         CompressionRequest request,
+        string attemptPath,
+        Action<double> progress)
+    {
+        using var ms = new MemoryStream(pdfBytes);
+        using var src = string.IsNullOrEmpty(request.Password)
+            ? PdfReader.Open(ms, PdfDocumentOpenMode.Import)
+            : PdfReader.Open(ms, request.Password, PdfDocumentOpenMode.Import);
+        using var outDoc = new PdfDocument();
+        outDoc.Options.FlateEncodeMode = PdfFlateEncodeMode.BestCompression;
+        outDoc.Options.CompressContentStreams = true;
+        outDoc.Options.EnableCcittCompressionForBilevelImages = true;
+        outDoc.Options.NoCompression = false;
+        for (var i = 0; i < src.PageCount; i++)
+        {
+            outDoc.AddPage(src.Pages[i]);
+        }
+        outDoc.Save(attemptPath);
+        progress(1.0);
+        return new FileInfo(attemptPath).Length;
+    }
+
+    private static long CompressRaster(
+        PdfRasterCompressionSession session,
         CompressionPreset preset,
         string attemptPath,
         Action<double> progress)
     {
-        if (preset == CompressionPreset.Lossless)
-        {
-            using var ms = new MemoryStream(pdfBytes);
-            using var src = string.IsNullOrEmpty(request.Password)
-                ? PdfReader.Open(ms, PdfDocumentOpenMode.Import)
-                : PdfReader.Open(ms, request.Password, PdfDocumentOpenMode.Import);
-            using var outDoc = new PdfDocument();
-            outDoc.Options.FlateEncodeMode = PdfFlateEncodeMode.BestCompression;
-            outDoc.Options.CompressContentStreams = true;
-            outDoc.Options.EnableCcittCompressionForBilevelImages = true;
-            outDoc.Options.NoCompression = false;
-            for (var i = 0; i < src.PageCount; i++)
-            {
-                outDoc.AddPage(src.Pages[i]);
-            }
-            outDoc.Save(attemptPath);
-            progress(1.0);
-            return new FileInfo(attemptPath).Length;
-        }
-
         var dpi = preset.RasterDpi() ?? 120.0;
         var quality = preset.JpegQuality();
         progress(0.05);
@@ -786,22 +814,85 @@ public static class PdfDocumentOperations
         progress?.Invoke(1.0);
     }
 
-    internal static void OverlayInvisibleText(UglyToad.PdfPig.Content.Page pigPage, double pageWidthPt, double pageHeightPt, XGraphics gfx)
+    internal readonly record struct InvisibleTextWord(string Text, double DispLeft, double DispTop, double FontSize);
+
+    internal static List<InvisibleTextWord> ExtractInvisibleTextWords(
+        UglyToad.PdfPig.Content.Page pigPage, double pageWidthPt, double pageHeightPt)
     {
-        var words = pigPage.GetWords();
-        // 使用近乎完全透明的文字画刷写入标准 PDF 文本操作符，保证 PdfPig / PDFium 均可检索提取且视觉完全不可见
-        var brush = new XSolidBrush(XColor.FromArgb(1, 255, 255, 255));
-        var fontOpt = new XPdfFontOptions(PdfFontEncoding.Unicode);
-        foreach (var word in words)
+        var list = new List<InvisibleTextWord>();
+        // PdfPig 已将 Letters/Words、CropBox.Bounds 与 MediaBox.Bounds 统一变换到应用 /Rotate 后的显示坐标系（左下原点、Y 向上），
+        // 因此只需按 CropBox ∩ MediaBox 裁剪并平移原点，避免再次旋转导致双重旋转。
+        var mb = pigPage.MediaBox.Bounds;
+        var cb = pigPage.CropBox.Bounds;
+        var boxLeft = Math.Max(mb.Left, cb.Left);
+        var boxBottom = Math.Max(mb.Bottom, cb.Bottom);
+        var boxRight = Math.Min(mb.Right, cb.Right);
+        var boxTop = Math.Min(mb.Top, cb.Top);
+        if (boxRight <= boxLeft || boxTop <= boxBottom)
+        {
+            boxLeft = cb.Width > 0 ? cb.Left : mb.Left;
+            boxBottom = cb.Height > 0 ? cb.Bottom : mb.Bottom;
+            boxRight = cb.Width > 0 ? cb.Right : mb.Right;
+            boxTop = cb.Height > 0 ? cb.Top : mb.Top;
+        }
+        if (boxRight <= boxLeft || boxTop <= boxBottom)
+        {
+            boxLeft = 0;
+            boxBottom = 0;
+            boxRight = Math.Max(1.0, pageWidthPt);
+            boxTop = Math.Max(1.0, pageHeightPt);
+        }
+
+        var boxW = Math.Max(1e-6, boxRight - boxLeft);
+        var boxH = Math.Max(1e-6, boxTop - boxBottom);
+
+        foreach (var word in pigPage.GetWords())
         {
             if (string.IsNullOrWhiteSpace(word.Text)) continue;
             var bb = word.BoundingBox;
             if (bb.Width <= 0.5 || bb.Height <= 0.5) continue;
-            var fontSize = Math.Clamp(bb.Height * 0.85, 4.0, 72.0);
-            var font = new XFont(WindowsCjkFontResolver.SansFamily, fontSize, XFontStyleEx.Regular, fontOpt);
-            var x = Math.Clamp(bb.Left, 0, pageWidthPt);
-            var y = Math.Clamp(pageHeightPt - bb.Top, 0, pageHeightPt);
-            gfx.DrawString(word.Text, font, brush, new XPoint(x, y + fontSize * 0.85));
+
+            var minU = (bb.Left - boxLeft) / boxW;
+            var maxU = (bb.Right - boxLeft) / boxW;
+            var minV = (boxTop - bb.Top) / boxH;
+            var maxV = (boxTop - bb.Bottom) / boxH;
+
+            // 完全位于裁剪区之外的词跳过
+            if (maxU <= 0 || minU >= 1 || maxV <= 0 || minV >= 1) continue;
+
+            var dispLeft = Math.Clamp(minU, 0, 1) * pageWidthPt;
+            var dispTop = Math.Clamp(minV, 0, 1) * pageHeightPt;
+            var dispW = Math.Max(1.0, (Math.Clamp(maxU, 0, 1) - Math.Clamp(minU, 0, 1)) * pageWidthPt);
+            var dispH = Math.Max(1.0, (Math.Clamp(maxV, 0, 1) - Math.Clamp(minV, 0, 1)) * pageHeightPt);
+            // 竖排/旋转词（高度远大于宽度）取宽度近似字号，横排词取高度
+            var glyphSize = dispH > dispW * 2.5 ? dispW : dispH;
+            var fontSize = Math.Clamp(glyphSize * 0.85, 4.0, 72.0);
+            list.Add(new InvisibleTextWord(word.Text, dispLeft, dispTop, fontSize));
+        }
+
+        return list;
+    }
+
+    internal static void OverlayInvisibleText(UglyToad.PdfPig.Content.Page pigPage, double pageWidthPt, double pageHeightPt, XGraphics gfx)
+    {
+        var words = ExtractInvisibleTextWords(pigPage, pageWidthPt, pageHeightPt);
+        if (words.Count == 0) return;
+
+        // 使用近乎完全透明的文字画刷写入标准 PDF 文本操作符，保证 PdfPig / PDFium 均可检索提取且视觉完全不可见
+        var brush = new XSolidBrush(XColor.FromArgb(1, 255, 255, 255));
+        var fontOpt = new XPdfFontOptions(PdfFontEncoding.Unicode);
+        var fontCache = new Dictionary<int, XFont>();
+        foreach (var w in words)
+        {
+            var key = (int)Math.Round(w.FontSize * 2);
+            if (!fontCache.TryGetValue(key, out var font))
+            {
+                font = new XFont(WindowsCjkFontResolver.SansFamily, key / 2.0, XFontStyleEx.Regular, fontOpt);
+                fontCache[key] = font;
+            }
+            var x = Math.Clamp(w.DispLeft, 0, pageWidthPt);
+            var y = Math.Clamp(w.DispTop, 0, pageHeightPt);
+            gfx.DrawString(w.Text, font, brush, new XPoint(x, y + w.FontSize * 0.85));
         }
     }
 }

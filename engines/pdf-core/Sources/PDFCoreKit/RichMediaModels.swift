@@ -149,7 +149,7 @@ public struct RichMediaObject: Identifiable, Codable, Equatable, Sendable {
 }
 
 /// 从 PDF 页面上解析出的富媒体草稿（含新增、移动/缩放、删除、按钮参数修改）。
-public struct RichMediaPageDraft {
+public struct RichMediaPageDraft: Sendable {
     /// 完整目标对象列表（key = 页码）
     public var objectsByPage: [Int: [RichMediaObject]]
     public var modifiedPageIndices: Set<Int>

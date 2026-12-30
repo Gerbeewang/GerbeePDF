@@ -4,6 +4,7 @@ import Foundation
 import CoreGraphics
 import AppKit
 import CoreText
+import ImageIO
 
 /// 生成富媒体批注的 `/AP /N` 外观流。
 ///
@@ -66,15 +67,14 @@ public enum RichMediaAppearanceBuilder {
             cmd += "0.06 0.08 0.14 rg 0 0 \(fmt(w)) \(fmt(max(20, h * 0.17))) re f\n"
             cmd += playTriangle(in: CGRect(x: w / 2 - min(w, h) * 0.14, y: h * 0.52 - min(w, h) * 0.14, width: min(w, h) * 0.28, height: min(w, h) * 0.28), backgroundRadius: min(w, h) * 0.18)
             let labelText = label.isEmpty ? "视频" : label
-            cmd += makeGlyphPaths(for: labelText, fontSize: min(12, max(8, h * 0.07)), fitWidth: w * 0.9)(w / 2, max(8, h * 0.08))
+            cmd += "1 1 1 rg\n" + makeGlyphPaths(for: labelText, fontSize: min(12, max(8, h * 0.07)), fitWidth: w * 0.9)(w / 2, max(8, h * 0.08))
             cmd += "0.85 0.88 0.93 RG 0.8 w\n" + roundedRectPath(x: 0.4, y: 0.4, w: w - 0.8, h: h - 0.8, radius: radius) + " S\n"
 
             var res: [String: PDFValue] = ["ProcSet": .array([.name("PDF"), .name("ImageC")])]
             // Im0 由调用方分配间接对象号后填入
-            _ = imgW; _ = imgH
             res["XObject"] = .dictionary(["Im0": .placeholder])
             let form = GeneratedAppearance(streamData: Data(cmd.utf8), resourcesDict: res)
-            let imgStream = rawImageStream(jpegData: jpeg, width: imgW, height: imgH)
+            let imgStream = rawImageStream(cgImage: cgImg, width: imgW, height: imgH)
             return (form, [("Im0", imgStream)])
         }
         let placeholder = videoPlaceholder(width: w, height: h, label: label, posterJPEG: nil)
@@ -214,12 +214,8 @@ public enum RichMediaAppearanceBuilder {
         return GeneratedAppearance(streamData: Data(cmd.utf8), resourcesDict: ["ProcSet": .array([.name("PDF")])])
     }
 
-    /// 将封面 JPEG 解码为原始 RGB 像素重压缩（保证外观流内嵌图像在所有阅读器兼容，不依赖复杂色彩空间）。
-    private static func rawImageStream(jpegData: Data, width: Int, height: Int) -> PDFValue {
-        guard let cgImg = decodeJPEGToRGB(jpegData) else {
-            return .stream(dict: ["Type": .name("XObject"), "Subtype": .name("Image"), "Width": .integer(max(1, width)), "Height": .integer(max(1, height)), "ColorSpace": .name("DeviceRGB"), "BitsPerComponent": .integer(8)], data: Data(count: max(1, width) * max(1, height) * 3), compressed: false)
-        }
-        // 重新编码为标准 RGB baseline JPEG，直接以 DCTDecode 嵌入，零像素重排风险
+    /// 将已解码的封面位图重编码为标准 RGB baseline JPEG，以 DCTDecode 直接嵌入（兼容所有阅读器，不依赖复杂色彩空间）。
+    private static func rawImageStream(cgImage cgImg: CGImage, width: Int, height: Int) -> PDFValue {
         let outData = NSMutableData()
         if let dest = CGImageDestinationCreateWithData(outData, "public.jpeg" as CFString, 1, nil) {
             let opts = [kCGImageDestinationLossyCompressionQuality as String: 0.88] as CFDictionary
@@ -240,14 +236,15 @@ public enum RichMediaAppearanceBuilder {
     }
 
     private static func decodeJPEGToRGB(_ data: Data) -> CGImage? {
-        guard let src = NSImage(data: data),
-              let tiff = src.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        let w = rep.pixelsWide, h = rep.pixelsHigh
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        let w = cgImage.width, h = cgImage.height
         guard w > 0, h > 0 else { return nil }
-        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 3,
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                                   space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
-        ctx.draw(rep.cgImage ?? (src.cgImage(forProposedRect: nil, context: nil, hints: nil))!, in: CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
         return ctx.makeImage()
     }
 
@@ -292,26 +289,46 @@ public enum RichMediaAppearanceBuilder {
 
     private static func transformPath(_ path: CGPath, scaleX: CGFloat, scaleY: CGFloat, offsetX: CGFloat, offsetY: CGFloat) -> String {
         var out = ""
+        var currentPoint = CGPoint.zero
+        var subpathStart = CGPoint.zero
         path.applyWithBlock { ptr in
             let el = ptr.pointee
+            func mapped(_ p: CGPoint) -> CGPoint {
+                CGPoint(x: p.x * scaleX + offsetX, y: p.y * scaleY + offsetY)
+            }
             func pt(_ p: CGPoint) -> String {
-                "\(fmt(p.x * scaleX + offsetX)) \(fmt(p.y * scaleY + offsetY))"
+                "\(fmt(p.x)) \(fmt(p.y))"
             }
             switch el.type {
             case .moveToPoint:
-                out += pt(el.points[0]) + " m\n"
+                let p = mapped(el.points[0])
+                out += pt(p) + " m\n"
+                currentPoint = p
+                subpathStart = p
             case .addLineToPoint:
-                out += pt(el.points[0]) + " l\n"
+                let p = mapped(el.points[0])
+                out += pt(p) + " l\n"
+                currentPoint = p
             case .addQuadCurveToPoint:
-                // PDF 只支持三次贝塞尔：把二次曲线提升为三次曲线（需要当前点）
-                // 这里 CTFont 轮廓实际输出三次曲线（.addCurveToPoint），二次兜底用直线近似
-                out += pt(el.points[1]) + " l\n"
+                // 将 TrueType 二次贝塞尔曲线 (P0, Q, P2) 精确升阶为 PDF 三次贝塞尔曲线 (P0, C1, C2, P2)
+                let p0 = currentPoint
+                let q = mapped(el.points[0])
+                let p2 = mapped(el.points[1])
+                let c1 = CGPoint(x: p0.x + (2.0 / 3.0) * (q.x - p0.x), y: p0.y + (2.0 / 3.0) * (q.y - p0.y))
+                let c2 = CGPoint(x: p2.x + (2.0 / 3.0) * (q.x - p2.x), y: p2.y + (2.0 / 3.0) * (q.y - p2.y))
+                out += "\(pt(c1)) \(pt(c2)) \(pt(p2)) c\n"
+                currentPoint = p2
             case .addCurveToPoint:
-                out += "\(pt(el.points[0])) \(pt(el.points[1])) \(pt(el.points[2])) c\n"
+                let p1 = mapped(el.points[0])
+                let p2 = mapped(el.points[1])
+                let p3 = mapped(el.points[2])
+                out += "\(pt(p1)) \(pt(p2)) \(pt(p3)) c\n"
+                currentPoint = p3
             case .closeSubpath:
                 if !out.hasSuffix("h\n") && !out.isEmpty {
                     out += "h\n"
                 }
+                currentPoint = subpathStart
             @unknown default:
                 break
             }

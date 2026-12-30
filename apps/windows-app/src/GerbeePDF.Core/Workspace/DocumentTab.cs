@@ -45,7 +45,9 @@ public sealed class DocumentTab : INotifyPropertyChanged, IDisposable
     public Dictionary<int, List<RichMediaObjectInfo>> RichMediaDraft { get; set; } = new();
     public HashSet<int> RichMediaModifiedPages { get; set; } = new();
     public double RichMediaZoom { get; set; } = 0.9;
-    public bool HasUnappliedRichMediaDraft => RichMediaModifiedPages.Count > 0;
+    /// <summary>当前活动标签在富媒体编辑器中的实时脏状态（尚未切离标签快照前即同步到标题与保存按钮）。</summary>
+    public bool LiveRichMediaDirty { get; set; }
+    public bool HasUnappliedRichMediaDraft => LiveRichMediaDirty || RichMediaModifiedPages.Count > 0;
     /// <summary>标签级轻量文本/OCR 选择层缓存，切换标签再切回时无需重新 OCR（W-08）。</summary>
     public Dictionary<int, TextSelection.PageTextLayout> CachedTextLayouts { get; set; } = new();
     public bool HasUnappliedTextDraft => TextEditDraft.Values.Any(list => list.Any(b => b.IsModified));
@@ -157,6 +159,7 @@ public sealed class DocumentTab : INotifyPropertyChanged, IDisposable
         TextEditDraft.Clear();
         RichMediaDraft.Clear();
         RichMediaModifiedPages.Clear();
+        LiveRichMediaDirty = false;
         CachedTextLayouts.Clear();
         SelectedPages.Clear();
     }

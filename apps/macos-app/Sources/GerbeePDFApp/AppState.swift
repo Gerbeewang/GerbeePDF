@@ -11,6 +11,8 @@ import SwiftUI
 /// 主 App 全局状态（@MainActor）。
 @MainActor
 final class AppState: ObservableObject {
+    /// 每个文档标签的稳定唯一标识（供播放器按文档归属隔离停播）。
+    let id = UUID()
     /// 文档级通知中心：跳页/缩放/书签变更等只在本标签内传播，多标签/多窗口互不串扰。
     let notifications = NotificationCenter()
     /// 所属窗口模型（弱引用；未挂到任何标签时为 nil，用于无文档入口判断）。
@@ -74,6 +76,16 @@ final class AppState: ObservableObject {
     /// 进入「富媒体」独立编辑模式（与文字编辑、组织页互斥）。
     @Published var isRichMediaMode = false
     @Published var isRichMediaDraftDirty = false
+    /// 富媒体草稿状态（上移到 AppState，按标签持久化，切标签/视图重建不丢未应用修改）。
+    @Published var richMediaObjectsByPage: [Int: [RichMediaObject]] = [:]
+    @Published var richMediaModifiedPages: Set<Int> = [] {
+        didSet {
+            let dirty = !richMediaModifiedPages.isEmpty
+            if isRichMediaDraftDirty != dirty { isRichMediaDraftDirty = dirty }
+        }
+    }
+    @Published var richMediaLoadedURL: URL?
+    @Published var richMediaEditorZoom: CGFloat = 1.25
     /// 富媒体当前激活的工具（选择对象 / 放置 3D / 按钮 / 声音 / 视频）。
     @Published var richMediaActiveTool: RichMediaToolMode = .select
     /// 富媒体跨视图保留的选中对象 ID（切标签/缩放不丢失选中态）。
@@ -276,10 +288,12 @@ final class AppState: ObservableObject {
         do {
             let doc = try PDFDocumentService.open(url: url, password: password)
             let sum = try PDFDocumentService.summary(url: url, password: password)
+            RichMediaPlayerController.shared.stop(forOwnerDocumentID: id)
             resetHistorySession()
             isTextEditMode = false
             isRichMediaMode = false
             richMediaActiveTool = .select
+            clearRichMediaDraft()
             isHandPanTool = false
             let isTemp = isTemporaryURL(url)
             if !isTemp { originalDisplayName = nil }
@@ -502,7 +516,7 @@ final class AppState: ObservableObject {
         activeSearchHit = nil
         textEditBlocksByPage = [:]
         textEditSelectedBlockID = nil
-        richMediaSelectedObjectID = nil
+        clearRichMediaDraft()
         openError = nil
         needsPassword = false
         pendingPassword = ""
@@ -542,6 +556,8 @@ final class AppState: ObservableObject {
 
     /// 关闭标签时释放该标签的后台任务与临时目录（撤销历史、拖出提取临时目录）。
     func dispose() {
+        RichMediaPlayerController.shared.stop(forOwnerDocumentID: id)
+        clearRichMediaDraft()
         searchTask?.cancel()
         searchTask = nil
         pageSizeFlashTask?.cancel()
@@ -570,15 +586,130 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 富媒体编辑模式中是否有尚未「应用修改」的草稿。
+    var hasUnappliedRichMediaEdits: Bool {
+        !richMediaModifiedPages.isEmpty
+    }
+
+    /// 清空富媒体草稿与加载缓存（打开新文件、撤销/重做、关闭文档或放弃修改时调用）。
+    func clearRichMediaDraft() {
+        richMediaObjectsByPage = [:]
+        richMediaModifiedPages = []
+        richMediaLoadedURL = nil
+        richMediaSelectedObjectID = nil
+        if isRichMediaDraftDirty { isRichMediaDraftDirty = false }
+    }
+
+    /// 同步将富媒体草稿增量写入暂存快照并接入撤销栈（供关闭/切换模式/另存为使用）。
+    @discardableResult
+    func commitRichMediaDraftSynchronously(exitMode: Bool = false) -> Bool {
+        guard hasUnappliedRichMediaEdits else {
+            if exitMode {
+                RichMediaPlayerController.shared.stop(forOwnerDocumentID: id)
+                isRichMediaMode = false
+                richMediaActiveTool = .select
+            }
+            return true
+        }
+        guard let inputURL = documentURL, let doc = document else { return false }
+        var fullObjects = richMediaObjectsByPage
+        for p in 0..<doc.pageCount where fullObjects[p] == nil {
+            fullObjects[p] = []
+        }
+        let modified = richMediaModifiedPages
+        let draft = RichMediaPageDraft(objectsByPage: fullObjects, modifiedPageIndices: modified)
+        let outURL = makeWorkingSnapshotURL(prefix: "richmedia")
+        let pw = currentPassword
+        let keepPage = currentPageIndex
+        RichMediaPlayerController.shared.stop(forOwnerDocumentID: id)
+        do {
+            _ = try PDFRichMediaService.applyDraft(draft, to: inputURL, outputURL: outURL, password: pw)
+            let refreshed = (try? PDFRichMediaService.listObjects(in: outURL, password: pw))
+            var syncedObjects: [Int: [RichMediaObject]] = [:]
+            if let refreshed {
+                for obj in refreshed { syncedObjects[obj.pageIndex, default: []].append(obj) }
+            } else {
+                for (p, list) in fullObjects {
+                    syncedObjects[p] = list.map { item in
+                        var copy = item
+                        copy.sourceFileURL = nil
+                        return copy
+                    }
+                }
+            }
+            openEditedResult(
+                url: outURL,
+                password: pw,
+                actionName: "富媒体修改",
+                keepingPage: keepPage,
+                keepSaveTarget: true,
+                markUnsaved: true
+            )
+            richMediaObjectsByPage = syncedObjects
+            richMediaModifiedPages = []
+            richMediaLoadedURL = outURL
+            if exitMode {
+                isRichMediaMode = false
+                richMediaActiveTool = .select
+            }
+            return true
+        } catch {
+            errorMessage = "写入富媒体失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// 离开富媒体编辑模式前的草稿确认（应用 / 放弃 / 取消）；返回 false 表示用户取消切换。
+    @discardableResult
+    func confirmLeaveRichMediaModeIfNeeded() -> Bool {
+        guard isRichMediaMode else { return true }
+        guard hasUnappliedRichMediaEdits else {
+            RichMediaPlayerController.shared.stop(forOwnerDocumentID: id)
+            isRichMediaMode = false
+            richMediaActiveTool = .select
+            return true
+        }
+        if let handler = confirmSaveDiscardHandler {
+            let allow = handler("离开富媒体编辑前是否应用修改？")
+            if allow {
+                clearRichMediaDraft()
+                RichMediaPlayerController.shared.stop(forOwnerDocumentID: id)
+                isRichMediaMode = false
+                richMediaActiveTool = .select
+            }
+            return allow
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "离开富媒体编辑前是否应用修改？"
+        alert.informativeText = "当前有 \(richMediaModifiedPages.count) 页的富媒体修改尚未应用到文档。"
+        alert.addButton(withTitle: "应用修改")
+        alert.addButton(withTitle: "放弃修改")
+        alert.addButton(withTitle: "取消")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return commitRichMediaDraftSynchronously(exitMode: true)
+        case .alertSecondButtonReturn:
+            clearRichMediaDraft()
+            RichMediaPlayerController.shared.stop(forOwnerDocumentID: id)
+            isRichMediaMode = false
+            richMediaActiveTool = .select
+            return true
+        default:
+            return false
+        }
+    }
+
     /// 未保存确认的可注入钩子（测试用；为 nil 时弹系统三选一对话框）。
     var confirmSaveDiscardHandler: ((String) -> Bool)?
 
-    /// 当存在未保存修改或未应用的文字编辑草稿时，弹出确认框；返回 true 表示可以继续后续操作（M-11）。
+    /// 当存在未保存修改或未应用的文字/富媒体编辑草稿时，弹出确认框；返回 true 表示可以继续后续操作（M-11）。
     func confirmSaveOrDiscardIfNeeded(promptTitle: String = "当前文档有未保存的修改") -> Bool {
         let hasTextDraft = hasUnappliedTextEdits
-        guard (hasUnsavedChanges || hasTextDraft), document != nil else { return true }
+        let hasRichMediaDraft = hasUnappliedRichMediaEdits
+        guard (hasUnsavedChanges || hasTextDraft || hasRichMediaDraft), document != nil else { return true }
         if let handler = confirmSaveDiscardHandler { return handler(promptTitle) }
-        if !hasUnsavedChanges && hasTextDraft {
+        if !hasUnsavedChanges && !hasRichMediaDraft && hasTextDraft {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = promptTitle
@@ -590,17 +721,27 @@ final class AppState: ObservableObject {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = promptTitle
-        alert.informativeText = hasTextDraft
-            ? "你对「\(displayFileName)」进行了编辑尚未保存（且包含未应用的文字编辑草稿，直接保存不会包含草稿）。是否先保存已提交的更改？"
-            : "你对「\(displayFileName)」进行了编辑但尚未保存。是否先保存更改？"
+        if hasRichMediaDraft && hasTextDraft {
+            alert.informativeText = "「\(displayFileName)」包含尚未应用的富媒体修改与文字编辑草稿。选择「保存」将先应用富媒体修改并保存文档（文字草稿不会被自动应用）。"
+        } else if hasRichMediaDraft {
+            alert.informativeText = "「\(displayFileName)」在富媒体编辑模式中有 \(richMediaModifiedPages.count) 页尚未应用的修改。是否先应用并保存更改？"
+        } else if hasTextDraft {
+            alert.informativeText = "你对「\(displayFileName)」进行了编辑尚未保存（且包含未应用的文字编辑草稿，直接保存不会包含草稿）。是否先保存已提交的更改？"
+        } else {
+            alert.informativeText = "你对「\(displayFileName)」进行了编辑但尚未保存。是否先保存更改？"
+        }
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "放弃修改")
         alert.addButton(withTitle: "取消")
         switch alert.runModal() {
         case .alertFirstButtonReturn:
+            if hasRichMediaDraft {
+                guard commitRichMediaDraftSynchronously(exitMode: false) else { return false }
+            }
             saveDocument()
-            return !hasUnsavedChanges
+            return !hasUnsavedChanges && !hasUnappliedRichMediaEdits
         case .alertSecondButtonReturn:
+            clearRichMediaDraft()
             return true
         default:
             return false
@@ -634,6 +775,7 @@ final class AppState: ObservableObject {
     }
 
     func closeDocument() {
+        RichMediaPlayerController.shared.stop(forOwnerDocumentID: id)
         resetHistorySession()
         document = nil
         summary = nil
@@ -652,6 +794,7 @@ final class AppState: ObservableObject {
         isTextEditMode = false
         isRichMediaMode = false
         richMediaActiveTool = .select
+        clearRichMediaDraft()
         textEditBlocksByPage = [:]
         textEditSelectedBlockID = nil
         isHandPanTool = false
@@ -855,9 +998,13 @@ final class AppState: ObservableObject {
     /// ⌘S：把当前文档写回目标文件（含已拖拽重排/旋转/删页后的内容）。
     /// - 加密文档（解锁后直接写回会丢失密码保护）与无原始保存路径的临时转换文档自动转为「另存为」。
     func saveDocument() {
-        if isRichMediaMode && isRichMediaDraftDirty {
-            notifications.post(name: .gerbeeRichMediaRequestSave, object: nil)
-            return
+        if hasUnappliedRichMediaEdits {
+            if isRichMediaMode {
+                notifications.post(name: .gerbeeRichMediaRequestSave, object: nil)
+                return
+            } else {
+                guard commitRichMediaDraftSynchronously(exitMode: false) else { return }
+            }
         }
         guard !needsPassword else { return }
         guard let doc = document else { return }
@@ -894,6 +1041,9 @@ final class AppState: ObservableObject {
 
     /// ⇧⌘S：把当前文档另存为新文件，并切换到新文件。
     func saveDocumentAs() {
+        if hasUnappliedRichMediaEdits {
+            guard commitRichMediaDraftSynchronously(exitMode: false) else { return }
+        }
         guard let doc = document else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]

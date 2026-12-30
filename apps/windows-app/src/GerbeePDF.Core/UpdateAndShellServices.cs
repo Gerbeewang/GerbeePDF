@@ -48,10 +48,69 @@ public static class UpdateCheckerService
 
     private static HttpClient CreateHttpClient()
     {
-        var c = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
+        // 依赖按请求/按读取的 CancellationTokenSource 控制超时，避免大包下载被全局 Timeout 中断
+        var c = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
         c.DefaultRequestHeaders.UserAgent.ParseAdd($"GerbeePDF-Windows/{GerbeeAppInfo.Version}");
-        c.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
         return c;
+    }
+
+    /// <summary>
+    /// 校验更新链接安全性：仅允许绝对 https:// URL，或主机与端口严格匹配官方镜像站的 http:// URL。
+    /// 拒绝 file://、本地路径、ms-msdt: 等危险协议。
+    /// </summary>
+    public static bool IsAllowedUpdateUrl(string? url, string? mirrorBaseUrl = null)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        var trimmed = url.Trim();
+        if (trimmed.Any(char.IsControl)) return false;
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)) return false;
+        if (uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(uri.Host);
+        }
+        if (uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase))
+        {
+            var expectedBase = string.IsNullOrWhiteSpace(mirrorBaseUrl) ? GerbeeAppInfo.MirrorBaseUrl : mirrorBaseUrl;
+            if (Uri.TryCreate(expectedBase, UriKind.Absolute, out var mirrorUri) &&
+                string.Equals(uri.Host, mirrorUri.Host, StringComparison.OrdinalIgnoreCase) &&
+                uri.Port == mirrorUri.Port)
+            {
+                return true;
+            }
+            if (!string.Equals(expectedBase, GerbeeAppInfo.MirrorBaseUrl, StringComparison.OrdinalIgnoreCase) &&
+                Uri.TryCreate(GerbeeAppInfo.MirrorBaseUrl, UriKind.Absolute, out var defaultMirror) &&
+                string.Equals(uri.Host, defaultMirror.Host, StringComparison.OrdinalIgnoreCase) &&
+                uri.Port == defaultMirror.Port)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static string ResolveSafeAssetTargetPath(string destinationDirectory, string assetName)
+    {
+        if (string.IsNullOrWhiteSpace(assetName))
+        {
+            throw new InvalidOperationException("更新包文件名为空。");
+        }
+        var safeName = Path.GetFileName(assetName);
+        if (string.IsNullOrWhiteSpace(safeName) ||
+            !string.Equals(safeName, assetName, StringComparison.Ordinal) ||
+            safeName is "." or ".." ||
+            safeName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+        {
+            throw new InvalidOperationException($"拒绝非法的更新包文件名：{assetName}");
+        }
+        Directory.CreateDirectory(destinationDirectory);
+        var destRoot = Path.GetFullPath(destinationDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var target = Path.GetFullPath(Path.Combine(destinationDirectory, safeName));
+        if (!target.StartsWith(destRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException($"更新包目标路径越界：{assetName}");
+        }
+        return target;
     }
 
     public static string BuildMirrorAssetUrl(
@@ -157,7 +216,8 @@ public static class UpdateCheckerService
         var tag = root.TryGetProperty("tag_name", out var t) ? t.GetString() ?? "" : "";
         var body = root.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
         var defaultPage = source == UpdateReleaseSource.Mirror ? GerbeeAppInfo.MirrorPageUrl : GerbeeAppInfo.ReleasesUrl;
-        var htmlUrl = root.TryGetProperty("html_url", out var h) ? h.GetString() ?? defaultPage : defaultPage;
+        var rawHtmlUrl = root.TryGetProperty("html_url", out var h) ? h.GetString() : null;
+        var htmlUrl = IsAllowedUpdateUrl(rawHtmlUrl, mirrorBaseUrl) ? rawHtmlUrl!.Trim() : defaultPage;
 
         var assets = new List<ReleaseAssetInfo>();
         if (root.TryGetProperty("assets", out var arr) && arr.ValueKind == JsonValueKind.Array)
@@ -167,20 +227,27 @@ public static class UpdateCheckerService
                 var name = item.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
                 var url = item.TryGetProperty("browser_download_url", out var u) ? u.GetString() ?? "" : "";
                 var size = item.TryGetProperty("size", out var s) && s.TryGetInt64(out var sz) ? sz : 0L;
-                if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(url))
+                var safeName = Path.GetFileName(name);
+                if (string.IsNullOrWhiteSpace(name) ||
+                    !string.Equals(safeName, name, StringComparison.Ordinal) ||
+                    safeName is "." or ".." ||
+                    !IsAllowedUpdateUrl(url, mirrorBaseUrl))
                 {
-                    string? fallback = null;
-                    if (source == UpdateReleaseSource.GitHub && !string.IsNullOrWhiteSpace(tag))
-                    {
-                        var candidate = BuildMirrorAssetUrl(tag, name, mirrorBaseUrl);
-                        if (!string.Equals(candidate, url, StringComparison.OrdinalIgnoreCase))
-                        {
-                            fallback = candidate;
-                        }
-                    }
-
-                    assets.Add(new ReleaseAssetInfo(name, url, size, fallback));
+                    continue;
                 }
+
+                string? fallback = null;
+                if (source == UpdateReleaseSource.GitHub && !string.IsNullOrWhiteSpace(tag))
+                {
+                    var candidate = BuildMirrorAssetUrl(tag, name, mirrorBaseUrl);
+                    if (!string.Equals(candidate, url, StringComparison.OrdinalIgnoreCase) &&
+                        IsAllowedUpdateUrl(candidate, mirrorBaseUrl))
+                    {
+                        fallback = candidate;
+                    }
+                }
+
+                assets.Add(new ReleaseAssetInfo(name, url.Trim(), size, fallback));
             }
         }
 
@@ -242,6 +309,7 @@ public static class UpdateCheckerService
 
             foreach (var (url, timeout) in sumsUrls)
             {
+                if (!IsAllowedUpdateUrl(url)) continue;
                 try
                 {
                     using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -353,14 +421,19 @@ public static class UpdateCheckerService
         Action<double>? progress,
         CancellationToken ct)
     {
-        Directory.CreateDirectory(destinationDirectory);
-        var target = Path.Combine(destinationDirectory, assetName);
+        if (!IsAllowedUpdateUrl(url))
+        {
+            throw new InvalidOperationException($"拒绝不安全的更新下载地址：{url}");
+        }
+        var target = ResolveSafeAssetTargetPath(destinationDirectory, assetName);
         var tempPath = target + $".part-{Guid.NewGuid():N}";
         try
         {
             using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             headerCts.CancelAfter(idleTimeout);
-            using var resp = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, headerCts.Token);
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.UserAgent.TryParseAdd($"GerbeePDF-Windows/{GerbeeAppInfo.Version}");
+            using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, headerCts.Token);
             resp.EnsureSuccessStatusCode();
 
             var total = resp.Content.Headers.ContentLength ?? fallbackSize;
@@ -431,9 +504,18 @@ public static class UpdateCheckerService
             static string Q(string s) => "'" + s.Replace("'", "''") + "'";
             var script = $$"""
                 $ErrorActionPreference = 'Continue'
+                $exited = $false
                 for ($i = 0; $i -lt 120; $i++) {
-                    if (-not (Get-Process -Id {{pid}} -ErrorAction SilentlyContinue)) { break }
+                    if (-not (Get-Process -Id {{pid}} -ErrorAction SilentlyContinue)) {
+                        $exited = $true
+                        break
+                    }
                     Start-Sleep -Milliseconds 250
+                }
+                if (-not $exited) {
+                    Remove-Item -LiteralPath {{Q(stageDir)}} -Recurse -Force -ErrorAction SilentlyContinue
+                    Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+                    exit 1
                 }
                 $src = {{Q(sourceRoot)}}
                 $dst = {{Q(appDir)}}

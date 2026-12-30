@@ -44,9 +44,45 @@ final class RasterCompressionSession: @unchecked Sendable {
 
     private let cacheLock = NSLock()
     private var levelCache: [Int: RenderedLevel] = [:]
+    private var levelBytes: [Int: Int] = [:]
+    private var cachedTotalBytes: Int = 0
     private var levelOrder: [Int] = []
-    /// 位图缓存上限（约 512MB 像素数据），超出则不缓存新档位，避免高 DPI 大文档撑爆内存。
+    /// 位图缓存上限（约 512MB 像素数据），超出则淘汰旧档位或不缓存，避免高 DPI 大文档撑爆内存。
     private let maxCachedBitmapBytes = 512 * 1024 * 1024
+
+    static func effectivePageGeometry(for page: PDFPage) -> (box: PDFDisplayBox, rect: CGRect, displaySize: CGSize) {
+        let media = page.bounds(for: .mediaBox)
+        let crop = page.bounds(for: .cropBox)
+        let inter = crop.intersection(media)
+        let useCrop = !inter.isNull && !inter.isEmpty && inter.width > 0.5 && inter.height > 0.5
+        let box: PDFDisplayBox = useCrop ? .cropBox : .mediaBox
+        let rect = useCrop ? inter : media
+        let disp = rect.applying(page.transform(for: box))
+        let displaySize = CGSize(width: max(1, abs(disp.width)), height: max(1, abs(disp.height)))
+        return (box, rect, displaySize)
+    }
+
+    private static func renderPage(_ page: PDFPage, dpi: CGFloat) -> CGImage? {
+        let safeDPI = max(1, min(dpi, 1200))
+        let geom = effectivePageGeometry(for: page)
+        let display = geom.displaySize
+        guard display.width > 0, display.height > 0 else { return nil }
+        let scale = safeDPI / 72.0
+        let width = max(1, Int((display.width * scale).rounded()))
+        let height = max(1, Int((display.height * scale).rounded()))
+        guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return nil
+        }
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.interpolationQuality = .high
+        ctx.setShouldAntialias(true)
+        ctx.scaleBy(x: scale, y: scale)
+        page.draw(with: geom.box, to: ctx)
+        return ctx.makeImage()
+    }
 
     init(doc: PDFDocument, sourceURL: URL?, password: String?, keepTextLayer: Bool) {
         self.fallbackDoc = doc
@@ -65,7 +101,7 @@ final class RasterCompressionSession: @unchecked Sendable {
                     infos.append(PageInfo(box: CGRect(x: 0, y: 0, width: 595, height: 842), lines: []))
                     return
                 }
-                let disp = page.gerbeeDisplaySize
+                let disp = Self.effectivePageGeometry(for: page).displaySize
                 let box = CGRect(origin: .zero, size: disp)
                 let lines = keepTextLayer ? Self.prepareTextLines(from: page) : []
                 infos.append(PageInfo(box: box, lines: lines))
@@ -89,7 +125,7 @@ final class RasterCompressionSession: @unchecked Sendable {
         cacheLock.unlock()
 
         let images: [CGImage]
-        if sourceURL != nil, openWorkerDocument() != nil {
+        if sourceURL != nil {
             do {
                 images = try renderParallel(dpi: dpi, isCancelled: isCancelled)
             } catch PDFEngineError.cancelled {
@@ -101,20 +137,22 @@ final class RasterCompressionSession: @unchecked Sendable {
             images = try renderSerial(dpi: dpi, isCancelled: isCancelled)
         }
 
-        // 估算像素内存占用，超限则不放入缓存（本次返回值照常使用）
+        // 估算像素内存占用，按全局缓存总字节数 <= maxCachedBitmapBytes 淘汰最旧档位
         var totalBytes = 0
         for img in images { totalBytes += img.bytesPerRow * img.height }
 
         cacheLock.lock()
         if totalBytes <= maxCachedBitmapBytes {
             if levelCache[key] == nil {
+                while !levelOrder.isEmpty && (levelOrder.count >= 3 || cachedTotalBytes + totalBytes > maxCachedBitmapBytes) {
+                    let evict = levelOrder.removeFirst()
+                    levelCache.removeValue(forKey: evict)
+                    cachedTotalBytes = max(0, cachedTotalBytes - (levelBytes.removeValue(forKey: evict) ?? 0))
+                }
                 levelCache[key] = RenderedLevel(dpi: dpi, images: images)
+                levelBytes[key] = totalBytes
+                cachedTotalBytes += totalBytes
                 levelOrder.append(key)
-            }
-            // 最多保留 3 个 DPI 档位，避免多次二分 DPI 后内存膨胀
-            while levelOrder.count > 3 {
-                let evict = levelOrder.removeFirst()
-                if evict != key { levelCache.removeValue(forKey: evict) }
             }
             let result = levelCache[key] ?? RenderedLevel(dpi: dpi, images: images)
             cacheLock.unlock()
@@ -165,7 +203,7 @@ final class RasterCompressionSession: @unchecked Sendable {
 
                 autoreleasepool {
                     guard let page = workerDoc.page(at: idx),
-                          let cg = Rasterizer.render(page: page, dpi: dpi) else {
+                          let cg = Self.renderPage(page, dpi: dpi) else {
                         errorBox.store(PDFEngineError.writeFailed("第 \(idx + 1) 页渲染失败"))
                         return
                     }
@@ -195,7 +233,7 @@ final class RasterCompressionSession: @unchecked Sendable {
             if isCancelled?() == true { throw PDFEngineError.cancelled }
             try autoreleasepool {
                 guard let page = fallbackDoc.page(at: i),
-                      let cg = Rasterizer.render(page: page, dpi: dpi) else {
+                      let cg = Self.renderPage(page, dpi: dpi) else {
                     throw PDFEngineError.writeFailed("第 \(i + 1) 页渲染失败")
                 }
                 out.append(cg)
@@ -216,56 +254,101 @@ final class RasterCompressionSession: @unchecked Sendable {
 
     /// 流式压缩（分批并行渲染 + 并行 JPEG 编码 + 顺序组装），适合超大页数/超大页面文档，内存峰值有界。
     func streamCompress(dpi: CGFloat, quality: CGFloat, to outputURL: URL, isCancelled: (() -> Bool)? = nil) throws {
+        guard pageCount > 0 else { throw PDFEngineError.emptyDocument }
+        let q = max(0.05, min(1.0, quality))
         try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard let consumer = CGDataConsumer(url: outputURL as CFURL) else {
-            throw PDFEngineError.writeFailed("无法创建输出 PDF 文件")
+        var succeeded = false
+        defer {
+            if !succeeded {
+                try? FileManager.default.removeItem(at: outputURL)
+            }
         }
-        var firstBox = pageInfos[0].box
-        guard let ctx = CGContext(consumer: consumer, mediaBox: &firstBox, nil) else {
-            throw PDFEngineError.writeFailed("无法创建输出 PDF 上下文")
-        }
-        let batchSize = 12
-        var i = 0
-        while i < pageCount {
-            if isCancelled?() == true { throw PDFEngineError.cancelled }
-            let end = min(pageCount, i + batchSize)
-            var batchImages = [Int: CGImage]()
-            let batchLock = NSLock()
-            DispatchQueue.concurrentPerform(iterations: end - i) { offset in
-                autoreleasepool {
+
+        // 每个 worker 仅打开一个独立的 PDFDocument 实例，在整个流式压缩期间复用，避免按页重复打开
+        let workers = max(1, min(workerCount, pageCount))
+        let workerDocs: [PDFDocument?] = (0..<workers).map { _ in self.openWorkerDocument() }
+
+        try {
+            guard let consumer = CGDataConsumer(url: outputURL as CFURL) else {
+                throw PDFEngineError.writeFailed("无法创建输出 PDF 文件")
+            }
+            var firstBox = pageInfos[0].box
+            guard let ctx = CGContext(consumer: consumer, mediaBox: &firstBox, nil) else {
+                throw PDFEngineError.writeFailed("无法创建输出 PDF 上下文")
+            }
+            let batchSize = 12
+            var i = 0
+            while i < pageCount {
+                if isCancelled?() == true { throw PDFEngineError.cancelled }
+                let end = min(pageCount, i + batchSize)
+                let batchCount = end - i
+                let batchWorkers = min(workers, batchCount)
+                var batchJPEGs = [Data?](repeating: nil, count: batchCount)
+                let batchLock = NSLock()
+                var nextOffset = 0
+                let errorBox = LockedErrorBox()
+
+                DispatchQueue.concurrentPerform(iterations: batchWorkers) { workerIdx in
+                    let wdoc = workerDocs[workerIdx]
+                    while true {
+                        if isCancelled?() == true {
+                            errorBox.store(PDFEngineError.cancelled)
+                            return
+                        }
+                        if errorBox.hasError { return }
+                        batchLock.lock()
+                        let offset = nextOffset
+                        nextOffset += 1
+                        batchLock.unlock()
+                        if offset >= batchCount { return }
+
+                        let idx = i + offset
+                        autoreleasepool {
+                            var cg: CGImage? = nil
+                            if let page = wdoc?.page(at: idx) {
+                                cg = Self.renderPage(page, dpi: dpi)
+                            }
+                            if cg == nil {
+                                self.fallbackLock.lock()
+                                if let page = self.fallbackDoc.page(at: idx) {
+                                    cg = Self.renderPage(page, dpi: dpi)
+                                }
+                                self.fallbackLock.unlock()
+                            }
+                            guard let img = cg, let data = Self.encodeJPEGData(img, quality: q) else {
+                                errorBox.store(PDFEngineError.writeFailed("第 \(idx + 1) 页压缩失败"))
+                                return
+                            }
+                            batchLock.lock()
+                            batchJPEGs[offset] = data
+                            batchLock.unlock()
+                        }
+                    }
+                }
+                if let err = errorBox.error { throw err }
+
+                for offset in 0..<batchCount {
+                    if isCancelled?() == true { throw PDFEngineError.cancelled }
                     let idx = i + offset
-                    var cg: CGImage? = nil
-                    if let wdoc = self.openWorkerDocument(), let page = wdoc.page(at: idx) {
-                        cg = Rasterizer.render(page: page, dpi: dpi)
+                    guard let data = batchJPEGs[offset],
+                          let src = CGImageSourceCreateWithData(data as CFData, nil),
+                          let jpegCG = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                        throw PDFEngineError.writeFailed("第 \(idx + 1) 页压缩失败")
                     }
-                    if cg == nil {
-                        self.fallbackLock.lock()
-                        if let page = self.fallbackDoc.page(at: idx) { cg = Rasterizer.render(page: page, dpi: dpi) }
-                        self.fallbackLock.unlock()
+                    var box = pageInfos[idx].box
+                    let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
+                    ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData] as CFDictionary)
+                    ctx.draw(jpegCG, in: box)
+                    if keepTextLayer {
+                        Self.drawPreparedLines(pageInfos[idx].lines, in: ctx)
                     }
-                    batchLock.lock()
-                    batchImages[idx] = cg
-                    batchLock.unlock()
+                    ctx.endPDFPage()
                 }
+                i = end
             }
-            for idx in i..<end {
-                guard let cg = batchImages[idx], let data = Self.encodeJPEGData(cg, quality: quality),
-                      let src = CGImageSourceCreateWithData(data as CFData, nil),
-                      let jpegCG = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-                    throw PDFEngineError.writeFailed("第 \(idx + 1) 页压缩失败")
-                }
-                var box = pageInfos[idx].box
-                let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
-                ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData] as CFDictionary)
-                ctx.draw(jpegCG, in: box)
-                if keepTextLayer {
-                    Self.drawPreparedLines(pageInfos[idx].lines, in: ctx)
-                }
-                ctx.endPDFPage()
-            }
-            i = end
-        }
-        ctx.closePDF()
+            ctx.closePDF()
+        }()
+        succeeded = true
     }
 
     /// 对整本已渲染位图并行编码 JPEG，返回每页 JPEG 数据。
@@ -336,10 +419,19 @@ final class RasterCompressionSession: @unchecked Sendable {
     /// 把已编码的 JPEG 字节流组装为 PDF 文件（DCTDecode 直嵌，不二次解码重压缩）。
     func writePDF(jpegs: [Data], to outputURL: URL, isCancelled: (() -> Bool)? = nil) throws {
         try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        guard let consumer = CGDataConsumer(url: outputURL as CFURL) else {
-            throw PDFEngineError.writeFailed("无法创建输出 PDF 文件")
+        var succeeded = false
+        defer {
+            if !succeeded {
+                try? FileManager.default.removeItem(at: outputURL)
+            }
         }
-        try writePDF(jpegs: jpegs, consumer: consumer, isCancelled: isCancelled)
+        try {
+            guard let consumer = CGDataConsumer(url: outputURL as CFURL) else {
+                throw PDFEngineError.writeFailed("无法创建输出 PDF 文件")
+            }
+            try writePDF(jpegs: jpegs, consumer: consumer, isCancelled: isCancelled)
+        }()
+        succeeded = true
     }
 
     private func writePDF(jpegs: [Data], consumer: CGDataConsumer, isCancelled: (() -> Bool)?) throws {
@@ -390,18 +482,74 @@ final class RasterCompressionSession: @unchecked Sendable {
             let width: CGFloat
         }
         var rows: [Row] = []
-        let mediaBox = page.bounds(for: .mediaBox)
-        let displayTransform = page.transform(for: .mediaBox)
-        let angle = atan2(displayTransform.b, displayTransform.a)
-        if let whole = page.selection(for: mediaBox) {
+        let geom = effectivePageGeometry(for: page)
+        let displayTransform = page.transform(for: geom.box)
+        let rotAngle = atan2(displayTransform.b, displayTransform.a)
+        let pageLen = (page.string as NSString?)?.length ?? 0
+        if let whole = page.selection(for: geom.rect) {
             for line in whole.selectionsByLine() {
                 let text = line.string ?? ""
                 if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
                 let raw = line.bounds(for: page)
                 guard raw.width > 0.5, raw.height > 0.5 else { continue }
-                let baseline = CGPoint(x: raw.minX, y: raw.minY + raw.height * 0.15).applying(displayTransform)
-                rows.append(Row(text: text, origin: baseline, angle: angle,
-                                fontSize: max(4, raw.height * 0.8), width: raw.width))
+                let dispRect = raw.applying(displayTransform).standardized
+                guard dispRect.width > 0.5, dispRect.height > 0.5 else { continue }
+
+                // 用首尾字符在显示坐标系中的实际位移判定真实阅读方向（兼容 Rotate 0/90/180/270 与横版内旋文字）
+                var dirVector: CGPoint? = nil
+                let rangeCount = line.numberOfTextRanges(on: page)
+                if rangeCount > 0, pageLen > 0 {
+                    let firstRange = line.range(at: 0, on: page)
+                    let lastRange = line.range(at: rangeCount - 1, on: page)
+                    let startIdx = firstRange.location
+                    let endIdx = lastRange.location + lastRange.length - 1
+                    if startIdx >= 0, endIdx > startIdx, endIdx < pageLen {
+                        let c0 = page.characterBounds(at: startIdx).applying(displayTransform)
+                        let c1 = page.characterBounds(at: endIdx).applying(displayTransform)
+                        let dx = c1.midX - c0.midX
+                        let dy = c1.midY - c0.midY
+                        if hypot(dx, dy) > 0.5 {
+                            dirVector = CGPoint(x: dx, y: dy)
+                        }
+                    }
+                }
+
+                let isHorizontal: Bool
+                let reverseHorizontal: Bool
+                let upwardVertical: Bool
+                if let v = dirVector {
+                    isHorizontal = abs(v.x) >= abs(v.y)
+                    reverseHorizontal = v.x < 0
+                    upwardVertical = v.y > 0
+                } else {
+                    isHorizontal = dispRect.width >= dispRect.height || text.count <= 1
+                    reverseHorizontal = abs(abs(rotAngle) - .pi) < 0.5
+                    upwardVertical = rotAngle > 0.5
+                }
+
+                if isHorizontal {
+                    let fontSize = max(4, dispRect.height * 0.8)
+                    if reverseHorizontal {
+                        let baseline = CGPoint(x: dispRect.maxX, y: dispRect.maxY - dispRect.height * 0.15)
+                        rows.append(Row(text: text, origin: baseline, angle: .pi,
+                                        fontSize: fontSize, width: dispRect.width))
+                    } else {
+                        let baseline = CGPoint(x: dispRect.minX, y: dispRect.minY + dispRect.height * 0.15)
+                        rows.append(Row(text: text, origin: baseline, angle: 0,
+                                        fontSize: fontSize, width: dispRect.width))
+                    }
+                } else {
+                    let fontSize = max(4, dispRect.width * 0.8)
+                    if upwardVertical {
+                        let baseline = CGPoint(x: dispRect.maxX - dispRect.width * 0.15, y: dispRect.minY)
+                        rows.append(Row(text: text, origin: baseline, angle: .pi / 2,
+                                        fontSize: fontSize, width: dispRect.height))
+                    } else {
+                        let baseline = CGPoint(x: dispRect.minX + dispRect.width * 0.15, y: dispRect.maxY)
+                        rows.append(Row(text: text, origin: baseline, angle: -.pi / 2,
+                                        fontSize: fontSize, width: dispRect.height))
+                    }
+                }
             }
         }
         var prepared: [PreparedLine] = []

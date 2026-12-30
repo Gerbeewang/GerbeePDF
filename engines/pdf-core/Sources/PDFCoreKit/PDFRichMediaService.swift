@@ -6,6 +6,7 @@ import CoreGraphics
 import AVFoundation
 import CoreMedia
 import AppKit
+import CryptoKit
 
 /// PDF 富媒体核心服务：
 /// - 纯增量更新（Incremental Update）写回，原页内容、书签（Outlines）、批注、元数据 100% 保留；
@@ -19,6 +20,12 @@ import AppKit
 public enum PDFRichMediaService {
 
     public static let maxEmbeddedFileBytes: Int64 = 512 * 1024 * 1024 // 512 MB
+
+    private static let safePlaybackExtensions: Set<String> = [
+        "mp4", "m4v", "mov", "qt", "avi", "mkv", "webm", "mpg", "mpeg", "ogv",
+        "mp3", "wav", "m4a", "aac", "aiff", "aif", "caf", "ogg", "flac", "wma",
+        "u3d", "prc"
+    ]
 
     // MARK: - 支持类型与 MIME
 
@@ -64,11 +71,26 @@ public enum PDFRichMediaService {
         }
     }
 
-    // MARK: - 坐标转换
+    // MARK: - 坐标转换（CropBox ∩ MediaBox + /Rotate 一致）
 
-    /// PDF 未旋转用户空间坐标 -> 页面显示坐标（左下角原点，已应用 /Rotate 与 MediaBox 归一化）
+    private static func effectiveDisplayBox(for page: PDFPage) -> PDFDisplayBox {
+        let media = page.bounds(for: .mediaBox)
+        let crop = page.bounds(for: .cropBox)
+        let inter = crop.intersection(media)
+        return (!inter.isNull && !inter.isEmpty && inter.width > 0.5 && inter.height > 0.5) ? .cropBox : .mediaBox
+    }
+
+    private static func effectiveDisplaySize(for page: PDFPage) -> CGSize {
+        let box = effectiveDisplayBox(for: page)
+        let b = page.bounds(for: box)
+        let r = b.applying(page.transform(for: box))
+        return CGSize(width: max(1, abs(r.width)), height: max(1, abs(r.height)))
+    }
+
+    /// PDF 未旋转用户空间坐标 -> 页面显示坐标（左下角原点，已应用 /Rotate 与 CropBox ∩ MediaBox 归一化）
     public static func displayRect(fromPDFRect rect: CGRect, page: PDFPage) -> CGRect {
-        let t = page.transform(for: .mediaBox)
+        let box = effectiveDisplayBox(for: page)
+        let t = page.transform(for: box)
         let pts = [
             CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
             CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)
@@ -79,13 +101,80 @@ public enum PDFRichMediaService {
 
     /// 页面显示坐标（左下角原点）-> PDF 未旋转用户空间坐标
     public static func pdfRect(fromDisplayRect rect: CGRect, page: PDFPage) -> CGRect {
-        let inv = page.transform(for: .mediaBox).inverted()
+        let box = effectiveDisplayBox(for: page)
+        let inv = page.transform(for: box).inverted()
         let pts = [
             CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
             CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)
         ].map { $0.applying(inv) }
         let xs = pts.map(\.x), ys = pts.map(\.y)
         return CGRect(x: xs.min() ?? 0, y: ys.min() ?? 0, width: (xs.max() ?? 0) - (xs.min() ?? 0), height: (ys.max() ?? 0) - (ys.min() ?? 0)).standardized
+    }
+
+    // MARK: - 懒解析辅助（不再构建 20 万对象全量 refMap）
+
+    private static func resolveValue(_ val: PDFValue?, updater: PDFIncrementalUpdater?) -> PDFValue? {
+        guard var cur = val else { return nil }
+        guard let updater else { return cur }
+        for _ in 0..<16 {
+            if case .ref(let r) = cur, let next = updater.object(r.number) {
+                cur = next
+            } else {
+                break
+            }
+        }
+        return cur
+    }
+
+    private static func resolveDict(_ val: PDFValue?, updater: PDFIncrementalUpdater?) -> [String: PDFValue]? {
+        resolveValue(val, updater: updater)?.asDictionary
+    }
+
+    private static func resolveArray(_ val: PDFValue?, updater: PDFIncrementalUpdater?) -> [PDFValue]? {
+        resolveValue(val, updater: updater)?.asArray
+    }
+
+    private static func extractRef(_ v: PDFValue?) -> PDFIndirectRef? {
+        if case .ref(let r) = v { return r }
+        return nil
+    }
+
+    private static func annotationKey(dict: [String: PDFValue], objNum: Int) -> String {
+        if let nm = dict["NM"]?.asString, !nm.isEmpty { return nm }
+        return "annot-\(objNum)"
+    }
+
+    private static func rectFromPDFValue(_ val: PDFValue?, updater: PDFIncrementalUpdater) -> CGRect? {
+        guard let arr = resolveArray(val, updater: updater), arr.count == 4 else { return nil }
+        let ns = arr.compactMap { doubleValue($0).map { CGFloat($0) } }
+        guard ns.count == 4 else { return nil }
+        let x0 = min(ns[0], ns[2]), y0 = min(ns[1], ns[3])
+        let x1 = max(ns[0], ns[2]), y1 = max(ns[1], ns[3])
+        return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+    }
+
+    /// 打开可读的 PDFIncrementalUpdater（若是加密 PDF，先用 password ?? "" 解锁并输出临时解密副本供读取/提取，调用方负责 defer 清理）。
+    private static func openUpdaterForReading(fileURL: URL, password: String?) throws -> (updater: PDFIncrementalUpdater, cleanupURL: URL?) {
+        if let cg = CGPDFDocument(fileURL as CFURL), cg.isEncrypted {
+            let pw = password ?? ""
+            guard cg.unlockWithPassword(pw) else {
+                throw PDFEngineError.wrongPassword
+            }
+            let doc = try PDFDocumentService.open(url: fileURL, password: password)
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("gerbee-rm-read-\(UUID().uuidString).pdf")
+            guard doc.write(to: tmp, withOptions: [.userPasswordOption: ""]) else {
+                throw PDFEngineError.writeFailed("解密临时副本失败")
+            }
+            do {
+                let up = try PDFIncrementalUpdater(data: Data(contentsOf: tmp))
+                return (up, tmp)
+            } catch {
+                try? FileManager.default.removeItem(at: tmp)
+                throw error
+            }
+        }
+        let up = try PDFIncrementalUpdater(data: Data(contentsOf: fileURL))
+        return (up, nil)
     }
 
     // MARK: - 读取文档富媒体对象
@@ -98,62 +187,55 @@ public enum PDFRichMediaService {
     public static func listObjects(doc: PDFDocument, fileURL: URL, password: String? = nil) throws -> [RichMediaObject] {
         var out: [RichMediaObject] = []
         let pageCount = doc.pageCount
-        let rawUpdater = try? PDFIncrementalUpdater(data: Data(contentsOf: fileURL))
+        let opened = try? openUpdaterForReading(fileURL: fileURL, password: password)
+        defer { if let u = opened?.cleanupURL { try? FileManager.default.removeItem(at: u) } }
+        let rawUpdater = opened?.updater
         let pageRefs = rawUpdater?.pageReferences() ?? []
-        let refMap = buildRefMap(updater: rawUpdater)
 
-        for pIdx in 0..<pageCount {
-            guard let page = doc.page(at: pIdx) else { continue }
-            let pageRefDicts: [(num: Int, dict: [String: PDFValue])] = {
-                guard let up = rawUpdater, pIdx < pageRefs.count else { return [] }
-                return collectRawAnnotDicts(updater: up, pageRef: pageRefs[pIdx], refMap: refMap)
-            }()
-
-            var rawByNM: [String: (num: Int, dict: [String: PDFValue])] = [:]
-            for c in pageRefDicts {
-                if let nm = c.dict["NM"]?.asString, !nm.isEmpty, rawByNM[nm] == nil {
-                    rawByNM[nm] = c
-                }
-            }
-            var matchedObjNums = Set<Int>()
-            // PDFKit 直接加载了原始字典的批注（含 Screen/RichMedia/3D/Widget/Sound/FileAttachment，实测带 /AP 时全部保留）
-            for ann in page.annotations {
-                let subtype = ann.type ?? ""
-                guard ["Screen", "RichMedia", "3D", "Sound", "Movie", "Widget", "FileAttachment"].contains(subtype) else { continue }
-                let dispRect = displayRect(fromPDFRect: ann.bounds, page: page)
-                var matched: (num: Int, dict: [String: PDFValue])? = nil
-                if let u = ann.userName, let found = rawByNM[u], !matchedObjNums.contains(found.num) {
-                    matched = found
-                    matchedObjNums.insert(found.num)
-                } else {
-                    // 兼容无 /NM 的外部 PDF 批注：按 Subtype + Rect 近似匹配
-                    for c in pageRefDicts where !matchedObjNums.contains(c.num) {
-                        if c.dict["Subtype"]?.asName == subtype, rectMatches(ann.bounds, c.dict["Rect"]?.asArray) {
-                            matched = c
-                            matchedObjNums.insert(c.num)
-                            break
-                        }
-                    }
-                }
-
-                if let (num, rawDict) = matched {
-                    if let parsed = parseRichObject(rawDict, annotObjNum: num > 0 ? num : nil, pageIndex: pIdx, dispRect: dispRect,
-                                                    refMap: refMap, updater: rawUpdater, ann: ann, fallbackSubtype: subtype) {
+        if let up = rawUpdater, !pageRefs.isEmpty {
+            // 直接以原始页面 /Annots 字典驱动解析（避免 PDFKit ann.userName 把 /T 与 /NM 混淆或漏掉批注）
+            let supportedSubtypes: Set<String> = ["Screen", "RichMedia", "3D", "Sound", "Movie", "Widget", "FileAttachment"]
+            for pIdx in 0..<min(pageCount, pageRefs.count) {
+                guard let page = doc.page(at: pIdx) else { continue }
+                let pageRefDicts = collectRawAnnotDicts(updater: up, pageRef: pageRefs[pIdx])
+                for entry in pageRefDicts {
+                    let rawDict = entry.dict
+                    let subtype = rawDict["Subtype"]?.asName ?? ""
+                    guard supportedSubtypes.contains(subtype) else { continue }
+                    guard let pdfR = rectFromPDFValue(rawDict["Rect"], updater: up) else { continue }
+                    let dispRect = displayRect(fromPDFRect: pdfR, page: page)
+                    if let parsed = parseRichObject(
+                        rawDict,
+                        annotObjNum: entry.num > 0 ? entry.num : nil,
+                        pageIndex: pIdx,
+                        dispRect: dispRect,
+                        updater: up,
+                        pageRefs: pageRefs,
+                        ann: nil,
+                        fallbackSubtype: subtype
+                    ) {
                         out.append(parsed)
                     }
-                } else {
-                    // 无原始字典匹配时，至少处理 PDFKit 内存中的 Widget 按钮或 3D 等
-                    if subtype == "Widget", ann.widgetFieldType == .button, isLikelyGerbeePushButton(ann: ann) {
-                        out.append(RichMediaObject(
-                            id: ann.userName ?? UUID().uuidString, kind: .button, pageIndex: pIdx, rect: dispRect,
-                            title: ann.caption ?? ann.fieldName ?? "按钮",
-                            annotationObjectNumber: nil, buttonAction: .none,
-                            fillColorHex: colorToHex(ann.backgroundColor) ?? "#2563EB"
-                        ))
-                    }
+                }
+            }
+        } else {
+            // 无原始解析器时的兜底路径（仅依赖 PDFKit 内存批注）
+            for pIdx in 0..<pageCount {
+                guard let page = doc.page(at: pIdx) else { continue }
+                for ann in page.annotations {
+                    let subtype = ann.type ?? ""
+                    guard subtype == "Widget", ann.widgetFieldType == .button, isLikelyGerbeePushButton(ann: ann) else { continue }
+                    let dispRect = displayRect(fromPDFRect: ann.bounds, page: page)
+                    out.append(RichMediaObject(
+                        id: ann.userName ?? UUID().uuidString, kind: .button, pageIndex: pIdx, rect: dispRect,
+                        title: ann.caption ?? ann.fieldName ?? "按钮",
+                        annotationObjectNumber: nil, buttonAction: .none,
+                        fillColorHex: colorToHex(ann.backgroundColor) ?? "#2563EB"
+                    ))
                 }
             }
         }
+
         // 为视频对象从 /AP /N 外观流的 XObject Im0（DCTDecode JPEG）填充封面海报
         if let up = rawUpdater {
             for idx in out.indices where out[idx].kind == .video && out[idx].posterJPEGData == nil {
@@ -174,52 +256,34 @@ public enum PDFRichMediaService {
         return ann.fieldName?.hasPrefix("gerbee_btn_") == true || ann.userName != nil
     }
 
-    private static func rectMatches(_ r: CGRect, _ arr: [PDFValue]?) -> Bool {
-        guard let a = arr, a.count == 4 else { return false }
-        let ns = a.map { CGFloat(doubleValue($0) ?? 0) }
-        let cx = min(ns[0], ns[2]), cy = min(ns[1], ns[3])
-        let w = abs(ns[2] - ns[0]), h = abs(ns[3] - ns[1])
-        return abs(r.minX - cx) < 1.5 && abs(r.minY - cy) < 1.5 && abs(r.width - w) < 2.0 && abs(r.height - h) < 2.0
-    }
-
     private static func colorToHex(_ color: NSColor?) -> String? {
         guard let c = color?.usingColorSpace(.deviceRGB) else { return nil }
         let r = Int(round(c.redComponent * 255)), g = Int(round(c.greenComponent * 255)), b = Int(round(c.blueComponent * 255))
         return String(format: "#%02X%02X%02X", r, g, b)
     }
 
-    private static func collectRawAnnotDicts(updater: PDFIncrementalUpdater, pageRef: PDFIndirectRef, refMap: [PDFIndirectRef: PDFValue]) -> [(num: Int, dict: [String: PDFValue])] {
-        guard let pageDict = updater.object(pageRef.number)?.asDictionary else { return [] }
-        let annots: [PDFValue]
-        if let arr = pageDict["Annots"]?.asArray { annots = arr }
-        else if case .ref(let r) = pageDict["Annots"], let arr = updater.object(r.number)?.asArray { annots = arr }
-        else { annots = [] }
+    private static func collectRawAnnotDicts(updater: PDFIncrementalUpdater, pageRef: PDFIndirectRef) -> [(num: Int, dict: [String: PDFValue])] {
+        guard let pageDict = updater.resolvedObject(pageRef.number)?.asDictionary else { return [] }
+        let annots = resolveArray(pageDict["Annots"], updater: updater) ?? []
         var result: [(Int, [String: PDFValue])] = []
         for item in annots {
-            if case .ref(let r) = item, let d = (updater.object(r.number)?.asDictionary) {
+            if case .ref(let r) = item, let d = updater.resolvedObject(r.number)?.asDictionary {
                 result.append((r.number, d))
-            } else if let d = item.resolvedDict(in: refMap) {
+            } else if let d = resolveDict(item, updater: updater) {
                 result.append((-1, d))
             }
         }
         return result
     }
 
-    private static func buildRefMap(updater: PDFIncrementalUpdater?) -> [PDFIndirectRef: PDFValue] {
-        guard let up = updater else { return [:] }
-        var m: [PDFIndirectRef: PDFValue] = [:]
-        let maxN = min(max(up.size + 64, 64), 200000)
-        for n in 1...maxN {
-            if let obj = up.object(n) { m[PDFIndirectRef(n)] = obj }
-        }
-        return m
-    }
-
     private static func streamLength(_ streamNum: Int?, updater: PDFIncrementalUpdater?) -> Int64 {
-        guard let n = streamNum, let dict = updater?.object(n)?.asDictionary else { return 0 }
-        if let p = dict["Params"]?.asDictionary, let sz = p["Size"]?.asInt { return Int64(sz) }
-        if let len = dict["Length"]?.asInt { return Int64(len) }
-        if case .integer(let l) = dict["Length"] { return Int64(l) }
+        guard let n = streamNum, let dict = updater?.resolvedObject(n)?.asDictionary else { return 0 }
+        if let p = resolveDict(dict["Params"], updater: updater), let sz = resolveValue(p["Size"], updater: updater)?.asInt {
+            return Int64(sz)
+        }
+        if let len = resolveValue(dict["Length"], updater: updater)?.asInt {
+            return Int64(len)
+        }
         return 0
     }
 
@@ -228,50 +292,51 @@ public enum PDFRichMediaService {
         return raw.replacingOccurrences(of: "#2F", with: "/").replacingOccurrences(of: "#2f", with: "/")
     }
 
-    private static func embeddedStreamDetails(dict: [String: PDFValue], map: [PDFIndirectRef: PDFValue], updater: PDFIncrementalUpdater?, ct: String? = nil) -> (streamObj: Int?, name: String, mime: String, size: Int64)? {
+    private static func embeddedStreamDetails(dict: [String: PDFValue], updater: PDFIncrementalUpdater?, ct: String? = nil) -> (streamObj: Int?, name: String, mime: String, size: Int64)? {
         let name = dict["UF"]?.asString ?? dict["F"]?.asString ?? "media.bin"
-        if let ef = dict["EF"]?.resolvedDict(in: map) {
+        if let ef = resolveDict(dict["EF"], updater: updater) {
             let efVal = ef["F"] ?? ef["UF"]
             if case .ref(let r) = efVal {
-                let sd = updater?.object(r.number)?.asDictionary
+                let sd = updater?.resolvedObject(r.number)?.asDictionary
                 let subMime = normalizedMimeName(sd?["Subtype"]?.asName)
                 let mime = ct ?? subMime ?? mimeType(for: URL(fileURLWithPath: name), kind: .video)
                 return (r.number, name, mime, streamLength(r.number, updater: updater))
             }
-            if let sd = efVal?.resolvedDict(in: map), sd["Type"]?.asName == "EmbeddedFile" {
+            if let sd = resolveDict(efVal, updater: updater), sd["Type"]?.asName == "EmbeddedFile" {
                 let subMime = normalizedMimeName(sd["Subtype"]?.asName)
                 let mime = ct ?? subMime ?? "application/octet-stream"
-                let size = Int64(sd["Length"]?.asInt ?? 0)
+                let size = Int64(resolveValue(sd["Length"], updater: updater)?.asInt ?? 0)
                 return (nil, name, mime, size)
             }
         }
-        // 直接嵌入流
         if dict["Type"]?.asName == "EmbeddedFile" {
             let mime = ct ?? normalizedMimeName(dict["Subtype"]?.asName) ?? "application/octet-stream"
-            return (nil, name, mime, streamLength(nil, updater: updater))
+            return (nil, name, mime, 0)
         }
         return nil
     }
 
-    private static func extractMediaInfo(dict: [String: PDFValue], refMap: [PDFIndirectRef: PDFValue], updater: PDFIncrementalUpdater?) -> (streamObj: Int?, name: String, mime: String, size: Int64)? {
+    private static func extractMediaInfo(dict: [String: PDFValue], updater: PDFIncrementalUpdater?) -> (streamObj: Int?, name: String, mime: String, size: Int64)? {
         // 1) Rendition 链：/A -> /R -> /C -> /D
         var actions: [PDFValue] = []
         if let a = dict["A"] { actions.append(a) }
-        if let aa = dict["AA"]?.resolvedDict(in: refMap) { actions.append(contentsOf: aa.values) }
+        if let aa = resolveDict(dict["AA"], updater: updater) { actions.append(contentsOf: aa.values) }
         for aVal in actions {
-            guard let act = aVal.resolvedDict(in: refMap), act["S"]?.asName == "Rendition", let rVal = act["R"] else { continue }
-            if let found = findRenditionAsset(rVal, refMap: refMap, updater: updater, depth: 0) { return found }
+            guard let act = resolveDict(aVal, updater: updater), act["S"]?.asName == "Rendition", let rVal = act["R"] else { continue }
+            if let found = findRenditionAsset(rVal, updater: updater, depth: 0) { return found }
         }
         // 2) RichMediaContent 链
-        if let content = dict["RichMediaContent"]?.resolvedDict(in: refMap),
-           let cfgs = content["Configurations"]?.resolvedArray(in: refMap) {
+        if let content = resolveDict(dict["RichMediaContent"], updater: updater),
+           let cfgs = resolveArray(content["Configurations"], updater: updater) {
             for cfgVal in cfgs {
-                guard let cfg = cfgVal.resolvedDict(in: refMap), let insts = cfg["Instances"]?.resolvedArray(in: refMap) else { continue }
+                guard let cfg = resolveDict(cfgVal, updater: updater),
+                      let insts = resolveArray(cfg["Instances"], updater: updater) else { continue }
                 let cfgSub = cfg["Subtype"]?.asName
                 for instVal in insts {
-                    guard let inst = instVal.resolvedDict(in: refMap), let assetVal = inst["Asset"]?.resolvedDict(in: refMap) else { continue }
-                    if let ef = assetVal["EF"]?.resolvedDict(in: refMap), case .ref(let r) = ef["F"] ?? ef["UF"] {
-                        let sd = updater?.object(r.number)?.asDictionary
+                    guard let inst = resolveDict(instVal, updater: updater),
+                          let assetVal = resolveDict(inst["Asset"], updater: updater) else { continue }
+                    if let ef = resolveDict(assetVal["EF"], updater: updater), case .ref(let r) = ef["F"] ?? ef["UF"] {
+                        let sd = updater?.resolvedObject(r.number)?.asDictionary
                         let subMime = normalizedMimeName(sd?["Subtype"]?.asName)
                         let name = assetVal["UF"]?.asString ?? assetVal["F"]?.asString ?? "media.bin"
                         let fallback: String
@@ -290,24 +355,24 @@ public enum PDFRichMediaService {
         return nil
     }
 
-    private static func findRenditionAsset(_ rVal: PDFValue, refMap: [PDFIndirectRef: PDFValue], updater: PDFIncrementalUpdater?, depth: Int) -> (streamObj: Int?, name: String, mime: String, size: Int64)? {
-        guard depth < 6, let r = rVal.resolvedDict(in: refMap) else { return nil }
-        if r["S"]?.asName == "SR", let arr = r["R"]?.resolvedArray(in: refMap) {
+    private static func findRenditionAsset(_ rVal: PDFValue, updater: PDFIncrementalUpdater?, depth: Int) -> (streamObj: Int?, name: String, mime: String, size: Int64)? {
+        guard depth < 6, let r = resolveDict(rVal, updater: updater) else { return nil }
+        if r["S"]?.asName == "SR", let arr = resolveArray(r["R"], updater: updater) {
             for sub in arr {
-                if let f = findRenditionAsset(sub, refMap: refMap, updater: updater, depth: depth + 1) { return f }
+                if let f = findRenditionAsset(sub, updater: updater, depth: depth + 1) { return f }
             }
             return nil
         }
-        guard let clip = r["C"]?.resolvedDict(in: refMap), clip["S"]?.asName == "MCD", let dVal = clip["D"] else { return nil }
+        guard let clip = resolveDict(r["C"], updater: updater), clip["S"]?.asName == "MCD", let dVal = clip["D"] else { return nil }
         let ct = clip["CT"]?.asString
-        if let dDict = dVal.resolvedDict(in: refMap) {
+        if let dDict = resolveDict(dVal, updater: updater) {
             if dDict["Type"]?.asName == "EmbeddedFile" {
                 let nm = clip["N"]?.asString ?? "media.bin"
                 let subMime = normalizedMimeName(dDict["Subtype"]?.asName)
-                let size = Int64(dDict["Length"]?.asInt ?? 0)
+                let size = Int64(resolveValue(dDict["Length"], updater: updater)?.asInt ?? 0)
                 return (extractRef(dVal)?.number, nm, ct ?? subMime ?? "video/mp4", size)
             }
-            if var info = embeddedStreamDetails(dict: dDict, map: refMap, updater: updater, ct: ct) {
+            if var info = embeddedStreamDetails(dict: dDict, updater: updater, ct: ct) {
                 if info.name == "media.bin", let clipName = clip["N"]?.asString { info.name = clipName }
                 return info
             }
@@ -315,25 +380,19 @@ public enum PDFRichMediaService {
         return nil
     }
 
-    private static func extractRef(_ v: PDFValue) -> PDFIndirectRef? {
-        if case .ref(let r) = v { return r }
-        return nil
-    }
-
-    private static func resolveAnnotDict(_ val: PDFValue?, refMap: [PDFIndirectRef: PDFValue], updater: PDFIncrementalUpdater?) -> [String: PDFValue]? {
-        guard let val else { return nil }
-        if let d = val.asDictionary { return d }
-        if case .ref(let r) = val { return updater?.object(r.number)?.asDictionary ?? val.resolvedDict(in: refMap) }
-        return nil
-    }
-
     private static func parseRichObject(_ dict: [String: PDFValue], annotObjNum: Int?, pageIndex: Int, dispRect: CGRect,
-                                        refMap: [PDFIndirectRef: PDFValue], updater: PDFIncrementalUpdater?,
+                                        updater: PDFIncrementalUpdater?, pageRefs: [PDFIndirectRef],
                                         ann: PDFAnnotation?, fallbackSubtype: String) -> RichMediaObject? {
-        let nm = dict["NM"]?.asString ?? ann?.userName ?? UUID().uuidString
+        let nm: String = {
+            if let s = dict["NM"]?.asString, !s.isEmpty { return s }
+            if let u = ann?.userName, !u.isEmpty { return u }
+            if let num = annotObjNum, num > 0 { return "annot-\(num)" }
+            return UUID().uuidString
+        }()
         let rawT = dict["T"]?.asString ?? ann?.contents ?? ann?.fieldName ?? ""
-        let mkDict = dict["MK"]?.resolvedDict(in: refMap)
+        let mkDict = resolveDict(dict["MK"], updater: updater)
         let mkCaption = mkDict?["CA"]?.asString ?? ann?.caption
+        let tuCaption = dict["TU"]?.asString
 
         if let customKind = dict["GerbeeKind"]?.asString {
             let kind: RichMediaKind
@@ -345,8 +404,8 @@ public enum PDFRichMediaService {
             default: kind = .button
             }
             if kind == .button {
-                let actionInfo = parseButtonAction(dict: dict, refMap: refMap, updater: updater)
-                let caption = mkCaption ?? (rawT.isEmpty ? "按钮" : rawT)
+                let actionInfo = parseButtonAction(dict: dict, updater: updater, pageRefs: pageRefs)
+                let caption = mkCaption ?? tuCaption ?? (rawT.isEmpty ? "按钮" : rawT)
                 return RichMediaObject(
                     id: nm, kind: .button, pageIndex: pageIndex, rect: dispRect,
                     title: caption.isEmpty ? "按钮" : caption,
@@ -358,10 +417,10 @@ public enum PDFRichMediaService {
                 )
             }
             if kind == .threeD {
-                let streamNum = extractRef(dict["3DD"] ?? .null)?.number
-                let sd = streamNum.flatMap { updater?.object($0)?.asDictionary }
+                let streamNum = extractRef(dict["3DD"])?.number
+                let sd = streamNum.flatMap { updater?.resolvedObject($0)?.asDictionary }
                 let sub = sd?["Subtype"]?.asName == "PRC" ? "prc" : "u3d"
-                let auto = resolveAnnotDict(dict["3DA"], refMap: refMap, updater: updater)?["A"]?.asName == "PO"
+                let auto = resolveDict(dict["3DA"], updater: updater)?["A"]?.asName == "PO"
                 return RichMediaObject(
                     id: nm, kind: .threeD, pageIndex: pageIndex, rect: dispRect,
                     title: rawT.isEmpty ? "3D 模型" : rawT,
@@ -372,7 +431,7 @@ public enum PDFRichMediaService {
                     autoActivate: dict["GerbeeAutoActivate"]?.asBool ?? auto, modelFormat: sub
                 )
             }
-            if let info = extractMediaInfo(dict: dict, refMap: refMap, updater: updater) {
+            if let info = extractMediaInfo(dict: dict, updater: updater) {
                 return RichMediaObject(
                     id: nm, kind: kind, pageIndex: pageIndex, rect: dispRect,
                     title: rawT.isEmpty ? info.name : rawT,
@@ -387,16 +446,16 @@ public enum PDFRichMediaService {
         // 标准第三方 PDF 富媒体结构
         switch fallbackSubtype {
         case "3D":
-            let streamNum = extractRef(dict["3DD"] ?? .null)?.number
-            let sd = streamNum.flatMap { updater?.object($0)?.asDictionary }
+            let streamNum = extractRef(dict["3DD"])?.number
+            let sd = streamNum.flatMap { updater?.resolvedObject($0)?.asDictionary }
             let sub = sd?["Subtype"]?.asName == "PRC" ? "prc" : "u3d"
-            let auto = resolveAnnotDict(dict["3DA"], refMap: refMap, updater: updater)?["A"]?.asName == "PO"
+            let auto = resolveDict(dict["3DA"], updater: updater)?["A"]?.asName == "PO"
             return RichMediaObject(id: nm, kind: .threeD, pageIndex: pageIndex, rect: dispRect, title: rawT.isEmpty ? "3D 模型" : rawT,
                                    fileName: "model.\(sub)", mimeType: sub == "prc" ? "model/prc" : "model/u3d",
                                    fileSize: streamLength(streamNum, updater: updater), annotationObjectNumber: annotObjNum,
                                    mediaStreamObjectNumber: streamNum, autoActivate: auto, modelFormat: sub)
         case "Screen", "Movie":
-            if let info = extractMediaInfo(dict: dict, refMap: refMap, updater: updater) {
+            if let info = extractMediaInfo(dict: dict, updater: updater) {
                 let isAudio = info.mime.lowercased().hasPrefix("audio/")
                 let ext = (info.name as NSString).pathExtension.lowercased()
                 let fallbackName = isAudio ? "audio.\(ext.isEmpty ? "mp3" : ext)" : "video.\(ext.isEmpty ? "mp4" : ext)"
@@ -408,7 +467,7 @@ public enum PDFRichMediaService {
             }
             return nil
         case "RichMedia":
-            if let info = extractMediaInfo(dict: dict, refMap: refMap, updater: updater) {
+            if let info = extractMediaInfo(dict: dict, updater: updater) {
                 let lowMime = info.mime.lowercased()
                 let isAudio = lowMime.hasPrefix("audio/")
                 let is3D = lowMime.hasPrefix("model/") || info.name.lowercased().hasSuffix(".u3d") || info.name.lowercased().hasSuffix(".prc")
@@ -421,9 +480,12 @@ public enum PDFRichMediaService {
             }
             return nil
         case "Sound":
-            let streamNum = extractRef(dict["Sound"] ?? .null)?.number
-            let sd = streamNum.flatMap { updater?.object($0)?.asDictionary } ?? [:]
-            let sr = sd["R"]?.asInt ?? 44100, ch = sd["C"]?.asInt ?? 1, bits = sd["B"]?.asInt ?? 16
+            let streamNum = extractRef(dict["Sound"])?.number
+            let sd = streamNum.flatMap { updater?.resolvedObject($0)?.asDictionary } ?? [:]
+            // ISO 32000-1 Table 295: /C 默认 1，/B 默认 8
+            let sr = sd["R"]?.asInt ?? 44100
+            let ch = sd["C"]?.asInt ?? 1
+            let bits = sd["B"]?.asInt ?? 8
             return RichMediaObject(id: nm, kind: .sound, pageIndex: pageIndex, rect: dispRect,
                                    title: rawT.isEmpty ? "声音" : rawT, fileName: "sound.wav",
                                    mimeType: "audio/wav", fileSize: streamLength(streamNum, updater: updater),
@@ -432,20 +494,20 @@ public enum PDFRichMediaService {
         case "Widget":
             let ff = dict["Ff"]?.asInt ?? 0
             guard ff & 65536 != 0 else { return nil } // 只管理 pushbutton，不干扰复选/单选框
-            let actionInfo = parseButtonAction(dict: dict, refMap: refMap, updater: updater)
+            let actionInfo = parseButtonAction(dict: dict, updater: updater, pageRefs: pageRefs)
             // 有 GerbeeButton 标记或有非空动作的 pushbutton 视为富媒体按钮
             guard dict["GerbeeButton"]?.asBool == true || actionInfo.action != .none || (dict["T"] != nil && dict["V"] == nil) else {
                 return nil
             }
-            let caption = mkCaption ?? (rawT.isEmpty ? "按钮" : rawT)
+            let caption = mkCaption ?? tuCaption ?? (rawT.isEmpty ? "按钮" : rawT)
             let bgHex = dict["GerbeeFillColor"]?.asString ?? actionInfo.bgHex ?? "#2563EB"
             return RichMediaObject(id: nm, kind: .button, pageIndex: pageIndex, rect: dispRect,
                                    title: caption.isEmpty ? "按钮" : caption, annotationObjectNumber: annotObjNum,
                                    buttonAction: actionInfo.action, targetMediaID: dict["GerbeeTargetMedia"]?.asString ?? actionInfo.targetNM,
                                    targetURL: actionInfo.url ?? "", targetPageIndex: actionInfo.pageIndex ?? 0, fillColorHex: bgHex)
         case "FileAttachment":
-            if let fs = resolveAnnotDict(dict["FS"], refMap: refMap, updater: updater),
-               let info = embeddedStreamDetails(dict: fs, map: refMap, updater: updater) {
+            if let fs = resolveDict(dict["FS"], updater: updater),
+               let info = embeddedStreamDetails(dict: fs, updater: updater) {
                 return RichMediaObject(id: nm, kind: .fileAttachment, pageIndex: pageIndex, rect: dispRect,
                                        title: info.name, fileName: info.name, mimeType: info.mime, fileSize: info.size,
                                        annotationObjectNumber: annotObjNum, mediaStreamObjectNumber: info.streamObj)
@@ -464,16 +526,9 @@ public enum PDFRichMediaService {
         var bgHex: String?
     }
 
-    private static func parseButtonAction(dict: [String: PDFValue], refMap: [PDFIndirectRef: PDFValue], updater: PDFIncrementalUpdater?) -> ButtonActionInfo {
-        if let bg = dict["MK"]?.resolvedDict(in: refMap)?["BG"]?.asArray {
-            let nums = bg.compactMap { doubleValue($0) }
-            if nums.count == 3 {
-                let hex = String(format: "#%02X%02X%02X", Int(round(nums[0] * 255)), Int(round(nums[1] * 255)), Int(round(nums[2] * 255)))
-                _ = hex
-            }
-        }
+    private static func parseButtonAction(dict: [String: PDFValue], updater: PDFIncrementalUpdater?, pageRefs: [PDFIndirectRef]) -> ButtonActionInfo {
         let bgHex: String? = {
-            guard let arr = dict["MK"]?.resolvedDict(in: refMap)?["BG"]?.asArray else { return nil }
+            guard let arr = resolveArray(resolveDict(dict["MK"], updater: updater)?["BG"], updater: updater) else { return nil }
             let nums = arr.compactMap { doubleValue($0) }
             guard nums.count == 3 else { return nil }
             return String(format: "#%02X%02X%02X", Int(round(max(0, min(1, nums[0])) * 255)), Int(round(max(0, min(1, nums[1])) * 255)), Int(round(max(0, min(1, nums[2])) * 255)))
@@ -481,21 +536,39 @@ public enum PDFRichMediaService {
         if let tag = dict["GerbeeButtonAction"]?.asString, let act = RichMediaButtonAction(rawValue: tag) {
             return ButtonActionInfo(action: act, targetNM: dict["GerbeeTargetMedia"]?.asString, url: dict["GerbeeTargetURL"]?.asString, pageIndex: dict["GerbeeTargetPage"]?.asInt, bgHex: dict["GerbeeFillColor"]?.asString ?? bgHex)
         }
-        guard let a = resolveAnnotDict(dict["A"], refMap: refMap, updater: updater) else {
+        guard let a = resolveDict(dict["A"], updater: updater) else {
             return ButtonActionInfo(action: .none, targetNM: nil, url: nil, pageIndex: nil, bgHex: bgHex)
         }
         switch a["S"]?.asName ?? "" {
         case "URI":
             return ButtonActionInfo(action: .openURL, targetNM: nil, url: a["URI"]?.asString, pageIndex: nil, bgHex: bgHex)
         case "GoTo":
-            return ButtonActionInfo(action: .goToPage, targetNM: nil, url: nil, pageIndex: 0, bgHex: bgHex)
+            var pageIdx = 0
+            if let destArr = resolveArray(a["D"], updater: updater),
+               let first = destArr.first,
+               case .ref(let pRef) = first,
+               let found = pageRefs.firstIndex(where: { $0.number == pRef.number }) {
+                pageIdx = found
+            }
+            return ButtonActionInfo(action: .goToPage, targetNM: nil, url: nil, pageIndex: pageIdx, bgHex: bgHex)
         case "Rendition":
             let op = a["OP"]?.asInt ?? 0
             let act: RichMediaButtonAction = op == 1 ? .stopMedia : (op == 2 ? .pauseMedia : .playMedia)
-            let targetNM = resolveAnnotDict(a["AN"], refMap: refMap, updater: updater)?["NM"]?.asString
+            let targetNM: String? = {
+                if let anRef = extractRef(a["AN"]), let anDict = updater?.resolvedObject(anRef.number)?.asDictionary {
+                    return annotationKey(dict: anDict, objNum: anRef.number)
+                }
+                return resolveDict(a["AN"], updater: updater)?["NM"]?.asString
+            }()
             return ButtonActionInfo(action: act, targetNM: targetNM, url: nil, pageIndex: nil, bgHex: bgHex)
         case "RichMediaExecute":
-            return ButtonActionInfo(action: .playMedia, targetNM: resolveAnnotDict(a["AN"], refMap: refMap, updater: updater)?["NM"]?.asString, url: nil, pageIndex: nil, bgHex: bgHex)
+            let targetNM: String? = {
+                if let anRef = extractRef(a["AN"]), let anDict = updater?.resolvedObject(anRef.number)?.asDictionary {
+                    return annotationKey(dict: anDict, objNum: anRef.number)
+                }
+                return resolveDict(a["AN"], updater: updater)?["NM"]?.asString
+            }()
+            return ButtonActionInfo(action: .playMedia, targetNM: targetNM, url: nil, pageIndex: nil, bgHex: bgHex)
         case "Launch":
             return ButtonActionInfo(action: .openFile, targetNM: nil, url: nil, pageIndex: nil, bgHex: bgHex)
         default:
@@ -524,7 +597,8 @@ public enum PDFRichMediaService {
         defer { for u in tempFiles { try? FileManager.default.removeItem(at: u) } }
 
         if let cg = CGPDFDocument(inputURL as CFURL), cg.isEncrypted {
-            guard let pw = password, !pw.isEmpty, cg.unlockWithPassword(pw) else {
+            let pw = password ?? ""
+            guard cg.unlockWithPassword(pw) else {
                 throw PDFEngineError.wrongPassword
             }
             let doc = try PDFDocumentService.open(url: inputURL, password: password)
@@ -551,16 +625,9 @@ public enum PDFRichMediaService {
         }
 
         let pageRefs = updater.pageReferences()
-        let pageCount = min(pageRefs.count, kitPageCount(inputURL: inputURL, fallback: pageRefs.count, password: password))
+        let kitDoc = try PDFDocumentService.open(url: workingInputURL, password: password)
+        let pageCount = min(pageRefs.count, kitDoc.pageCount)
         guard pageCount > 0 else { throw PDFEngineError.emptyDocument }
-        let kitDoc = try PDFDocumentService.open(url: inputURL, password: password)
-        let refMap = buildRefMap(updater: updater)
-
-        // 收集目标列表中仍然引用的已有内嵌流对象号，防止误删共享流
-        var referencedExistingStreams = Set<Int>()
-        for (_, list) in draft.objectsByPage {
-            for o in list { if let s = o.mediaStreamObjectNumber { referencedExistingStreams.insert(s) } }
-        }
 
         // 全局 ID -> 批注间接引用映射（先收集现有对象；新创建的对象边创建边登记）
         var idToRef: [String: PDFIndirectRef] = [:]
@@ -568,35 +635,66 @@ public enum PDFRichMediaService {
         var pendingSelfActions: [(annotNum: Int, actionNum: Int)] = []
         // 按钮稍后回填（因为目标可能是本次新建的对象）
         var pendingButtons: [(annotNum: Int, obj: RichMediaObject)] = []
+        // 记录被删除的富媒体文件名，稍后从 /Names /EmbeddedFiles 中清理不再被引用的条目
+        var removedFileNames = Set<String>()
+        var keptFileNames = Set<String>()
 
         let targetPages = draft.modifiedPageIndices.sorted().filter { $0 >= 0 && $0 < pageCount }
         for pIdx in targetPages {
             let targetObjs = draft.objectsByPage[pIdx] ?? []
             let targetIDs = Set(targetObjs.map(\.id))
+            let targetObjNums = Set(targetObjs.compactMap(\.annotationObjectNumber))
             let pageRef = pageRefs[pIdx]
             let kitPage = kitDoc.page(at: pIdx)
 
             // 原页批注（raw）
-            let rawAnnots = collectRawAnnotDicts(updater: updater, pageRef: pageRef, refMap: refMap)
+            let rawAnnots = collectRawAnnotDicts(updater: updater, pageRef: pageRef)
             var removeRefs = Set<PDFIndirectRef>()
             var removedWidgetObjNums: [PDFIndirectRef] = []
             var keptExistingIDs = Set<String>()
 
             for entry in rawAnnots where entry.num > 0 {
                 let dict = entry.dict
-                guard isRichManagedAnnotation(dict) else { continue }
-                let nm = dict["NM"]?.asString ?? ""
-                if !targetIDs.contains(nm) {
+                let key = annotationKey(dict: dict, objNum: entry.num)
+                let managed = isRichManagedAnnotation(dict)
+                let matchedObj = targetObjs.first(where: { $0.id == key || $0.annotationObjectNumber == entry.num })
+
+                if !managed {
+                    // 外部非 Gerbee 的 /FileAttachment 或外部非 Gerbee pushbutton：
+                    // 若出现在 draft 中，标记为已保留避免重复创建副本；若未改变则原样保留，若用户移动/编辑则原地更新。
+                    if let existingTarget = matchedObj {
+                        keptExistingIDs.insert(existingTarget.id)
+                        idToRef[existingTarget.id] = PDFIndirectRef(entry.num, 0)
+                        if let kp = kitPage, shouldRewriteUnmanagedAnnotation(dict: dict, target: existingTarget, updater: updater, kitPage: kp, pageRefs: pageRefs) {
+                            let (annDict, actionNum) = try buildAnnotationDict(
+                                for: existingTarget, updater: updater, pageRef: pageRef, kitPage: kp,
+                                existingDict: dict, annotRef: PDFIndirectRef(entry.num, 0)
+                            )
+                            updater.setObject(entry.num, .dictionary(annDict))
+                            if let aNum = actionNum { pendingSelfActions.append((entry.num, aNum)) }
+                            if existingTarget.kind == .button {
+                                pendingButtons.append((entry.num, existingTarget))
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                if !targetIDs.contains(key) && !targetObjNums.contains(entry.num) {
                     removeRefs.insert(PDFIndirectRef(entry.num, 0))
                     if dict["Subtype"]?.asName == "Widget" {
                         removedWidgetObjNums.append(PDFIndirectRef(entry.num, 0))
                     }
+                    if let gf = dict["GerbeeFileName"]?.asString, !gf.isEmpty { removedFileNames.insert(gf) }
+                    if let info = extractMediaInfo(dict: dict, updater: updater) {
+                        if !info.name.isEmpty { removedFileNames.insert(info.name) }
+                        if let sNum = info.streamObj { removedFileNames.insert("media-\(sNum)") }
+                    }
                     updater.setObject(entry.num, .null)
-                    // 内嵌流若未被目标对象引用则一并清理
-
-                } else {
-                    keptExistingIDs.insert(nm)
-                    if let newObj = targetObjs.first(where: { $0.id == nm }), let kp = kitPage {
+                } else if let newObj = matchedObj {
+                    keptExistingIDs.insert(newObj.id)
+                    if !newObj.fileName.isEmpty { keptFileNames.insert(newObj.fileName) }
+                    if let kp = kitPage {
                         // 重建批注字典并更新（保持对象号不变，/Annots 不需要重排）
                         let (annDict, actionNum) = try buildAnnotationDict(
                             for: newObj, updater: updater, pageRef: pageRef, kitPage: kp,
@@ -604,7 +702,7 @@ public enum PDFRichMediaService {
                         )
                         updater.setObject(entry.num, .dictionary(annDict))
                         if let aNum = actionNum { pendingSelfActions.append((entry.num, aNum)) }
-                        idToRef[nm] = PDFIndirectRef(entry.num, 0)
+                        idToRef[newObj.id] = PDFIndirectRef(entry.num, 0)
                         if newObj.kind == .button {
                             pendingButtons.append((entry.num, newObj))
                         }
@@ -612,10 +710,11 @@ public enum PDFRichMediaService {
                 }
             }
 
-            // 新增对象（目标中存在但原文档该页没有对应 NM 的）
+            // 新增对象（目标中存在但原文档该页没有对应对象的）
             var appendRefs: [PDFValue] = []
             for obj in targetObjs where !keptExistingIDs.contains(obj.id) {
                 guard let kp = kitPage else { continue }
+                if !obj.fileName.isEmpty { keptFileNames.insert(obj.fileName) }
                 // 若已有 annotObjNumber 指向其它页已有对象（例如跨页复制），按新对象创建避免共享同一对象号导致移动冲突
                 let newRef = updater.addObject(.null)
                 let (annDict, actionNum) = try buildAnnotationDict(
@@ -642,89 +741,127 @@ public enum PDFRichMediaService {
             }
         }
 
-        // 从原始 PDF 未修改页收集其它按钮可能引用的目标 NM
+        // 从原始 PDF 未修改页收集其它按钮可能引用的目标 ID 以及仍在使用的内嵌文件名
         for (pIdx, pref) in pageRefs.enumerated() where pIdx >= pageCount || !targetPages.contains(pIdx) {
-            for entry in collectRawAnnotDicts(updater: updater, pageRef: pref, refMap: refMap) where entry.num > 0 {
-                if let nm = entry.dict["NM"]?.asString, idToRef[nm] == nil {
-                    idToRef[nm] = PDFIndirectRef(entry.num, 0)
+            for entry in collectRawAnnotDicts(updater: updater, pageRef: pref) where entry.num > 0 {
+                let key = annotationKey(dict: entry.dict, objNum: entry.num)
+                if idToRef[key] == nil {
+                    idToRef[key] = PDFIndirectRef(entry.num, 0)
+                }
+                if let gf = entry.dict["GerbeeFileName"]?.asString, !gf.isEmpty { keptFileNames.insert(gf) }
+                if let info = extractMediaInfo(dict: entry.dict, updater: updater), !info.name.isEmpty {
+                    keptFileNames.insert(info.name)
                 }
             }
         }
 
+        // 清理已删除且不再被引用的内嵌文件名
+        let pruneSet = removedFileNames.subtracting(keptFileNames)
+        if !pruneSet.isEmpty {
+            pruneEmbeddedFilesFromCatalogNames(updater: updater, removeNames: pruneSet)
+        }
+
         // 回填媒体自身点击播放动作里的 AN（指向 Screen 批注自身）
         for (annNum, actionNum) in pendingSelfActions {
-            var actDict = updater.object(actionNum)?.asDictionary ?? [:]
+            var actDict = updater.resolvedObject(actionNum)?.asDictionary ?? [:]
             actDict["AN"] = .ref(PDFIndirectRef(annNum, 0))
             updater.setObject(actionNum, .dictionary(actDict))
         }
 
         // 回填按钮动作（解析目标媒体批注）
         for (btnNum, obj) in pendingButtons {
-            var d = updater.object(btnNum)?.asDictionary ?? [:]
+            var d = updater.resolvedObject(btnNum)?.asDictionary ?? [:]
             applyButtonAction(to: &d, for: obj, idToRef: idToRef, updater: updater, pageRefs: pageRefs)
             updater.setObject(btnNum, .dictionary(d))
         }
 
         // 写临时文件再校验可打开后原子替换到 outputURL
+        let fm = FileManager.default
+        try fm.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let tmpOut = outputURL.deletingLastPathComponent().appendingPathComponent(".gerbee-rm-out-\(UUID().uuidString).pdf")
+        defer { try? fm.removeItem(at: tmpOut) }
         _ = try updater.writeIncremental(outputURL: tmpOut, newVersion: "1.7")
         guard PDFDocument(url: tmpOut) != nil else {
-            try? FileManager.default.removeItem(at: tmpOut)
             throw PDFEngineError.writeFailed("富媒体写入后校验失败")
         }
-        if FileManager.default.fileExists(atPath: outputURL.path) {
-            try FileManager.default.removeItem(at: outputURL)
+        if fm.fileExists(atPath: outputURL.path) {
+            _ = try fm.replaceItemAt(outputURL, withItemAt: tmpOut)
+        } else {
+            try fm.moveItem(at: tmpOut, to: outputURL)
         }
-        try FileManager.default.moveItem(at: tmpOut, to: outputURL)
 
         return try listObjects(in: outputURL, password: nil)
-    }
-
-    private static func kitPageCount(inputURL: URL, fallback: Int, password: String?) -> Int {
-        (try? PDFDocumentService.open(url: inputURL, password: password).pageCount) ?? fallback
     }
 
     private static func isRichManagedAnnotation(_ dict: [String: PDFValue]) -> Bool {
         if dict["GerbeeKind"] != nil || dict["GerbeeButton"]?.asBool == true { return true }
         let st = dict["Subtype"]?.asName ?? ""
         if ["Screen", "RichMedia", "3D", "Movie", "Sound"].contains(st) { return true }
-        // 非 Gerbee 的普通 /FileAttachment 不在富媒体列表里默认管理（保留用户的普通附件），仅管理带标记的
+        return false
+    }
+
+    private static func shouldRewriteUnmanagedAnnotation(dict: [String: PDFValue], target: RichMediaObject,
+                                                         updater: PDFIncrementalUpdater, kitPage: PDFPage,
+                                                         pageRefs: [PDFIndirectRef]) -> Bool {
+        guard let existingPDFRect = rectFromPDFValue(dict["Rect"], updater: updater) else { return false }
+        let existingDisp = displayRect(fromPDFRect: existingPDFRect, page: kitPage)
+        let rectChanged = abs(existingDisp.minX - target.rect.minX) > 0.5 ||
+            abs(existingDisp.minY - target.rect.minY) > 0.5 ||
+            abs(existingDisp.width - target.rect.width) > 0.5 ||
+            abs(existingDisp.height - target.rect.height) > 0.5
+        if rectChanged || target.sourceFileURL != nil { return true }
+        if target.kind == .button {
+            let parsed = parseButtonAction(dict: dict, updater: updater, pageRefs: pageRefs)
+            if parsed.action != target.buttonAction { return true }
+            if (parsed.url ?? "") != target.targetURL { return true }
+            if let existingCap = resolveDict(dict["MK"], updater: updater)?["CA"]?.asString, existingCap != target.title {
+                return true
+            }
+        }
         return false
     }
 
     private static func removeFromAcroFormFields(updater: PDFIncrementalUpdater, widgetRef: PDFIndirectRef) {
-        var cat = updater.object(updater.rootRef.number)?.asDictionary ?? [:]
-        let acroRef: PDFIndirectRef? = {
-            if case .ref(let r) = cat["AcroForm"] { return r }
-            return nil
-        }()
-        if let aref = acroRef, var af = updater.object(aref.number)?.asDictionary {
-            if let fields = af["Fields"]?.asArray {
-                let filtered = fields.filter { if case .ref(let r) = $0 { return r != widgetRef }; return true }
-                af["Fields"] = .array(filtered)
-                updater.setObject(aref.number, .dictionary(af))
-            }
-        } else if var af = cat["AcroForm"]?.asDictionary, let fields = af["Fields"]?.asArray {
-            let filtered = fields.filter { if case .ref(let r) = $0 { return r != widgetRef }; return true }
+        var cat = updater.resolvedObject(updater.rootRef.number)?.asDictionary ?? [:]
+        let acroRef = extractRef(cat["AcroForm"])
+        guard var af = resolveDict(cat["AcroForm"], updater: updater) else { return }
+        let fieldsRef = extractRef(af["Fields"])
+        guard let fields = resolveArray(af["Fields"], updater: updater) else { return }
+        let filtered = fields.filter {
+            if case .ref(let r) = $0 { return r.number != widgetRef.number }
+            return true
+        }
+        if let fRef = fieldsRef {
+            updater.setObject(fRef.number, .array(filtered))
+        } else {
             af["Fields"] = .array(filtered)
-            cat["AcroForm"] = .dictionary(af)
-            updater.setObject(updater.rootRef.number, .dictionary(cat))
+            if let aRef = acroRef {
+                updater.setObject(aRef.number, .dictionary(af))
+            } else {
+                cat["AcroForm"] = .dictionary(af)
+                updater.setObject(updater.rootRef.number, .dictionary(cat))
+            }
         }
     }
 
     private static func registerInAcroFormFields(updater: PDFIncrementalUpdater, widgetRef: PDFIndirectRef) {
-        var cat = updater.object(updater.rootRef.number)?.asDictionary ?? [:]
-        if case .ref(let aref) = cat["AcroForm"], var af = updater.object(aref.number)?.asDictionary {
-            var fields = af["Fields"]?.asArray ?? []
-            if !fields.contains(where: { if case .ref(let r) = $0 { return r == widgetRef }; return false }) { fields.append(.ref(widgetRef)) }
-            af["Fields"] = .array(fields)
-            updater.setObject(aref.number, .dictionary(af))
+        var cat = updater.resolvedObject(updater.rootRef.number)?.asDictionary ?? [:]
+        let acroRef = extractRef(cat["AcroForm"])
+        var af = resolveDict(cat["AcroForm"], updater: updater) ?? ["Fields": .array([])]
+        let fieldsRef = extractRef(af["Fields"])
+        var fields = resolveArray(af["Fields"], updater: updater) ?? []
+        if !fields.contains(where: { if case .ref(let r) = $0 { return r.number == widgetRef.number }; return false }) {
+            fields.append(.ref(widgetRef))
+        }
+        if let fRef = fieldsRef {
+            updater.setObject(fRef.number, .array(fields))
             return
         }
-        var af = cat["AcroForm"]?.asDictionary ?? ["Fields": .array([])]
-        var fields = af["Fields"]?.asArray ?? []
-        if !fields.contains(where: { if case .ref(let r) = $0 { return r == widgetRef }; return false }) { fields.append(.ref(widgetRef)) }
         af["Fields"] = .array(fields)
+        if let aRef = acroRef {
+            updater.setObject(aRef.number, .dictionary(af))
+            return
+        }
         // 确保 Helvetica 基础字体 DR 存在（Acrobat 按钮标准资源）
         if af["DR"] == nil {
             af["DR"] = .dictionary(["Font": .dictionary(["Helv": .dictionary(["Type": .name("Font"), "Subtype": .name("Type1"), "BaseFont": .name("Helvetica")])])])
@@ -740,7 +877,7 @@ public enum PDFRichMediaService {
                                             pageRef: PDFIndirectRef, kitPage: PDFPage,
                                             existingDict: [String: PDFValue]?,
                                             annotRef: PDFIndirectRef) throws -> (dict: [String: PDFValue], selfActionNum: Int?) {
-        let dispSize = kitPage.gerbeeDisplaySize
+        let dispSize = effectiveDisplaySize(for: kitPage)
         let w = min(max(12, obj.rect.width), max(12, dispSize.width))
         let h = min(max(12, obj.rect.height), max(12, dispSize.height))
         let x = min(max(0, obj.rect.minX), max(0, dispSize.width - w))
@@ -748,8 +885,21 @@ public enum PDFRichMediaService {
         let dispRect = CGRect(x: x, y: y, width: w, height: h)
         let pdfR = pdfRect(fromDisplayRect: dispRect, page: kitPage)
         let rectArr: [PDFValue] = [.real(Double(pdfR.minX)), .real(Double(pdfR.minY)), .real(Double(pdfR.maxX)), .real(Double(pdfR.maxY))]
+        let rotation = ((kitPage.rotation % 360) + 360) % 360
 
-        let apRef = try buildAppearanceStreamRef(for: obj, width: pdfR.width, height: pdfR.height, updater: updater)
+        let apRef = try buildAppearanceStreamRef(for: obj, displayWidth: dispRect.width, displayHeight: dispRect.height, rotation: rotation, updater: updater)
+
+        // 保留老式 /Sound 批注的原始 PCM /Sound 流（避免移动/缩放时把原始 PCM 无头写入 /Screen）
+        if obj.kind == .sound, obj.sourceFileURL == nil,
+           let existing = existingDict, existing["Subtype"]?.asName == "Sound", existing["Sound"] != nil {
+            var preserved = existing
+            preserved["Rect"] = .array(rectArr)
+            preserved["NM"] = .pdfString(obj.id)
+            preserved["P"] = .ref(pageRef)
+            preserved["AP"] = .dictionary(["N": .ref(apRef)])
+            if !obj.title.isEmpty { preserved["T"] = .pdfString(obj.title) }
+            return (preserved, nil)
+        }
 
         var d: [String: PDFValue] = [
             "Type": .name("Annot"),
@@ -792,11 +942,11 @@ public enum PDFRichMediaService {
             d["Subtype"] = .name("Screen")
             d["T"] = .pdfString(title)
             d["A"] = .ref(actRef)
-            // 进入页面时自动播放（若 autoActivate）
+            // 进入页面时自动播放（若 autoActivate），/PV 与 /PI 必须包含 /AN 指向自身批注
             if obj.autoActivate {
                 d["AA"] = .dictionary([
-                    "PV": .dictionary(["Type": .name("Action"), "S": .name("Rendition"), "OP": .integer(0), "R": .ref(renditionRef)]),
-                    "PI": .dictionary(["Type": .name("Action"), "S": .name("Rendition"), "OP": .integer(1), "R": .ref(renditionRef)])
+                    "PV": .dictionary(["Type": .name("Action"), "S": .name("Rendition"), "OP": .integer(0), "R": .ref(renditionRef), "AN": .ref(annotRef)]),
+                    "PI": .dictionary(["Type": .name("Action"), "S": .name("Rendition"), "OP": .integer(1), "R": .ref(renditionRef), "AN": .ref(annotRef)])
                 ])
             }
             // 同时提供标准 RichMediaContent（让只支持 RichMedia 或富媒体面板的阅读器也能识别）
@@ -838,12 +988,15 @@ public enum PDFRichMediaService {
             d["GerbeeAutoActivate"] = .bool(obj.autoActivate)
 
         case .button:
+            let safeFieldID = obj.id.replacingOccurrences(of: ".", with: "_")
             d["Subtype"] = .name("Widget")
             d["FT"] = .name("Btn")
             d["Ff"] = .integer(65536) // Pushbutton
-            d["T"] = .pdfString(obj.title)
+            d["T"] = .pdfString("gerbee_btn_\(safeFieldID)")
             d["TU"] = .pdfString(obj.title)
-            d["MK"] = .dictionary(["CA": .pdfString(obj.title), "BG": .array(pdfColorArray(obj.fillColorHex))])
+            var mk: [String: PDFValue] = ["CA": .pdfString(obj.title), "BG": .array(pdfColorArray(obj.fillColorHex))]
+            if rotation != 0 { mk["R"] = .integer(rotation) }
+            d["MK"] = .dictionary(mk)
             d["DA"] = .pdfString("0 0 0 rg")
             d["GerbeeButton"] = .bool(true)
             d["GerbeeKind"] = .pdfString("button")
@@ -862,18 +1015,19 @@ public enum PDFRichMediaService {
             d["Contents"] = .pdfString(obj.fileName)
             d["Name"] = .name("PushPin")
         }
-        _ = existingDict
         return (d, selfActionNum)
     }
 
-    private static func buildAppearanceStreamRef(for obj: RichMediaObject, width: CGFloat, height: CGFloat, updater: PDFIncrementalUpdater) throws -> PDFIndirectRef {
+    private static func buildAppearanceStreamRef(for obj: RichMediaObject, displayWidth: CGFloat, displayHeight: CGFloat, rotation: Int, updater: PDFIncrementalUpdater) throws -> PDFIndirectRef {
+        let dispW = max(1, displayWidth)
+        let dispH = max(1, displayHeight)
         var resources: [String: PDFValue] = ["ProcSet": .array([.name("PDF")])]
         var content = Data()
         switch obj.kind {
         case .video:
             let poster = obj.posterJPEGData ?? findExistingPosterJPEG(for: obj, updater: updater)
             let (form, extras) = RichMediaAppearanceBuilder.buildVideoAppearance(
-                posterJPEG: poster, width: width, height: height,
+                posterJPEG: poster, width: dispW, height: dispH,
                 label: obj.title.isEmpty ? (obj.fileName as NSString).lastPathComponent : obj.title
             )
             content = form.streamData
@@ -884,22 +1038,36 @@ public enum PDFRichMediaService {
                 resources["ProcSet"] = .array([.name("PDF"), .name("ImageC")])
             }
         case .sound:
-            let ap = RichMediaAppearanceBuilder.soundAppearance(width: width, height: height, label: obj.title.isEmpty ? "音频" : obj.title)
+            let ap = RichMediaAppearanceBuilder.soundAppearance(width: dispW, height: dispH, label: obj.title.isEmpty ? "音频" : obj.title)
             content = ap.streamData; resources = ap.resourcesDict
         case .threeD:
-            let ap = RichMediaAppearanceBuilder.threeDAppearance(width: width, height: height, label: obj.title.isEmpty ? (obj.fileName as NSString).lastPathComponent : obj.title)
+            let ap = RichMediaAppearanceBuilder.threeDAppearance(width: dispW, height: dispH, label: obj.title.isEmpty ? (obj.fileName as NSString).lastPathComponent : obj.title)
             content = ap.streamData; resources = ap.resourcesDict
         case .button:
-            let ap = RichMediaAppearanceBuilder.button(caption: obj.title, width: width, height: height, fillHex: obj.fillColorHex)
+            let ap = RichMediaAppearanceBuilder.button(caption: obj.title, width: dispW, height: dispH, fillHex: obj.fillColorHex)
             content = ap.streamData; resources = ap.resourcesDict
         case .fileAttachment:
-            let ap = RichMediaAppearanceBuilder.soundAppearance(width: width, height: height, label: "附件")
+            let ap = RichMediaAppearanceBuilder.soundAppearance(width: dispW, height: dispH, label: "附件")
             content = ap.streamData; resources = ap.resourcesDict
         }
+
+        // 在旋转页面上，外观流按正立显示尺寸 (dispW, dispH) 绘制，再通过 /Matrix 反向旋转，使阅读器应用页面 /Rotate 后保持正立
+        let matrix: [PDFValue]
+        switch rotation {
+        case 90:
+            matrix = [.integer(0), .integer(1), .integer(-1), .integer(0), .real(Double(dispH)), .integer(0)]
+        case 180:
+            matrix = [.integer(-1), .integer(0), .integer(0), .integer(-1), .real(Double(dispW)), .real(Double(dispH))]
+        case 270:
+            matrix = [.integer(0), .integer(-1), .integer(1), .integer(0), .integer(0), .real(Double(dispW))]
+        default:
+            matrix = [.integer(1), .integer(0), .integer(0), .integer(1), .integer(0), .integer(0)]
+        }
+
         let dict: [String: PDFValue] = [
             "Type": .name("XObject"), "Subtype": .name("Form"),
-            "BBox": .array([.integer(0), .integer(0), .real(Double(max(1, width))), .real(Double(max(1, height)))]),
-            "Matrix": .array([.integer(1), .integer(0), .integer(0), .integer(1), .integer(0), .integer(0)]),
+            "BBox": .array([.integer(0), .integer(0), .real(Double(dispW)), .real(Double(dispH))]),
+            "Matrix": .array(matrix),
             "Resources": .dictionary(resources)
         ]
         return updater.addObject(.stream(dict: dict, data: content, compressed: true))
@@ -911,23 +1079,17 @@ public enum PDFRichMediaService {
     }
 
     private static func findExistingPosterJPEG(for obj: RichMediaObject, updater: PDFIncrementalUpdater) -> Data? {
-        guard let aNum = obj.annotationObjectNumber, let ann = updater.object(aNum)?.asDictionary else { return nil }
-        let apOuter = ann["AP"]?.asDictionary ?? extractRef(ann["AP"] ?? .null).flatMap { updater.object($0.number)?.asDictionary } ?? [:]
-        guard let nVal = apOuter["N"] else { return nil }
-        let nStreamVal = nVal.asDictionary != nil ? nVal : (extractRef(nVal).flatMap { updater.object($0.number) } ?? .null)
-        guard case .stream(let formDict, _, _) = nStreamVal else { return nil }
-        let res = formDict["Resources"]?.asDictionary ?? extractRef(formDict["Resources"] ?? .null).flatMap { updater.object($0.number)?.asDictionary } ?? [:]
-        let xo = res["XObject"]?.asDictionary ?? extractRef(res["XObject"] ?? .null).flatMap { updater.object($0.number)?.asDictionary } ?? [:]
-        guard let imRef = xo["Im0"].flatMap({ extractRef($0) }),
-              case .stream(let imDict, let bytes, _) = updater.object(imRef.number),
-              imDict["Filter"]?.asName == "DCTDecode" else { return nil }
+        guard let aNum = obj.annotationObjectNumber, let ann = updater.resolvedObject(aNum)?.asDictionary else { return nil }
+        guard let apOuter = resolveDict(ann["AP"], updater: updater),
+              let nVal = apOuter["N"],
+              let nStreamVal = resolveValue(nVal, updater: updater),
+              case .stream(let formDict, _, _) = nStreamVal else { return nil }
+        guard let res = resolveDict(formDict["Resources"], updater: updater),
+              let xo = resolveDict(res["XObject"], updater: updater),
+              let imRef = extractRef(xo["Im0"]),
+              case .stream(let imDict, let bytes, _) = updater.resolvedObject(imRef.number),
+              resolveValue(imDict["Filter"], updater: updater)?.asName == "DCTDecode" else { return nil }
         return bytes
-    }
-
-    private static func resolveStreamValue(_ v: PDFValue?, updater: PDFIncrementalUpdater) -> PDFValue? {
-        guard let v else { return nil }
-        if case .ref(let r) = v { return updater.object(r.number) }
-        return v
     }
 
     private static func buildRichMediaContent(filespecRef: PDFIndirectRef, instanceSubtype: String, configSubtype: String, condition: String, updater: PDFIncrementalUpdater) throws -> PDFIndirectRef {
@@ -948,12 +1110,26 @@ public enum PDFRichMediaService {
             "Configurations": .array([.ref(configRef)]),
             "Assets": .dictionary(["Names": .array([.pdfString(assetKey), .ref(filespecRef)])])
         ]))
-        // 注意：RichMediaSettings 在 /RichMedia 批注上使用；Screen 上的 RichMediaSettings 放在外层字典
         _ = condition
         return rmcRef
     }
 
     private static func ensureEmbeddedMediaFileSpec(for obj: RichMediaObject, updater: PDFIncrementalUpdater) throws -> (filespecRef: PDFIndirectRef, data: Data, streamRef: PDFIndirectRef) {
+        // 先检查是否可以直接复用已有内嵌流（不提前解压大视频字节，不强制要求可选 /Type /EmbeddedFile，也不重复插入 "media-\(prev)"）
+        let isLegacyRawSound = (obj.kind == .sound && obj.soundSampleRate != nil && obj.sourceFileURL == nil)
+        if !isLegacyRawSound, obj.sourceFileURL == nil, let prev = obj.mediaStreamObjectNumber,
+           let prevObj = updater.resolvedObject(prev),
+           case .stream(let sd, _, _) = prevObj {
+            let fname = obj.fileName.isEmpty ? (sd["F"]?.asString ?? "media.bin") : obj.fileName
+            let fsRef = updater.addObject(.dictionary([
+                "Type": .name("Filespec"),
+                "F": .pdfString(fname), "UF": .pdfString(fname),
+                "EF": .dictionary(["F": .ref(PDFIndirectRef(prev)), "UF": .ref(PDFIndirectRef(prev))])
+            ]))
+            registerEmbeddedFileInCatalogNames(updater: updater, name: fname, filespecRef: fsRef)
+            return (fsRef, Data(), PDFIndirectRef(prev))
+        }
+
         let rawData: Data
         if let src = obj.sourceFileURL {
             let attrs = try? FileManager.default.attributesOfItem(atPath: src.path)
@@ -964,35 +1140,28 @@ public enum PDFRichMediaService {
             guard let bytes = updater.decodedStreamBytes(prev) else {
                 throw RichMediaError.missingPayload(obj.fileName)
             }
-            rawData = bytes
+            if isLegacyRawSound {
+                let sd = updater.resolvedObject(prev)?.asDictionary ?? [:]
+                let sr = sd["R"]?.asInt ?? obj.soundSampleRate ?? 44100
+                let ch = sd["C"]?.asInt ?? obj.soundChannels ?? 1
+                let bits = sd["B"]?.asInt ?? obj.soundBitsPerSample ?? 8
+                let enc = sd["E"]?.asName ?? "Raw"
+                rawData = wrapPCMInWAV(bytes, sampleRate: sr, channels: ch, bits: bits, encoding: enc)
+            } else {
+                rawData = bytes
+            }
         } else {
             throw RichMediaError.missingPayload(obj.fileName)
         }
 
-        // 若已有嵌入流且文件大小一致且没有更换 sourceFileURL，直接复用原流（避免每次移动都重复嵌入大视频！）
-        if obj.sourceFileURL == nil, let prev = obj.mediaStreamObjectNumber, let prevObj = updater.object(prev) {
-            _ = prevObj
-            // 重新构建新的流以去除 PDFKit 解压后的格式差异不必要，直接复用原流引用最干净
-            if let sd = prevObj.asDictionary, sd["Type"]?.asName == "EmbeddedFile" {
-                let fname = obj.fileName.isEmpty ? (sd["F"]?.asString ?? "media.bin") : obj.fileName
-                let fsRef = updater.addObject(.dictionary([
-                    "Type": .name("Filespec"),
-                    "F": .pdfString(fname), "UF": .pdfString(fname),
-                    "EF": .dictionary(["F": .ref(PDFIndirectRef(prev)), "UF": .ref(PDFIndirectRef(prev))])
-                ]))
-                registerEmbeddedFileInCatalogNames(updater: updater, name: "media-\(prev)", filespecRef: fsRef)
-                return (fsRef, rawData, PDFIndirectRef(prev))
-            }
-        }
-
         let fname = obj.fileName.isEmpty ? (obj.sourceFileURL?.lastPathComponent ?? "media.bin") : obj.fileName
         let mime = obj.mimeType.isEmpty ? mimeType(for: URL(fileURLWithPath: fname), kind: obj.kind) : obj.mimeType
-        let mimeName = mime.replacingOccurrences(of: "/", with: "#2F")
         let isCompressible = !["mp4", "mp3", "m4a", "aac", "mov", "m4v", "webm", "ogg", "flac", "jpg", "jpeg"].contains((fname as NSString).pathExtension.lowercased())
 
+        // 直接传原始 mime 给 .name(mime)，由 PDFValueSerializer.encodeName 单次转义为 /video#2Fmp4
         let streamDict: [String: PDFValue] = [
             "Type": .name("EmbeddedFile"),
-            "Subtype": .name(mimeName),
+            "Subtype": .name(mime),
             "Params": .dictionary(["Size": .integer(rawData.count)])
         ]
         let streamRef = updater.addObject(.stream(dict: streamDict, data: rawData, compressed: isCompressible))
@@ -1007,7 +1176,7 @@ public enum PDFRichMediaService {
     }
 
     private static func ensureThreeDStream(for obj: RichMediaObject, updater: PDFIncrementalUpdater) throws -> PDFIndirectRef {
-        if obj.sourceFileURL == nil, let prev = obj.mediaStreamObjectNumber, updater.object(prev) != nil {
+        if obj.sourceFileURL == nil, let prev = obj.mediaStreamObjectNumber, updater.resolvedObject(prev) != nil {
             return PDFIndirectRef(prev, 0)
         }
         let rawData: Data
@@ -1019,35 +1188,85 @@ public enum PDFRichMediaService {
         return updater.addObject(.stream(dict: dict, data: rawData, compressed: true))
     }
 
-    private static func registerEmbeddedFileInCatalogNames(updater: PDFIncrementalUpdater, name: String, filespecRef: PDFIndirectRef) {
-        var cat = updater.object(updater.rootRef.number)?.asDictionary ?? [:]
-        var names = cat["Names"]?.asDictionary ?? [:]
-        var efTree = names["EmbeddedFiles"]?.asDictionary ?? [:]
-        var pairs: [PDFValue] = efTree["Names"]?.asArray ?? []
-        // 去重同名条目
-        var idx = 0
-        var filtered: [PDFValue] = []
-        while idx + 1 < pairs.count {
-            if pairs[idx].asString != name { filtered.append(pairs[idx]); filtered.append(pairs[idx + 1]) }
-            idx += 2
+    // MARK: - Catalog /Names /EmbeddedFiles 名称树（兼容间接对象与递归 /Kids）
+
+    private static func collectNameTreeEntries(_ nodeVal: PDFValue?, updater: PDFIncrementalUpdater, depth: Int = 0, visited: inout Set<Int>) -> [(String, PDFValue)] {
+        guard depth < 32, let nodeVal else { return [] }
+        if case .ref(let r) = nodeVal {
+            guard visited.insert(r.number).inserted else { return [] }
         }
-        filtered.append(.pdfString(name))
-        filtered.append(.ref(filespecRef))
-        // 按 key 排序以符合名称树要求
-        var sortedPairs: [(String, PDFValue)] = []
-        var j = 0
-        while j + 1 < filtered.count {
-            if let k = filtered[j].asString { sortedPairs.append((k, filtered[j + 1])) }
-            j += 2
+        guard let dict = resolveDict(nodeVal, updater: updater) else { return [] }
+        var out: [(String, PDFValue)] = []
+        if let namesArr = resolveArray(dict["Names"], updater: updater) {
+            var i = 0
+            while i + 1 < namesArr.count {
+                if let k = namesArr[i].asString {
+                    out.append((k, namesArr[i + 1]))
+                }
+                i += 2
+            }
         }
-        sortedPairs.sort { $0.0 < $1.0 }
+        if let kidsArr = resolveArray(dict["Kids"], updater: updater) {
+            for kid in kidsArr {
+                out.append(contentsOf: collectNameTreeEntries(kid, updater: updater, depth: depth + 1, visited: &visited))
+            }
+        }
+        return out
+    }
+
+    private static func updateEmbeddedFilesTree(updater: PDFIncrementalUpdater, transform: (inout [(String, PDFValue)]) -> Void) {
+        var cat = updater.resolvedObject(updater.rootRef.number)?.asDictionary ?? [:]
+        let namesRef = extractRef(cat["Names"])
+        var names = resolveDict(cat["Names"], updater: updater) ?? [:]
+        let efRef = extractRef(names["EmbeddedFiles"])
+        var efTree = resolveDict(names["EmbeddedFiles"], updater: updater) ?? [:]
+
+        var visited = Set<Int>()
+        var pairs = collectNameTreeEntries(names["EmbeddedFiles"], updater: updater, visited: &visited)
+        transform(&pairs)
+
+        // 去重（保留最后一个）并按 key 排序以符合 ISO 32000-1 名称树要求
+        var dedup: [String: PDFValue] = [:]
+        for (k, v) in pairs { dedup[k] = v }
+        let sortedPairs = dedup.sorted { $0.key < $1.key }
         var outArr: [PDFValue] = []
-        for (k, v) in sortedPairs { outArr.append(.pdfString(k)); outArr.append(v) }
+        outArr.reserveCapacity(sortedPairs.count * 2)
+        for (k, v) in sortedPairs {
+            outArr.append(.pdfString(k))
+            outArr.append(v)
+        }
+
         efTree["Names"] = .array(outArr)
         efTree.removeValue(forKey: "Kids")
-        names["EmbeddedFiles"] = .dictionary(efTree)
-        cat["Names"] = .dictionary(names)
-        updater.setObject(updater.rootRef.number, .dictionary(cat))
+        efTree.removeValue(forKey: "Limits")
+
+        if let eRef = efRef {
+            updater.setObject(eRef.number, .dictionary(efTree))
+        } else {
+            names["EmbeddedFiles"] = .dictionary(efTree)
+            if let nRef = namesRef {
+                updater.setObject(nRef.number, .dictionary(names))
+            } else {
+                cat["Names"] = .dictionary(names)
+                updater.setObject(updater.rootRef.number, .dictionary(cat))
+            }
+        }
+    }
+
+    private static func registerEmbeddedFileInCatalogNames(updater: PDFIncrementalUpdater, name: String, filespecRef: PDFIndirectRef) {
+        updateEmbeddedFilesTree(updater: updater) { pairs in
+            pairs.removeAll { $0.0 == name }
+            pairs.append((name, .ref(filespecRef)))
+        }
+    }
+
+    private static func pruneEmbeddedFilesFromCatalogNames(updater: PDFIncrementalUpdater, removeNames: Set<String>) {
+        guard !removeNames.isEmpty else { return }
+        let cat = updater.resolvedObject(updater.rootRef.number)?.asDictionary ?? [:]
+        guard let names = resolveDict(cat["Names"], updater: updater), names["EmbeddedFiles"] != nil else { return }
+        updateEmbeddedFilesTree(updater: updater) { pairs in
+            pairs.removeAll { removeNames.contains($0.0) }
+        }
     }
 
     private static func pdfColorArray(_ hex: String) -> [PDFValue] {
@@ -1055,16 +1274,34 @@ public enum PDFRichMediaService {
         return [.real(Double(r)), .real(Double(g)), .real(Double(b))]
     }
 
+    private static func sanitizeActionURL(_ rawInput: String) -> String? {
+        let raw = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        let hasScheme = raw.range(of: #"^[A-Za-z][A-Za-z0-9+.-]*:"#, options: .regularExpression) != nil
+        let candidate = hasScheme ? raw : "https://\(raw)"
+        // 对非 ASCII 与空白做百分号编码以符合 PDF /URI 7-bit ASCII 规范
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.insert(charactersIn: ":/?#[]@!$&'()*+,;=-._~%")
+        let encoded = candidate.addingPercentEncoding(withAllowedCharacters: allowed) ?? candidate
+        guard let url = URL(string: encoded),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https", "mailto"].contains(scheme) else {
+            return nil
+        }
+        return url.absoluteString
+    }
+
     private static func applyButtonAction(to d: inout [String: PDFValue], for obj: RichMediaObject, idToRef: [String: PDFIndirectRef], updater: PDFIncrementalUpdater, pageRefs: [PDFIndirectRef]) {
         switch obj.buttonAction {
         case .none:
             d.removeValue(forKey: "A")
         case .openURL:
-            guard !obj.targetURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            let raw = obj.targetURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            let full = raw.contains("://") ? raw : "https://\(raw)"
-            if let url = URL(string: full) {
-                d["A"] = .ref(updater.addObject(.dictionary(["Type": .name("Action"), "S": .name("URI"), "URI": .pdfString(url.absoluteString)])))
+            if let safeURI = sanitizeActionURL(obj.targetURL) {
+                d["A"] = .ref(updater.addObject(.dictionary([
+                    "Type": .name("Action"), "S": .name("URI"), "URI": .pdfString(safeURI)
+                ])))
+            } else {
+                d.removeValue(forKey: "A")
             }
         case .goToPage:
             guard !pageRefs.isEmpty else { return }
@@ -1075,8 +1312,7 @@ public enum PDFRichMediaService {
             ])))
         case .playMedia, .pauseMedia, .stopMedia:
             guard let targetRef = resolveTargetRef(for: obj, idToRef: idToRef, updater: updater) else { return }
-            let tDict = updater.object(targetRef.number)?.asDictionary ?? [:]
-            // 如果目标有 RichMediaContent 且是播放动作，附加标准 RichMediaExecute；同时 Rendition 动作更通用
+            let tDict = updater.resolvedObject(targetRef.number)?.asDictionary ?? [:]
             if obj.buttonAction == .playMedia, tDict["RichMediaContent"] != nil, tDict["Subtype"]?.asName == "RichMedia" {
                 d["A"] = .ref(updater.addObject(.dictionary([
                     "Type": .name("Action"), "S": .name("RichMediaExecute"),
@@ -1084,8 +1320,7 @@ public enum PDFRichMediaService {
                 ])))
                 return
             }
-            // 取目标自身的 Rendition /R（优先从目标 /A /R 或 RichMediaContent 构造）
-            if let rVal = extractRenditionFromTarget(tDict, obj: RichMediaObject(id: "tmp", kind: obj.kind, pageIndex: obj.pageIndex, rect: .zero, mimeType: obj.mimeType), updater: updater) {
+            if let rVal = extractRenditionFromTarget(tDict, updater: updater) {
                 let op: Int = obj.buttonAction == .stopMedia ? 1 : (obj.buttonAction == .pauseMedia ? 2 : 4)
                 d["A"] = .ref(updater.addObject(.dictionary([
                     "Type": .name("Action"), "S": .name("Rendition"), "OP": .integer(op), "R": rVal, "AN": .ref(targetRef)
@@ -1093,15 +1328,15 @@ public enum PDFRichMediaService {
             }
         case .openFile:
             guard let targetRef = resolveTargetRef(for: obj, idToRef: idToRef, updater: updater) else { return }
-            let tDict = updater.object(targetRef.number)?.asDictionary ?? [:]
+            let tDict = updater.resolvedObject(targetRef.number)?.asDictionary ?? [:]
             if let fs = tDict["FS"] {
                 d["A"] = .ref(updater.addObject(.dictionary(["Type": .name("Action"), "S": .name("Launch"), "F": fs, "NewWindow": .bool(true)])))
-            } else if let info = extractMediaInfo(dict: tDict, refMap: [:], updater: updater) {
-                _ = info
-                // 从目标的 EmbeddedFile 找到 Filespec
-                if let fsRef = findFilespecForStream(obj: targetRef, updater: updater) {
-                    d["A"] = .ref(updater.addObject(.dictionary(["Type": .name("Action"), "S": .name("Launch"), "F": .ref(fsRef)])))
-                }
+            } else if let fsVal = extractFilespecFromTarget(tDict, updater: updater) {
+                d["A"] = .ref(updater.addObject(.dictionary(["Type": .name("Action"), "S": .name("Launch"), "F": fsVal, "NewWindow": .bool(true)])))
+            } else if let info = extractMediaInfo(dict: tDict, updater: updater),
+                      let streamNum = info.streamObj,
+                      let fsRef = findFilespecForStream(streamObjNum: streamNum, updater: updater) {
+                d["A"] = .ref(updater.addObject(.dictionary(["Type": .name("Action"), "S": .name("Launch"), "F": .ref(fsRef), "NewWindow": .bool(true)])))
             }
         }
     }
@@ -1109,8 +1344,8 @@ public enum PDFRichMediaService {
     private static func resolveTargetRef(for obj: RichMediaObject, idToRef: [String: PDFIndirectRef], updater: PDFIncrementalUpdater) -> PDFIndirectRef? {
         if let tid = obj.targetMediaID, let r = idToRef[tid] { return r }
         if obj.buttonAction == .playMedia || obj.buttonAction == .pauseMedia || obj.buttonAction == .stopMedia || obj.buttonAction == .openFile {
-            // 自动选同文档第一个富媒体目标
-            for n in 1...max(1, min(updater.size + 10, 100000)) {
+            let upper = max(1, min(updater.nextObjectNumber, 200_000))
+            for n in 1..<upper {
                 guard let d = updater.object(n)?.asDictionary, d["Type"]?.asName == "Annot" else { continue }
                 let sub = d["Subtype"]?.asName ?? ""
                 if ["Screen", "RichMedia", "FileAttachment"].contains(sub) {
@@ -1121,75 +1356,268 @@ public enum PDFRichMediaService {
         return nil
     }
 
-    private static func extractRenditionFromTarget(_ tDict: [String: PDFValue], obj: RichMediaObject, updater: PDFIncrementalUpdater) -> PDFValue? {
-        if let a = tDict["A"], case .dictionary(let ad) = a, let r = ad["R"] { return r }
-        if let a = tDict["A"], case .ref(let ar) = a, let ad = updater.object(ar.number)?.asDictionary, let r = ad["R"] { return r }
+    private static func extractRenditionFromTarget(_ tDict: [String: PDFValue], updater: PDFIncrementalUpdater) -> PDFValue? {
+        if let ad = resolveDict(tDict["A"], updater: updater), let r = ad["R"] { return r }
         return nil
     }
 
-    private static func findFilespecForStream(obj: PDFIndirectRef, updater: PDFIncrementalUpdater) -> PDFIndirectRef? {
-        for n in 1...max(1, min(updater.size + 10, 100000)) {
+    private static func extractFilespecFromTarget(_ tDict: [String: PDFValue], updater: PDFIncrementalUpdater) -> PDFValue? {
+        if let act = resolveDict(tDict["A"], updater: updater),
+           let r = resolveDict(act["R"], updater: updater),
+           let clip = resolveDict(r["C"], updater: updater),
+           let dVal = clip["D"],
+           let dDict = resolveDict(dVal, updater: updater),
+           dDict["EF"] != nil || dDict["Type"]?.asName == "Filespec" {
+            return dVal
+        }
+        if let content = resolveDict(tDict["RichMediaContent"], updater: updater),
+           let cfgs = resolveArray(content["Configurations"], updater: updater) {
+            for cfgVal in cfgs {
+                guard let cfg = resolveDict(cfgVal, updater: updater),
+                      let insts = resolveArray(cfg["Instances"], updater: updater) else { continue }
+                for instVal in insts {
+                    if let inst = resolveDict(instVal, updater: updater), let asset = inst["Asset"] {
+                        return asset
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func findFilespecForStream(streamObjNum: Int, updater: PDFIncrementalUpdater) -> PDFIndirectRef? {
+        let upper = max(1, min(updater.nextObjectNumber, 200_000))
+        for n in 1..<upper {
             guard let d = updater.object(n)?.asDictionary, d["Type"]?.asName == "Filespec",
-                  let ef = d["EF"]?.asDictionary else { continue }
-            if case .ref(let r) = ef["F"], r == obj { return PDFIndirectRef(n, 0) }
+                  let ef = resolveDict(d["EF"], updater: updater) else { continue }
+            if let fRef = extractRef(ef["F"]), fRef.number == streamObjNum { return PDFIndirectRef(n, 0) }
+            if let ufRef = extractRef(ef["UF"]), ufRef.number == streamObjNum { return PDFIndirectRef(n, 0) }
         }
         return nil
     }
 
     // MARK: - 提取内嵌媒体用于播放 / 导出
 
+    private static var playbackTempDirectory: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("GerbeeRichMediaPlay", isDirectory: true)
+    }
+
+    /// 清理富媒体临时播放目录中过期的提取文件（olderThan <= 0 时清理全部）。
+    public static func cleanupPlaybackTempFiles(olderThan maxAge: TimeInterval = 0) {
+        let fm = FileManager.default
+        let dir = playbackTempDirectory
+        guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]) else {
+            return
+        }
+        let now = Date()
+        for url in urls {
+            if maxAge <= 0 {
+                try? fm.removeItem(at: url)
+            } else if let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                      now.timeIntervalSince(mtime) > maxAge {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    private static func prunePlaybackCacheIfNeeded() {
+        cleanupPlaybackTempFiles(olderThan: 24 * 3600)
+        let fm = FileManager.default
+        let dir = playbackTempDirectory
+        guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]),
+              urls.count > 64 else { return }
+        let sorted = urls.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            return da < db
+        }
+        for old in sorted.prefix(urls.count - 48) {
+            try? fm.removeItem(at: old)
+        }
+    }
+
     public static func materializePlayableFile(for obj: RichMediaObject, in inputURL: URL, password: String? = nil) throws -> URL {
         if let local = obj.sourceFileURL, FileManager.default.fileExists(atPath: local.path) {
             return local
         }
-        let up = try PDFIncrementalUpdater(data: try Data(contentsOf: inputURL))
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("GerbeeRichMediaPlay", isDirectory: true)
+        let (up, cleanupURL) = try openUpdaterForReading(fileURL: inputURL, password: password)
+        defer { if let u = cleanupURL { try? FileManager.default.removeItem(at: u) } }
+
+        let tmpDir = playbackTempDirectory
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        prunePlaybackCacheIfNeeded()
+
+        // 若加密 PDF 经解密副本重新编号，或调用方未带 stream 对象号，则按对象 ID 在文档中回查最新流号
+        var resolvedStreamNum = obj.mediaStreamObjectNumber
+        if cleanupURL != nil || resolvedStreamNum == nil || up.decodedStreamBytes(resolvedStreamNum ?? -1) == nil {
+            if let doc = try? PDFDocumentService.open(url: inputURL, password: password) {
+                let pageRefs = up.pageReferences()
+                outer: for pIdx in 0..<min(doc.pageCount, pageRefs.count) {
+                    guard let page = doc.page(at: pIdx) else { continue }
+                    for entry in collectRawAnnotDicts(updater: up, pageRef: pageRefs[pIdx]) {
+                        let key = annotationKey(dict: entry.dict, objNum: entry.num)
+                        guard key == obj.id else { continue }
+                        let sub = entry.dict["Subtype"]?.asName ?? ""
+                        if let parsed = parseRichObject(entry.dict, annotObjNum: entry.num > 0 ? entry.num : nil, pageIndex: pIdx,
+                                                        dispRect: .zero, updater: up, pageRefs: pageRefs, ann: nil, fallbackSubtype: sub),
+                           let sNum = parsed.mediaStreamObjectNumber {
+                            resolvedStreamNum = sNum
+                            break outer
+                        }
+                        _ = page
+                    }
+                }
+            }
+        }
 
         // 老式 Sound PCM 流 -> WAV
-        if obj.kind == .sound, obj.soundSampleRate != nil, let sNum = obj.mediaStreamObjectNumber, let pcm = up.decodedStreamBytes(sNum) {
-            let outURL = tmpDir.appendingPathComponent("\(UUID().uuidString.prefix(8))_sound.wav")
-            try wrapPCMInWAV(pcm, sampleRate: obj.soundSampleRate ?? 44100, channels: obj.soundChannels ?? 1, bits: obj.soundBitsPerSample ?? 16).write(to: outURL)
+        if obj.kind == .sound, obj.soundSampleRate != nil, let sNum = resolvedStreamNum, let pcm = up.decodedStreamBytes(sNum) {
+            let sd = up.resolvedObject(sNum)?.asDictionary ?? [:]
+            let sr = sd["R"]?.asInt ?? obj.soundSampleRate ?? 44100
+            let ch = sd["C"]?.asInt ?? obj.soundChannels ?? 1
+            let bits = sd["B"]?.asInt ?? obj.soundBitsPerSample ?? 8
+            let enc = sd["E"]?.asName ?? "Raw"
+            let wav = wrapPCMInWAV(pcm, sampleRate: sr, channels: ch, bits: bits, encoding: enc)
+            let tag = shortContentHash(wav)
+            let outURL = tmpDir.appendingPathComponent("\(tag)_sound.wav")
+            if !FileManager.default.fileExists(atPath: outURL.path) {
+                try wav.write(to: outURL, options: .atomic)
+            }
             return outURL
         }
 
-        if let sNum = obj.mediaStreamObjectNumber, let data = up.decodedStreamBytes(sNum) {
+        if let sNum = resolvedStreamNum, let data = up.decodedStreamBytes(sNum) {
             let clean = sanitizeFileName(obj.fileName.isEmpty ? "media" : obj.fileName)
-            let ext = (clean as NSString).pathExtension.isEmpty ? defaultExtension(forMime: obj.mimeType, kind: obj.kind) : (clean as NSString).pathExtension
-            let base = (clean as NSString).deletingPathExtension
-            let outURL = tmpDir.appendingPathComponent("\(UUID().uuidString.prefix(8))_\(base.isEmpty ? "media" : base).\(ext)")
-            try data.write(to: outURL)
+            let rawExt = (clean as NSString).pathExtension.lowercased()
+            let ext = safePlaybackExtensions.contains(rawExt) ? rawExt : defaultExtension(forMime: obj.mimeType, kind: obj.kind)
+            let baseRaw = (clean as NSString).deletingPathExtension
+            let tag = shortContentHash(data)
+            let prefix = "\(tag)_"
+            let suffix = ".\(ext)"
+            let maxBaseBytes = max(8, 120 - prefix.utf8.count - suffix.utf8.count)
+            let base = truncateUTF8(baseRaw.isEmpty ? "media" : baseRaw, maxBytes: maxBaseBytes)
+            let outURL = tmpDir.appendingPathComponent("\(prefix)\(base)\(suffix)")
+            if !FileManager.default.fileExists(atPath: outURL.path) {
+                try data.write(to: outURL, options: .atomic)
+            }
             return outURL
         }
         throw RichMediaError.missingPayload(obj.fileName.isEmpty ? obj.title : obj.fileName)
     }
 
-    private static func wrapPCMInWAV(_ pcm: Data, sampleRate: Int, channels: Int, bits: Int) -> Data {
-        var out = Data()
-        let blockAlign = UInt16(max(1, channels * bits / 8))
-        let byteRate = UInt32(sampleRate) * UInt32(blockAlign)
-        let dataSize = UInt32(pcm.count)
+    private static func shortContentHash(_ data: Data) -> String {
+        let digest = SHA256.hash(data: data)
+        return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func truncateUTF8(_ s: String, maxBytes: Int) -> String {
+        guard s.utf8.count > maxBytes else { return s }
+        var out = ""
+        var count = 0
+        for ch in s {
+            let len = String(ch).utf8.count
+            if count + len > maxBytes { break }
+            out.append(ch)
+            count += len
+        }
+        return out.isEmpty ? "media" : out
+    }
+
+    private static func wrapPCMInWAV(_ pcm: Data, sampleRate: Int, channels: Int, bits: Int, encoding: String = "Raw") -> Data {
+        let safeChannels = max(1, min(channels, 8))
+        let safeSampleRate = max(1000, min(sampleRate, 384_000))
+        let formatTag: UInt16
+        let safeBits: Int
+        switch encoding {
+        case "muLaw":
+            formatTag = 7 // WAVE_FORMAT_MULAW
+            safeBits = 8
+        case "ALaw":
+            formatTag = 6 // WAVE_FORMAT_ALAW
+            safeBits = 8
+        default:
+            formatTag = 1 // WAVE_FORMAT_PCM
+            safeBits = (bits == 8 || bits == 16 || bits == 24 || bits == 32) ? bits : 8
+        }
+
+        let maxPayload = Int(UInt32.max) - 44
+        let payloadSlice = pcm.count > maxPayload ? pcm.prefix(maxPayload) : pcm
+        let payloadBytes: Data
+        if formatTag == 1 {
+            switch safeBits {
+            case 8:
+                if encoding == "Signed" {
+                    // WAV 8-bit PCM 固定为无符号，Signed 转 Unsigned
+                    payloadBytes = Data(payloadSlice.map { $0 ^ 0x80 })
+                } else {
+                    payloadBytes = Data(payloadSlice)
+                }
+            case 16:
+                var bytes = [UInt8](payloadSlice)
+                var i = 0
+                if encoding == "Raw" {
+                    // PDF 16-bit Raw 为无符号大端 -> WAV 16-bit 有符号小端
+                    while i + 1 < bytes.count {
+                        let u = (UInt16(bytes[i]) << 8) | UInt16(bytes[i + 1])
+                        let signed = Int16(bitPattern: u ^ 0x8000)
+                        let le = signed.littleEndian
+                        bytes[i] = UInt8(truncatingIfNeeded: le)
+                        bytes[i + 1] = UInt8(truncatingIfNeeded: Int(le) >> 8)
+                        i += 2
+                    }
+                } else {
+                    // PDF 16-bit Signed 为有符号大端 -> WAV 16-bit 有符号小端
+                    while i + 1 < bytes.count {
+                        bytes.swapAt(i, i + 1)
+                        i += 2
+                    }
+                }
+                payloadBytes = Data(bytes)
+            case 24:
+                var bytes = [UInt8](payloadSlice)
+                var i = 0
+                while i + 2 < bytes.count {
+                    bytes.swapAt(i, i + 2)
+                    i += 3
+                }
+                payloadBytes = Data(bytes)
+            case 32:
+                var bytes = [UInt8](payloadSlice)
+                var i = 0
+                while i + 3 < bytes.count {
+                    bytes.swapAt(i, i + 3)
+                    bytes.swapAt(i + 1, i + 2)
+                    i += 4
+                }
+                payloadBytes = Data(bytes)
+            default:
+                payloadBytes = Data(payloadSlice)
+            }
+        } else {
+            payloadBytes = Data(payloadSlice)
+        }
+
+        let blockAlign = UInt16(clamping: max(1, safeChannels * safeBits / 8))
+        let byteRate = UInt32(clamping: UInt64(safeSampleRate) * UInt64(blockAlign))
+        let dataSize = UInt32(clamping: payloadBytes.count)
+        let riffSize = UInt32(clamping: 36 + UInt64(dataSize))
+
+        var out = Data(capacity: 44 + payloadBytes.count)
         func appendStr(_ s: String) { out.append(contentsOf: Array(s.utf8)) }
         func appendU32(_ v: UInt32) { var x = v.littleEndian; out.append(Data(bytes: &x, count: 4)) }
         func appendU16(_ v: UInt16) { var x = v.littleEndian; out.append(Data(bytes: &x, count: 2)) }
-        appendStr("RIFF"); appendU32(36 + dataSize); appendStr("WAVE")
-        appendStr("fmt "); appendU32(16); appendU16(1); appendU16(UInt16(channels))
-        appendU32(UInt32(sampleRate)); appendU32(byteRate); appendU16(blockAlign); appendU16(UInt16(bits))
+        appendStr("RIFF"); appendU32(riffSize); appendStr("WAVE")
+        appendStr("fmt "); appendU32(16); appendU16(formatTag); appendU16(UInt16(clamping: safeChannels))
+        appendU32(UInt32(clamping: safeSampleRate)); appendU32(byteRate); appendU16(blockAlign); appendU16(UInt16(clamping: safeBits))
         appendStr("data"); appendU32(dataSize)
-        if bits == 16 {
-            var bytes = [UInt8](pcm)
-            var i = 0
-            while i + 1 < bytes.count { bytes.swapAt(i, i + 1); i += 2 }
-            out.append(contentsOf: bytes)
-        } else {
-            out.append(pcm)
-        }
+        out.append(payloadBytes)
         return out
     }
 
     private static func sanitizeFileName(_ s: String) -> String {
-        let bad = CharacterSet(charactersIn: "/\\:?%*|\"<>")
-        return s.components(separatedBy: bad).joined(separator: "_")
+        let bad = CharacterSet(charactersIn: "/\\:?%*|\"<>\0").union(.controlCharacters)
+        let cleaned = s.components(separatedBy: bad).joined(separator: "_")
+        return cleaned.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
     }
 
     private static func defaultExtension(forMime mime: String, kind: RichMediaKind) -> String {

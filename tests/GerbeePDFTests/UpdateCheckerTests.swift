@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
 import XCTest
+import PDFCoreKit
 @testable import GerbeePDFApp
 
 final class UpdateCheckerTests: XCTestCase {
@@ -280,6 +281,166 @@ final class UpdateCheckerTests: XCTestCase {
         } catch {
             XCTAssertFalse(fm.fileExists(atPath: missingSumsFile.path))
         }
+    }
+
+    // MARK: - 安全校验回归测试
+
+    func testFetchLatestReleaseRejectsUntrustedURLsAndPathTraversalVersion() async throws {
+        let primaryURL = URL(string: "https://api.github.com/repos/Gerbeewang/GerbeePDF/releases/latest")!
+        let mirrorURL = URL(string: "http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeePDF/latest.json")!
+
+        // 1) 拒绝路径遍历版本号（../evil）
+        let evilVersionPayload = """
+        {
+          "tag_name": "../../evil",
+          "name": "evil",
+          "body": "",
+          "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases",
+          "assets": []
+        }
+        """.data(using: .utf8)!
+        do {
+            _ = try await UpdateChecker.fetchLatestRelease(
+                primaryURL: primaryURL,
+                mirrorURL: mirrorURL,
+                dataLoader: { req in
+                    let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (evilVersionPayload, resp)
+                }
+            )
+            XCTFail("包含路径遍历的版本号必须被拒绝")
+        } catch {
+            // expected
+        }
+
+        XCTAssertFalse(UpdateChecker.isValidVersionString("../evil"))
+        XCTAssertFalse(UpdateChecker.isValidVersionString("1.0/../../pwn"))
+        XCTAssertTrue(UpdateChecker.isValidVersionString("1.5.1-beta.1"))
+
+        // 2) 过滤掉 file:// / smb:// / 非受信任域名的 html_url 和 browser_download_url
+        let untrustedPayload = """
+        {
+          "tag_name": "v1.6.0",
+          "name": "v1.6.0",
+          "body": "ok",
+          "html_url": "file:///System/Applications/Calculator.app",
+          "assets": [
+            {
+              "name": "GerbeePDF-macOS-Universal.dmg",
+              "browser_download_url": "https://evil.example.com/GerbeePDF-macOS-Universal.dmg",
+              "size": 100
+            },
+            {
+              "name": "GerbeePDF-macOS-Universal-2.dmg",
+              "browser_download_url": "file:///tmp/evil.dmg",
+              "size": 100
+            },
+            {
+              "name": "GerbeePDF-Valid.dmg",
+              "browser_download_url": "http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeePDF/releases/v1.6.0/GerbeePDF-Valid.dmg",
+              "size": 200
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let info = try await UpdateChecker.fetchLatestRelease(
+            primaryURL: primaryURL,
+            mirrorURL: mirrorURL,
+            dataLoader: { req in
+                if req.url == primaryURL { throw URLError(.timedOut) }
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (untrustedPayload, resp)
+            }
+        )
+        XCTAssertEqual(info.source, .mirror)
+        XCTAssertEqual(info.htmlURL, GerbeePDFInfo.mirrorPageURL, "不合法的 html_url 必须回退到受信任官方页")
+        XCTAssertEqual(info.assets.map(\.name), ["GerbeePDF-Valid.dmg"], "非受信任下载域名与 file:// 必须被过滤")
+
+        XCTAssertFalse(UpdateChecker.isAllowedReleaseHTMLURL(URL(string: "file:///etc/passwd")!))
+        XCTAssertFalse(UpdateChecker.isAllowedReleaseHTMLURL(URL(string: "smb://10.0.0.1/share")!))
+        XCTAssertFalse(UpdateChecker.isAllowedReleaseHTMLURL(URL(string: "https://evil.com/release")!))
+        XCTAssertTrue(UpdateChecker.isAllowedReleaseHTMLURL(URL(string: "https://github.com/Gerbeewang/GerbeePDF/releases")!))
+        XCTAssertTrue(UpdateChecker.isAllowedReleaseHTMLURL(URL(string: "http://www.gerbee.top:18888/mirror/")!))
+
+        XCTAssertFalse(UpdateChecker.isAllowedDownloadURL(URL(string: "http://github.com/a/b.dmg")!, for: .github))
+        XCTAssertTrue(UpdateChecker.isAllowedDownloadURL(URL(string: "https://release-assets.githubusercontent.com/a/b.dmg")!, for: .github))
+        XCTAssertFalse(UpdateChecker.isAllowedDownloadURL(URL(string: "http://www.gerbee.top:9999/mirror/a.dmg")!, for: .mirror))
+        XCTAssertTrue(UpdateChecker.isAllowedDownloadURL(URL(string: "http://www.gerbee.top:18888/mirror/a.dmg")!, for: .mirror))
+    }
+
+    @MainActor
+    func testPreferredAssetReturnsNilWhenNoDmgExists() {
+        let info = UpdateChecker.UpdateInfo(
+            version: "1.6.0",
+            name: "v1.6.0",
+            notes: "",
+            htmlURL: GerbeePDFInfo.releasesURL,
+            publishedAt: nil,
+            assets: [
+                .init(
+                    name: "GerbeePDF-Windows-x64-Setup.exe",
+                    downloadURL: URL(string: "https://github.com/Gerbeewang/GerbeePDF/releases/download/v1.6.0/GerbeePDF-Windows-x64-Setup.exe")!,
+                    size: 1000
+                ),
+                .init(
+                    name: "SHA256SUMS.txt",
+                    downloadURL: URL(string: "https://github.com/Gerbeewang/GerbeePDF/releases/download/v1.6.0/SHA256SUMS.txt")!,
+                    size: 200
+                )
+            ],
+            source: .github
+        )
+        XCTAssertNil(UpdateChecker.preferredAsset(from: info), "缺少 .dmg 时绝不能回退选择 .exe 或 SHA256SUMS.txt")
+    }
+
+    func testUpdaterScriptAdminQuotesShellMetacharactersSafely() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("gerbee-upd-meta-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let trickySource = URL(fileURLWithPath: "/tmp/mnt $HOME `id` \"q\" 's'/GerbeePDF.app")
+        let trickyTarget = URL(fileURLWithPath: "/Applications/Gerbee $(echo pwn) `uname` \"App\".app")
+        let script = UpdateChecker.buildMacUpdaterScript(
+            pid: 99998,
+            sourceApp: trickySource,
+            targetApp: trickyTarget,
+            mountPoint: URL(fileURLWithPath: "/tmp/mnt $HOME `id` \"q\" 's'"),
+            dmgURL: URL(fileURLWithPath: "/tmp/pkg $(id).dmg"),
+            needAdmin: true,
+            maxWaitTicks: 2
+        )
+
+        // osascript -e 后必须以单引号包裹 AppleScript，避免 /bin/sh 展开 $() 与反引号
+        XCTAssertTrue(script.contains("/usr/bin/osascript -e 'do shell script \""), "needAdmin=true 必须用单引号传给 osascript -e")
+        XCTAssertFalse(script.contains("/usr/bin/osascript -e \"do shell script"), "禁止用双引号包裹 osascript 参数（会触发 shell 展开）")
+
+        let scriptURL = dir.appendingPathComponent("updater-meta.sh")
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-n", scriptURL.path]
+        try proc.run()
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationStatus, 0, "包含 $() / 反引号 / 引号的 needAdmin 脚本必须通过 sh -n 语法校验")
+    }
+
+    func testExtractTeamIdentifierParsesRealTeamAndIgnoresAdHoc() {
+        let devIDOutput = """
+        Executable=/Applications/GerbeePDF.app/Contents/MacOS/GerbeePDF
+        Identifier=com.gerbee.GerbeePDF
+        TeamIdentifier=ABC123XYZ9
+        """
+        XCTAssertEqual(UpdateChecker.extractTeamIdentifier(fromCodesignOutput: devIDOutput), "ABC123XYZ9")
+
+        let adHocOutput = """
+        Executable=/Applications/GerbeePDF.app/Contents/MacOS/GerbeePDF
+        Signature=adhoc
+        TeamIdentifier=not set
+        """
+        XCTAssertNil(UpdateChecker.extractTeamIdentifier(fromCodesignOutput: adHocOutput))
     }
 }
 

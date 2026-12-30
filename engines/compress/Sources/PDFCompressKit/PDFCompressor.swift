@@ -184,24 +184,42 @@ public enum PDFCompressor {
         guard let chosen = bestURL else { throw PDFEngineError.writeFailed("压缩未产出文件") }
 
         // 安全兜底：如果所有方案都不比原文件小（例如本身已是小体积矢量 PDF），保留原文件并提示
+        let isSameFile = request.inputURL.standardizedFileURL.resolvingSymlinksInPath() == request.outputURL.standardizedFileURL.resolvingSymlinksInPath()
         var finalBytes = bestBytes
         if bestBytes >= originalBytes, originalBytes > 0 {
-            if fm.fileExists(atPath: request.outputURL.path) { try? fm.removeItem(at: request.outputURL) }
-            try fm.copyItem(at: request.inputURL, to: request.outputURL)
+            if !isSameFile {
+                try Self.atomicInstall(from: request.inputURL, to: request.outputURL)
+            }
             finalBytes = originalBytes
             bestPreset = request.preset
+            if let target = request.targetBytes {
+                reached = originalBytes <= target
+            }
             if note.isEmpty {
                 note = "原文件已是较小的矢量/压缩形态，栅格化无法进一步减小体积，已保留原文件"
             }
         } else {
-            if fm.fileExists(atPath: request.outputURL.path) { try? fm.removeItem(at: request.outputURL) }
-            try fm.copyItem(at: chosen, to: request.outputURL)
+            try Self.atomicInstall(from: chosen, to: request.outputURL)
         }
         progress?(1.0)
 
         return CompressionResult(outputURL: request.outputURL, originalBytes: originalBytes,
                                  compressedBytes: finalBytes, usedPreset: bestPreset, pageCount: pageCount,
                                  reachedTarget: reached, note: note)
+    }
+
+    private static func atomicInstall(from source: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        let dir = destination.deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let staging = dir.appendingPathComponent(".gerbee-compress-stage-\(UUID().uuidString).pdf")
+        defer { try? fm.removeItem(at: staging) }
+        try fm.copyItem(at: source, to: staging)
+        if fm.fileExists(atPath: destination.path) {
+            _ = try fm.replaceItemAt(destination, withItemAt: staging)
+        } else {
+            try fm.moveItem(at: staging, to: destination)
+        }
     }
 
     /// 单档位压缩，返回输出字节数。

@@ -60,8 +60,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
+            RichMediaPlayerController.shared.stop()
             WorkspaceCoordinator.shared.cleanupAll()
             PrintService.cleanupPendingBatchTemporaries()
+            PDFRichMediaService.cleanupPlaybackTempFiles()
         }
     }
 
@@ -606,7 +608,7 @@ struct DocumentHeaderBar: View {
                 HStack(spacing: 6) {
                     Text(state.displayFileName)
                         .font(.headline).lineLimit(1)
-                    if state.hasUnsavedChanges {
+                    if state.hasUnsavedChanges || state.hasUnappliedRichMediaEdits {
                         Text("未保存")
                             .font(.caption2.weight(.medium))
                             .padding(.horizontal, 6)
@@ -1507,6 +1509,7 @@ struct PDFViewWrapper: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: GerbeePDFView, coordinator: Coordinator) {
+        coordinator.teardownRichMediaOverlay()
         coordinator.state.notifications.removeObserver(coordinator)
         NotificationCenter.default.removeObserver(coordinator)
         if coordinator.state.pdfView === nsView { coordinator.state.pdfView = nil }
@@ -1528,6 +1531,17 @@ struct PDFViewWrapper: NSViewRepresentable {
             if let obs = frameObserver { NotificationCenter.default.removeObserver(obs) }
         }
 
+        @MainActor
+        func teardownRichMediaOverlay() {
+            if let obs = frameObserver {
+                NotificationCenter.default.removeObserver(obs)
+                frameObserver = nil
+            }
+            richMediaOverlay?.teardown()
+            richMediaOverlay = nil
+        }
+
+        @MainActor
         func attachRichMediaOverlay(to view: GerbeePDFView, state: AppState) {
             self.state = state
             self.pdfView = view
@@ -1537,29 +1551,35 @@ struct PDFViewWrapper: NSViewRepresentable {
                 if ov.frame != f { ov.frame = f }
             }
             if richMediaOverlay == nil || richMediaOverlay?.superview !== view.superview {
-                if let old = richMediaOverlay { old.removeFromSuperview() }
+                if let old = richMediaOverlay {
+                    old.teardown()
+                    richMediaOverlay = nil
+                }
                 let ov = RichMediaReaderOverlayView(frame: .zero)
-                ov.pdfView = view
-                ov.state = state
+                ov.bind(pdfView: view, state: state)
                 if let parent = view.superview {
                     parent.addSubview(ov, positioned: .above, relativeTo: view)
                 } else {
                     DispatchQueue.main.async { [weak self, weak view, weak ov] in
-                        guard let self, let view, let ov, let parent = view.superview else { return }
+                        guard let self, let view, let ov, let parent = view.superview, self.richMediaOverlay === ov else { return }
                         ov.frame = view.convert(view.bounds, to: parent)
                         parent.addSubview(ov, positioned: .above, relativeTo: view)
+                        ov.refresh()
                     }
                 }
                 richMediaOverlay = ov
             }
             if let ov = richMediaOverlay {
+                ov.bind(pdfView: view, state: state)
                 applyFrame(ov)
                 if frameObserver == nil {
                     view.postsFrameChangedNotifications = true
                     frameObserver = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: view, queue: .main) { [weak ov, weak view] _ in
-                        guard let ov, let view, let parent = view.superview else { return }
-                        ov.frame = view.convert(view.bounds, to: parent)
-                        ov.refresh()
+                        Task { @MainActor in
+                            guard let ov, let view, let parent = view.superview else { return }
+                            ov.frame = view.convert(view.bounds, to: parent)
+                            ov.refresh()
+                        }
                     }
                 }
                 ov.refresh()
@@ -1878,6 +1898,7 @@ extension Notification.Name {
     static let gerbeeDisplayModeChanged = Notification.Name("com.gerbee.GerbeePDF.displayModeChanged")
     static let gerbeeZoomCommand = Notification.Name("com.gerbee.GerbeePDF.zoomCommand")
     static let gerbeeRichMediaRequestSave = Notification.Name("com.gerbee.GerbeePDF.richMediaRequestSave")
+    static let gerbeeRichMediaButtonPlayRequest = Notification.Name("com.gerbee.GerbeePDF.richMediaButtonPlayRequest")
 }
 
 // MARK: - 从 Finder 扩展接收请求

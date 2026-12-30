@@ -15,13 +15,14 @@ public readonly record struct PdfIndirectRef(int Number, int Generation = 0);
 /// </summary>
 public sealed class PdfVal
 {
-    public enum ValKind { Null, Bool, Integer, Real, Name, String, Array, Dictionary, Stream, Ref }
+    public enum ValKind { Null, Bool, Integer, Real, Name, String, HexString, Array, Dictionary, Stream, Ref }
 
     public ValKind Kind { get; private init; }
     public bool BoolValue { get; private init; }
     public long IntValue { get; private init; }
     public double RealValue { get; private init; }
     public string? StrValue { get; private init; }
+    public byte[]? RawBytes { get; private init; }
     public List<PdfVal>? ArrayValue { get; private init; }
     public Dictionary<string, PdfVal>? DictValue { get; private init; }
     public byte[]? StreamData { get; private init; }
@@ -34,6 +35,7 @@ public sealed class PdfVal
     public static PdfVal Real(double v) => new() { Kind = ValKind.Real, RealValue = v };
     public static PdfVal Name(string v) => new() { Kind = ValKind.Name, StrValue = v };
     public static PdfVal Str(string v) => new() { Kind = ValKind.String, StrValue = v };
+    public static PdfVal HexStr(byte[] raw) => new() { Kind = ValKind.HexString, RawBytes = raw };
     public static PdfVal Arr(IEnumerable<PdfVal> v) => new() { Kind = ValKind.Array, ArrayValue = v.ToList() };
     public static PdfVal Dict(Dictionary<string, PdfVal> v) => new() { Kind = ValKind.Dictionary, DictValue = v };
     public static PdfVal Stream(Dictionary<string, PdfVal> dict, byte[] data, bool compress) =>
@@ -43,9 +45,27 @@ public sealed class PdfVal
     public Dictionary<string, PdfVal>? AsDict => Kind == ValKind.Dictionary || Kind == ValKind.Stream ? DictValue : null;
     public List<PdfVal>? AsArray => Kind == ValKind.Array ? ArrayValue : null;
     public string? AsName => Kind == ValKind.Name ? StrValue : null;
-    public string? AsString => Kind == ValKind.String ? StrValue : null;
+    public string? AsString => Kind == ValKind.String
+        ? StrValue
+        : (Kind == ValKind.HexString && RawBytes != null ? DecodePdfStringBytes(RawBytes) : null);
+    public byte[]? AsRawBytes => Kind == ValKind.HexString
+        ? RawBytes
+        : (Kind == ValKind.String && StrValue != null ? Encoding.Latin1.GetBytes(StrValue) : null);
     public long? AsInt => Kind == ValKind.Integer ? IntValue : (Kind == ValKind.Real ? (long)Math.Round(RealValue) : null);
     public bool? AsBool => Kind == ValKind.Bool ? BoolValue : null;
+
+    internal static string DecodePdfStringBytes(byte[] raw)
+    {
+        if (raw.Length >= 2 && raw[0] == 0xFE && raw[1] == 0xFF)
+        {
+            return Encoding.BigEndianUnicode.GetString(raw, 2, raw.Length - 2);
+        }
+        if (raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF)
+        {
+            return Encoding.UTF8.GetString(raw, 3, raw.Length - 3);
+        }
+        return Encoding.Latin1.GetString(raw);
+    }
 
     public PdfVal Resolve(IReadOnlyDictionary<PdfIndirectRef, PdfVal>? map)
     {
@@ -73,12 +93,15 @@ public static class PdfValueSerializer
             case PdfVal.ValKind.Real:
             {
                 var d = value.RealValue;
+                if (!double.IsFinite(d)) return "0";
                 if (Math.Abs(d - Math.Round(d)) < 1e-9 && Math.Abs(d) < 1e15)
                     return ((long)Math.Round(d)).ToString(CultureInfo.InvariantCulture);
                 var s = d.ToString("0.#####", CultureInfo.InvariantCulture);
                 return s == "-0" ? "0" : s;
             }
             case PdfVal.ValKind.Name: return "/" + EncodeName(value.StrValue ?? "");
+            case PdfVal.ValKind.HexString:
+                return "<" + Convert.ToHexString(value.RawBytes ?? Array.Empty<byte>()) + ">";
             case PdfVal.ValKind.String:
             {
                 var text = value.StrValue ?? "";
@@ -208,12 +231,14 @@ public sealed class PdfByteParser
 {
     private readonly byte[] _bytes;
     private readonly Func<int, int?>? _resolveLengthObj;
+    private readonly bool _skipStreamPayload;
 
-    public PdfByteParser(byte[] bytes, int position = 0, Func<int, int?>? resolveLengthObj = null)
+    public PdfByteParser(byte[] bytes, int position = 0, Func<int, int?>? resolveLengthObj = null, bool skipStreamPayload = false)
     {
         _bytes = bytes;
         Position = position;
         _resolveLengthObj = resolveLengthObj;
+        _skipStreamPayload = skipStreamPayload;
     }
 
     public int Position { get; set; }
@@ -406,7 +431,14 @@ public sealed class PdfByteParser
             else if (b == ')') { depth--; if (depth > 0) raw.Add(b); }
             else raw.Add(b);
         }
-        return PdfVal.Str(DecodePdfString(raw.ToArray()));
+        var rawBytes = raw.ToArray();
+        var hasUtf16Bom = rawBytes.Length >= 2 && rawBytes[0] == 0xFE && rawBytes[1] == 0xFF;
+        if (!hasUtf16Bom && rawBytes.Any(b => b > 0x7E || (b < 0x20 && b != 0x09 && b != 0x0A && b != 0x0D)))
+        {
+            // 保留原始二进制字节（如二进制 /ID 字面量），防止重序列化时被错误转为 UTF-16BE <FEFF...>
+            return PdfVal.HexStr(rawBytes);
+        }
+        return PdfVal.Str(PdfVal.DecodePdfStringBytes(rawBytes));
     }
 
     private PdfVal ReadHexString()
@@ -422,16 +454,7 @@ public sealed class PdfByteParser
         if (nibbles.Count % 2 == 1) nibbles.Add(0);
         var raw = new byte[nibbles.Count / 2];
         for (int i = 0; i < raw.Length; i++) raw[i] = (byte)(nibbles[i * 2] * 16 + nibbles[i * 2 + 1]);
-        return PdfVal.Str(DecodePdfString(raw));
-    }
-
-    private static string DecodePdfString(byte[] raw)
-    {
-        if (raw.Length >= 2 && raw[0] == 0xFE && raw[1] == 0xFF)
-        {
-            return Encoding.BigEndianUnicode.GetString(raw, 2, raw.Length - 2);
-        }
-        return Encoding.Latin1.GetString(raw);
+        return PdfVal.HexStr(raw);
     }
 
     private PdfVal? ReadDictionary(int maxDepth)
@@ -454,6 +477,10 @@ public sealed class PdfByteParser
         SkipWhitespace();
         if (MatchKeyword("stream"))
         {
+            if (_skipStreamPayload)
+            {
+                return PdfVal.Stream(dict, Array.Empty<byte>(), compress: false);
+            }
             if (Position < _bytes.Length && _bytes[Position] == 0x0D) Position++;
             if (Position < _bytes.Length && _bytes[Position] == 0x0A) Position++;
             var streamStart = Position;
@@ -463,7 +490,7 @@ public sealed class PdfByteParser
             {
                 if (lenVal.AsInt is long directLen) length = directLen;
                 else if (lenVal.Kind == PdfVal.ValKind.Ref && _resolveLengthObj != null)
-                    length = _resolveLengthObj((int)lenVal.RefValue.Number);
+                    length = _resolveLengthObj(lenVal.RefValue.Number);
             }
             if (length is long len && len >= 0 && streamStart + len <= _bytes.Length)
             {
@@ -474,7 +501,7 @@ public sealed class PdfByteParser
             }
             else
             {
-                // Length 缺失或非法：向后找 endstream
+                // Length 缺失或非法：向后找 endstream，并剥离紧贴 endstream 前的一个行尾（\r\n / \n / \r）
                 var marker = Encoding.ASCII.GetBytes("endstream");
                 var idx = streamStart;
                 var found = -1;
@@ -488,8 +515,25 @@ public sealed class PdfByteParser
                     }
                     idx++;
                 }
-                if (found < 0) { Position = _bytes.Length; streamEnd = _bytes.Length; }
-                else { streamEnd = found; Position = found + marker.Length; }
+                if (found < 0)
+                {
+                    Position = _bytes.Length;
+                    streamEnd = _bytes.Length;
+                }
+                else
+                {
+                    streamEnd = found;
+                    if (streamEnd > streamStart && _bytes[streamEnd - 1] == 0x0A)
+                    {
+                        streamEnd--;
+                        if (streamEnd > streamStart && _bytes[streamEnd - 1] == 0x0D) streamEnd--;
+                    }
+                    else if (streamEnd > streamStart && _bytes[streamEnd - 1] == 0x0D)
+                    {
+                        streamEnd--;
+                    }
+                    Position = found + marker.Length;
+                }
             }
             var payload = new byte[Math.Max(0, streamEnd - streamStart)];
             if (payload.Length > 0) Buffer.BlockCopy(_bytes, streamStart, payload, 0, payload.Length);
@@ -514,6 +558,7 @@ public sealed class PdfIncrementalUpdater
     private readonly Dictionary<int, Dictionary<int, PdfVal>> _expandedObjectStreams = new();
     private readonly Dictionary<int, PdfVal> _modifiedObjects = new();
     private readonly Dictionary<int, PdfVal> _newObjects = new();
+    private readonly HashSet<int> _resolvingLengthObjs = new();
 
     public byte[] OriginalData => _originalData;
     public PdfIndirectRef RootRef { get; private set; }
@@ -588,6 +633,7 @@ public sealed class PdfIncrementalUpdater
     private void LoadXRefChain(int startOffset, Dictionary<string, PdfVal> latestTrailer)
     {
         var visited = new HashSet<int>();
+        var seenObjects = new HashSet<int>();
         int? current = startOffset;
         var firstSection = true;
         while (current is int off && off > 0 && off < _originalData.Length && !visited.Contains(off))
@@ -599,20 +645,52 @@ public sealed class PdfIncrementalUpdater
                 _originalData[p.Position] == 'x' && _originalData[p.Position + 1] == 'r' &&
                 _originalData[p.Position + 2] == 'e' && _originalData[p.Position + 3] == 'f';
 
-            var entries = new Dictionary<int, (int, int)>();
-            var objStmEntries = new Dictionary<int, (int, int)>();
+            var directEntries = new Dictionary<int, (int Offset, int Gen)>();
+            var objStmEntries = new Dictionary<int, (int StmNum, int Index)>();
+            var freeEntries = new Dictionary<int, int>();
             Dictionary<string, PdfVal> trailerDict;
             if (isClassic)
             {
-                trailerDict = ReadClassicXRefSection(off, entries);
+                trailerDict = ReadClassicXRefSection(p.Position, directEntries, freeEntries);
             }
             else
             {
-                trailerDict = ReadXRefStreamSection(off, entries, objStmEntries);
+                trailerDict = ReadXRefStreamSection(p.Position, directEntries, objStmEntries, freeEntries);
             }
             if (trailerDict.TryGetValue("XRefStm", out var xs) && xs.AsInt is long xso && xso > 0)
             {
-                try { ReadXRefStreamSection((int)xso, entries, objStmEntries); } catch { }
+                try
+                {
+                    var stmDirect = new Dictionary<int, (int Offset, int Gen)>();
+                    var stmObjStm = new Dictionary<int, (int StmNum, int Index)>();
+                    var stmFree = new Dictionary<int, int>();
+                    ReadXRefStreamSection((int)xso, stmDirect, stmObjStm, stmFree);
+                    // 混合 xref 模式：/XRefStm 只补充主段中缺失（非在用）的条目，不覆盖主段已有的在用条目
+                    foreach (var kv in stmDirect)
+                    {
+                        if (!directEntries.ContainsKey(kv.Key) && !objStmEntries.ContainsKey(kv.Key))
+                        {
+                            directEntries[kv.Key] = kv.Value;
+                            freeEntries.Remove(kv.Key);
+                        }
+                    }
+                    foreach (var kv in stmObjStm)
+                    {
+                        if (!directEntries.ContainsKey(kv.Key) && !objStmEntries.ContainsKey(kv.Key))
+                        {
+                            objStmEntries[kv.Key] = kv.Value;
+                            freeEntries.Remove(kv.Key);
+                        }
+                    }
+                    foreach (var kv in stmFree)
+                    {
+                        if (!directEntries.ContainsKey(kv.Key) && !objStmEntries.ContainsKey(kv.Key) && !freeEntries.ContainsKey(kv.Key))
+                        {
+                            freeEntries[kv.Key] = kv.Value;
+                        }
+                    }
+                }
+                catch { }
             }
 
             if (firstSection)
@@ -624,13 +702,24 @@ public sealed class PdfIncrementalUpdater
                 firstSection = false;
             }
 
-            foreach (var kv in entries) if (!_objectOffsets.ContainsKey(kv.Key)) _objectOffsets[kv.Key] = kv.Value;
-            foreach (var kv in objStmEntries) if (!_objectOffsets.ContainsKey(kv.Key) && !_objStmLocations.ContainsKey(kv.Key)) _objStmLocations[kv.Key] = kv.Value;
+            // 按新段优先记录 seenObjects（含 type 0/1/2），防止旧 /Prev 或 ObjStm 扫描复活已释放对象或覆盖 ObjStm 条目
+            foreach (var kv in directEntries)
+            {
+                if (seenObjects.Add(kv.Key)) _objectOffsets[kv.Key] = kv.Value;
+            }
+            foreach (var kv in objStmEntries)
+            {
+                if (seenObjects.Add(kv.Key)) _objStmLocations[kv.Key] = kv.Value;
+            }
+            foreach (var kv in freeEntries)
+            {
+                if (seenObjects.Add(kv.Key)) _objectOffsets[kv.Key] = (0, kv.Value);
+            }
 
             current = trailerDict.TryGetValue("Prev", out var pv) && pv.AsInt.HasValue ? (int)pv.AsInt.Value : (int?)null;
         }
 
-        ExpandUnresolvedObjectStreams();
+        ExpandUnresolvedObjectStreams(seenObjects);
         if (!latestTrailer.ContainsKey("Root"))
         {
             foreach (var num in _objectOffsets.Keys.OrderBy(x => x).ToList())
@@ -644,7 +733,10 @@ public sealed class PdfIncrementalUpdater
         }
     }
 
-    private Dictionary<string, PdfVal> ReadClassicXRefSection(int offset, Dictionary<int, (int, int)> entries)
+    private Dictionary<string, PdfVal> ReadClassicXRefSection(
+        int offset,
+        Dictionary<int, (int Offset, int Gen)> directEntries,
+        Dictionary<int, int> freeEntries)
     {
         var p = new PdfByteParser(_originalData, offset + 4);
         while (true)
@@ -672,7 +764,16 @@ public sealed class PdfIncrementalUpdater
                 var parts = line.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length >= 3 && int.TryParse(parts[0], out var o) && int.TryParse(parts[1], out var g))
                 {
-                    entries[num] = parts[2].StartsWith("n") ? (o, g) : (0, g);
+                    if (parts[2].StartsWith("n"))
+                    {
+                        directEntries[num] = (o, g);
+                        freeEntries.Remove(num);
+                    }
+                    else
+                    {
+                        freeEntries[num] = g;
+                        directEntries.Remove(num);
+                    }
                 }
                 if (p.Position < _originalData.Length && _originalData[p.Position] == 0x0D) p.Position++;
                 if (p.Position < _originalData.Length && _originalData[p.Position] == 0x0A) p.Position++;
@@ -681,21 +782,30 @@ public sealed class PdfIncrementalUpdater
         throw new InvalidDataException("xref 未找到 trailer");
     }
 
-    private Dictionary<string, PdfVal> ReadXRefStreamSection(int offset, Dictionary<int, (int, int)> entries, Dictionary<int, (int, int)> objStmEntries)
+    private Dictionary<string, PdfVal> ReadXRefStreamSection(
+        int offset,
+        Dictionary<int, (int Offset, int Gen)> directEntries,
+        Dictionary<int, (int StmNum, int Index)> objStmEntries,
+        Dictionary<int, int> freeEntries)
     {
         var obj = ParseIndirectObjectAt(offset);
         if (obj?.Kind != PdfVal.ValKind.Stream || obj.DictValue == null || obj.StreamData == null)
             throw new InvalidDataException("xref stream 对象解析失败");
         var dict = obj.DictValue;
-        var data = DecodeStreamData(dict, obj.StreamData) ?? obj.StreamData;
-        var b = data;
-        var wArr = dict.TryGetValue("W", out var wv) ? wv.AsArray?.Select(x => (int)(x.AsInt ?? 0)).ToList() : null;
+        var decoded = DecodeStreamData(dict, obj.StreamData);
+        if (decoded == null)
+        {
+            if (dict.ContainsKey("Filter")) throw new InvalidDataException("xref stream 解码失败（不支持或损坏的压缩过滤器）");
+            decoded = obj.StreamData;
+        }
+        var b = decoded;
+        var wArr = ResolvedArray(dict.GetValueOrDefault("W"))?.Select(x => (int)(ResolveValue(x)?.AsInt ?? 0)).ToList();
         if (wArr == null || wArr.Count < 3) throw new InvalidDataException("xref stream 缺少 /W");
         List<int> indexArr;
-        if (dict.TryGetValue("Index", out var iv) && iv.AsArray is { Count: > 0 } arr)
-            indexArr = arr.Select(x => (int)(x.AsInt ?? 0)).ToList();
+        if (ResolvedArray(dict.GetValueOrDefault("Index")) is { Count: > 0 } arr)
+            indexArr = arr.Select(x => (int)(ResolveValue(x)?.AsInt ?? 0)).ToList();
         else
-            indexArr = new List<int> { 0, dict.TryGetValue("Size", out var sv) && sv.AsInt.HasValue ? (int)sv.AsInt.Value : 0 };
+            indexArr = new List<int> { 0, ResolveValue(dict.GetValueOrDefault("Size"))?.AsInt is long sv ? (int)sv : 0 };
 
         var w0 = wArr[0]; var w1 = wArr[1]; var w2 = wArr[2];
         var pos = 0;
@@ -722,9 +832,24 @@ public sealed class PdfIncrementalUpdater
                 var type = ReadField(w0, 1);
                 var f2 = ReadField(w1, 0);
                 var f3 = ReadField(w2, 0);
-                if (type == 0) entries[num] = (0, f3);
-                else if (type == 1) entries[num] = (f2, f3);
-                else if (type == 2) { if (!objStmEntries.ContainsKey(num)) objStmEntries[num] = (f2, f3); }
+                if (type == 0)
+                {
+                    freeEntries[num] = f3;
+                    directEntries.Remove(num);
+                    objStmEntries.Remove(num);
+                }
+                else if (type == 1)
+                {
+                    directEntries[num] = (f2, f3);
+                    freeEntries.Remove(num);
+                    objStmEntries.Remove(num);
+                }
+                else if (type == 2)
+                {
+                    objStmEntries[num] = (f2, f3);
+                    freeEntries.Remove(num);
+                    directEntries.Remove(num);
+                }
             }
         }
         return dict;
@@ -732,10 +857,19 @@ public sealed class PdfIncrementalUpdater
 
     private byte[]? DecodeStreamData(Dictionary<string, PdfVal> dict, byte[] rawData)
     {
-        if (!dict.TryGetValue("Filter", out var filter)) return rawData;
+        if (!dict.TryGetValue("Filter", out var rawFilter)) return rawData;
+        var filter = ResolveValue(rawFilter);
+        if (filter == null || filter.Kind == PdfVal.ValKind.Null) return rawData;
         var names = new List<string>();
         if (filter.AsName != null) names.Add(filter.AsName);
-        else if (filter.AsArray != null) names.AddRange(filter.AsArray.Select(x => x.AsName).Where(n => !string.IsNullOrEmpty(n))!);
+        else if (filter.AsArray != null)
+        {
+            foreach (var elem in filter.AsArray)
+            {
+                var name = ResolveValue(elem)?.AsName;
+                if (!string.IsNullOrEmpty(name)) names.Add(name!);
+            }
+        }
         var cur = rawData;
         for (int idx = 0; idx < names.Count; idx++)
         {
@@ -804,20 +938,24 @@ public sealed class PdfIncrementalUpdater
         return cur;
     }
 
-    private static bool TryGetPredictor(Dictionary<string, PdfVal> dict, int filterIndex, out int predictor, out int bytesPerPixel, out int rowBytes)
+    private bool TryGetPredictor(Dictionary<string, PdfVal> dict, int filterIndex, out int predictor, out int bytesPerPixel, out int rowBytes)
     {
         predictor = 1; bytesPerPixel = 1; rowBytes = 0;
-        if (!dict.TryGetValue("DecodeParms", out var dp)) return false;
+        if (!dict.TryGetValue("DecodeParms", out var rawDp)) return false;
+        var dp = ResolveValue(rawDp);
+        if (dp == null || dp.Kind == PdfVal.ValKind.Null) return false;
         Dictionary<string, PdfVal>? d = null;
         if (dp.AsDict != null) d = dp.AsDict;
-        else if (dp.AsArray != null && dp.AsArray.Count > filterIndex) d = dp.AsArray[filterIndex].AsDict;
-        if (d == null || !d.TryGetValue("Predictor", out var pv) || !pv.AsInt.HasValue || pv.AsInt.Value <= 1) return false;
-        predictor = (int)pv.AsInt.Value;
-        var colors = Math.Max(1, d.TryGetValue("Colors", out var cv) ? (int)(cv.AsInt ?? 1) : 1);
-        var bpc = Math.Max(1, d.TryGetValue("BitsPerComponent", out var bv) ? (int)(bv.AsInt ?? 8) : 8);
-        var cols = Math.Max(1, d.TryGetValue("Columns", out var colV) ? (int)(colV.AsInt ?? 1) : 1);
-        bytesPerPixel = Math.Max(1, colors * bpc / 8);
-        rowBytes = (colors * cols * bpc + 7) / 8;
+        else if (dp.AsArray != null && dp.AsArray.Count > filterIndex) d = ResolvedDict(dp.AsArray[filterIndex]);
+        if (d == null) return false;
+        var predVal = ResolveValue(d.GetValueOrDefault("Predictor"))?.AsInt;
+        if (!predVal.HasValue || predVal.Value <= 1) return false;
+        predictor = (int)predVal.Value;
+        var colors = Math.Max(1, (int)(ResolveValue(d.GetValueOrDefault("Colors"))?.AsInt ?? 1));
+        var bpc = Math.Max(1, (int)(ResolveValue(d.GetValueOrDefault("BitsPerComponent"))?.AsInt ?? 8));
+        var cols = Math.Max(1, (int)(ResolveValue(d.GetValueOrDefault("Columns"))?.AsInt ?? 1));
+        bytesPerPixel = Math.Max(1, (colors * bpc + 7) / 8);
+        rowBytes = (cols * colors * bpc + 7) / 8;
         return true;
     }
 
@@ -912,32 +1050,50 @@ public sealed class PdfIncrementalUpdater
 
     private int? ResolveLengthFromRawObject(int objNum)
     {
-        // 只读原始字节，不读增量缓存（避免初始化递归）
-        if (_objectOffsets.TryGetValue(objNum, out var entry) && entry.Offset > 0)
+        // 只读原始字节，不读增量缓存，并用 _resolvingLengthObjs 防止畸形 PDF 自引用递归
+        if (!_resolvingLengthObjs.Add(objNum)) return null;
+        try
         {
-            var obj = ParseIndirectObjectAt(entry.Offset);
-            if (obj?.AsInt is long l) return (int)l;
+            if (_objectOffsets.TryGetValue(objNum, out var entry) && entry.Offset > 0)
+            {
+                var obj = ParseIndirectObjectAt(entry.Offset);
+                if (obj?.AsInt is long l) return (int)l;
+            }
+            if (_objStmLocations.TryGetValue(objNum, out var loc))
+            {
+                var stm = LoadObjectStream(loc.StmNum);
+                if (stm != null && stm.TryGetValue(objNum, out var val) && val.AsInt is long l2) return (int)l2;
+            }
+            return null;
         }
-        return null;
+        finally
+        {
+            _resolvingLengthObjs.Remove(objNum);
+        }
     }
 
-    private void ExpandUnresolvedObjectStreams()
+    private void ExpandUnresolvedObjectStreams(HashSet<int> seenObjects)
     {
-        var directNums = _objectOffsets.Where(kv => kv.Value.Offset > 0).Select(kv => kv.Key).OrderBy(x => x).ToList();
-        foreach (var num in directNums)
+        var directEntries = _objectOffsets.Where(kv => kv.Value.Offset > 0).OrderBy(kv => kv.Key).ToList();
+        foreach (var kv in directEntries)
         {
-            if (RawDirectObject(num)?.AsDict is { } dict &&
-                ((dict.TryGetValue("Type", out var t) && t.AsName == "ObjStm") || dict.ContainsKey("First")))
+            var num = kv.Key;
+            // 仅解析对象头与字典（不拷贝流载荷），避免把 500MB 视频/图像流拷入内存
+            var headerObj = ParseIndirectObjectHeaderAt(kv.Value.Offset);
+            if (headerObj is { Kind: PdfVal.ValKind.Stream, DictValue: { } dict } &&
+                ((dict.TryGetValue("Type", out var t) && t.AsName == "ObjStm") ||
+                 (dict.ContainsKey("First") && dict.ContainsKey("N"))))
             {
-                // 仅处理确实是 Stream 的对象
-                if (RawDirectObject(num) is { Kind: PdfVal.ValKind.Stream })
+                var entries = LoadObjectStream(num);
+                if (entries != null)
                 {
-                    var entries = LoadObjectStream(num);
-                    if (entries != null)
+                    foreach (var objNum in entries.Keys)
                     {
-                        foreach (var objNum in entries.Keys)
-                            if (!_objectOffsets.ContainsKey(objNum) && !_objStmLocations.ContainsKey(objNum))
-                                _objStmLocations[objNum] = (num, 0);
+                        if (!seenObjects.Contains(objNum) && !_objectOffsets.ContainsKey(objNum) && !_objStmLocations.ContainsKey(objNum))
+                        {
+                            _objStmLocations[objNum] = (num, 0);
+                            seenObjects.Add(objNum);
+                        }
                     }
                 }
             }
@@ -948,6 +1104,19 @@ public sealed class PdfIncrementalUpdater
     {
         if (offset < 0 || offset >= _originalData.Length) return null;
         var p = new PdfByteParser(_originalData, offset, ResolveLengthFromRawObject);
+        p.SkipWhitespace();
+        if (p.ParseValue()?.AsInt == null) return null;
+        if (p.ParseValue()?.AsInt == null) return null;
+        p.SkipWhitespace();
+        if (p.Position + 3 > _originalData.Length || _originalData[p.Position] != 'o' || _originalData[p.Position + 1] != 'b' || _originalData[p.Position + 2] != 'j') return null;
+        p.Position += 3;
+        return p.ParseValue();
+    }
+
+    private PdfVal? ParseIndirectObjectHeaderAt(int offset)
+    {
+        if (offset < 0 || offset >= _originalData.Length) return null;
+        var p = new PdfByteParser(_originalData, offset, ResolveLengthFromRawObject, skipStreamPayload: true);
         p.SkipWhitespace();
         if (p.ParseValue()?.AsInt == null) return null;
         if (p.ParseValue()?.AsInt == null) return null;
@@ -1063,7 +1232,7 @@ public sealed class PdfIncrementalUpdater
         {
             var dict = ResolvedObject(cur.Value)?.AsDict;
             if (dict == null) return null;
-            if (dict.TryGetValue(key, out var v)) return v;
+            if (dict.TryGetValue(key, out var v)) return ResolveValue(v);
             cur = dict.TryGetValue("Parent", out var p) && p.Kind == PdfVal.ValKind.Ref ? p.RefValue.Number : null;
         }
         return null;
@@ -1126,11 +1295,14 @@ public sealed class PdfIncrementalUpdater
             toWrite[RootRef.Number] = PdfVal.Dict(cat);
         }
 
-        var allOffsets = new Dictionary<int, int>();
+        var allOffsets = new Dictionary<int, (int Offset, int Gen)>();
         foreach (var kv in toWrite.OrderBy(k => k.Key))
         {
-            allOffsets[kv.Key] = (int)ms.Position;
-            var header = Encoding.ASCII.GetBytes($"{kv.Key} 0 obj\n");
+            var gen = _objectOffsets.TryGetValue(kv.Key, out var origEntry) && origEntry.Offset > 0
+                ? Math.Clamp(origEntry.Gen, 0, 65535)
+                : 0;
+            allOffsets[kv.Key] = ((int)ms.Position, gen);
+            var header = Encoding.ASCII.GetBytes($"{kv.Key} {gen} obj\n");
             ms.Write(header, 0, header.Length);
             var body = PdfValueSerializer.SerializeObjectBytes(kv.Value);
             ms.Write(body, 0, body.Length);
@@ -1154,15 +1326,15 @@ public sealed class PdfIncrementalUpdater
 
         if (LatestXRefIsStream)
         {
-            var offsetsMap = new Dictionary<int, int>(allOffsets);
+            var offsetsMap = new Dictionary<int, (int Offset, int Gen)>(allOffsets);
             var xobjNum = _nextObjectNumber++;
-            offsetsMap[xobjNum] = xrefOffset;
+            offsetsMap[xobjNum] = (xrefOffset, 0);
             Size = Math.Max(Size, xobjNum + 1);
             trailerDict["Size"] = PdfVal.Int(Size);
             trailerDict["Type"] = PdfVal.Name("XRef");
 
             var idxArr = new List<PdfVal>();
-            var pairs = new List<(int Num, int Offset)>();
+            var pairs = new List<(int Num, int Offset, int Gen)>();
             var allN = offsetsMap.Keys.OrderBy(x => x).ToList();
             var i = 0;
             while (i < allN.Count)
@@ -1172,19 +1344,25 @@ public sealed class PdfIncrementalUpdater
                 while (i + 1 < allN.Count && allN[i + 1] == end + 1) { i++; end = allN[i]; }
                 idxArr.Add(PdfVal.Int(start));
                 idxArr.Add(PdfVal.Int(end - start + 1));
-                for (int n = start; n <= end; n++) pairs.Add((n, offsetsMap[n]));
+                for (int n = start; n <= end; n++)
+                {
+                    var entry = offsetsMap[n];
+                    pairs.Add((n, entry.Offset, entry.Gen));
+                }
                 i++;
             }
             using var ps = new MemoryStream();
-            foreach (var (_, offVal) in pairs)
+            foreach (var (_, offVal, genVal) in pairs)
             {
                 var off = (uint)offVal;
+                var gen = (ushort)Math.Clamp(genVal, 0, 65535);
                 ps.WriteByte(0x01);
                 ps.WriteByte((byte)((off >> 24) & 0xFF));
                 ps.WriteByte((byte)((off >> 16) & 0xFF));
                 ps.WriteByte((byte)((off >> 8) & 0xFF));
                 ps.WriteByte((byte)(off & 0xFF));
-                ps.WriteByte(0); ps.WriteByte(0);
+                ps.WriteByte((byte)((gen >> 8) & 0xFF));
+                ps.WriteByte((byte)(gen & 0xFF));
             }
             trailerDict["Index"] = PdfVal.Arr(idxArr);
             trailerDict["W"] = PdfVal.Arr(new[] { PdfVal.Int(1), PdfVal.Int(4), PdfVal.Int(2) });
@@ -1207,7 +1385,11 @@ public sealed class PdfIncrementalUpdater
                     var end = start;
                     while (i + 1 < nums.Count && nums[i + 1] == end + 1) { i++; end = nums[i]; }
                     sb.Append($"{start} {end - start + 1}\n");
-                    for (int n = start; n <= end; n++) sb.Append($"{allOffsets[n]:D10} 00000 n \n");
+                    for (int n = start; n <= end; n++)
+                    {
+                        var entry = allOffsets[n];
+                        sb.Append($"{entry.Offset:D10} {entry.Gen:D5} n \n");
+                    }
                     i++;
                 }
             }
@@ -1218,9 +1400,21 @@ public sealed class PdfIncrementalUpdater
         }
 
         var result = ms.ToArray();
+        var dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         var tmp = outputPath + ".gerbee-tmp-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".pdf";
-        File.WriteAllBytes(tmp, result);
-        File.Move(tmp, outputPath, overwrite: true);
+        try
+        {
+            File.WriteAllBytes(tmp, result);
+            File.Move(tmp, outputPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tmp))
+            {
+                try { File.Delete(tmp); } catch { }
+            }
+        }
         return result;
     }
 

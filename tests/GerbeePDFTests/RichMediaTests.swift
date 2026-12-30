@@ -525,6 +525,222 @@ final class RichMediaTests: XCTestCase {
         XCTAssertEqual(list[0].pageIndex, 1)
         XCTAssertEqual(PDFDocument(url: out)?.outlineRoot?.numberOfChildren, 2)
     }
+
+    // MARK: - 7. 视频海报 /AP /N 内嵌 /Im0 JPEG 回归测试
+
+    func testVideoPosterAppearanceEmbedsIm0JPEGAndRoundTrips() throws {
+        let base = try makeBasePDF(pageCount: 1)
+        let mp4 = try makeSampleMP4()
+        let posterInfo = PDFRichMediaService.videoPosterAndSuggestedSize(url: mp4)
+        let posterJPEG = try XCTUnwrap(posterInfo.jpeg, "应能从测试视频截取封面 JPEG")
+        XCTAssertGreaterThan(posterJPEG.count, 100)
+
+        let video = RichMediaObject(
+            id: "vid-poster", kind: .video, pageIndex: 0,
+            rect: CGRect(x: 60, y: 380, width: 280, height: 180),
+            title: "带封面视频", fileName: mp4.lastPathComponent,
+            mimeType: "video/mp4", autoActivate: true,
+            sourceFileURL: mp4, posterJPEGData: posterJPEG
+        )
+        let out = try apply(RichMediaPageDraft(objectsByPage: [0: [video]], modifiedPageIndices: [0]), to: base)
+        assertQPDFClean(out)
+
+        // 1) listObjects 回读应带非空 posterJPEGData
+        let loaded = try PDFRichMediaService.listObjects(in: out)
+        let vLoaded = try XCTUnwrap(loaded.first(where: { $0.id == "vid-poster" }))
+        let roundTrippedPoster = try XCTUnwrap(vLoaded.posterJPEGData, "视频 /AP /N 必须成功嵌入 /Im0 JPEG 并能回读")
+        XCTAssertGreaterThan(roundTrippedPoster.count, 100)
+        // 验证回读字节是合法 JPEG（SOI 0xFF 0xD8）
+        XCTAssertEqual(roundTrippedPoster[0], 0xFF)
+        XCTAssertEqual(roundTrippedPoster[1], 0xD8)
+
+        // 2) 检查底层 /AP /N Form XObject 包含 /Im0 DCTDecode 图像且未出现双重转义 /video#232Fmp4
+        let raw = try Data(contentsOf: out)
+        let latin = String(data: raw, encoding: .isoLatin1)!
+        XCTAssertTrue(latin.contains("/Im0"), "/AP /N 应引用 /Im0 图片 XObject")
+        XCTAssertTrue(latin.contains("/DCTDecode"), "/Im0 应为 DCTDecode JPEG 流")
+        XCTAssertTrue(latin.contains("/video#2Fmp4"), "MIME 子类型应为单次转义 /video#2Fmp4")
+        XCTAssertFalse(latin.contains("/video#232Fmp4"), "MIME 子类型不应被双重转义为 /video#232Fmp4")
+
+        // 3) autoActivate == true 时 /AA /PV 和 /AA /PI 均应包含 /AN 指向批注自身
+        let up = try PDFIncrementalUpdater(data: raw)
+        let annotNum = try XCTUnwrap(vLoaded.annotationObjectNumber)
+        let annotDict = try XCTUnwrap(up.resolvedObject(annotNum)?.asDictionary)
+        let aa = try XCTUnwrap(annotDict["AA"]?.asDictionary)
+        let pv = try XCTUnwrap(aa["PV"]?.asDictionary)
+        let pi = try XCTUnwrap(aa["PI"]?.asDictionary)
+        if case .ref(let pvAN) = pv["AN"] {
+            XCTAssertEqual(pvAN, PDFIndirectRef(annotNum, 0))
+        } else {
+            XCTFail("/AA /PV 缺少指向自身批注的 /AN")
+        }
+        if case .ref(let piAN) = pi["AN"] {
+            XCTAssertEqual(piAN, PDFIndirectRef(annotNum, 0))
+        } else {
+            XCTFail("/AA /PI 缺少指向自身批注的 /AN")
+        }
+    }
+
+    // MARK: - 8. 增量更新保留 /ID 原始十六进制、间接 /Names 与 /AcroForm /Fields、不复活已删除对象
+
+    func testIncrementalPreservesHexIDIndirectNamesAcroFormAndDeletedObjects() throws {
+        let url = tmpDir.appendingPathComponent("indirect-names-id.pdf")
+        var pdf = Data("%PDF-2.0\n".utf8)
+        var offsets: [Int: Int] = [:]
+        func addObj(_ n: Int, _ s: String) {
+            offsets[n] = pdf.count
+            pdf.append(Data("\(n) 0 obj\n\(s)\nendobj\n".utf8))
+        }
+        // 间接 /Names (30) 含 /Dests (31) 与 /EmbeddedFiles (32 -> /Kids [33])；间接 /AcroForm (40 -> /Fields 41)
+        addObj(1, "<< /Type /Catalog /Pages 2 0 R /Names 30 0 R /AcroForm 40 0 R >>")
+        addObj(2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>")
+        addObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Rotate 90 /Resources << >> /Contents 5 0 R /Annots [42 0 R] >>")
+        addObj(4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << >> /Contents 5 0 R >>")
+        addObj(5, "<< /Length 0 >>\nstream\n\nendstream")
+        addObj(30, "<< /Dests 31 0 R /EmbeddedFiles 32 0 R >>")
+        addObj(31, "<< /Names [(dest1) [3 0 R /Fit]] >>")
+        addObj(32, "<< /Kids [33 0 R] >>")
+        addObj(33, "<< /Limits [(existing.txt) (existing.txt)] /Names [(existing.txt) 34 0 R] >>")
+        addObj(34, "<< /Type /Filespec /F (existing.txt) /UF (existing.txt) /EF << /F 35 0 R >> >>")
+        addObj(35, "<< /Type /EmbeddedFile /Length 5 >>\nstream\nHELLO\nendstream")
+        addObj(40, "<< /Fields 41 0 R /DR << /Font << /Helv 43 0 R >> >> >>")
+        addObj(41, "[42 0 R]")
+        addObj(42, "<< /Type /Annot /Subtype /Widget /FT /Tx /T (existingField) /V (keep) /Rect [50 600 200 630] /F 4 /DA (/Helv 12 Tf 0 g) >>")
+        addObj(43, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+        // 对象 50 在第一版存在，将在第二版（增量段）被标记为 free (f)
+        addObj(50, "<< /Type /Ghost /Marker (ShouldNotResurrect) >>")
+
+        let maxN = 50
+        let xref1 = pdf.count
+        var x1 = "xref\n0 \(maxN + 1)\n0000000000 65535 f \n"
+        for i in 1...maxN {
+            x1 += offsets[i] != nil ? String(format: "%010d 00000 n \n", offsets[i]!) : "0000000000 65535 f \n"
+        }
+        // 含高位字节 (>= 0x80) 的二进制 /ID
+        let id1Hex = "80FF01AB9CDEF0123456789ABCDEF088"
+        let id2Hex = "FEFF8182838485868788898A8B8C8D8E"
+        x1 += "trailer\n<< /Size \(maxN + 1) /Root 1 0 R /ID [<\(id1Hex)> <\(id2Hex)>] >>\nstartxref\n\(xref1)\n%%EOF\n"
+        pdf.append(Data(x1.utf8))
+
+        // 第二版增量段：将对象 50 标为 free (f)
+        let xref2 = pdf.count
+        pdf.append(Data("xref\n50 1\n0000000000 00001 f \ntrailer\n<< /Size \(maxN + 1) /Root 1 0 R /Prev \(xref1) >>\nstartxref\n\(xref2)\n%%EOF\n".utf8))
+        try pdf.write(to: url)
+
+        // 先验证带前导空白的 xref 偏移也能被 PDFIncrementalUpdater 正确解析
+        var wsPDF = pdf
+        let wsXrefOff = wsPDF.count
+        wsPDF.append(Data("   \nxref\n50 1\n0000000000 00001 f \ntrailer\n<< /Size \(maxN + 1) /Root 1 0 R /Prev \(xref1) >>\nstartxref\n\(wsXrefOff)\n%%EOF\n".utf8))
+        let wsUp = try PDFIncrementalUpdater(data: wsPDF)
+        XCTAssertNil(wsUp.object(50), "前导空白 xref 中标为 free 的对象不应从 /Prev 复活")
+
+        // 再验证 PDFIncrementalUpdater 读入结果：对象 50 不应从 /Prev 复活，且 /ID 从 /Prev 继承并保留原始字节
+        let preUp = try PDFIncrementalUpdater(data: pdf)
+        XCTAssertNil(preUp.object(50), "在最新段标为 free 的对象不应从 /Prev 复活")
+        let idArr = try XCTUnwrap(preUp.trailerExtras["ID"]?.asArray)
+        XCTAssertEqual(PDFValueSerializer.serialize(idArr[0]), "<\(id1Hex)>")
+        XCTAssertEqual(PDFValueSerializer.serialize(idArr[1]), "<\(id2Hex)>")
+
+        // 添加旋转页上的音频 + 指向该音频的 .openFile 按钮 + 跳到第 2 页的按钮
+        let wav = try makeSampleWAV()
+        let snd = RichMediaObject(
+            id: "rot-snd", kind: .sound, pageIndex: 0,
+            rect: CGRect(x: 80, y: 100, width: 200, height: 60),
+            title: "旋转音频", fileName: wav.lastPathComponent,
+            mimeType: "audio/wav", sourceFileURL: wav
+        )
+        let openFileBtn = RichMediaObject(
+            id: "btn.open.file", kind: .button, pageIndex: 0,
+            rect: CGRect(x: 80, y: 180, width: 160, height: 40),
+            title: "打开音频附件", buttonAction: .openFile, targetMediaID: "rot-snd"
+        )
+        let gotoBtn = RichMediaObject(
+            id: "btn-goto", kind: .button, pageIndex: 0,
+            rect: CGRect(x: 260, y: 180, width: 120, height: 40),
+            title: "去第2页", buttonAction: .goToPage, targetPageIndex: 1
+        )
+        let out = try apply(RichMediaPageDraft(objectsByPage: [0: [snd, openFileBtn, gotoBtn]], modifiedPageIndices: [0]), to: url)
+        assertQPDFClean(out)
+
+        let outData = try Data(contentsOf: out)
+        let outLatin = String(data: outData, encoding: .isoLatin1)!
+        // 1) Trailer /ID 字节原样保留
+        XCTAssertTrue(outLatin.contains("<\(id1Hex)>"), "Trailer /ID[0] 十六进制字节被破坏")
+        XCTAssertTrue(outLatin.contains("<\(id2Hex)>"), "Trailer /ID[1] 十六进制字节被破坏")
+        // 2) 不应降级 PDF 2.0 为 /Version /1.7
+        let postUp = try PDFIncrementalUpdater(data: outData)
+        let cat = try XCTUnwrap(postUp.resolvedObject(postUp.rootRef.number)?.asDictionary)
+        XCTAssertNil(cat["Version"], "PDF 2.0 文档不应被降级写入 /Version /1.7")
+
+        // 3) 保留原有 /Names /Dests 与 /Names /EmbeddedFiles 中的 existing.txt，同时加入新音频
+        let namesRef = try XCTUnwrap(cat["Names"])
+        let namesDict: [String: PDFValue]
+        if case .ref(let r) = namesRef {
+            namesDict = try XCTUnwrap(postUp.resolvedObject(r.number)?.asDictionary)
+        } else {
+            namesDict = try XCTUnwrap(namesRef.asDictionary)
+        }
+        XCTAssertNotNil(namesDict["Dests"], "原有 /Names /Dests 被抹除")
+        let efDict: [String: PDFValue]
+        if case .ref(let r) = namesDict["EmbeddedFiles"] {
+            efDict = try XCTUnwrap(postUp.resolvedObject(r.number)?.asDictionary)
+        } else {
+            efDict = try XCTUnwrap(namesDict["EmbeddedFiles"]?.asDictionary)
+        }
+        let efNames = try XCTUnwrap(efDict["Names"]?.asArray).compactMap(\.asString)
+        XCTAssertTrue(efNames.contains("existing.txt"), "原有 /Kids 中的 existing.txt 被抹除：\(efNames)")
+        XCTAssertTrue(efNames.contains(wav.lastPathComponent), "新音频未登记到 /EmbeddedFiles：\(efNames)")
+
+        // 4) 保留原有间接 /AcroForm /Fields 中的 existingField (42 0 R)
+        let acroDict: [String: PDFValue]
+        if case .ref(let r) = cat["AcroForm"] {
+            acroDict = try XCTUnwrap(postUp.resolvedObject(r.number)?.asDictionary)
+        } else {
+            acroDict = try XCTUnwrap(cat["AcroForm"]?.asDictionary)
+        }
+        let fieldsArr: [PDFValue]
+        if case .ref(let r) = acroDict["Fields"] {
+            fieldsArr = try XCTUnwrap(postUp.resolvedObject(r.number)?.asArray)
+        } else {
+            fieldsArr = try XCTUnwrap(acroDict["Fields"]?.asArray)
+        }
+        XCTAssertTrue(fieldsArr.contains(where: { if case .ref(let r) = $0 { return r.number == 42 }; return false }), "原有间接 /Fields 里的表单字段 42 0 R 丢失")
+        XCTAssertGreaterThanOrEqual(fieldsArr.count, 3)
+
+        // 5) .openFile 按钮写入了 /S /Launch /F <filespec>，且按钮 /T 不含点号、旋转页 /AP /N 含反向旋转 /Matrix 与 /MK /R 90
+        let list = try PDFRichMediaService.listObjects(in: out)
+        let loadedOpen = try XCTUnwrap(list.first(where: { $0.id == "btn.open.file" }))
+        XCTAssertEqual(loadedOpen.title, "打开音频附件")
+        XCTAssertEqual(loadedOpen.buttonAction, .openFile)
+        let openDict = try XCTUnwrap(postUp.resolvedObject(try XCTUnwrap(loadedOpen.annotationObjectNumber))?.asDictionary)
+        XCTAssertEqual(openDict["T"]?.asString, "gerbee_btn_btn_open_file")
+        let mkDict = try XCTUnwrap(openDict["MK"]?.asDictionary)
+        XCTAssertEqual(mkDict["R"]?.asInt, 90)
+        if case .ref(let aRef) = openDict["A"] {
+            let actDict = try XCTUnwrap(postUp.resolvedObject(aRef.number)?.asDictionary)
+            XCTAssertEqual(actDict["S"]?.asName, "Launch")
+            XCTAssertNotNil(actDict["F"], ".openFile 动作必须包含目标 Filespec /F")
+        } else {
+            XCTFail(".openFile 按钮缺少 /A Launch 动作")
+        }
+        if case .ref(let nRef) = openDict["AP"]?.asDictionary?["N"],
+           case .stream(let formDict, _, _) = postUp.resolvedObject(nRef.number) {
+            let mat = formDict["Matrix"]?.asArray?.compactMap { $0.asInt }
+            XCTAssertEqual(mat?.prefix(4), [0, 1, -1, 0], "Rotate 90 页面上的 /AP /N 应带反向旋转矩阵")
+        } else {
+            XCTFail("旋转页按钮缺少 /AP /N 外观流")
+        }
+
+        // 6) 校验 /GoTo 按钮能正确回读 targetPageIndex == 1
+        let loadedGoto = try XCTUnwrap(list.first(where: { $0.id == "btn-goto" }))
+        XCTAssertEqual(loadedGoto.targetPageIndex, 1)
+
+        // 7) 校验 PDFByteParser 整数溢出不崩溃 & inflateFlateData 支持 0 字节解压结果
+        let overflowParser = PDFByteParser(bytes: Array("999999999999999999999999999999 0 R".utf8))
+        XCTAssertNotNil(overflowParser.parseValue())
+        let emptyZlib = Data([0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01])
+        XCTAssertEqual(PDFByteParser.inflateFlateData(emptyZlib), Data())
+    }
 }
 
 // MARK: - App 层模式切换与保存集成

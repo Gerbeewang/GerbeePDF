@@ -7,6 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Threading;
+using GerbeePDF.Core;
 
 namespace GerbeePDF.Desktop.Dialogs;
 
@@ -26,7 +27,6 @@ public partial class FloatingMediaPlayerWindow : Window
         _mediaPath = mediaPath;
         _isAudio = isAudio;
         Title = "富媒体 — " + title;
-        TitleText.Text = title;
         AudioNameText.Text = title;
         if (isAudio) AudioCoverPanel.Visibility = Visibility.Visible;
 
@@ -59,6 +59,27 @@ public partial class FloatingMediaPlayerWindow : Window
         try { MediaPlayer.Pause(); _isPlaying = false; BtnPlayPause.Content = "播放"; } catch { }
     }
 
+    public void ResumePlayback()
+    {
+        try
+        {
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            Activate();
+            if (!_isPlaying)
+            {
+                if (MediaPlayer.NaturalDuration.HasTimeSpan &&
+                    MediaPlayer.Position >= MediaPlayer.NaturalDuration.TimeSpan.Subtract(TimeSpan.FromMilliseconds(200)))
+                {
+                    MediaPlayer.Position = TimeSpan.Zero;
+                }
+                MediaPlayer.Play();
+                _isPlaying = true;
+                BtnPlayPause.Content = "暂停";
+            }
+        }
+        catch { }
+    }
+
     private void TogglePlayPause()
     {
         if (_isPlaying)
@@ -69,7 +90,8 @@ public partial class FloatingMediaPlayerWindow : Window
         }
         else
         {
-            if (MediaPlayer.Position >= MediaPlayer.NaturalDuration.TimeSpan.Subtract(TimeSpan.FromMilliseconds(200)) && MediaPlayer.NaturalDuration.HasTimeSpan)
+            if (MediaPlayer.NaturalDuration.HasTimeSpan &&
+                MediaPlayer.Position >= MediaPlayer.NaturalDuration.TimeSpan.Subtract(TimeSpan.FromMilliseconds(200)))
                 MediaPlayer.Position = TimeSpan.Zero;
             MediaPlayer.Play();
             _isPlaying = true;
@@ -124,8 +146,17 @@ public partial class FloatingMediaPlayerWindow : Window
 
     private void OnSliderDragStart(object sender, MouseButtonEventArgs e) => _sliderDragging = true;
 
-    private void OnSliderDragEnd(object sender, MouseButtonEventArgs e)
+    private void OnSliderDragEnd(object sender, MouseButtonEventArgs e) => CommitSliderSeek();
+
+    private void OnSliderThumbDragStarted(object sender, DragStartedEventArgs e) => _sliderDragging = true;
+
+    private void OnSliderThumbDragCompleted(object sender, DragCompletedEventArgs e) => CommitSliderSeek();
+
+    private void OnSliderLostMouseCapture(object sender, MouseEventArgs e) => CommitSliderSeek();
+
+    private void CommitSliderSeek()
     {
+        if (!_sliderDragging) return;
         _sliderDragging = false;
         if (MediaPlayer.NaturalDuration.HasTimeSpan)
             MediaPlayer.Position = TimeSpan.FromSeconds(PositionSlider.Value);
@@ -140,6 +171,12 @@ public partial class FloatingMediaPlayerWindow : Window
 
     private void OnOpenExternalClick(object sender, RoutedEventArgs e)
     {
+        var ext = Path.GetExtension(_mediaPath);
+        if (!PdfRichMediaService.IsSafeMediaExtension(ext))
+        {
+            MessageBox.Show(this, $"出于安全限制，拒绝用外部程序打开非允许的媒体格式「{ext}」。", "安全拦截", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         try
         {
             Process.Start(new ProcessStartInfo(_mediaPath) { UseShellExecute = true });
@@ -150,12 +187,10 @@ public partial class FloatingMediaPlayerWindow : Window
         }
     }
 
-    private void OnMinimizeClick(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
-    private void OnCloseClick(object sender, RoutedEventArgs e) => Close();
-
     private void OnWindowClosed(object sender, EventArgs e)
     {
         _timer.Stop();
-        try { MediaPlayer.Stop(); MediaPlayer.Close(); } catch { }
+        try { MediaPlayer.Stop(); MediaPlayer.Close(); MediaPlayer.Source = null; } catch { }
+        PdfRichMediaService.CleanupPlaybackTempFile(_mediaPath);
     }
 }

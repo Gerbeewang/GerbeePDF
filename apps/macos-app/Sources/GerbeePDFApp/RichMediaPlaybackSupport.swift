@@ -39,6 +39,12 @@ public enum RichMediaToolMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// 按钮触发媒体控制时发往当前文档阅读叠加层的载荷。
+struct RichMediaButtonMediaCommand: Sendable {
+    let action: RichMediaButtonAction
+    let target: RichMediaObject
+}
+
 // MARK: - 全局共享的富媒体播放器（原位浮层 + 动作控制）
 
 @MainActor
@@ -47,6 +53,7 @@ final class RichMediaPlayerController: ObservableObject {
 
     @Published var activeObjectID: String?
     @Published var activeObject: RichMediaObject?
+    @Published var ownerDocumentID: UUID?
     @Published var isPlaying = false
     @Published var playbackError: String?
     @Published var player: AVPlayer?
@@ -56,36 +63,81 @@ final class RichMediaPlayerController: ObservableObject {
 
     private init() {}
 
-    /// 在当前文档中播放指定富媒体（视频或音频）。
-    func play(obj: RichMediaObject, in fileURL: URL, password: String? = nil, replaceOverlay: Bool = true) {
-        do {
-            let mediaURL = try PDFRichMediaService.materializePlayableFile(for: obj, in: fileURL, password: password)
-            stop(resetOverlay: false)
-            let item = AVPlayerItem(url: mediaURL)
-            let p = AVPlayer(playerItem: item)
-            activeObject = obj
-            activeObjectID = obj.id
-            playbackError = nil
-            player = p
-            timeControlObservation?.invalidate()
-            timeControlObservation = p.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
-                Task { @MainActor in self?.isPlaying = player.timeControlStatus == .playing }
+    /// 严格校验外部链接安全性：仅允许 `http`、`https` 与 `mailto`（大小写不敏感）。
+    /// 仅当不含协议冒号 `:` 且不以 `/` 开头时自动补全 `https://`；
+    /// 严禁 `file://`、`smb://`、`ssh://`、`javascript:`、`gerbeepdf://` 等协议。
+    nonisolated static func isSafeExternalURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+            return nil
+        }
+
+        let candidateString: String
+        if trimmed.contains(":") {
+            candidateString = trimmed
+        } else {
+            // 拒绝相对路径 / 协议相对 URL（如 //evil.com 或 /Applications/...）以及空白字符
+            if trimmed.hasPrefix("/") || trimmed.contains(where: \.isWhitespace) {
+                return nil
             }
-            playerItemStatusObservation?.invalidate()
-            playerItemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-                Task { @MainActor in
-                    if item.status == .failed {
-                        self?.playbackError = item.error?.localizedDescription ?? "媒体解码失败（可能是当前系统不支持的编码格式，如 DivX/HEVC 或特定容器）"
-                    }
+            candidateString = "https://\(trimmed)"
+        }
+
+        guard let url = URL(string: candidateString),
+              let scheme = url.scheme?.lowercased() else {
+            return nil
+        }
+
+        switch scheme {
+        case "http", "https":
+            guard let host = url.host, !host.isEmpty else { return nil }
+            return url
+        case "mailto":
+            guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+            let recipient = comps.path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !recipient.isEmpty else { return nil }
+            return url
+        default:
+            return nil
+        }
+    }
+
+    /// 播放本地临时或草稿媒体文件，先清理旧播放器与全部 KVO 监听，防止 AVPlayer 泄漏。
+    func playLocal(url: URL, for obj: RichMediaObject, ownerDocumentID: UUID? = nil) {
+        stop(resetOverlay: false)
+        let item = AVPlayerItem(url: url)
+        let p = AVPlayer(playerItem: item)
+        activeObject = obj
+        activeObjectID = obj.id
+        self.ownerDocumentID = ownerDocumentID
+        playbackError = nil
+        player = p
+        timeControlObservation = p.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            Task { @MainActor in self?.isPlaying = player.timeControlStatus == .playing }
+        }
+        playerItemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                if item.status == .failed {
+                    self?.playbackError = item.error?.localizedDescription ?? "媒体解码失败（可能是当前系统不支持的编码格式，如 DivX/HEVC 或特定容器）"
                 }
             }
-            // 循环或单次？默认单次播放结束后停在最后一帧
-            p.play()
+        }
+        p.play()
+    }
+
+    /// 在当前文档中播放指定富媒体（视频或音频）。
+    func play(obj: RichMediaObject, in fileURL: URL, password: String? = nil, ownerDocumentID: UUID? = nil, replaceOverlay: Bool = true) {
+        do {
+            let mediaURL = try PDFRichMediaService.materializePlayableFile(for: obj, in: fileURL, password: password)
+            playLocal(url: mediaURL, for: obj, ownerDocumentID: ownerDocumentID)
             if !replaceOverlay { return }
         } catch {
+            stop(resetOverlay: false)
             playbackError = error.localizedDescription
             activeObject = obj
             activeObjectID = obj.id
+            self.ownerDocumentID = ownerDocumentID
             player = nil
         }
     }
@@ -94,13 +146,19 @@ final class RichMediaPlayerController: ObservableObject {
         player?.pause()
     }
 
-    func resume() {
-        if let p = player { p.play() } else if let obj = activeObject, let docURL = AppStateFocused.active?.documentURL {
-            play(obj: obj, in: docURL, password: AppStateFocused.active?.currentPassword)
+    func resume(state: AppState? = nil) {
+        if let p = player {
+            p.play()
+        } else if let obj = activeObject, let docURL = state?.documentURL {
+            play(obj: obj, in: docURL, password: state?.currentPassword, ownerDocumentID: state?.id)
         }
     }
 
     func stop(resetOverlay: Bool = true) {
+        playerItemStatusObservation?.invalidate()
+        playerItemStatusObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
@@ -108,8 +166,24 @@ final class RichMediaPlayerController: ObservableObject {
         if resetOverlay {
             activeObject = nil
             activeObjectID = nil
+            ownerDocumentID = nil
             playbackError = nil
         }
+    }
+
+    /// 仅停止属于指定文档/标签的播放，避免误杀其他窗口正在播放的媒体。
+    func stop(forOwnerDocumentID ownerID: UUID) {
+        guard ownerDocumentID == ownerID else { return }
+        stop(resetOverlay: true)
+    }
+
+    /// 仅当当前正在播放指定对象（且归属匹配）时停止。
+    func stopIfPlaying(objectID: String, ownerDocumentID: UUID? = nil) {
+        guard activeObjectID == objectID else { return }
+        if let ownerDocumentID, let currentOwner = self.ownerDocumentID, currentOwner != ownerDocumentID {
+            return
+        }
+        stop(resetOverlay: true)
     }
 
     /// 执行按钮配置的 GerbeePDF 内部动作（阅读态与编辑态点击预览均调用）。
@@ -118,13 +192,11 @@ final class RichMediaPlayerController: ObservableObject {
         case .none:
             return "按钮「\(obj.title)」：仅作展示，未绑定动作"
         case .openURL:
-            let raw = obj.targetURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            let full = raw.contains("://") ? raw : "https://\(raw)"
-            if let url = URL(string: full) {
-                NSWorkspace.shared.open(url)
-                return nil
+            guard let url = Self.isSafeExternalURL(obj.targetURL) else {
+                return "已阻止不安全或无效的链接（仅允许 http / https / mailto）：\(obj.targetURL)"
             }
-            return "链接格式无效：\(obj.targetURL)"
+            NSWorkspace.shared.open(url)
+            return nil
         case .goToPage:
             guard let doc = state.document, doc.pageCount > 0 else { return "当前未打开文档" }
             let target = min(max(0, obj.targetPageIndex), doc.pageCount - 1)
@@ -139,7 +211,7 @@ final class RichMediaPlayerController: ObservableObject {
                 if let tid = obj.targetMediaID, let found = candidates.first(where: { $0.id == tid }) {
                     return found
                 }
-                if let cur = activeObject, candidates.contains(where: { $0.id == cur.id }) {
+                if let cur = activeObject, ownerDocumentID == state.id, candidates.contains(where: { $0.id == cur.id }) {
                     return cur
                 }
                 return candidates.first(where: { $0.pageIndex == obj.pageIndex }) ?? candidates.first
@@ -147,11 +219,28 @@ final class RichMediaPlayerController: ObservableObject {
             guard let target else { return "未找到可控制的视频或声音对象" }
             switch obj.buttonAction {
             case .playMedia:
-                play(obj: target, in: fileURL, password: state.currentPassword)
+                play(obj: target, in: fileURL, password: state.currentPassword, ownerDocumentID: state.id)
+                state.notifications.post(
+                    name: .gerbeeRichMediaButtonPlayRequest,
+                    object: RichMediaButtonMediaCommand(action: .playMedia, target: target)
+                )
             case .pauseMedia:
-                if activeObjectID == target.id { pause() } else { play(obj: target, in: fileURL, password: state.currentPassword); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.pause() } }
+                if activeObjectID == target.id && ownerDocumentID == state.id {
+                    pause()
+                } else {
+                    play(obj: target, in: fileURL, password: state.currentPassword, ownerDocumentID: state.id)
+                    pause()
+                    state.notifications.post(
+                        name: .gerbeeRichMediaButtonPlayRequest,
+                        object: RichMediaButtonMediaCommand(action: .pauseMedia, target: target)
+                    )
+                }
             case .stopMedia:
-                stop()
+                stopIfPlaying(objectID: target.id, ownerDocumentID: state.id)
+                state.notifications.post(
+                    name: .gerbeeRichMediaButtonPlayRequest,
+                    object: RichMediaButtonMediaCommand(action: .stopMedia, target: target)
+                )
             default: break
             }
             return nil
@@ -160,18 +249,13 @@ final class RichMediaPlayerController: ObservableObject {
             let list = (try? PDFRichMediaService.listObjects(in: fileURL, password: state.currentPassword)) ?? []
             if let tid = obj.targetMediaID, let target = list.first(where: { $0.id == tid }),
                let mediaFile = try? PDFRichMediaService.materializePlayableFile(for: target, in: fileURL, password: state.currentPassword) {
-                NSWorkspace.shared.open(mediaFile)
-                return nil
+                // 安全护栏：绝不直接 NSWorkspace.open 未知附件（防止执行 .command/.pkg/.app），仅在访达中选中定位
+                NSWorkspace.shared.activateFileViewerSelecting([mediaFile])
+                return "已在访达中显示附件「\(mediaFile.lastPathComponent)」（出于安全考虑不会自动执行）"
             }
             return "未找到按钮绑定的附件对象"
         }
     }
-}
-
-/// 弱引用当前聚焦的 AppState（供播放器暂停时重新找 URL 用）
-@MainActor
-enum AppStateFocused {
-    static var active: AppState?
 }
 
 // MARK: - AVPlayerView 包装（视频原生控件 / 音频精美播放卡片）

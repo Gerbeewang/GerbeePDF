@@ -26,7 +26,8 @@ public partial class RichMediaWorkspaceControl : UserControl
     private readonly Dictionary<int, List<RichMediaObjectInfo>> _objectsByPage = new();
     private readonly HashSet<int> _modifiedPages = new();
     private readonly Dictionary<int, Grid> _pageCanvases = new();
-    private readonly Dictionary<int, BitmapImage> _pageBackgrounds = new();
+    private readonly Dictionary<int, FrameworkElement> _pageContainers = new();
+    private readonly Dictionary<int, BitmapSource> _pageBackgrounds = new();
     private RichMediaObjectInfo? _selected;
     private RichMediaKind _activeTool = RichMediaKind.Select;
     private CancellationTokenSource? _loadCts;
@@ -35,6 +36,7 @@ public partial class RichMediaWorkspaceControl : UserControl
     private MediaElement? _inlinePlayer;
     private Grid? _inlinePlayerHost;
     private string? _inlinePlayerObjectId;
+    private string? _inlineTempPath;
 
     // 拖动/缩放状态
     private bool _isDragging;
@@ -44,7 +46,7 @@ public partial class RichMediaWorkspaceControl : UserControl
     private string _resizeHandleKey = "se";
     private double _resizeStartX, _resizeStartY, _resizeStartW, _resizeStartH;
 
-    public event Action<RichMediaPageDraft>? ApplyRequested;
+    public event Action<RichMediaPageDraft, bool>? ApplyRequested;
     public event Action? ExitRequested;
     public event Action<bool>? DirtyStateChanged;
 
@@ -105,6 +107,7 @@ public partial class RichMediaWorkspaceControl : UserControl
         UpdateToolbarVisuals();
         RefreshInspector();
         UpdateStatusBar();
+        Dispatcher.BeginInvoke(() => Focus());
 
         _ = LoadObjectsAndPagesAsync(ct, existingDraft == null);
     }
@@ -143,43 +146,37 @@ public partial class RichMediaWorkspaceControl : UserControl
                 }
             });
 
-            // 逐页异步渲染纯页面内容底图（renderAnnotations=false，PDFium 内部由 PdfiumSync 锁串行化）
-            for (int p = 0; p < _pageCount; p++)
+            // 仅读取一次 PDF 字节并复用单一 PDFium 句柄顺序渲染纯页面底图（renderAnnotations=false），消除 O(N²) 加载
+            var totalPages = _pageCount;
+            try
             {
-                if (ct.IsCancellationRequested) return;
-                var pageIdx = p;
-                BitmapSource? bmp = null;
-                try
+                await Task.Run(() =>
                 {
-                    bmp = await Task.Run(() =>
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        var data = PdfRenderService.RenderPageToBgra(path, pageIdx, 110, false, false, 2600, pw, renderAnnotations: false);
-                        return PdfRenderService.ToFrozenBitmapSource(data, 96.0);
-                    }, ct);
-                }
-                catch (OperationCanceledException) { return; }
-                catch { continue; }
-                if (ct.IsCancellationRequested || bmp == null) return;
-
-                await dispatcher.InvokeAsync(() =>
-                {
+                    if (ct.IsCancellationRequested || !File.Exists(path)) return;
+                    var pdfBytes = File.ReadAllBytes(path);
                     if (ct.IsCancellationRequested) return;
-                    if (bmp is BitmapImage bi) _pageBackgrounds[pageIdx] = bi;
-                    else if (bmp != null)
-                    {
-                        var enc = new PngBitmapEncoder();
-                        enc.Frames.Add(BitmapFrame.Create(bmp));
-                        using var ms = new MemoryStream();
-                        enc.Save(ms);
-                        var img = new BitmapImage();
-                        img.BeginInit(); img.CacheOption = BitmapCacheOption.OnLoad;
-                        img.StreamSource = ms; img.EndInit(); img.Freeze();
-                        _pageBackgrounds[pageIdx] = img;
-                    }
-                    UpdatePageBackgroundVisual(pageIdx);
-                });
+                    PdfRenderService.RenderPagesSequentially(
+                        pdfBytes,
+                        totalPages,
+                        dpi: 110,
+                        maxPixelDimension: 2600,
+                        password: pw,
+                        renderAnnotations: false,
+                        onPageRendered: (pageIdx, bmp) =>
+                        {
+                            if (ct.IsCancellationRequested) return;
+                            _ = dispatcher.InvokeAsync(() =>
+                            {
+                                if (ct.IsCancellationRequested) return;
+                                _pageBackgrounds[pageIdx] = bmp;
+                                UpdatePageBackgroundVisual(pageIdx);
+                            });
+                        },
+                        ct: ct);
+                }, ct);
             }
+            catch (OperationCanceledException) { }
+            catch { }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -200,12 +197,21 @@ public partial class RichMediaWorkspaceControl : UserControl
         zoom = _editorZoom;
     }
 
-    public void ApplyCommittedRefresh()
+    public void ApplyCommittedRefresh(string newActivePath, string? password)
     {
-        // StageInPlaceEdit 完成后 MainWindow 会 ReloadActiveSnapshot；此处清空修改标记并在后台重读真实对象（拿到持久化的 AnnotationObjectNumber）
+        _loadCts?.Cancel();
+        _loadCts?.Dispose();
+        _loadCts = new CancellationTokenSource();
+        var ct = _loadCts.Token;
+
+        StopInlinePlayer();
+        _activePath = newActivePath;
+        _password = password;
         _modifiedPages.Clear();
+        _pageBackgrounds.Clear();
+        UpdateStatusBar();
         DirtyStateChanged?.Invoke(false);
-        if (IsLoaded && IsVisible) _ = LoadObjectsAndPagesAsync(CancellationToken.None, true);
+        if (IsLoaded && IsVisible) _ = LoadObjectsAndPagesAsync(ct, true);
     }
 
     public void ResetDraftState()
@@ -229,6 +235,26 @@ public partial class RichMediaWorkspaceControl : UserControl
         _editorZoom = Math.Clamp(_editorZoom * factor, 0.5, 4.0);
         RebuildPageCanvasesVisuals();
         UpdateStatusBar();
+    }
+
+    public void ZoomIn() => StepZoom(1.25);
+
+    public void ZoomOut() => StepZoom(1.0 / 1.25);
+
+    public void ResetZoom()
+    {
+        _editorZoom = 1.0;
+        RebuildPageCanvasesVisuals();
+        UpdateStatusBar();
+    }
+
+    public void ScrollToPage(int pageIndex)
+    {
+        if (_pageContainers.TryGetValue(pageIndex, out var container))
+        {
+            _currentPageIndex = pageIndex;
+            container.BringIntoView();
+        }
     }
 
     // MARK: - 工具栏切换
@@ -294,17 +320,19 @@ public partial class RichMediaWorkspaceControl : UserControl
     {
         PagesStack.Children.Clear();
         _pageCanvases.Clear();
+        _pageContainers.Clear();
         for (int i = 0; i < _pageCount; i++)
         {
+            var pageIdx = i;
             var label = new TextBlock
             {
-                Text = $"第 {i + 1} 页",
+                Text = $"第 {pageIdx + 1} 页",
                 FontSize = 11,
                 Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)),
                 Margin = new Thickness(2, 0, 0, 4)
             };
             var pageCanvas = new Grid();
-            pageCanvas.MouseLeftButtonDown += (s, e) => OnPageCanvasBackgroundClick(e, i);
+            pageCanvas.MouseLeftButtonDown += (s, e) => OnPageCanvasBackgroundClick(e, pageIdx);
             var card = new Border
             {
                 Background = Brushes.White,
@@ -316,7 +344,8 @@ public partial class RichMediaWorkspaceControl : UserControl
             container.Children.Add(label);
             container.Children.Add(card);
             PagesStack.Children.Add(container);
-            _pageCanvases[i] = pageCanvas;
+            _pageCanvases[pageIdx] = pageCanvas;
+            _pageContainers[pageIdx] = container;
         }
         RebuildPageCanvasesVisuals();
     }
@@ -339,11 +368,12 @@ public partial class RichMediaWorkspaceControl : UserControl
         if (!_pageCanvases.TryGetValue(pageIndex, out var canvas)) return;
         if (_pageBackgrounds.TryGetValue(pageIndex, out var bmp))
         {
-            // 底图大小更新为当前画布大小
+            // 底图大小与来源同步更新为当前画布大小
             foreach (var child in canvas.Children)
             {
                 if (child is Image existingImg && Equals(existingImg.Tag, "RMBackground"))
                 {
+                    existingImg.Source = bmp;
                     existingImg.Width = canvas.Width; existingImg.Height = canvas.Height;
                     return;
                 }
@@ -362,6 +392,7 @@ public partial class RichMediaWorkspaceControl : UserControl
 
     private Canvas BuildOverlayCanvas(int pageIndex)
     {
+        StopInlinePlayer();
         var overlay = new Canvas { Width = _pageCanvases[pageIndex].Width, Height = _pageCanvases[pageIndex].Height, Background = Brushes.Transparent, Tag = "RMOverlay" };
         var canvas = _pageCanvases[pageIndex];
         for (int i = canvas.Children.Count - 1; i >= 0; i--)
@@ -526,7 +557,15 @@ public partial class RichMediaWorkspaceControl : UserControl
 
             case RichMediaKind.Button:
             {
-                var color = (Color)ColorConverter.ConvertFromString(obj.FillColorHex);
+                Color color;
+                try
+                {
+                    color = ColorConverter.ConvertFromString(obj.FillColorHex) is Color c ? c : Color.FromRgb(0x25, 0x63, 0xEB);
+                }
+                catch
+                {
+                    color = Color.FromRgb(0x25, 0x63, 0xEB);
+                }
                 return new Border
                 {
                     CornerRadius = new CornerRadius(8),
@@ -614,33 +653,35 @@ public partial class RichMediaWorkspaceControl : UserControl
         }
 
         var isDouble = e.ClickCount >= 2;
-
         var wasSelected = _selected != null && _selected.Id == obj.Id;
         _selected = obj;
 
-        // 开始拖动记录
-        var canvas = FindOverlayCanvas(pageIndex);
-        if (canvas != null)
+        if (!wasSelected)
         {
-            _dragStartMouse = e.GetPosition(canvas);
-            _dragOrigX = obj.X; _dragOrigY = obj.Y;
-            _isDragging = true;
-            wrapper.CaptureMouse();
+            RefreshSelectionVisuals();
         }
-
-        RefreshSelectionVisuals();
         RefreshInspector();
 
         if (isDouble && wasSelected)
         {
             _isDragging = false;
-            Keyboard.ClearFocus();
             ReleaseMouseCaptureIfAny(e);
             HandleDoubleClick(obj, pageIndex);
+            return;
         }
-        else
+
+        Focus();
+
+        // 在选区刷新完成后再对当前 live wrapper 捕获鼠标，确保拖动事件不断开
+        var canvas = FindOverlayCanvas(pageIndex);
+        if (canvas != null)
         {
-            Keyboard.Focus(wrapper);
+            var liveWrapper = FindObjectWrapper(canvas, obj.Id) ?? wrapper;
+            _dragStartMouse = e.GetPosition(canvas);
+            _dragOrigX = obj.X;
+            _dragOrigY = obj.Y;
+            _isDragging = true;
+            liveWrapper.CaptureMouse();
         }
     }
 
@@ -733,17 +774,31 @@ public partial class RichMediaWorkspaceControl : UserControl
         }
     }
 
-    private void PositionObjectWrapper(Canvas overlay, RichMediaObjectInfo obj)
+    private static Grid? FindObjectWrapper(Canvas overlay, string objectId)
     {
         foreach (UIElement el in overlay.Children)
         {
-            if (el is Grid g && g.Tag is string id && id == obj.Id)
+            if (el is Grid g && g.Tag is string id && id == objectId)
+                return g;
+        }
+        return null;
+    }
+
+    private void PositionObjectWrapper(Canvas overlay, RichMediaObjectInfo obj)
+    {
+        var g = FindObjectWrapper(overlay, obj.Id);
+        if (g == null) return;
+        var r = FrameInCanvas(new Rect(obj.X, obj.Y, obj.Width, obj.Height), obj.PageIndex);
+        g.Width = r.Width;
+        g.Height = r.Height;
+        Canvas.SetLeft(g, r.X);
+        Canvas.SetTop(g, r.Y);
+        foreach (UIElement child in g.Children)
+        {
+            if (child is Border h && h.Tag is string handleKey)
             {
-                var r = FrameInCanvas(new Rect(obj.X, obj.Y, obj.Width, obj.Height), obj.PageIndex);
-                g.Width = r.Width; g.Height = r.Height;
-                Canvas.SetLeft(g, r.X);
-                Canvas.SetTop(g, r.Y);
-                break;
+                var pos = HandleAnchor(handleKey, g.Width, g.Height);
+                h.Margin = new Thickness(pos.X - 5, pos.Y - 5, 0, 0);
             }
         }
     }
@@ -772,6 +827,7 @@ public partial class RichMediaWorkspaceControl : UserControl
 
     private void OnPageCanvasBackgroundClick(MouseButtonEventArgs e, int pageIndex)
     {
+        Focus();
         var overlay = FindOverlayCanvas(pageIndex);
         if (overlay == null) return;
         var pos = e.GetPosition(overlay);
@@ -811,7 +867,12 @@ public partial class RichMediaWorkspaceControl : UserControl
                     TargetMediaId = firstMedia?.Id,
                     TargetUrl = "https://example.com"
                 };
-                _objectsByPage[pageIndex].Add(newBtn);
+                if (!_objectsByPage.TryGetValue(pageIndex, out var pageList))
+                {
+                    pageList = new List<RichMediaObjectInfo>();
+                    _objectsByPage[pageIndex] = pageList;
+                }
+                pageList.Add(newBtn);
                 _selected = newBtn;
                 MarkPageDirty(pageIndex);
                 RefreshSelectionVisuals();
@@ -819,8 +880,8 @@ public partial class RichMediaWorkspaceControl : UserControl
 
                 if (RichMediaDialogs.ShowButtonEditor(Window.GetWindow(this), newBtn, _objectsByPage.Values.SelectMany(x => x).ToList(), _pageCount, out var edited))
                 {
-                    _objectsByPage[pageIndex].RemoveAll(x => x.Id == edited.Id);
-                    _objectsByPage[pageIndex].Add(edited);
+                    pageList.RemoveAll(x => x.Id == edited.Id);
+                    pageList.Add(edited);
                     _selected = edited;
                     MarkPageDirty(pageIndex);
                     RefreshSelectionVisuals();
@@ -958,16 +1019,24 @@ public partial class RichMediaWorkspaceControl : UserControl
             var idx = kv.Value.FindIndex(o => o.Id == updated.Id);
             if (idx >= 0)
             {
-                kv.Value[idx] = updated.Clone();
+                var clone = updated.Clone();
                 if (kv.Key != updated.PageIndex)
                 {
                     kv.Value.RemoveAt(idx);
-                    if (!_objectsByPage.ContainsKey(updated.PageIndex)) _objectsByPage[updated.PageIndex] = new List<RichMediaObjectInfo>();
-                    _objectsByPage[updated.PageIndex].Add(updated.Clone());
+                    if (!_objectsByPage.TryGetValue(updated.PageIndex, out var destList))
+                    {
+                        destList = new List<RichMediaObjectInfo>();
+                        _objectsByPage[updated.PageIndex] = destList;
+                    }
+                    destList.Add(clone);
+                    MarkPageDirty(updated.PageIndex);
                 }
-                _selected = updated;
+                else
+                {
+                    kv.Value[idx] = clone;
+                }
+                _selected = clone;
                 MarkPageDirty(kv.Key);
-                if (kv.Key != updated.PageIndex) MarkPageDirty(updated.PageIndex);
                 return;
             }
         }
@@ -989,7 +1058,16 @@ public partial class RichMediaWorkspaceControl : UserControl
             menu.Items.Add(viewItem);
         }
         var editItem = new MenuItem { Header = "编辑属性…" };
-        editItem.Click += (_, _) => { if (obj.Kind == RichMediaKind.Button) EditButtonDialog(obj); else RichMediaDialogs.EditMediaObject(Window.GetWindow(this), obj, _pageCount, ReplaceDraftObject); };
+        editItem.Click += (_, _) =>
+        {
+            if (obj.Kind == RichMediaKind.Button) EditButtonDialog(obj);
+            else RichMediaDialogs.EditMediaObject(Window.GetWindow(this), obj, _pageCount, updated =>
+            {
+                ReplaceDraftObject(updated);
+                RefreshSelectionVisuals();
+                RefreshInspector();
+            });
+        };
         menu.Items.Add(editItem);
 
         var centerItem = new MenuItem { Header = "移至本页中央" };
@@ -1038,7 +1116,11 @@ public partial class RichMediaWorkspaceControl : UserControl
         StopInlinePlayer();
 
         var overlay = FindOverlayCanvas(obj.PageIndex);
-        if (overlay == null) return;
+        if (overlay == null)
+        {
+            PdfRichMediaService.CleanupPlaybackTempFile(mediaPath);
+            return;
+        }
         var r = FrameInCanvas(new Rect(obj.X, obj.Y, obj.Width, obj.Height), obj.PageIndex);
 
         if (obj.Kind == RichMediaKind.Sound)
@@ -1052,21 +1134,34 @@ public partial class RichMediaWorkspaceControl : UserControl
             r.Height = Math.Max(r.Height, 180);
         }
 
+        var playerW = Math.Min(r.Width, Math.Max(80, overlay.Width));
+        var playerH = Math.Min(r.Height, Math.Max(60, overlay.Height));
+        var left = Math.Clamp(r.X, 0, Math.Max(0, overlay.Width - playerW));
+        var top = Math.Clamp(r.Y, 0, Math.Max(0, overlay.Height - playerH));
+
         var host = new Grid
         {
-            Width = r.Width,
-            Height = r.Height,
+            Width = playerW,
+            Height = playerH,
             Background = Brushes.Black
         };
+        host.MouseLeftButtonDown += (_, e) => e.Handled = true;
         Panel.SetZIndex(host, 90);
-        Canvas.SetLeft(host, Math.Max(0, r.X));
-        Canvas.SetTop(host, Math.Max(0, r.Y));
+        Canvas.SetLeft(host, left);
+        Canvas.SetTop(host, top);
 
         var media = new MediaElement
         {
             LoadedBehavior = MediaState.Manual,
             UnloadedBehavior = MediaState.Close,
             Stretch = Stretch.Uniform
+        };
+        media.MediaFailed += (_, e) =>
+        {
+            var msg = e.ErrorException?.Message ?? "当前系统不支持此媒体格式的解码";
+            BannerText.Text = $"内嵌预览失败：{msg}";
+            StopInlinePlayer();
+            MessageBox.Show(Window.GetWindow(this), $"内嵌预览播放失败：\n{msg}\n\n退出富媒体模式后，可在阅读视图点击播放并使用「外部播放器打开」。", "富媒体预览", MessageBoxButton.OK, MessageBoxImage.Warning);
         };
         media.Source = new Uri(mediaPath, UriKind.Absolute);
         host.Children.Add(media);
@@ -1090,6 +1185,7 @@ public partial class RichMediaWorkspaceControl : UserControl
         _inlinePlayer = media;
         _inlinePlayerHost = host;
         _inlinePlayerObjectId = obj.Id;
+        _inlineTempPath = mediaPath;
         media.Play();
     }
 
@@ -1097,7 +1193,7 @@ public partial class RichMediaWorkspaceControl : UserControl
     {
         if (_inlinePlayer != null)
         {
-            try { _inlinePlayer.Stop(); _inlinePlayer.Close(); } catch { }
+            try { _inlinePlayer.Stop(); _inlinePlayer.Close(); _inlinePlayer.Source = null; } catch { }
             _inlinePlayer = null;
         }
         if (_inlinePlayerHost != null && _inlinePlayerHost.Parent is Panel p)
@@ -1106,6 +1202,9 @@ public partial class RichMediaWorkspaceControl : UserControl
         }
         _inlinePlayerHost = null;
         _inlinePlayerObjectId = null;
+        var tmp = _inlineTempPath;
+        _inlineTempPath = null;
+        PdfRichMediaService.CleanupPlaybackTempFile(tmp);
     }
 
     // MARK: - Inspector 与键盘快捷键
@@ -1220,7 +1319,7 @@ public partial class RichMediaWorkspaceControl : UserControl
 
     private void OnControlPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        var inInput = Keyboard.FocusedElement is TextBox or ComboBox;
+        var inInput = Keyboard.FocusedElement is TextBoxBase or ComboBox;
         if (e.Key == Key.Escape)
         {
             StopInlinePlayer();
@@ -1246,7 +1345,7 @@ public partial class RichMediaWorkspaceControl : UserControl
         if (!HasUnappliedChanges) return;
         StopInlinePlayer();
         var draft = BuildDraftForApply();
-        ApplyRequested?.Invoke(draft);
+        ApplyRequested?.Invoke(draft, false);
     }
 
     public RichMediaPageDraft BuildDraftForApply()
@@ -1271,16 +1370,14 @@ public partial class RichMediaWorkspaceControl : UserControl
 
     private void OnExitClick(object sender, RoutedEventArgs e)
     {
+        StopInlinePlayer();
         if (HasUnappliedChanges)
         {
-            // 先自动应用再退出，避免用户丢修改
-            StopInlinePlayer();
+            // 先异步应用，仅在写入成功后由主窗口退出富媒体模式，避免竞态与丢修改
             var draft = BuildDraftForApply();
-            ApplyRequested?.Invoke(draft);
-            ExitRequested?.Invoke();
+            ApplyRequested?.Invoke(draft, true);
             return;
         }
-        StopInlinePlayer();
         ExitRequested?.Invoke();
     }
 }

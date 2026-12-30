@@ -11,6 +11,7 @@
 - **添加 3D**：嵌入标准 U3D / PRC 三维模型为 `/Subtype /3D` 批注 + `/3DD` 模型流 + `/3DA` 激活字典，生成 2D 海报外观流，支持在 GerbeePDF 中管理（移动/缩放/删除/提取模型到本地）；在 Adobe Acrobat / 福昕等阅读器中可直接交互旋转查看 3D 模型。
 - **添加按钮（Pushbutton）**：写入标准 `/Widget` + `/FT /Btn` + `/Ff 65536` 按钮批注并注册到 `AcroForm`；按钮中文文案用 **矢量字形轮廓路径** 写入 `/AP` 外观流（不依赖任何字体资源，在任意阅读器中文都不变方框）。按钮可配置 **播放/暂停/停止指定富媒体、打开网页链接、跳转到指定页、打开绑定附件** 等动作，支持自定义文字与填充颜色；在 GerbeePDF 中单击按钮即可执行对应动作。
 - **对象选择与无损增量写回**：「选择对象」工具下点击对象可点选、拖动移动、8 向手柄缩放（或属性栏精确输入宽高），支持 `Delete` 键或右键菜单删除、双击编辑详细属性；编辑态画布只绘制页面内容（不画批注层），拖动时无残影。点击「应用修改」或 `⌘S`/`Ctrl+S` 时一次性通过 **标准 PDF 增量更新（Incremental Update）** 写回：原文件字节、书签大纲（Outlines）、原有批注与普通表单字段、元数据 **100% 保留**；写入器兼容 classic xref、xref stream 与 `/ObjStm` 对象流，输出经 `qpdf --check` 与 PDFKit / PDFsharp 双重验证。移动/缩放已嵌入媒体时直接复用原内嵌流，绝不重复追加膨胀文件。
+- **第十三轮发版前全量审计加固（双端）**：修复 macOS 视频封面 `/AP /N` `bytesPerRow` 失败、阅读态按钮不可点击与浮层定时停播隔离、原地压缩保留原文件误删原档及更新器续体泄露与安全校验；修复 Windows 富媒体按钮编辑器逻辑父级冲突、点画布/拖拽/背景渲染第 0 页与阅读态点击穿透、PDFium 无锁/单句柄渲染、增量写入 `/ID` 十六进制与间接 `/Names`/`/Fields` 保护、按钮链接/外部打开协议与扩展名白名单校验等 50+ 项双端缺陷。
 - **版本同步**：统一版本号升至 `1.5.0`（Build 22）。
 
 ### English (`[Dual-Platform]` · New Feature: Rich Media Editing Mode — 3D / Buttons / Sound / Video)
@@ -21,6 +22,7 @@
 - **Add 3D**: Embed U3D / PRC models into `/3D` annotations (`/3DD` stream + `/3DA` activation dictionary) with a 2D poster `/AP` stream. Interactive playback in Acrobat/Foxit and model export management inside GerbeePDF.
 - **Add Button (Pushbutton)**: Create standard pushbutton widgets (`/FT /Btn`, `/Ff 65536`, registered in `AcroForm`) with vector-outlined button captions (Chinese text renders identically in every viewer without font dependencies). Configurable actions include **Play / Pause / Stop a rich media object, Open URL, Go to Page, and Open Attachment**, plus custom caption and fill color.
 - **Object selection & lossless incremental save**: Drag to move, 8-handle resize, Delete key or context menu to remove, and double-click to edit properties. The edit canvas renders page content without annotation overlays to prevent ghosting while dragging. Applying changes (or `Ctrl+S` / `⌘S`) writes via standard **PDF Incremental Update**, preserving **100% of original bytes, bookmarks, annotations, form fields, and metadata**. Supports classic xref, xref streams, and `/ObjStm` compressed object streams, and reuses existing embedded streams when moving/resizing so media is never duplicated.
+- **Pre-release Round 13 dual-platform audit hardening**: fixed 50+ verified issues across both platforms, including macOS video poster `/AP /N` `bytesPerRow`, clickable reader buttons & overlay timer isolation, in-place compression `keptOriginal` safety, updater cancellation/URL/TeamIdentifier checks; Windows button editor crash, canvas click/drag/background rendering & reader click-through, single-handle locked PDFium rendering, binary hex `/ID` & indirect `/Names`/`/Fields` preservation, and strict URL scheme & media extension allowlists.
 - **Version alignment**: bumped unified version to `1.5.0` (Build 22).
 
 ## v1.4.2 — 2026-12-30

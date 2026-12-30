@@ -246,4 +246,84 @@ extension SizeTargetTests {
             XCTAssertTrue(p.string?.contains("UniquePageToken\(i + 100)") ?? false, "第 \(i + 1) 页文本层串页或丢失")
         }
     }
+
+    // MARK: - 回归测试：原地压缩（inputURL == outputURL）触发 keptOriginal 不删原文件、maxDPI 钳位、strictBelow + preferQuality
+
+    func testInPlaceCompressionPreservesOriginalWhenKeptOriginalTriggers() throws {
+        let src = tmp.appendingPathComponent("tiny-inplace.pdf")
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let ctx = try XCTUnwrap(CGContext(src as CFURL, mediaBox: &box, nil))
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(box)
+        let attr = NSAttributedString(string: "In-place keep original test", attributes: [.font: NSFont.systemFont(ofSize: 20)])
+        ctx.textPosition = CGPoint(x: 40, y: 400)
+        CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+        ctx.endPDFPage()
+        ctx.closePDF()
+
+        let originalData = try Data(contentsOf: src)
+        XCTAssertGreaterThan(originalData.count, 500)
+
+        // 1) SizeTargetSolver 原地压缩触发 keptOriginal：原文件必须完好无损
+        let r1 = try SizeTargetSolver.solve(
+            inputURL: src, outputURL: src,
+            options: .init(targetBytes: 512, tolerancePercent: 2.0, strictBelow: true)
+        )
+        XCTAssertTrue(r1.keptOriginal)
+        XCTAssertFalse(r1.reached)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: src.path), "原地压缩触发 keptOriginal 不应删除原文件")
+        XCTAssertEqual(try Data(contentsOf: src), originalData, "原地压缩触发 keptOriginal 后原文件内容应完全一致")
+
+        // 2) PDFCompressor 原地压缩触发 keptOriginal：原文件完好且 reachedTarget 按 originalBytes <= targetBytes 判定
+        let r2 = try PDFCompressor.compress(.init(inputURL: src, outputURL: src, preset: .balanced, targetBytes: 512))
+        XCTAssertFalse(r2.reachedTarget, "原文件大于目标体积时 keptOriginal 的 reachedTarget 应为 false")
+        XCTAssertEqual(try Data(contentsOf: src), originalData)
+
+        let r3 = try PDFCompressor.compress(.init(inputURL: src, outputURL: src, preset: .balanced, targetBytes: Int64(originalData.count + 10_000)))
+        XCTAssertTrue(r3.reachedTarget, "原文件已小于等于目标体积时 keptOriginal 的 reachedTarget 应为 true")
+        XCTAssertEqual(try Data(contentsOf: src), originalData)
+    }
+
+    func testOptionsMaxDPIClampsAgainstClampedMinDPI() {
+        let opts = SizeTargetSolver.Options(targetBytes: 100_000, minDPI: 10, maxDPI: 20)
+        XCTAssertEqual(opts.minDPI, 36)
+        XCTAssertEqual(opts.maxDPI, 36, "maxDPI 必须相对于钳位后的 self.minDPI (36) 取最大值")
+    }
+
+    func testStrictBelowWithPreferQualityAndMidSolveCancellation() throws {
+        let src = tmp.appendingPathComponent("strict-pq.pdf")
+        try Self.makeNoisyPDF(src, pages: 2, side: 800)
+        let orig = (try FileManager.default.attributesOfItem(atPath: src.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let target = Int64(Double(orig) * 0.65)
+        let out = tmp.appendingPathComponent("strict-pq-out.pdf")
+        let r = try SizeTargetSolver.solve(
+            inputURL: src, outputURL: out,
+            options: .init(targetBytes: target, tolerancePercent: 2.0, strictBelow: true, preferQuality: true)
+        )
+        XCTAssertTrue(r.reached, "strictBelow + preferQuality 应达成 <= target：\(r.finalBytes) vs \(target)")
+        XCTAssertLessThanOrEqual(r.finalBytes, target)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: out.path))
+
+        // 中途取消（在第 2 次进度回调后触发取消）
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            var cancelled: Bool {
+                get { lock.lock(); defer { lock.unlock() }; return value }
+                set { lock.lock(); value = newValue; lock.unlock() }
+            }
+        }
+        let flag = Flag()
+        let cancelOut = tmp.appendingPathComponent("strict-cancel.pdf")
+        XCTAssertThrowsError(try SizeTargetSolver.solve(
+            inputURL: src, outputURL: cancelOut,
+            options: .init(targetBytes: target, strictBelow: true, isCancelled: { flag.cancelled }),
+            progress: { p in if p > 0.05 { flag.cancelled = true } }
+        )) { err in
+            guard case PDFEngineError.cancelled = err else {
+                return XCTFail("中途取消应抛出 PDFEngineError.cancelled，实际：\(err)")
+            }
+        }
+    }
 }

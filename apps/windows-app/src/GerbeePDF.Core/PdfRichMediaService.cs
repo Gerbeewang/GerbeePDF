@@ -19,6 +19,64 @@ public static class PdfRichMediaService
 {
     public const long MaxEmbeddedFileBytes = 512L * 1024 * 1024;
 
+    private static readonly HashSet<string> SafeMediaExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi", ".mpg", ".mpeg",
+        ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".aiff",
+        ".u3d", ".prc"
+    };
+
+    /// <summary>校验外部 URL 仅允许 http / https / mailto 协议，并输出标准 ASCII 编码 URL。</summary>
+    public static bool IsSafeExternalUrl(string? raw, out string normalized)
+    {
+        normalized = string.Empty;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        var trimmed = raw.Trim();
+        if (trimmed.Any(char.IsControl)) return false;
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)) return false;
+        var scheme = uri.Scheme.ToLowerInvariant();
+        if (scheme is not ("http" or "https" or "mailto")) return false;
+        if (scheme is "http" or "https" && string.IsNullOrWhiteSpace(uri.Host)) return false;
+        if (scheme is "http" or "https" && uri.Host.Any(c => c > 127))
+        {
+            var idn = new IdnMapping();
+            var ub = new UriBuilder(uri) { Host = idn.GetAscii(uri.IdnHost) };
+            normalized = ub.Uri.AbsoluteUri;
+        }
+        else
+        {
+            normalized = uri.AbsoluteUri;
+        }
+        return true;
+    }
+
+    /// <summary>校验媒体扩展名是否在安全白名单内，防止落地执行 .exe/.bat/.cmd/.ps1 等危险扩展名。</summary>
+    public static bool IsSafeMediaExtension(string? ext)
+    {
+        if (string.IsNullOrWhiteSpace(ext)) return false;
+        var normalized = ext.Trim();
+        if (!normalized.StartsWith('.')) normalized = "." + normalized;
+        return SafeMediaExtensions.Contains(normalized);
+    }
+
+    /// <summary>仅清理位于临时播放目录 GerbeeRichMediaPlay 内的落地媒体文件。</summary>
+    public static void CleanupPlaybackTempFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        try
+        {
+            var tmpRoot = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "GerbeeRichMediaPlay"))
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var full = Path.GetFullPath(path);
+            if (!full.StartsWith(tmpRoot, StringComparison.OrdinalIgnoreCase)) return;
+            if (File.Exists(full)) File.Delete(full);
+        }
+        catch
+        {
+            // 文件可能仍被播放器占用，静默忽略
+        }
+    }
+
     public static bool IsSupportedVideoFile(string path)
     {
         var ext = Path.GetExtension(path).ToLowerInvariant();
@@ -126,28 +184,78 @@ public static class PdfRichMediaService
 
         public static PageGeom FromPage(PdfIncrementalUpdater updater, PdfIndirectRef pageRef)
         {
-            var mediaBox = updater.InheritedPageValue(pageRef, "MediaBox")?.AsArray
-                ?? updater.InheritedPageValue(pageRef, "CropBox")?.AsArray;
-            double minX = 0, minY = 0, w = 612, h = 792;
-            if (mediaBox != null && mediaBox.Count == 4)
+            static (double MinX, double MinY, double MaxX, double MaxY)? ParseBox(List<PdfVal>? arr, PdfIncrementalUpdater up)
             {
-                var vals = mediaBox.Select(ToDouble).ToArray();
-                minX = Math.Min(vals[0], vals[2]); minY = Math.Min(vals[1], vals[3]);
-                w = Math.Abs(vals[2] - vals[0]); h = Math.Abs(vals[3] - vals[1]);
+                if (arr == null || arr.Count != 4) return null;
+                var vals = arr.Select(v => ToDouble(v.Kind == PdfVal.ValKind.Ref ? (up.ResolvedObject(v.RefValue.Number) ?? v) : v)).ToArray();
+                return (Math.Min(vals[0], vals[2]), Math.Min(vals[1], vals[3]), Math.Max(vals[0], vals[2]), Math.Max(vals[1], vals[3]));
             }
-            var rotVal = updater.InheritedPageValue(pageRef, "Rotate")?.AsInt ?? 0;
+
+            var mb = ParseBox(updater.ResolvedArray(updater.InheritedPageValue(pageRef, "MediaBox")), updater);
+            var cb = ParseBox(updater.ResolvedArray(updater.InheritedPageValue(pageRef, "CropBox")), updater);
+            double minX = 0, minY = 0, w = 612, h = 792;
+            if (mb.HasValue && cb.HasValue)
+            {
+                var ix0 = Math.Max(mb.Value.MinX, cb.Value.MinX);
+                var iy0 = Math.Max(mb.Value.MinY, cb.Value.MinY);
+                var ix1 = Math.Min(mb.Value.MaxX, cb.Value.MaxX);
+                var iy1 = Math.Min(mb.Value.MaxY, cb.Value.MaxY);
+                if (ix1 > ix0 && iy1 > iy0)
+                {
+                    minX = ix0; minY = iy0; w = ix1 - ix0; h = iy1 - iy0;
+                }
+                else
+                {
+                    minX = mb.Value.MinX; minY = mb.Value.MinY; w = mb.Value.MaxX - mb.Value.MinX; h = mb.Value.MaxY - mb.Value.MinY;
+                }
+            }
+            else if (cb.HasValue)
+            {
+                minX = cb.Value.MinX; minY = cb.Value.MinY; w = cb.Value.MaxX - cb.Value.MinX; h = cb.Value.MaxY - cb.Value.MinY;
+            }
+            else if (mb.HasValue)
+            {
+                minX = mb.Value.MinX; minY = mb.Value.MinY; w = mb.Value.MaxX - mb.Value.MinX; h = mb.Value.MaxY - mb.Value.MinY;
+            }
+
+            var rotObj = updater.InheritedPageValue(pageRef, "Rotate");
+            if (rotObj?.Kind == PdfVal.ValKind.Ref) rotObj = updater.ResolvedObject(rotObj.RefValue.Number);
+            var rotVal = rotObj?.AsInt ?? 0;
             var rot = (((int)rotVal % 360) + 360) % 360;
             rot = (rot / 90) * 90;
-            return new PageGeom(minX, minY, w, h, rot);
+            return new PageGeom(minX, minY, Math.Max(1, w), Math.Max(1, h), rot);
         }
 
         private static double ToDouble(PdfVal v) => v.AsInt.HasValue ? v.AsInt.Value : (v.Kind == PdfVal.ValKind.Real ? v.RealValue : 0);
+    }
+
+    private static string DecryptToTempPdf(string inputPath, string? password)
+    {
+        using var src = PdfDocumentOperations.OpenPdfSharp(inputPath, PdfSharp.Pdf.IO.PdfDocumentOpenMode.Import, password ?? string.Empty);
+        using var decrypted = new PdfSharp.Pdf.PdfDocument();
+        for (int i = 0; i < src.PageCount; i++)
+        {
+            decrypted.AddPage(src.Pages[i]);
+        }
+        if (!string.IsNullOrEmpty(src.Info.Title)) decrypted.Info.Title = src.Info.Title;
+        if (!string.IsNullOrEmpty(src.Info.Author)) decrypted.Info.Author = src.Info.Author;
+        if (!string.IsNullOrEmpty(src.Info.Subject)) decrypted.Info.Subject = src.Info.Subject;
+        if (!string.IsNullOrEmpty(src.Info.Keywords)) decrypted.Info.Keywords = src.Info.Keywords;
+        var tempPath = Path.Combine(Path.GetTempPath(), $"gerbee-rm-dec-{Guid.NewGuid():N}.pdf");
+        PdfDocumentOperations.SaveAtomically(decrypted, tempPath);
+        return tempPath;
     }
 
     // MARK: - 读取富媒体对象
 
     public static List<RichMediaObjectInfo> ListObjects(string pdfPath, string? password = null)
     {
+        if (PdfRenderService.CheckEncryptionStatus(pdfPath).IsEncrypted)
+        {
+            var tmpDec = DecryptToTempPdf(pdfPath, password);
+            try { return ListObjects(File.ReadAllBytes(tmpDec)); }
+            finally { try { File.Delete(tmpDec); } catch { } }
+        }
         var data = File.ReadAllBytes(pdfPath);
         return ListObjects(data);
     }
@@ -163,7 +271,7 @@ public static class PdfRichMediaService
             var geom = PageGeom.FromPage(updater, pageRefs[pIdx]);
             foreach (var (num, dict) in CollectRawAnnotDicts(updater, pageRefs[pIdx]))
             {
-                if (TryParseObject(dict, num > 0 ? num : null, pIdx, geom, updater, out var info) && info != null)
+                if (TryParseObject(dict, num > 0 ? num : null, pIdx, geom, updater, pageRefs, out var info) && info != null)
                 {
                     result.Add(info);
                 }
@@ -205,17 +313,21 @@ public static class PdfRichMediaService
     }
 
     private static bool TryParseObject(Dictionary<string, PdfVal> dict, int? annotNum, int pageIndex, PageGeom geom,
-        PdfIncrementalUpdater updater, out RichMediaObjectInfo? info)
+        PdfIncrementalUpdater updater, List<PdfIndirectRef> pageRefs, out RichMediaObjectInfo? info)
     {
         info = null;
         var subtype = dict.GetValueOrDefault("Subtype")?.AsName ?? "";
         if (!new[] { "Screen", "RichMedia", "3D", "Sound", "Movie", "Widget", "FileAttachment" }.Contains(subtype)) return false;
 
-        var rectArr = dict.GetValueOrDefault("Rect")?.AsArray;
+        var rectArr = updater.ResolvedArray(dict.GetValueOrDefault("Rect"));
         double rx = 0, ry = 0, rw = 100, rh = 60;
         if (rectArr != null && rectArr.Count == 4)
         {
-            var ns = rectArr.Select(v => v.AsInt.HasValue ? (double)v.AsInt.Value : v.RealValue).ToArray();
+            var ns = rectArr.Select(v =>
+            {
+                var rv = v.Kind == PdfVal.ValKind.Ref ? (updater.ResolvedObject(v.RefValue.Number) ?? v) : v;
+                return rv.AsInt.HasValue ? (double)rv.AsInt.Value : rv.RealValue;
+            }).ToArray();
             var (dx, dy, dw, dh) = geom.PdfToDisplay(Math.Min(ns[0], ns[2]), Math.Min(ns[1], ns[3]), Math.Max(ns[0], ns[2]), Math.Max(ns[1], ns[3]));
             rx = dx; ry = dy; rw = dw; rh = dh;
         }
@@ -262,7 +374,7 @@ public static class PdfRichMediaService
                 var ff = dict.GetValueOrDefault("Ff")?.AsInt ?? 0;
                 if ((ff & 65536) == 0) { info = null; return false; }
             }
-            FillButtonAction(info, dict, updater);
+            FillButtonAction(info, dict, updater, pageRefs);
             if (customKind != "button" && dict.GetValueOrDefault("GerbeeButton")?.AsBool != true && info.ButtonAction == RichMediaButtonAction.None && dict.ContainsKey("V"))
             {
                 info = null;
@@ -300,7 +412,8 @@ public static class PdfRichMediaService
             var sd = sNum.HasValue ? updater.Object(sNum.Value)?.AsDict : null;
             info.SoundSampleRate = sd?.GetValueOrDefault("R")?.AsInt is long sr ? (int)sr : 44100;
             info.SoundChannels = sd?.GetValueOrDefault("C")?.AsInt is long ch ? (int)ch : 1;
-            info.SoundBitsPerSample = sd?.GetValueOrDefault("B")?.AsInt is long b ? (int)b : 16;
+            info.SoundBitsPerSample = sd?.GetValueOrDefault("B")?.AsInt is long b ? (int)b : 8;
+            info.SoundEncoding = sd?.GetValueOrDefault("E")?.AsName ?? "Raw";
             info.MimeType = "audio/wav";
             info.FileName = "sound.wav";
             info.Title = string.IsNullOrEmpty(rawT) ? "声音" : rawT;
@@ -346,7 +459,7 @@ public static class PdfRichMediaService
         return false;
     }
 
-    private static void FillButtonAction(RichMediaObjectInfo info, Dictionary<string, PdfVal> dict, PdfIncrementalUpdater updater)
+    private static void FillButtonAction(RichMediaObjectInfo info, Dictionary<string, PdfVal> dict, PdfIncrementalUpdater updater, List<PdfIndirectRef> pageRefs)
     {
         info.TargetMediaId = dict.GetValueOrDefault("GerbeeTargetMedia")?.AsString;
         info.TargetUrl = dict.GetValueOrDefault("GerbeeTargetURL")?.AsString ?? "";
@@ -370,6 +483,13 @@ public static class PdfRichMediaService
                 break;
             case "GoTo":
                 info.ButtonAction = RichMediaButtonAction.GoToPage;
+                if (updater.ResolvedArray(a.GetValueOrDefault("D")) is { Count: > 0 } destArr &&
+                    destArr[0].Kind == PdfVal.ValKind.Ref)
+                {
+                    var targetPageNum = destArr[0].RefValue.Number;
+                    var idx = pageRefs.FindIndex(pr => pr.Number == targetPageNum);
+                    if (idx >= 0) info.TargetPageIndex = idx;
+                }
                 break;
             case "Rendition":
             {
@@ -547,14 +667,13 @@ public static class PdfRichMediaService
     {
         var workingInput = inputPath;
         string? tempDecrypted = null;
+        string? tmpOut = null;
         try
         {
-            // 若源文件有密码保护，PDFsharp Modify 模式写出一个无密码副本再做增量更新（避免加密对象与新增对象加密状态冲突）
-            if (password != null && HasPasswordProtection(inputPath, password))
+            // 若源文件实际已加密（含仅所有者密码保护），先逐页复制到全新无密码 PDF 剥离 /Encrypt 再做增量更新
+            if (PdfRenderService.CheckEncryptionStatus(inputPath).IsEncrypted)
             {
-                tempDecrypted = Path.Combine(Path.GetTempPath(), $"gerbee-rm-dec-{Guid.NewGuid():N}.pdf");
-                using var doc = PdfDocumentOperations.OpenPdfSharp(inputPath, PdfSharp.Pdf.IO.PdfDocumentOpenMode.Modify, password);
-                PdfDocumentOperations.SaveAtomically(doc, tempDecrypted);
+                tempDecrypted = DecryptToTempPdf(inputPath, password);
                 workingInput = tempDecrypted;
             }
 
@@ -566,6 +685,7 @@ public static class PdfRichMediaService
             var idToRef = new Dictionary<string, PdfIndirectRef>(StringComparer.Ordinal);
             var pendingSelfActions = new List<(int AnnotNum, int ActionNum)>();
             var pendingButtons = new List<(int AnnotNum, RichMediaObjectInfo Obj)>();
+            var removedFileNames = new HashSet<string>(StringComparer.Ordinal);
 
             var targetPages = draft.ModifiedPageIndices.Where(p => p >= 0 && p < pageCount).OrderBy(x => x).ToList();
             foreach (var pIdx in targetPages)
@@ -583,9 +703,13 @@ public static class PdfRichMediaService
                 foreach (var (num, dict) in rawAnnots)
                 {
                     if (num <= 0 || !IsRichManagedAnnotation(dict)) continue;
-                    var nm = dict.GetValueOrDefault("NM")?.AsString ?? "";
+                    var nm = dict.GetValueOrDefault("NM")?.AsString ?? $"annot-{num}";
                     if (!targetIds.Contains(nm))
                     {
+                        if (TryGetAnnotationEmbeddedFileName(dict, updater) is { } removedFn && !string.IsNullOrWhiteSpace(removedFn))
+                        {
+                            removedFileNames.Add(removedFn);
+                        }
                         removeRefs.Add(new PdfIndirectRef(num, 0));
                         if (dict.GetValueOrDefault("Subtype")?.AsName == "Widget") removedWidgetRefs.Add(new PdfIndirectRef(num, 0));
                         updater.SetObject(num, PdfVal.Null);
@@ -629,9 +753,29 @@ public static class PdfRichMediaService
                 if (targetPages.Contains(p)) continue;
                 foreach (var (num, dict) in CollectRawAnnotDicts(updater, pageRefs[p]))
                 {
-                    if (num > 0 && dict.GetValueOrDefault("NM")?.AsString is { } nm && !idToRef.ContainsKey(nm))
-                        idToRef[nm] = new PdfIndirectRef(num, 0);
+                    if (num > 0)
+                    {
+                        var nm = dict.GetValueOrDefault("NM")?.AsString ?? $"annot-{num}";
+                        if (!idToRef.ContainsKey(nm)) idToRef[nm] = new PdfIndirectRef(num, 0);
+                    }
                 }
+            }
+
+            // 清理已删除媒体在 Catalog /Names -> /EmbeddedFiles 中不再被引用的条目
+            if (removedFileNames.Count > 0)
+            {
+                var stillReferenced = new HashSet<string>(StringComparer.Ordinal);
+                for (int p = 0; p < pageRefs.Count; p++)
+                {
+                    foreach (var (_, dict) in CollectRawAnnotDicts(updater, pageRefs[p]))
+                    {
+                        if (TryGetAnnotationEmbeddedFileName(dict, updater) is { } activeFn && !string.IsNullOrWhiteSpace(activeFn))
+                        {
+                            stillReferenced.Add(activeFn);
+                        }
+                    }
+                }
+                PruneUnreferencedEmbeddedFiles(updater, removedFileNames, stillReferenced);
             }
 
             foreach (var (annNum, actionNum) in pendingSelfActions)
@@ -648,39 +792,34 @@ public static class PdfRichMediaService
                 updater.SetObject(btnNum, PdfVal.Dict(d));
             }
 
-            var tmpOut = outputPath + ".tmp-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".pdf";
-            updater.WriteIncremental(tmpOut, "1.7");
-            // 校验可被 PDFsharp 或基本结构解析（无需 PDFium）
-            _ = new PdfIncrementalUpdater(File.ReadAllBytes(tmpOut)).PageReferences();
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
+            var outDir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+            if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
+            tmpOut = outputPath + ".tmp-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".pdf";
+            var writtenBytes = updater.WriteIncremental(tmpOut, "1.7");
+            // 校验内存字节可被解析（无需二次从磁盘回读）
+            _ = new PdfIncrementalUpdater(writtenBytes).PageReferences();
             File.Move(tmpOut, outputPath, overwrite: true);
+            tmpOut = null;
 
-            return ListObjects(File.ReadAllBytes(outputPath));
+            return ListObjects(writtenBytes);
         }
         finally
         {
+            if (tmpOut != null && File.Exists(tmpOut)) { try { File.Delete(tmpOut); } catch { } }
             if (tempDecrypted != null) { try { File.Delete(tempDecrypted); } catch { } }
         }
     }
 
-    private static bool HasPasswordProtection(string path, string password)
+    private static string? TryGetAnnotationEmbeddedFileName(Dictionary<string, PdfVal> dict, PdfIncrementalUpdater updater)
     {
-        try
-        {
-            using var doc = PdfDocumentOperations.OpenPdfSharp(path, PdfSharp.Pdf.IO.PdfDocumentOpenMode.Import, password);
-            return true;
-        }
-        catch (PdfPasswordRequiredException) { throw; }
-        catch (PdfWrongPasswordException) { throw; }
-        catch (PdfSharp.Pdf.IO.PdfReaderException)
-        {
-            // 若实际未加密不会走到这里；若是权限密码错误则透传
-            throw;
-        }
-        catch
-        {
-            return false;
-        }
+        if (dict.GetValueOrDefault("GerbeeFileName")?.AsString is { } gfn && !string.IsNullOrWhiteSpace(gfn))
+            return gfn;
+        if (TryExtractMediaInfo(dict, updater, out _, out var fn, out _, out _) && !string.IsNullOrWhiteSpace(fn))
+            return fn;
+        var fs = updater.ResolvedDict(dict.GetValueOrDefault("FS"));
+        if (fs != null)
+            return fs.GetValueOrDefault("UF")?.AsString ?? fs.GetValueOrDefault("F")?.AsString;
+        return null;
     }
 
     private static bool IsRichManagedAnnotation(Dictionary<string, PdfVal> dict)
@@ -692,46 +831,93 @@ public static class PdfRichMediaService
 
     private static void RemoveFromAcroFormFields(PdfIncrementalUpdater updater, PdfIndirectRef widgetRef)
     {
-        var cat = updater.Object(updater.RootRef.Number)?.AsDict;
-        if (cat == null) return;
-        if (cat.GetValueOrDefault("AcroForm") is { Kind: PdfVal.ValKind.Ref } ar)
+        var rawCat = updater.ResolvedObject(updater.RootRef.Number)?.AsDict;
+        if (rawCat == null) return;
+        var afVal = rawCat.GetValueOrDefault("AcroForm");
+        if (afVal == null) return;
+        var afDictRaw = updater.ResolvedDict(afVal);
+        if (afDictRaw == null) return;
+
+        var fieldsVal = afDictRaw.GetValueOrDefault("Fields");
+        var resolvedFields = updater.ResolvedArray(fieldsVal);
+        if (resolvedFields == null) return;
+        var filtered = resolvedFields.Where(f => f.Kind != PdfVal.ValKind.Ref || f.RefValue.Number != widgetRef.Number).ToList();
+
+        if (fieldsVal is { Kind: PdfVal.ValKind.Ref } fieldsRef)
         {
-            if (updater.Object(ar.RefValue.Number)?.AsDict is { } af)
-            {
-                var fields = updater.ResolvedArray(af.GetValueOrDefault("Fields"))?.Where(f => f.Kind != PdfVal.ValKind.Ref || f.RefValue != widgetRef).ToList() ?? new List<PdfVal>();
-                af["Fields"] = PdfVal.Arr(fields);
-                updater.SetObject(ar.RefValue.Number, PdfVal.Dict(af));
-            }
+            updater.SetObject(fieldsRef.RefValue.Number, PdfVal.Arr(filtered));
+            return;
         }
-        else if (cat.GetValueOrDefault("AcroForm")?.AsDict is { } af2)
+
+        var afCopy = new Dictionary<string, PdfVal>(afDictRaw, StringComparer.Ordinal)
         {
-            var fields = updater.ResolvedArray(af2.GetValueOrDefault("Fields"))?.Where(f => f.Kind != PdfVal.ValKind.Ref || f.RefValue != widgetRef).ToList() ?? new List<PdfVal>();
-            af2["Fields"] = PdfVal.Arr(fields);
-            cat["AcroForm"] = PdfVal.Dict(af2);
-            updater.SetObject(updater.RootRef.Number, PdfVal.Dict(cat));
+            ["Fields"] = PdfVal.Arr(filtered)
+        };
+        if (afVal.Kind == PdfVal.ValKind.Ref)
+        {
+            updater.SetObject(afVal.RefValue.Number, PdfVal.Dict(afCopy));
+        }
+        else
+        {
+            var catCopy = new Dictionary<string, PdfVal>(rawCat, StringComparer.Ordinal)
+            {
+                ["AcroForm"] = PdfVal.Dict(afCopy)
+            };
+            updater.SetObject(updater.RootRef.Number, PdfVal.Dict(catCopy));
         }
     }
 
     private static void RegisterInAcroFormFields(PdfIncrementalUpdater updater, PdfIndirectRef widgetRef)
     {
-        var cat = new Dictionary<string, PdfVal>(updater.Object(updater.RootRef.Number)?.AsDict ?? new Dictionary<string, PdfVal>(), StringComparer.Ordinal);
-        if (cat.GetValueOrDefault("AcroForm") is { Kind: PdfVal.ValKind.Ref } ar && updater.Object(ar.RefValue.Number)?.AsDict is { } afRef)
+        var cat = new Dictionary<string, PdfVal>(updater.ResolvedObject(updater.RootRef.Number)?.AsDict ?? new Dictionary<string, PdfVal>(StringComparer.Ordinal), StringComparer.Ordinal);
+        var afVal = cat.GetValueOrDefault("AcroForm");
+        var afDictRaw = updater.ResolvedDict(afVal);
+        if (afDictRaw != null)
         {
-            var fields = (updater.ResolvedArray(afRef.GetValueOrDefault("Fields")) ?? new List<PdfVal>()).ToList();
-            if (!fields.Any(f => f.Kind == PdfVal.ValKind.Ref && f.RefValue == widgetRef)) fields.Add(PdfVal.Ref(widgetRef.Number));
-            afRef["Fields"] = PdfVal.Arr(fields);
-            updater.SetObject(ar.RefValue.Number, PdfVal.Dict(afRef));
+            var fieldsVal = afDictRaw.GetValueOrDefault("Fields");
+            var fields = (updater.ResolvedArray(fieldsVal) ?? new List<PdfVal>()).ToList();
+            if (!fields.Any(f => f.Kind == PdfVal.ValKind.Ref && f.RefValue.Number == widgetRef.Number))
+                fields.Add(PdfVal.Ref(widgetRef.Number));
+
+            if (fieldsVal is { Kind: PdfVal.ValKind.Ref } fieldsRef)
+            {
+                updater.SetObject(fieldsRef.RefValue.Number, PdfVal.Arr(fields));
+                return;
+            }
+
+            var afCopy = new Dictionary<string, PdfVal>(afDictRaw, StringComparer.Ordinal)
+            {
+                ["Fields"] = PdfVal.Arr(fields)
+            };
+            if (afVal is { Kind: PdfVal.ValKind.Ref } afRef)
+            {
+                updater.SetObject(afRef.RefValue.Number, PdfVal.Dict(afCopy));
+            }
+            else
+            {
+                cat["AcroForm"] = PdfVal.Dict(afCopy);
+                updater.SetObject(updater.RootRef.Number, PdfVal.Dict(cat));
+            }
             return;
         }
-        var af = new Dictionary<string, PdfVal>(cat.GetValueOrDefault("AcroForm")?.AsDict ?? new Dictionary<string, PdfVal>(), StringComparer.Ordinal);
-        var fArr = (updater.ResolvedArray(af.GetValueOrDefault("Fields")) ?? new List<PdfVal>()).ToList();
-        if (!fArr.Any(f => f.Kind == PdfVal.ValKind.Ref && f.RefValue == widgetRef)) fArr.Add(PdfVal.Ref(widgetRef.Number));
-        af["Fields"] = PdfVal.Arr(fArr);
-        af.TryAdd("DR", PdfVal.Dict(new Dictionary<string, PdfVal>
+
+        var af = new Dictionary<string, PdfVal>(StringComparer.Ordinal)
         {
-            ["Font"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["Helv"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["Type"] = PdfVal.Name("Font"), ["Subtype"] = PdfVal.Name("Type1"), ["BaseFont"] = PdfVal.Name("Helvetica") }) })
-        }));
-        af.TryAdd("DA", PdfVal.Str("0 g"));
+            ["Fields"] = PdfVal.Arr(new[] { PdfVal.Ref(widgetRef.Number) }),
+            ["DR"] = PdfVal.Dict(new Dictionary<string, PdfVal>
+            {
+                ["Font"] = PdfVal.Dict(new Dictionary<string, PdfVal>
+                {
+                    ["Helv"] = PdfVal.Dict(new Dictionary<string, PdfVal>
+                    {
+                        ["Type"] = PdfVal.Name("Font"),
+                        ["Subtype"] = PdfVal.Name("Type1"),
+                        ["BaseFont"] = PdfVal.Name("Helvetica")
+                    })
+                })
+            }),
+            ["DA"] = PdfVal.Str("0 g")
+        };
         cat["AcroForm"] = PdfVal.Dict(af);
         updater.SetObject(updater.RootRef.Number, PdfVal.Dict(cat));
     }
@@ -747,7 +933,7 @@ public static class PdfRichMediaService
         var y = Math.Min(Math.Max(0, obj.Y), Math.Max(0, geom.DispH - h));
         var (px, py, pw, ph) = geom.DisplayToPdf(x, y, w, h);
 
-        var apRef = BuildAppearanceStreamRef(obj, pw, ph, updater);
+        var apRef = BuildAppearanceStreamRef(obj, w, h, geom.Rotation, updater);
         var d = new Dictionary<string, PdfVal>(StringComparer.Ordinal)
         {
             ["Type"] = PdfVal.Name("Annot"),
@@ -765,6 +951,20 @@ public static class PdfRichMediaService
             case RichMediaKind.Video:
             case RichMediaKind.Sound:
             {
+                // 保留老式 /Subtype /Sound PCM 流（不将其错误转写为无 RIFF 头的 sound.wav）
+                if (obj.Kind == RichMediaKind.Sound &&
+                    string.IsNullOrEmpty(obj.SourceFilePath) &&
+                    obj.SoundSampleRate.HasValue &&
+                    obj.MediaStreamObjectNumber is int legacySoundNum &&
+                    updater.Object(legacySoundNum) is { Kind: PdfVal.ValKind.Stream })
+                {
+                    var legacyTitle = string.IsNullOrEmpty(obj.Title) ? "声音" : obj.Title;
+                    d["Subtype"] = PdfVal.Name("Sound");
+                    d["Sound"] = PdfVal.Ref(legacySoundNum);
+                    d["T"] = PdfVal.Str(legacyTitle);
+                    break;
+                }
+
                 var fname = !string.IsNullOrEmpty(obj.FileName) ? obj.FileName : (obj.Kind == RichMediaKind.Sound ? "audio.mp3" : "video.mp4");
                 var mime = string.IsNullOrEmpty(obj.MimeType) ? MimeTypeFor(fname, obj.Kind) : obj.MimeType;
                 var title = string.IsNullOrEmpty(obj.Title) ? Path.GetFileNameWithoutExtension(fname) : obj.Title;
@@ -792,8 +992,18 @@ public static class PdfRichMediaService
                 {
                     d["AA"] = PdfVal.Dict(new Dictionary<string, PdfVal>
                     {
-                        ["PV"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["Type"] = PdfVal.Name("Action"), ["S"] = PdfVal.Name("Rendition"), ["OP"] = PdfVal.Int(0), ["R"] = PdfVal.Ref(renditionRef.Number) }),
-                        ["PI"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["Type"] = PdfVal.Name("Action"), ["S"] = PdfVal.Name("Rendition"), ["OP"] = PdfVal.Int(1), ["R"] = PdfVal.Ref(renditionRef.Number) })
+                        ["PV"] = PdfVal.Dict(new Dictionary<string, PdfVal>
+                        {
+                            ["Type"] = PdfVal.Name("Action"), ["S"] = PdfVal.Name("Rendition"),
+                            ["OP"] = PdfVal.Int(0), ["R"] = PdfVal.Ref(renditionRef.Number),
+                            ["AN"] = PdfVal.Ref(annotRef.Number)
+                        }),
+                        ["PI"] = PdfVal.Dict(new Dictionary<string, PdfVal>
+                        {
+                            ["Type"] = PdfVal.Name("Action"), ["S"] = PdfVal.Name("Rendition"),
+                            ["OP"] = PdfVal.Int(1), ["R"] = PdfVal.Ref(renditionRef.Number),
+                            ["AN"] = PdfVal.Ref(annotRef.Number)
+                        })
                     });
                 }
                 d["RichMediaContent"] = PdfVal.Ref(BuildRichMediaContent(fsRef, obj.Kind == RichMediaKind.Sound ? "Sound" : "Video", obj.Kind == RichMediaKind.Sound ? "Sound" : "Video", updater).Number);
@@ -837,16 +1047,18 @@ public static class PdfRichMediaService
             case RichMediaKind.Button:
             {
                 var (r, g, b) = PdfRichMediaAppearance.HexToRgb(obj.FillColorHex);
+                var mk = new Dictionary<string, PdfVal>(StringComparer.Ordinal)
+                {
+                    ["CA"] = PdfVal.Str(obj.Title),
+                    ["BG"] = PdfVal.Arr(new[] { PdfVal.Real(r), PdfVal.Real(g), PdfVal.Real(b) })
+                };
+                if (geom.Rotation != 0) mk["R"] = PdfVal.Int(geom.Rotation);
                 d["Subtype"] = PdfVal.Name("Widget");
                 d["FT"] = PdfVal.Name("Btn");
                 d["Ff"] = PdfVal.Int(65536);
                 d["T"] = PdfVal.Str(obj.Title);
                 d["TU"] = PdfVal.Str(obj.Title);
-                d["MK"] = PdfVal.Dict(new Dictionary<string, PdfVal>
-                {
-                    ["CA"] = PdfVal.Str(obj.Title),
-                    ["BG"] = PdfVal.Arr(new[] { PdfVal.Real(r), PdfVal.Real(g), PdfVal.Real(b) })
-                });
+                d["MK"] = PdfVal.Dict(mk);
                 d["DA"] = PdfVal.Str("0 0 0 rg");
                 d["GerbeeButton"] = PdfVal.Bool(true);
                 d["GerbeeKind"] = PdfVal.Str("button");
@@ -888,7 +1100,7 @@ public static class PdfRichMediaService
         };
     }
 
-    private static PdfIndirectRef BuildAppearanceStreamRef(RichMediaObjectInfo obj, double w, double h, PdfIncrementalUpdater updater)
+    private static PdfIndirectRef BuildAppearanceStreamRef(RichMediaObjectInfo obj, double w, double h, int pageRotation, PdfIncrementalUpdater updater)
     {
         var resources = new Dictionary<string, PdfVal>(StringComparer.Ordinal)
         {
@@ -931,11 +1143,22 @@ public static class PdfRichMediaService
                 break;
         }
 
+        var bw = Math.Max(1, w);
+        var bh = Math.Max(1, h);
+        // 页面存在 /Rotate 时，对直立显示坐标 (w, h) 的 Form XObject 应用反向旋转矩阵，使文字和图标在页面旋转后依然正向显示
+        PdfVal[] matrix = pageRotation switch
+        {
+            90 => new[] { PdfVal.Int(0), PdfVal.Int(1), PdfVal.Int(-1), PdfVal.Int(0), PdfVal.Real(bh), PdfVal.Int(0) },
+            180 => new[] { PdfVal.Int(-1), PdfVal.Int(0), PdfVal.Int(0), PdfVal.Int(-1), PdfVal.Real(bw), PdfVal.Real(bh) },
+            270 => new[] { PdfVal.Int(0), PdfVal.Int(-1), PdfVal.Int(1), PdfVal.Int(0), PdfVal.Int(0), PdfVal.Real(bw) },
+            _ => new[] { PdfVal.Int(1), PdfVal.Int(0), PdfVal.Int(0), PdfVal.Int(1), PdfVal.Int(0), PdfVal.Int(0) }
+        };
+
         var dict = new Dictionary<string, PdfVal>(StringComparer.Ordinal)
         {
             ["Type"] = PdfVal.Name("XObject"), ["Subtype"] = PdfVal.Name("Form"),
-            ["BBox"] = PdfVal.Arr(new[] { PdfVal.Int(0), PdfVal.Int(0), PdfVal.Real(Math.Max(1, w)), PdfVal.Real(Math.Max(1, h)) }),
-            ["Matrix"] = PdfVal.Arr(new[] { PdfVal.Int(1), PdfVal.Int(0), PdfVal.Int(0), PdfVal.Int(1), PdfVal.Int(0), PdfVal.Int(0) }),
+            ["BBox"] = PdfVal.Arr(new[] { PdfVal.Int(0), PdfVal.Int(0), PdfVal.Real(bw), PdfVal.Real(bh) }),
+            ["Matrix"] = PdfVal.Arr(matrix),
             ["Resources"] = PdfVal.Dict(resources)
         };
         return updater.AddObject(PdfVal.Stream(dict, content, compress: true));
@@ -996,13 +1219,13 @@ public static class PdfRichMediaService
 
         var fname = !string.IsNullOrEmpty(obj.FileName) ? obj.FileName : (obj.SourceFilePath != null ? Path.GetFileName(obj.SourceFilePath!) : "media.bin");
         var mime = string.IsNullOrEmpty(obj.MimeType) ? MimeTypeFor(fname, obj.Kind) : obj.MimeType;
-        var mimeName = mime.Replace("/", "#2F");
         var isCompressible = !new[] { ".mp4", ".mp3", ".m4a", ".aac", ".mov", ".m4v", ".webm", ".ogg", ".flac", ".jpg", ".jpeg" }.Contains(Path.GetExtension(fname).ToLowerInvariant());
 
         var sRef = updater.AddObject(PdfVal.Stream(new Dictionary<string, PdfVal>(StringComparer.Ordinal)
         {
             ["Type"] = PdfVal.Name("EmbeddedFile"),
-            ["Subtype"] = PdfVal.Name(mimeName),
+            // PdfValueSerializer.EncodeName 会自动将 "/" 编码为 "#2F"，此处直接传原始 MIME，避免双重转义成 #232F
+            ["Subtype"] = PdfVal.Name(mime),
             ["Params"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["Size"] = PdfVal.Int(rawData.Length) })
         }, rawData, compress: isCompressible));
 
@@ -1034,39 +1257,184 @@ public static class PdfRichMediaService
         }, rawData, compress: true));
     }
 
-    private static void RegisterEmbeddedFileInCatalogNames(PdfIncrementalUpdater updater, string name, PdfIndirectRef filespecRef)
+    private static void CollectNameTreeEntries(
+        Dictionary<string, PdfVal> nodeDict,
+        PdfIncrementalUpdater updater,
+        List<(string Key, PdfVal Val)> output,
+        int depth = 0)
     {
-        var cat = new Dictionary<string, PdfVal>(updater.Object(updater.RootRef.Number)?.AsDict ?? new Dictionary<string, PdfVal>(), StringComparer.Ordinal);
-        var names = new Dictionary<string, PdfVal>(cat.GetValueOrDefault("Names")?.AsDict ?? new Dictionary<string, PdfVal>(), StringComparer.Ordinal);
-        var efTree = new Dictionary<string, PdfVal>(names.GetValueOrDefault("EmbeddedFiles")?.AsDict ?? new Dictionary<string, PdfVal>(), StringComparer.Ordinal);
-        var dictPairs = new List<(string Key, PdfVal Val)>();
-        var existing = efTree.GetValueOrDefault("Names")?.AsArray;
-        if (existing != null)
+        if (depth > 32) return;
+        if (updater.ResolvedArray(nodeDict.GetValueOrDefault("Names")) is { } leafNames)
         {
-            for (int i = 0; i + 1 < existing.Count; i += 2)
+            for (int i = 0; i + 1 < leafNames.Count; i += 2)
             {
-                if (existing[i].AsString is { } k && k != name) dictPairs.Add((k, existing[i + 1]));
+                if (leafNames[i].AsString is { } k) output.Add((k, leafNames[i + 1]));
             }
         }
-        dictPairs.Add((name, PdfVal.Ref(filespecRef.Number)));
-        dictPairs = dictPairs.OrderBy(p => p.Key, StringComparer.Ordinal).ToList();
-        var arr = new List<PdfVal>();
-        foreach (var (k, v) in dictPairs) { arr.Add(PdfVal.Str(k)); arr.Add(v); }
+        if (updater.ResolvedArray(nodeDict.GetValueOrDefault("Kids")) is { } kids)
+        {
+            foreach (var kid in kids)
+            {
+                if (updater.ResolvedDict(kid) is { } kidDict)
+                {
+                    CollectNameTreeEntries(kidDict, updater, output, depth + 1);
+                }
+            }
+        }
+    }
+
+    private static void WriteEmbeddedFilesNameTree(
+        PdfIncrementalUpdater updater,
+        Func<List<(string Key, PdfVal Val)>, List<(string Key, PdfVal Val)>> transform,
+        bool createIfMissing)
+    {
+        var rawCat = updater.ResolvedObject(updater.RootRef.Number)?.AsDict;
+        if (rawCat == null) return;
+        var cat = new Dictionary<string, PdfVal>(rawCat, StringComparer.Ordinal);
+
+        var namesVal = cat.GetValueOrDefault("Names");
+        var namesDictRaw = updater.ResolvedDict(namesVal);
+        if (namesDictRaw == null && !createIfMissing) return;
+        var names = new Dictionary<string, PdfVal>(namesDictRaw ?? new Dictionary<string, PdfVal>(StringComparer.Ordinal), StringComparer.Ordinal);
+
+        var efVal = names.GetValueOrDefault("EmbeddedFiles");
+        var efDictRaw = updater.ResolvedDict(efVal);
+        if (efDictRaw == null && !createIfMissing) return;
+        var efTree = new Dictionary<string, PdfVal>(efDictRaw ?? new Dictionary<string, PdfVal>(StringComparer.Ordinal), StringComparer.Ordinal);
+
+        var existingPairs = new List<(string Key, PdfVal Val)>();
+        CollectNameTreeEntries(efTree, updater, existingPairs);
+        var updatedPairs = transform(existingPairs)
+            .OrderBy(p => p.Key, StringComparer.Ordinal)
+            .ToList();
+
+        var arr = new List<PdfVal>(updatedPairs.Count * 2);
+        foreach (var (k, v) in updatedPairs)
+        {
+            arr.Add(PdfVal.Str(k));
+            arr.Add(v);
+        }
+
         efTree["Names"] = PdfVal.Arr(arr);
         efTree.Remove("Kids");
+        efTree.Remove("Limits");
+
+        if (efVal is { Kind: PdfVal.ValKind.Ref } efRef)
+        {
+            updater.SetObject(efRef.RefValue.Number, PdfVal.Dict(efTree));
+            return;
+        }
+
         names["EmbeddedFiles"] = PdfVal.Dict(efTree);
+        if (namesVal is { Kind: PdfVal.ValKind.Ref } namesRef)
+        {
+            updater.SetObject(namesRef.RefValue.Number, PdfVal.Dict(names));
+            return;
+        }
+
         cat["Names"] = PdfVal.Dict(names);
         updater.SetObject(updater.RootRef.Number, PdfVal.Dict(cat));
+    }
+
+    private static void RegisterEmbeddedFileInCatalogNames(PdfIncrementalUpdater updater, string name, PdfIndirectRef filespecRef)
+    {
+        WriteEmbeddedFilesNameTree(updater, existing =>
+        {
+            var dict = new Dictionary<string, PdfVal>(StringComparer.Ordinal);
+            foreach (var (k, v) in existing) dict[k] = v;
+            dict[name] = PdfVal.Ref(filespecRef.Number);
+            return dict.Select(kv => (kv.Key, kv.Value)).ToList();
+        }, createIfMissing: true);
+    }
+
+    private static void PruneUnreferencedEmbeddedFiles(
+        PdfIncrementalUpdater updater,
+        HashSet<string> removedNames,
+        HashSet<string> stillReferenced)
+    {
+        var toDrop = removedNames.Where(n => !stillReferenced.Contains(n)).ToHashSet(StringComparer.Ordinal);
+        if (toDrop.Count == 0) return;
+        WriteEmbeddedFilesNameTree(updater, existing =>
+            existing.Where(p => !toDrop.Contains(p.Key)).ToList(),
+            createIfMissing: false);
+    }
+
+    private static PdfVal? TryResolveFileSpecRef(Dictionary<string, PdfVal> annotDict, PdfIncrementalUpdater updater)
+    {
+        if (annotDict.TryGetValue("FS", out var directFs) && updater.ResolvedDict(directFs) != null)
+            return directFs;
+
+        var actions = new List<PdfVal>();
+        if (annotDict.TryGetValue("A", out var av)) actions.Add(av);
+        var aa = updater.ResolvedDict(annotDict.GetValueOrDefault("AA"));
+        if (aa != null) actions.AddRange(aa.Values);
+
+        PdfVal? FindRenditionFileSpec(PdfVal? rVal, int depth)
+        {
+            if (rVal == null || depth >= 6) return null;
+            var r = updater.ResolvedDict(rVal);
+            if (r == null) return null;
+            if (r.GetValueOrDefault("S")?.AsName == "SR")
+            {
+                foreach (var sub in updater.ResolvedArray(r.GetValueOrDefault("R")) ?? new List<PdfVal>())
+                {
+                    var found = FindRenditionFileSpec(sub, depth + 1);
+                    if (found != null) return found;
+                }
+                return null;
+            }
+            var clip = updater.ResolvedDict(r.GetValueOrDefault("C"));
+            if (clip == null || clip.GetValueOrDefault("S")?.AsName != "MCD") return null;
+            var dVal = clip.GetValueOrDefault("D");
+            var dDict = updater.ResolvedDict(dVal);
+            if (dDict != null && (dDict.GetValueOrDefault("Type")?.AsName == "Filespec" || dDict.ContainsKey("EF")))
+                return dVal;
+            return null;
+        }
+
+        foreach (var aVal in actions)
+        {
+            var act = updater.ResolvedDict(aVal);
+            if (act == null || act.GetValueOrDefault("S")?.AsName != "Rendition") continue;
+            var fs = FindRenditionFileSpec(act.GetValueOrDefault("R"), 0);
+            if (fs != null) return fs;
+        }
+
+        var content = updater.ResolvedDict(annotDict.GetValueOrDefault("RichMediaContent"));
+        var cfgs = content != null ? updater.ResolvedArray(content.GetValueOrDefault("Configurations")) : null;
+        if (cfgs != null)
+        {
+            foreach (var cfgVal in cfgs)
+            {
+                var cfg = updater.ResolvedDict(cfgVal);
+                var insts = cfg != null ? updater.ResolvedArray(cfg.GetValueOrDefault("Instances")) : null;
+                if (insts == null) continue;
+                foreach (var instVal in insts)
+                {
+                    var inst = updater.ResolvedDict(instVal);
+                    var assetVal = inst?.GetValueOrDefault("Asset");
+                    if (assetVal != null && updater.ResolvedDict(assetVal) != null) return assetVal;
+                }
+            }
+        }
+        return null;
     }
 
     private static void ApplyButtonAction(Dictionary<string, PdfVal> d, RichMediaObjectInfo obj,
         Dictionary<string, PdfIndirectRef> idToRef, PdfIncrementalUpdater updater, List<PdfIndirectRef> pageRefs)
     {
         // 统一解析 TargetMediaId 指向的批注引用
-        PdfIndirectRef? ResolveTargetRef()
+        PdfIndirectRef? ResolveTargetRef(bool preferFileAttachment = false)
         {
             if (!string.IsNullOrEmpty(obj.TargetMediaId) && idToRef.TryGetValue(obj.TargetMediaId!, out var r)) return r;
-            // 自动选第一个媒体
+            if (preferFileAttachment)
+            {
+                foreach (var kv in idToRef)
+                {
+                    var ad = updater.Object(kv.Value.Number)?.AsDict;
+                    if (ad?.GetValueOrDefault("Subtype")?.AsName == "FileAttachment") return kv.Value;
+                }
+            }
             foreach (var kv in idToRef)
             {
                 var ad = updater.Object(kv.Value.Number)?.AsDict;
@@ -1084,11 +1452,22 @@ public static class PdfRichMediaService
             case RichMediaButtonAction.OpenUrl:
             {
                 var raw = (obj.TargetUrl ?? "").Trim();
-                if (string.IsNullOrEmpty(raw)) break;
-                if (!raw.Contains("://")) raw = "https://" + raw;
+                if (string.IsNullOrEmpty(raw))
+                {
+                    d.Remove("A");
+                    break;
+                }
+                var candidate = (!raw.Contains(':') && !raw.Contains('\\') && !raw.Any(char.IsWhiteSpace))
+                    ? "https://" + raw
+                    : raw;
+                if (!IsSafeExternalUrl(candidate, out var safeUrl))
+                {
+                    d.Remove("A");
+                    break;
+                }
                 d["A"] = PdfVal.Ref(updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
                 {
-                    ["Type"] = PdfVal.Name("Action"), ["S"] = PdfVal.Name("URI"), ["URI"] = PdfVal.Str(raw)
+                    ["Type"] = PdfVal.Name("Action"), ["S"] = PdfVal.Name("URI"), ["URI"] = PdfVal.Str(safeUrl)
                 })).Number);
                 break;
             }
@@ -1125,10 +1504,11 @@ public static class PdfRichMediaService
             }
             case RichMediaButtonAction.OpenFile:
             {
-                var targetRef = ResolveTargetRef();
+                var targetRef = ResolveTargetRef(preferFileAttachment: true);
                 if (!targetRef.HasValue) break;
                 var tDict = updater.Object(targetRef.Value.Number)?.AsDict;
-                if (tDict?.GetValueOrDefault("FS") is { } fs)
+                var fs = tDict != null ? TryResolveFileSpecRef(tDict, updater) : null;
+                if (fs != null)
                 {
                     d["A"] = PdfVal.Ref(updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
                     {
@@ -1146,36 +1526,54 @@ public static class PdfRichMediaService
     {
         if (!string.IsNullOrEmpty(obj.SourceFilePath) && File.Exists(obj.SourceFilePath)) return obj.SourceFilePath!;
 
-        var updater = new PdfIncrementalUpdater(File.ReadAllBytes(pdfPath));
-        var tmpDir = Path.Combine(Path.GetTempPath(), "GerbeeRichMediaPlay");
-        Directory.CreateDirectory(tmpDir);
-
-        if (obj.Kind == RichMediaKind.Sound && obj.SoundSampleRate.HasValue && obj.MediaStreamObjectNumber is int pcmNum)
+        string? tempDecrypted = null;
+        try
         {
-            var pcm = updater.DecodedStreamBytes(pcmNum);
-            if (pcm != null)
+            var workingPath = pdfPath;
+            if (PdfRenderService.CheckEncryptionStatus(pdfPath).IsEncrypted)
             {
-                var wavOut = Path.Combine(tmpDir, $"{Guid.NewGuid():N}.wav");
-                File.WriteAllBytes(wavOut, WrapPcmInWav(pcm, obj.SoundSampleRate.Value, obj.SoundChannels ?? 1, obj.SoundBitsPerSample ?? 16));
-                return wavOut;
+                tempDecrypted = DecryptToTempPdf(pdfPath, password);
+                workingPath = tempDecrypted;
             }
-        }
 
-        if (obj.MediaStreamObjectNumber is int streamNum)
-        {
-            var bytes = updater.DecodedStreamBytes(streamNum);
-            if (bytes != null)
+            var updater = new PdfIncrementalUpdater(File.ReadAllBytes(workingPath));
+            var tmpDir = Path.Combine(Path.GetTempPath(), "GerbeeRichMediaPlay");
+            Directory.CreateDirectory(tmpDir);
+
+            if (obj.Kind == RichMediaKind.Sound && obj.SoundSampleRate.HasValue && obj.MediaStreamObjectNumber is int pcmNum)
             {
-                var clean = SanitizeFileName(string.IsNullOrEmpty(obj.FileName) ? "media" : obj.FileName);
-                var ext = Path.GetExtension(clean);
-                if (string.IsNullOrEmpty(ext)) ext = DefaultExtensionForMime(obj.MimeType, obj.Kind);
-                var baseName = Path.GetFileNameWithoutExtension(clean);
-                var outPath = Path.Combine(tmpDir, $"{Guid.NewGuid().ToString("N")[..8]}_{baseName}{ext}");
-                File.WriteAllBytes(outPath, bytes);
-                return outPath;
+                var pcm = updater.DecodedStreamBytes(pcmNum);
+                if (pcm != null)
+                {
+                    var wavOut = Path.Combine(tmpDir, $"{Guid.NewGuid():N}.wav");
+                    File.WriteAllBytes(wavOut, WrapPcmInWav(pcm, obj.SoundSampleRate.Value, obj.SoundChannels ?? 1, obj.SoundBitsPerSample ?? 8, obj.SoundEncoding));
+                    return wavOut;
+                }
             }
+
+            if (obj.MediaStreamObjectNumber is int streamNum)
+            {
+                var bytes = updater.DecodedStreamBytes(streamNum);
+                if (bytes != null)
+                {
+                    var rawLeaf = Path.GetFileName(string.IsNullOrEmpty(obj.FileName) ? "media" : obj.FileName);
+                    var clean = SanitizeFileName(string.IsNullOrEmpty(rawLeaf) ? "media" : rawLeaf);
+                    var ext = Path.GetExtension(clean);
+                    if (!IsSafeMediaExtension(ext)) ext = DefaultExtensionForMime(obj.MimeType, obj.Kind);
+                    var baseName = Path.GetFileNameWithoutExtension(clean).Trim('.', ' ');
+                    if (string.IsNullOrEmpty(baseName)) baseName = "media";
+                    if (baseName.Length > 64) baseName = baseName[..64];
+                    var outPath = Path.Combine(tmpDir, $"{Guid.NewGuid().ToString("N")[..8]}_{baseName}{ext}");
+                    File.WriteAllBytes(outPath, bytes);
+                    return outPath;
+                }
+            }
+            throw new FileNotFoundException("无法从 PDF 中提取该富媒体的嵌入文件（若尚未点应用修改，请先应用修改）。");
         }
-        throw new FileNotFoundException("无法从 PDF 中提取该富媒体的嵌入文件（若尚未点应用修改，请先应用修改）。");
+        finally
+        {
+            if (tempDecrypted != null) { try { File.Delete(tempDecrypted); } catch { } }
+        }
     }
 
     public static string MaterializeStreamByObjectNumber(int streamObjNumber, string extension, string pdfPath)
@@ -1184,27 +1582,66 @@ public static class PdfRichMediaService
         var bytes = updater.DecodedStreamBytes(streamObjNumber) ?? throw new InvalidDataException("无法解码指定流");
         var tmpDir = Path.Combine(Path.GetTempPath(), "GerbeeRichMediaPlay");
         Directory.CreateDirectory(tmpDir);
-        var outPath = Path.Combine(tmpDir, $"stream_{streamObjNumber}_{Guid.NewGuid().ToString("N")[..6]}.{extension.TrimStart('.')}");
+        var safeExt = IsSafeMediaExtension(extension)
+            ? (extension.Trim().StartsWith('.') ? extension.Trim() : "." + extension.Trim())
+            : ".bin";
+        var outPath = Path.Combine(tmpDir, $"stream_{streamObjNumber}_{Guid.NewGuid().ToString("N")[..6]}{safeExt}");
         File.WriteAllBytes(outPath, bytes);
         return outPath;
     }
 
-    private static byte[] WrapPcmInWav(byte[] pcm, int sampleRate, int channels, int bits)
+    private static byte[] WrapPcmInWav(byte[] pcm, int sampleRate, int channels, int bits, string? encoding = null)
     {
         using var ms = new MemoryStream();
         void WStr(string s) => ms.Write(Encoding.ASCII.GetBytes(s));
         void W32(uint v) => ms.Write(BitConverter.GetBytes(v));
         void W16(ushort v) => ms.Write(BitConverter.GetBytes(v));
-        var blockAlign = (ushort)Math.Max(1, channels * bits / 8);
-        WStr("RIFF"); W32((uint)(36 + pcm.Length)); WStr("WAVE");
-        WStr("fmt "); W32(16); W16(1); W16((ushort)channels);
-        W32((uint)sampleRate); W32((uint)(sampleRate * blockAlign)); W16(blockAlign); W16((ushort)bits);
-        WStr("data"); W32((uint)pcm.Length);
-        if (bits == 16)
+
+        var enc = string.IsNullOrWhiteSpace(encoding) ? "Raw" : encoding.Trim();
+        ushort fmtTag = 1; // PCM
+        var effectiveBits = bits;
+        if (enc.Equals("muLaw", StringComparison.OrdinalIgnoreCase))
         {
-            for (int i = 0; i + 1 < pcm.Length; i += 2) { ms.WriteByte(pcm[i + 1]); ms.WriteByte(pcm[i]); }
+            fmtTag = 7;
+            effectiveBits = 8;
         }
-        else ms.Write(pcm, 0, pcm.Length);
+        else if (enc.Equals("ALaw", StringComparison.OrdinalIgnoreCase))
+        {
+            fmtTag = 6;
+            effectiveBits = 8;
+        }
+
+        var ch = Math.Max(1, channels);
+        var sr = Math.Max(1, sampleRate);
+        var blockAlign = (ushort)Math.Max(1, ch * effectiveBits / 8);
+        WStr("RIFF"); W32((uint)(36 + pcm.Length)); WStr("WAVE");
+        WStr("fmt "); W32(16); W16(fmtTag); W16((ushort)ch);
+        W32((uint)sr); W32((uint)(sr * blockAlign)); W16(blockAlign); W16((ushort)effectiveBits);
+        WStr("data"); W32((uint)pcm.Length);
+
+        if (fmtTag != 1)
+        {
+            ms.Write(pcm, 0, pcm.Length);
+        }
+        else if (effectiveBits == 16)
+        {
+            var isUnsigned = enc.Equals("Raw", StringComparison.OrdinalIgnoreCase);
+            for (int i = 0; i + 1 < pcm.Length; i += 2)
+            {
+                var hi = isUnsigned ? (byte)(pcm[i] ^ 0x80) : pcm[i];
+                ms.WriteByte(pcm[i + 1]);
+                ms.WriteByte(hi);
+            }
+            if (pcm.Length % 2 == 1) ms.WriteByte(pcm[^1]);
+        }
+        else if (effectiveBits == 8 && enc.Equals("Signed", StringComparison.OrdinalIgnoreCase))
+        {
+            for (int i = 0; i < pcm.Length; i++) ms.WriteByte((byte)(pcm[i] ^ 0x80));
+        }
+        else
+        {
+            ms.Write(pcm, 0, pcm.Length);
+        }
         return ms.ToArray();
     }
 

@@ -622,27 +622,34 @@ enum ShortcutExecutor {
             state.performRedoCommand()
         case .editTextToggle:
             guard state.document != nil else { return false }
+            if state.isRichMediaMode {
+                guard state.confirmLeaveRichMediaModeIfNeeded() else { return false }
+            }
             state.isSelectionMode = false
-            state.isRichMediaMode = false
             state.isTextEditMode.toggle()
         case .richMediaToggle:
             guard state.document != nil else { return false }
+            if state.isRichMediaMode {
+                return state.confirmLeaveRichMediaModeIfNeeded()
+            }
             state.isSelectionMode = false
             state.isTextEditMode = false
-            state.isRichMediaMode.toggle()
-            if state.isRichMediaMode {
-                state.richMediaActiveTool = .select
-            }
+            state.isRichMediaMode = true
+            state.richMediaActiveTool = .select
 
         case .pageOrganizerMode:
             guard state.document != nil else { return false }
+            if state.isRichMediaMode {
+                guard state.confirmLeaveRichMediaModeIfNeeded() else { return false }
+            }
             state.isSelectionMode = true
             state.isTextEditMode = false
-            state.isRichMediaMode = false
         case .viewReaderMode:
+            if state.isRichMediaMode {
+                guard state.confirmLeaveRichMediaModeIfNeeded() else { return false }
+            }
             state.isSelectionMode = false
             state.isTextEditMode = false
-            state.isRichMediaMode = false
         case .pageSelectAll:
             guard state.document != nil else { return false }
             state.selectAllPages()
@@ -904,6 +911,8 @@ extension AppDelegate {
         ("组织页面", .pageOrganizerMode, false),
         ("编辑 PDF 文字", .editTextToggle, false),
         ("退出文字编辑", .editTextToggle, false),
+        ("富媒体（视频 / 声音 / 3D / 按钮）", .richMediaToggle, false),
+        ("退出富媒体", .richMediaToggle, false),
     ]
 
     /// 在 SwiftUI 重建菜单后补写 keyEquivalent（显示当前绑定，默认空则清空）。

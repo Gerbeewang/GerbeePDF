@@ -148,4 +148,85 @@ public sealed class CompressionPerformanceTests : IDisposable
             Assert.True(sr.FinalBytes <= 900 * 1024, $"严格模式超限：{sr.FinalBytes} > 921600");
         }
     }
+
+    [Fact]
+    public void SizeTargetSolver_StrictBelowPreferQuality_AndSameInputOutputPath_AreSafe()
+    {
+        var src = CreateLargeScanLikePdf(6, 900, 1200);
+        var origSize = new FileInfo(src).Length;
+
+        // 1) inputPath == outputPath 且原文件已满足目标上限：保留原文件不损坏
+        var inPlaceCopy = Path.Combine(_dir, "inplace-keep.pdf");
+        File.Copy(src, inPlaceCopy);
+        var keepRes = PdfSizeTargetSolver.Solve(
+            inPlaceCopy, inPlaceCopy,
+            new SizeTargetOptions(origSize + 50_000, TolerancePercent: 2.0, StrictBelow: false, KeepTextLayer: false));
+        Assert.True(keepRes.KeptOriginal);
+        Assert.True(File.Exists(inPlaceCopy));
+        Assert.Equal(origSize, new FileInfo(inPlaceCopy).Length);
+
+        // 2) inputPath == outputPath 且需要真实压缩（StrictBelow + PreferQuality）
+        var inPlaceShrink = Path.Combine(_dir, "inplace-shrink.pdf");
+        File.Copy(src, inPlaceShrink);
+        var target = (long)(origSize * 0.45);
+        var shrinkRes = PdfSizeTargetSolver.Solve(
+            inPlaceShrink, inPlaceShrink,
+            new SizeTargetOptions(target, TolerancePercent: 2.0, StrictBelow: true, PreferQuality: true, KeepTextLayer: false));
+        Assert.True(File.Exists(inPlaceShrink));
+        Assert.Equal(6, PdfRenderService.GetPageCount(inPlaceShrink, null));
+        Assert.True(shrinkRes.FinalBytes <= target, $"StrictBelow + PreferQuality 超限：{shrinkRes.FinalBytes} > {target}");
+
+        // 3) 不存在的嵌套输出目录应自动创建
+        var nestedOut = Path.Combine(_dir, "sub1", "sub2", "solved.pdf");
+        var nestedRes = PdfSizeTargetSolver.Solve(
+            src, nestedOut,
+            new SizeTargetOptions(target, TolerancePercent: 2.0, StrictBelow: true, PreferQuality: true, KeepTextLayer: false));
+        Assert.True(File.Exists(nestedOut));
+        Assert.True(nestedRes.FinalBytes <= target);
+    }
+
+    [Fact]
+    public void RasterizeCompress_CroppedAndRotatedPage_PreservesAlignedSearchableText()
+    {
+        WindowsCjkFontResolver.EnsureRegistered();
+        foreach (var rot in new[] { 0, 90, 180, 270 })
+        {
+            var src = Path.Combine(_dir, $"cropped_rotated_{rot}.pdf");
+            using (var doc = new PdfDocument())
+            {
+                var page = doc.AddPage();
+                page.Width = XUnit.FromPoint(600);
+                page.Height = XUnit.FromPoint(800);
+                page.CropBox = new PdfRectangle(new XPoint(50, 100), new XPoint(550, 700));
+                page.Rotate = rot;
+                using var gfx = XGraphics.FromPdfPage(page);
+                var font = new XFont(WindowsCjkFontResolver.SansFamily, 16, XFontStyleEx.Regular, new XPdfFontOptions(PdfFontEncoding.Unicode));
+                gfx.DrawString("RotatedCropToken", font, XBrushes.Black, new XPoint(150, 300));
+                doc.Save(src);
+            }
+
+            var outPath = Path.Combine(_dir, $"cropped_rotated_out_{rot}.pdf");
+            var srcBytes = File.ReadAllBytes(src);
+            var expectedLayout = GerbeePDF.Core.TextSelection.PdfTextGeometryExtractor.ExtractPdfTextLayout(srcBytes, 0);
+            var expChars = expectedLayout.Chars.Where(c => c.HasBox && !c.IsWhitespace).ToList();
+            var expMinX = expChars.Min(c => c.X);
+            var expMinY = expChars.Min(c => c.Y);
+
+            PdfDocumentOperations.RasterizeCompress(srcBytes, 96, 0.7, outPath, keepTextLayer: true, password: null);
+
+            Assert.Equal(1, PdfRenderService.GetPageCount(outPath, null));
+            var hits = PdfRenderService.SearchText(outPath, "RotatedCropToken");
+            Assert.NotEmpty(hits);
+            Assert.Equal(0, hits[0].PageIndex);
+
+            var actualLayout = GerbeePDF.Core.TextSelection.PdfTextGeometryExtractor.ExtractPdfTextLayout(File.ReadAllBytes(outPath), 0);
+            var actChars = actualLayout.Chars.Where(c => c.HasBox && !c.IsWhitespace).ToList();
+            var actMinX = actChars.Min(c => c.X);
+            var actMinY = actChars.Min(c => c.Y);
+            // 确认隐藏文本层在裁剪 + 0/90/180/270° 旋转后的起始显示坐标与 PDFium 原图对齐（误差 < 5%）
+            Assert.True(
+                Math.Abs(actMinX - expMinX) <= 0.05 && Math.Abs(actMinY - expMinY) <= 0.05,
+                $"rot={rot}: expected=({expMinX:F4},{expMinY:F4}) actual=({actMinX:F4},{actMinY:F4})");
+        }
+    }
 }

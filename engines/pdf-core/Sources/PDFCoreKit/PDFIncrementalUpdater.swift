@@ -18,14 +18,15 @@ public struct PDFIndirectRef: Hashable, Sendable, Comparable {
     }
 }
 
-/// PDF 基础值类型（字典 / 数组 / 字符串 / 名称 / 数字 / 布尔 / null / 流 / 引用）。
-public indirect enum PDFValue {
+/// PDF 基础值类型（字典 / 数组 / 字符串 / 十六进制字节串 / 名称 / 数字 / 布尔 / null / 流 / 引用）。
+public indirect enum PDFValue: Sendable {
     case null
     case bool(Bool)
     case integer(Int)
     case real(Double)
     case name(String)
     case string(String, hex: Bool)
+    case hexData(Data)
     case array([PDFValue])
     case dictionary([String: PDFValue])
     case stream(dict: [String: PDFValue], data: Data, compressed: Bool)
@@ -50,8 +51,19 @@ public indirect enum PDFValue {
     }
 
     public var asString: String? {
-        if case .string(let s, _) = self { return s }
-        return nil
+        switch self {
+        case .string(let s, _): return s
+        case .hexData(let d): return PDFByteParser.decodePDFString([UInt8](d))
+        default: return nil
+        }
+    }
+
+    public var asData: Data? {
+        switch self {
+        case .hexData(let d): return d
+        case .string(let s, _): return Data(s.utf8)
+        default: return nil
+        }
     }
 
     public var asInt: Int? {
@@ -105,6 +117,7 @@ public enum PDFValueSerializer {
         case .integer(let i):
             return String(i)
         case .real(let d):
+            guard d.isFinite else { return "0" }
             if d == d.rounded(), abs(d) < 1e15 {
                 return String(Int(d))
             }
@@ -114,6 +127,9 @@ public enum PDFValueSerializer {
             return s == "-0" ? "0" : s
         case .name(let raw):
             return "/" + encodeName(raw)
+        case .hexData(let data):
+            let bytes = data.map { String(format: "%02X", $0) }.joined()
+            return "<" + bytes + ">"
         case .string(let text, let hex):
             if hex {
                 let bytes = Data(text.utf8).map { String(format: "%02X", $0) }.joined()
@@ -236,10 +252,14 @@ public enum PDFValueSerializer {
 public final class PDFByteParser {
     public let bytes: [UInt8]
     public var pos: Int
+    private let resolveLength: ((PDFIndirectRef) -> Int?)?
+    private let skipStreamData: Bool
 
-    public init(bytes: [UInt8], pos: Int = 0) {
+    public init(bytes: [UInt8], pos: Int = 0, resolveLength: ((PDFIndirectRef) -> Int?)? = nil, skipStreamData: Bool = false) {
         self.bytes = bytes
         self.pos = pos
+        self.resolveLength = resolveLength
+        self.skipStreamData = skipStreamData
     }
 
     private static func isWhite(_ b: UInt8) -> Bool {
@@ -288,13 +308,14 @@ public final class PDFByteParser {
         // 间接引用 N G R
         if b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9") {
             let save = pos
-            let n1 = readInteger()
-            skipWhitespace()
-            if pos < bytes.count, bytes[pos] >= UInt8(ascii: "0"), bytes[pos] <= UInt8(ascii: "9") {
-                let n2 = readInteger()
+            if let n1 = readInteger() {
                 skipWhitespace()
-                if matchKeyword("R") {
-                    return .ref(PDFIndirectRef(n1, n2))
+                if pos < bytes.count, bytes[pos] >= UInt8(ascii: "0"), bytes[pos] <= UInt8(ascii: "9"),
+                   let n2 = readInteger() {
+                    skipWhitespace()
+                    if matchKeyword("R") {
+                        return .ref(PDFIndirectRef(n1, n2))
+                    }
                 }
             }
             pos = save
@@ -357,19 +378,29 @@ public final class PDFByteParser {
         guard hasDigit else { pos = start; return nil }
         let s = String(decoding: bytes[start..<pos], as: UTF8.self)
         if hasDot { return Double(s).map { .real($0) } }
-        return Int(s).map { .integer($0) }
+        if let iv = Int(s) { return .integer(iv) }
+        return Double(s).map { .real($0) }
     }
 
-    private func readInteger() -> Int {
-        var sign = 1
-        if pos < bytes.count && bytes[pos] == UInt8(ascii: "-") { sign = -1; pos += 1 }
-        if pos < bytes.count && bytes[pos] == UInt8(ascii: "+") { pos += 1 }
+    private func readInteger() -> Int? {
+        let start = pos
+        var negative = false
+        if pos < bytes.count && bytes[pos] == UInt8(ascii: "-") { negative = true; pos += 1 }
+        else if pos < bytes.count && bytes[pos] == UInt8(ascii: "+") { pos += 1 }
+        var hasDigit = false
         var n = 0
         while pos < bytes.count, bytes[pos] >= UInt8(ascii: "0"), bytes[pos] <= UInt8(ascii: "9") {
-            n = n * 10 + Int(bytes[pos] - UInt8(ascii: "0"))
+            hasDigit = true
+            let digit = Int(bytes[pos] - UInt8(ascii: "0"))
+            let (mul, ov1) = n.multipliedReportingOverflow(by: 10)
+            if ov1 { pos = start; return nil }
+            let (next, ov2) = negative ? mul.subtractingReportingOverflow(digit) : mul.addingReportingOverflow(digit)
+            if ov2 { pos = start; return nil }
+            n = next
             pos += 1
         }
-        return n * sign
+        guard hasDigit else { pos = start; return nil }
+        return n
     }
 
     private func readName() -> String {
@@ -435,7 +466,7 @@ public final class PDFByteParser {
                 raw.append(b)
             }
         }
-        return .string(decodePDFString(raw), hex: false)
+        return .string(Self.decodePDFString(raw), hex: false)
     }
 
     private func readHexString() -> PDFValue {
@@ -452,10 +483,10 @@ public final class PDFByteParser {
         for i in stride(from: 0, to: nibbles.count, by: 2) {
             raw.append(UInt8(nibbles[i] * 16 + nibbles[i + 1]))
         }
-        return .string(decodePDFString(raw), hex: true)
+        return .hexData(Data(raw))
     }
 
-    private func decodePDFString(_ raw: [UInt8]) -> String {
+    static func decodePDFString(_ raw: [UInt8]) -> String {
         if raw.count >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
             var units: [UInt16] = []
             var i = 2
@@ -486,6 +517,9 @@ public final class PDFByteParser {
             let val = parseValue(maxDepth: maxDepth - 1) ?? .null
             dict[key] = val
         }
+        if skipStreamData {
+            return .dictionary(dict)
+        }
         // 检查流
         skipWhitespace()
         if matchKeyword("stream") {
@@ -494,13 +528,19 @@ public final class PDFByteParser {
             if pos < bytes.count && bytes[pos] == 0x0A { pos += 1 }
             let streamStart = pos
             let streamEnd: Int
-            if let lenVal = dict["Length"], let len = lenVal.asInt, len >= 0, streamStart + len <= bytes.count {
+            let resolvedLength: Int? = {
+                guard let lenVal = dict["Length"] else { return nil }
+                if let direct = lenVal.asInt { return direct }
+                if case .ref(let r) = lenVal, let fn = resolveLength { return fn(r) }
+                return nil
+            }()
+            if let len = resolvedLength, len >= 0, streamStart + len <= bytes.count {
                 streamEnd = streamStart + len
                 pos = streamEnd
                 skipWhitespace()
                 _ = matchKeyword("endstream")
             } else {
-                // 无可靠 Length 时向后找 endstream
+                // 无可靠 Length 时向后找 endstream，并剥离紧邻 endstream 前的单个 EOL（\r\n、\n 或 \r）
                 let marker = Array("endstream".utf8)
                 var idx = streamStart
                 var found: Int?
@@ -513,7 +553,16 @@ public final class PDFByteParser {
                     idx += 1
                 }
                 guard let endIdx = found else { return .stream(dict: dict, data: Data(bytes[streamStart...]), compressed: false) }
-                streamEnd = endIdx
+                var actualEnd = endIdx
+                if actualEnd > streamStart && bytes[actualEnd - 1] == 0x0A {
+                    actualEnd -= 1
+                    if actualEnd > streamStart && bytes[actualEnd - 1] == 0x0D {
+                        actualEnd -= 1
+                    }
+                } else if actualEnd > streamStart && bytes[actualEnd - 1] == 0x0D {
+                    actualEnd -= 1
+                }
+                streamEnd = actualEnd
                 pos = endIdx + marker.count
             }
             let payload = Data(bytes[streamStart..<streamEnd])
@@ -535,26 +584,61 @@ public final class PDFByteParser {
 
     public static func inflateFlateData(_ data: Data) -> Data? {
         let bytes = [UInt8](data)
-        guard bytes.count >= 2 else { return nil }
-        func rawInflate(_ arr: [UInt8]) -> Data? {
-            var cap = max(1024, arr.count * 6)
-            for _ in 0..<5 {
-                var out = [UInt8](repeating: 0, count: cap)
-                let n = arr.withUnsafeBufferPointer { src -> Int in
-                    compression_decode_buffer(&out, cap, src.baseAddress!, arr.count, nil, COMPRESSION_ZLIB)
-                }
-                if n > 0 && n < cap { return Data(out.prefix(n)) }
-                if n == 0 { return nil }
-                cap *= 4
+        guard !bytes.isEmpty else { return Data() }
+        func streamInflate(_ arr: [UInt8]) -> Data? {
+            guard !arr.isEmpty else { return Data() }
+            let dummy = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+            defer { dummy.deallocate() }
+            var stream = compression_stream(
+                dst_ptr: dummy, dst_size: 0,
+                src_ptr: dummy, src_size: 0,
+                state: nil
+            )
+            guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+                return nil
             }
-            return nil
+            defer { compression_stream_destroy(&stream) }
+
+            let chunkSize = 65536
+            let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+            defer { dstBuf.deallocate() }
+            let maxOutputBytes = 512 * 1024 * 1024
+            var out = Data()
+
+            return arr.withUnsafeBufferPointer { srcBuf -> Data? in
+                guard let base = srcBuf.baseAddress else { return nil }
+                stream.src_ptr = base
+                stream.src_size = arr.count
+                while true {
+                    stream.dst_ptr = dstBuf
+                    stream.dst_size = chunkSize
+                    let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                    let produced = chunkSize - stream.dst_size
+                    if produced > 0 {
+                        if out.count + produced > maxOutputBytes { return nil }
+                        out.append(dstBuf, count: produced)
+                    }
+                    switch status {
+                    case COMPRESSION_STATUS_OK:
+                        if produced == 0 && stream.src_size == 0 {
+                            return nil
+                        }
+                    case COMPRESSION_STATUS_END:
+                        return out
+                    default:
+                        return nil
+                    }
+                }
+            }
         }
-        let isZlib = (bytes[0] & 0x0F) == 8 && ((Int(bytes[0]) << 8 | Int(bytes[1])) % 31 == 0)
+        let isZlib = bytes.count >= 2 && (bytes[0] & 0x0F) == 8 && ((Int(bytes[0]) << 8 | Int(bytes[1])) % 31 == 0)
         if isZlib {
-            if bytes.count > 6, let d = rawInflate(Array(bytes[2..<(bytes.count - 4)])) { return d }
-            if bytes.count > 2, let d = rawInflate(Array(bytes[2...])) { return d }
+            let hasDict = (bytes[1] & 0x20) != 0
+            let headerLen = hasDict ? 6 : 2
+            if bytes.count >= headerLen + 4, let d = streamInflate(Array(bytes[headerLen..<(bytes.count - 4)])) { return d }
+            if bytes.count > headerLen, let d = streamInflate(Array(bytes[headerLen...])) { return d }
         }
-        return rawInflate(bytes)
+        return streamInflate(bytes)
     }
 }
 
@@ -598,7 +682,21 @@ public final class PDFIncrementalUpdater {
     /// 增量更新中新写入的对象（对象号 -> 新版本体；null 表示删除）
     public private(set) var modifiedObjects: [Int: PDFValue] = [:]
     private var newObjects: [Int: PDFValue] = [:]
-    private var nextObjectNumber: Int
+    public private(set) var nextObjectNumber: Int
+    private var resolvingLengthRefs = Set<Int>()
+
+    private enum XRefEntry {
+        case free(gen: Int)
+        case inUse(offset: Int, gen: Int)
+        case compressed(stmObjNum: Int, index: Int)
+    }
+
+    private struct PredictorParams {
+        let predictor: Int
+        let colors: Int
+        let bitsPerComponent: Int
+        let columns: Int
+    }
 
     public init(data: Data) throws {
         self.originalData = data
@@ -624,6 +722,10 @@ public final class PDFIncrementalUpdater {
         }
         var latestTrailer: [String: PDFValue] = [:]
         try loadXRefChain(startOffset: offNum, isInitial: true, latestTrailer: &latestTrailer)
+        // 先检查加密标记，再解析 /Root（加密 PDF 的 /Root 可能位于加密 ObjStm 中）
+        if latestTrailer["Encrypt"] != nil {
+            throw PDFIncrementalError.encryptedUnsupported
+        }
         guard let rootVal = latestTrailer["Root"] else {
             throw PDFIncrementalError.invalidPDF("未找到 /Root")
         }
@@ -631,7 +733,7 @@ public final class PDFIncrementalUpdater {
         guard let rDict = resolvedRoot?.asDictionary else {
             throw PDFIncrementalError.invalidPDF("/Root 不是字典")
         }
-        if rDict["Encrypt"] != nil || latestTrailer["Encrypt"] != nil {
+        if rDict["Encrypt"] != nil {
             throw PDFIncrementalError.encryptedUnsupported
         }
         self.rootRef = Self.extractRef(rootVal) ?? PDFIndirectRef(self.findCatalogObjectNumber(fallback: 1))
@@ -659,8 +761,7 @@ public final class PDFIncrementalUpdater {
 
     private func findCatalogObjectNumber(fallback: Int) -> Int {
         for (num, entry) in objectOffsets.sorted(by: { $0.key < $1.key }) {
-            let p = PDFByteParser(bytes: bytes, pos: entry.offset)
-            if let obj = parseIndirectObject(at: p.pos), case .dictionary(let d) = obj, d["Type"]?.asName == "Catalog" {
+            if let d = parseIndirectObjectHeaderDict(at: entry.offset), d["Type"]?.asName == "Catalog" {
                 return num
             }
         }
@@ -692,8 +793,25 @@ public final class PDFIncrementalUpdater {
 
     private func loadXRefChain(startOffset: Int, isInitial: Bool, latestTrailer: inout [String: PDFValue]) throws {
         var visited = Set<Int>()
+        var seenObjects = Set<Int>()
         var current: Int? = startOffset
         var firstSection = true
+
+        func mergeEntries(_ sectionEntries: [Int: XRefEntry]) {
+            for (num, entry) in sectionEntries where !seenObjects.contains(num) {
+                seenObjects.insert(num)
+                switch entry {
+                case .free:
+                    // 最新段中已删除（free / type 0）的对象记入 seenObjects，禁止被更旧的 /Prev 或 ObjStm 复活
+                    break
+                case .inUse(let off, let gen):
+                    if off > 0 { objectOffsets[num] = (off, gen) }
+                case .compressed(let stmObjNum, let indexInStm):
+                    objStmLocations[num] = (stmObjNum, indexInStm)
+                }
+            }
+        }
+
         while let off = current, off > 0, off < bytes.count, !visited.contains(off) {
             visited.insert(off)
             let p = PDFByteParser(bytes: bytes, pos: off)
@@ -704,44 +822,53 @@ public final class PDFIncrementalUpdater {
                 bytes[p.pos + 2] == UInt8(ascii: "e") && bytes[p.pos + 3] == UInt8(ascii: "f")
 
             var trailerDict: [String: PDFValue] = [:]
-            var entries: [Int: (offset: Int, gen: Int)] = [:]
-            var objStmEntries: [Int: (stmObjNum: Int, indexInStm: Int)] = [:]
+            var mainEntries: [Int: XRefEntry] = [:]
 
             if isClassic {
-                trailerDict = try readClassicXRefSection(from: off, entries: &entries)
+                trailerDict = try readClassicXRefSection(from: p.pos, entries: &mainEntries)
             } else {
-                trailerDict = try readXRefStreamSection(at: off, entries: &entries, objStmEntries: &objStmEntries)
-            }
-            // 混合引用文件：trailer 里带 /XRefStm
-            if let xrefStm = trailerDict["XRefStm"]?.asInt, xrefStm > 0 {
-                _ = try? readXRefStreamSection(at: xrefStm, entries: &entries, objStmEntries: &objStmEntries)
+                trailerDict = try readXRefStreamSection(at: p.pos, entries: &mainEntries)
             }
 
             if firstSection {
                 // 最新段的 trailer 优先（Root/Info/ID/Encrypt 等）
                 latestTrailer = trailerDict
-                prevXRefOffset = off
+                prevXRefOffset = p.pos
                 latestXRefIsStream = !isClassic
                 firstSection = false
+            } else {
+                // 从 /Prev 段继承最新段缺失的 Root/Info/ID/Encrypt
+                for key in ["Root", "Info", "ID", "Encrypt"] {
+                    if latestTrailer[key] == nil, let v = trailerDict[key] {
+                        latestTrailer[key] = v
+                    }
+                }
             }
 
-            for (num, pair) in entries where objectOffsets[num] == nil {
-                if pair.offset > 0 { objectOffsets[num] = pair }
-            }
-            for (num, pair) in objStmEntries where objectOffsets[num] == nil && objStmLocations[num] == nil {
-                objStmLocations[num] = (pair.stmObjNum, pair.indexInStm)
+            // 先合并主交叉引用段，再合并混合 /XRefStm，避免 /XRefStm 覆盖主 classic xref 已有条目
+            mergeEntries(mainEntries)
+
+            if let xrefStm = trailerDict["XRefStm"]?.asInt, xrefStm > 0 {
+                var hybridEntries: [Int: XRefEntry] = [:]
+                if let _ = try? readXRefStreamSection(at: xrefStm, entries: &hybridEntries) {
+                    mergeEntries(hybridEntries)
+                }
             }
 
             current = trailerDict["Prev"]?.asInt
             _ = isInitial
         }
 
-        // 若仍有 Root/Info 在 ObjStm 中未找到，扫描直接对象里的 ObjStm 展开兜底
-        try expandUnresolvedObjectStreams()
+        if latestTrailer["Encrypt"] != nil {
+            throw PDFIncrementalError.encryptedUnsupported
+        }
+
+        // 若仍有 Root/Info 在 ObjStm 中未找到，扫描直接对象里的 ObjStm 展开兜底（同时尊重已删除对象 seenObjects）
+        try expandUnresolvedObjectStreams(seenObjects: seenObjects)
         if latestTrailer["Root"] == nil {
             for (num, _) in objectOffsets.sorted(by: { $0.key < $1.key }) {
-                if let obj = object(num),
-                   case .dictionary(let d) = obj, d["Type"]?.asName == "Catalog" {
+                if let d = parseIndirectObjectHeaderDict(at: objectOffsets[num]!.offset),
+                   d["Type"]?.asName == "Catalog" {
                     latestTrailer["Root"] = .ref(PDFIndirectRef(num))
                     rootRef = PDFIndirectRef(num)
                     break
@@ -750,7 +877,7 @@ public final class PDFIncrementalUpdater {
         }
     }
 
-    private func readClassicXRefSection(from offset: Int, entries: inout [Int: (offset: Int, gen: Int)]) throws -> [String: PDFValue] {
+    private func readClassicXRefSection(from offset: Int, entries: inout [Int: XRefEntry]) throws -> [String: PDFValue] {
         let p = PDFByteParser(bytes: bytes, pos: offset + 4)
         while true {
             p.skipWhitespace()
@@ -774,10 +901,10 @@ public final class PDFIncrementalUpdater {
                 let line = String(decoding: bytes[lineStart..<p.pos], as: UTF8.self)
                 let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
                 if parts.count >= 3, let off = Int(parts[0]), let gen = Int(parts[1]) {
-                    if parts[2].hasPrefix("n") {
-                        entries[num] = (off, gen)
+                    if parts[2].hasPrefix("n") && off > 0 {
+                        entries[num] = .inUse(offset: off, gen: gen)
                     } else {
-                        entries[num] = (0, gen) // free
+                        entries[num] = .free(gen: gen)
                     }
                 }
                 if p.pos < bytes.count && bytes[p.pos] == 0x0D { p.pos += 1 }
@@ -787,12 +914,20 @@ public final class PDFIncrementalUpdater {
         throw PDFIncrementalError.invalidPDF("xref 未找到 trailer")
     }
 
-    private func readXRefStreamSection(at offset: Int, entries: inout [Int: (offset: Int, gen: Int)], objStmEntries: inout [Int: (stmObjNum: Int, indexInStm: Int)]) throws -> [String: PDFValue] {
+    private func readXRefStreamSection(at offset: Int, entries: inout [Int: XRefEntry]) throws -> [String: PDFValue] {
         guard let obj = parseIndirectObject(at: offset),
               case .stream(let dict, let streamData, _) = obj else {
             throw PDFIncrementalError.invalidPDF("xref stream 对象解析失败")
         }
-        let data = decodedStreamData(dict: dict, rawData: streamData) ?? streamData
+        let data: Data
+        if dict["Filter"] != nil {
+            guard let decoded = decodedStreamData(dict: dict, rawData: streamData) else {
+                throw PDFIncrementalError.invalidPDF("xref stream 解码失败")
+            }
+            data = decoded
+        } else {
+            data = streamData
+        }
         let b = [UInt8](data)
         guard let wArr = dict["W"]?.asArray?.compactMap({ $0.asInt }), wArr.count >= 3 else {
             throw PDFIncrementalError.invalidPDF("xref stream 缺少 /W")
@@ -827,13 +962,11 @@ public final class PDFIncrementalUpdater {
                 let f3 = readField(w2, defaultVal: 0)
                 switch type {
                 case 0:
-                    entries[num] = (0, f3)
+                    entries[num] = .free(gen: f3)
                 case 1:
-                    entries[num] = (f2, f3)
+                    entries[num] = f2 > 0 ? .inUse(offset: f2, gen: f3) : .free(gen: f3)
                 case 2:
-                    if !objStmEntries.keys.contains(num) {
-                        objStmEntries[num] = (f2, f3)
-                    }
+                    entries[num] = .compressed(stmObjNum: f2, index: f3)
                 default:
                     break
                 }
@@ -842,12 +975,29 @@ public final class PDFIncrementalUpdater {
         return dict
     }
 
+    private func resolveIndirectValue(_ val: PDFValue?) -> PDFValue? {
+        guard var cur = val else { return nil }
+        for _ in 0..<16 {
+            if case .ref(let r) = cur, let next = resolvedObject(r.number) {
+                cur = next
+            } else {
+                break
+            }
+        }
+        return cur
+    }
+
     private func decodedStreamData(dict: [String: PDFValue], rawData: Data) -> Data? {
-        guard let filter = dict["Filter"] else { return rawData }
+        guard let rawFilter = dict["Filter"] else { return rawData }
+        let filter = resolveIndirectValue(rawFilter)
         let names: [String]
-        if let n = filter.asName { names = [n] }
-        else if let arr = filter.asArray { names = arr.compactMap { $0.asName } }
-        else { names = [] }
+        if let n = filter?.asName {
+            names = [n]
+        } else if let arr = filter?.asArray {
+            names = arr.compactMap { resolveIndirectValue($0)?.asName }
+        } else {
+            return nil
+        }
         var cur = rawData
         for (idx, name) in names.enumerated() {
             switch name {
@@ -883,7 +1033,7 @@ public final class PDFIncrementalUpdater {
                     while group.count < 5 { group.append(84) }
                     var val: UInt64 = 0
                     for g in group { val = val * 85 + UInt64(g) }
-                    let full = [UInt8(UInt8((val >> 24) & 0xFF)), UInt8((val >> 16) & 0xFF), UInt8((val >> 8) & 0xFF), UInt8(val & 0xFF)]
+                    let full = [UInt8((val >> 24) & 0xFF), UInt8((val >> 16) & 0xFF), UInt8((val >> 8) & 0xFF), UInt8(val & 0xFF)]
                     out.append(contentsOf: full.prefix(cnt - 1))
                 }
                 cur = Data(out)
@@ -905,24 +1055,25 @@ public final class PDFIncrementalUpdater {
         return cur
     }
 
-    private func predictorParams(dict: [String: PDFValue], index: Int, filterCount: Int) -> (Int, Int, Int)? {
-        let dp = dict["DecodeParms"]
+    private func predictorParams(dict: [String: PDFValue], index: Int, filterCount: Int) -> PredictorParams? {
+        let dp = resolveIndirectValue(dict["DecodeParms"])
         var d: [String: PDFValue]?
-        if let sub = dp?.asDictionary { d = sub }
-        else if let arr = dp?.asArray, arr.count > index { d = arr[index].asDictionary }
+        if let sub = dp?.asDictionary {
+            d = sub
+        } else if let arr = dp?.asArray, arr.count > index {
+            d = resolveIndirectValue(arr[index])?.asDictionary
+        }
         guard let params = d, let pred = params["Predictor"]?.asInt, pred > 1 else { return nil }
-        let colors = params["Colors"]?.asInt ?? 1
-        let bpc = params["BitsPerComponent"]?.asInt ?? 8
-        let cols = params["Columns"]?.asInt ?? 1
-        return (pred, max(1, colors) * max(1, bpc / 8 + (bpc % 8 == 0 ? 0 : 1)), max(1, cols))
+        let colors = max(1, params["Colors"]?.asInt ?? 1)
+        let bpc = max(1, params["BitsPerComponent"]?.asInt ?? 8)
+        let cols = max(1, params["Columns"]?.asInt ?? 1)
+        return PredictorParams(predictor: pred, colors: colors, bitsPerComponent: bpc, columns: cols)
     }
 
-    private func applyPredictorDecode(_ data: Data, params: (Int, Int, Int)) -> Data {
-        let (pred, bpp, cols) = params
-        let rowLen = max(1, Int(ceil(Double(cols * bpp) / 1.0))) / bpp * bpp
-        // 精确计算每行样本字节数
-        let bytesPerPixel = max(1, (bpp) / 8)
-        let rowBytes = rowLen
+    private func applyPredictorDecode(_ data: Data, params: PredictorParams) -> Data {
+        let pred = params.predictor
+        let bytesPerPixel = max(1, (params.colors * params.bitsPerComponent + 7) / 8)
+        let rowBytes = max(1, (params.columns * params.colors * params.bitsPerComponent + 7) / 8)
         let b = [UInt8](data)
         var out = [UInt8]()
         if pred >= 10 {
@@ -1000,19 +1151,19 @@ public final class PDFIncrementalUpdater {
         return result
     }
 
-    private func expandUnresolvedObjectStreams() throws {
-        // 找到直接对象中的 /ObjStm（用于 xref 链中漏掉的压缩对象）
+    private func expandUnresolvedObjectStreams(seenObjects: Set<Int>) throws {
+        // 找到直接对象中的 /ObjStm（仅解析字典头，不拷贝无关大流载荷）
         var directNums = objectOffsets.filter { $0.value.offset > 0 }.map { $0.key }
         directNums.sort()
         for num in directNums {
-            guard let obj = rawDirectObject(num: num),
-                  case .stream(let dict, _, _) = obj,
+            guard let entry = objectOffsets[num], entry.offset > 0,
+                  let dict = parseIndirectObjectHeaderDict(at: entry.offset),
                   dict["Type"]?.asName == "ObjStm" else { continue }
             if expandedObjectStreams[num] == nil {
                 _ = loadObjectStream(num)
             }
             if let entries = expandedObjectStreams[num] {
-                for (objNum, _) in entries where objectOffsets[objNum] == nil && objStmLocations[objNum] == nil {
+                for (objNum, _) in entries where !seenObjects.contains(objNum) && objectOffsets[objNum] == nil && objStmLocations[objNum] == nil {
                     objStmLocations[objNum] = (num, 0)
                 }
             }
@@ -1021,9 +1172,31 @@ public final class PDFIncrementalUpdater {
 
     // MARK: 对象读取
 
+    private func resolveIndirectLength(_ ref: PDFIndirectRef) -> Int? {
+        guard !resolvingLengthRefs.contains(ref.number) else { return nil }
+        resolvingLengthRefs.insert(ref.number)
+        defer { resolvingLengthRefs.remove(ref.number) }
+        return object(ref.number)?.asInt
+    }
+
+    private func parseIndirectObjectHeaderDict(at offset: Int) -> [String: PDFValue]? {
+        guard offset >= 0, offset < bytes.count else { return nil }
+        let p = PDFByteParser(bytes: bytes, pos: offset, skipStreamData: true)
+        p.skipWhitespace()
+        guard p.parseValue()?.asInt != nil else { return nil }
+        guard p.parseValue()?.asInt != nil else { return nil }
+        p.skipWhitespace()
+        guard p.pos + 3 <= bytes.count,
+              bytes[p.pos] == UInt8(ascii: "o"), bytes[p.pos + 1] == UInt8(ascii: "b"), bytes[p.pos + 2] == UInt8(ascii: "j") else { return nil }
+        p.pos += 3
+        return p.parseValue()?.asDictionary
+    }
+
     private func parseIndirectObject(at offset: Int) -> PDFValue? {
         guard offset >= 0, offset < bytes.count else { return nil }
-        let p = PDFByteParser(bytes: bytes, pos: offset)
+        let p = PDFByteParser(bytes: bytes, pos: offset, resolveLength: { [weak self] ref in
+            self?.resolveIndirectLength(ref)
+        })
         p.skipWhitespace()
         guard p.parseValue()?.asInt != nil else { return nil }
         guard let g = p.parseValue()?.asInt else { return nil }
@@ -1150,11 +1323,12 @@ public final class PDFIncrementalUpdater {
     /// 更新页面 `/Annots` 数组（移除指定引用或追加新引用），保留原有批注顺序。
     public func setPageAnnotations(pageRef: PDFIndirectRef, remove: Set<PDFIndirectRef> = [], append: [PDFValue] = []) {
         guard var pageDict = resolvedObject(pageRef.number)?.asDictionary else { return }
+        let removeNums = Set(remove.map(\.number))
         var items: [PDFValue] = []
         if let annots = resolveArray(pageDict["Annots"]) {
             for item in annots {
                 if case .ref(let r) = item {
-                    if !remove.contains(r) { items.append(item) }
+                    if !removeNums.contains(r.number) { items.append(item) }
                 } else {
                     items.append(item)
                 }
@@ -1170,6 +1344,29 @@ public final class PDFIncrementalUpdater {
         PDFValueSerializer.serializeObjectData(value)
     }
 
+    private static func parsePDFVersion(_ s: String) -> (Int, Int)? {
+        let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".")
+        guard parts.count >= 2, let maj = Int(parts[0]), let min = Int(parts[1]) else { return nil }
+        return (maj, min)
+    }
+
+    private func headerPDFVersion() -> (Int, Int)? {
+        let prefix = Data(bytes.prefix(1024))
+        guard let range = prefix.range(of: Data("%PDF-".utf8)) else { return nil }
+        let start = range.upperBound
+        var end = start
+        while end < prefix.count && end - start < 16 {
+            let b = prefix[end]
+            if (b >= UInt8(ascii: "0") && b <= UInt8(ascii: "9")) || b == UInt8(ascii: ".") {
+                end += 1
+            } else {
+                break
+            }
+        }
+        let verStr = String(decoding: prefix[start..<end], as: UTF8.self)
+        return Self.parsePDFVersion(verStr)
+    }
+
     /// 生成增量更新后的完整 PDF 数据。
     public func writeIncremental(outputURL: URL, newVersion: String? = nil) throws -> Data {
         var data = originalData
@@ -1179,12 +1376,16 @@ public final class PDFIncrementalUpdater {
         var toWrite: [Int: PDFValue] = newObjects
         for (k, v) in modifiedObjects { toWrite[k] = v }
 
-        // 若 PDF 版本需要提升（如 PDF 1.4 -> 1.7 以支持 RichMedia），在 Catalog 中写入 /Version /1.7 或提升文件头
-        if let ver = newVersion, !ver.isEmpty {
-            // 优先改 Catalog /Version（PDF 1.4+ 标准支持）
+        // 仅在现有版本（文件头与 Catalog /Version 的较大值）低于目标版本时才提升 Catalog /Version，绝不降级 PDF 2.0
+        if let ver = newVersion, !ver.isEmpty, let reqVer = Self.parsePDFVersion(ver) {
             var catDict = resolvedObject(rootRef.number)?.asDictionary ?? [:]
-            catDict["Version"] = .name(ver)
-            toWrite[rootRef.number] = .dictionary(catDict)
+            let hdrVer = headerPDFVersion() ?? (1, 4)
+            let catVer = catDict["Version"]?.asName.flatMap { Self.parsePDFVersion($0) }
+            let curVer = catVer.map { $0 > hdrVer ? $0 : hdrVer } ?? hdrVer
+            if curVer < reqVer {
+                catDict["Version"] = .name(ver)
+                toWrite[rootRef.number] = .dictionary(catDict)
+            }
         }
 
         var allOffsets: [Int: Int] = [:]
@@ -1192,7 +1393,8 @@ public final class PDFIncrementalUpdater {
         for num in sortedNums {
             guard let val = toWrite[num] else { continue }
             allOffsets[num] = data.count
-            let header = Data("\(num) 0 obj\n".utf8)
+            let gen = objectOffsets[num]?.gen ?? 0
+            let header = Data("\(num) \(gen) obj\n".utf8)
             data.append(header)
             data.append(PDFValueSerializer.serializeObjectData(val))
             data.append(Data("\nendobj\n".utf8))
@@ -1214,43 +1416,14 @@ public final class PDFIncrementalUpdater {
 
         let xrefOffset = data.count
         if latestXRefIsStream {
-            // 构造 xref stream：/Index [start count ...] 只写本次实际写入的对象子段
-            let nums = allOffsets.keys.sorted()
-            var indexArr: [Int] = []
-            var indexNums: [Int] = []
-            if !nums.isEmpty {
-                var i = 0
-                while i < nums.count {
-                    let start = nums[i]
-                    var end = start
-                    while i + 1 < nums.count && nums[i + 1] == end + 1 { i += 1; end = nums[i] }
-                    indexArr.append(start)
-                    indexArr.append(end - start + 1)
-                    for n in start...end { indexNums.append(n) }
-                    i += 1
-                }
-            }
-            // 每条记录：type(1B)=1, offset(4B big endian), gen(2B)=0
-            var payload = Data(capacity: indexNums.count * 7)
-            for n in indexNums {
-                payload.append(0x01)
-                let off = UInt32(allOffsets[n]!)
-                payload.append(UInt8((off >> 24) & 0xFF))
-                payload.append(UInt8((off >> 16) & 0xFF))
-                payload.append(UInt8((off >> 8) & 0xFF))
-                payload.append(UInt8(off & 0xFF))
-                payload.append(0x00)
-                payload.append(0x00)
-            }
             let xobjNum = nextObjectNumber
             nextObjectNumber += 1
             // 按标准规范把 xref stream 自身偏移也写入条目（自引用偏移就是 xrefOffset，规范 7.5.8 明确支持）
-            var dedupPairs: [(Int, Int)] = []
-            // 合并所有索引号并按段压缩（含可能重叠的自身号）
             var offsetsMap: [Int: Int] = allOffsets
             offsetsMap[xobjNum] = xrefOffset
             let allN = offsetsMap.keys.sorted()
             var idxArr: [PDFValue] = []
+            var dedupPairs: [(Int, Int)] = []
             var i = 0
             while i < allN.count {
                 let start = allN[i]
@@ -1261,25 +1434,27 @@ public final class PDFIncrementalUpdater {
                 for n in start...end { dedupPairs.append((n, offsetsMap[n]!)) }
                 i += 1
             }
-            var payload2 = Data(capacity: dedupPairs.count * 7)
-            for (_, offVal) in dedupPairs {
-                payload2.append(0x01)
-                let off = UInt32(offVal)
-                payload2.append(UInt8((off >> 24) & 0xFF))
-                payload2.append(UInt8((off >> 16) & 0xFF))
-                payload2.append(UInt8((off >> 8) & 0xFF))
-                payload2.append(UInt8(off & 0xFF))
-                payload2.append(0x00)
-                payload2.append(0x00)
+            let maxOffVal = dedupPairs.map(\.1).max() ?? 0
+            let wOffset = maxOffVal > Int(UInt32.max) ? 8 : 4
+            var payload = Data(capacity: dedupPairs.count * (1 + wOffset + 2))
+            for (objNum, offVal) in dedupPairs {
+                payload.append(0x01)
+                let u64 = UInt64(max(0, offVal))
+                for shift in stride(from: (wOffset - 1) * 8, through: 0, by: -8) {
+                    payload.append(UInt8((u64 >> shift) & 0xFF))
+                }
+                let gen = (objNum == xobjNum) ? 0 : (objectOffsets[objNum]?.gen ?? 0)
+                let g16 = UInt16(clamping: max(0, gen))
+                payload.append(UInt8((g16 >> 8) & 0xFF))
+                payload.append(UInt8(g16 & 0xFF))
             }
-            _ = indexArr; _ = payload
             trailerDict["Type"] = .name("XRef")
             trailerDict["Index"] = .array(idxArr)
-            trailerDict["W"] = .array([.integer(1), .integer(4), .integer(2)])
+            trailerDict["W"] = .array([.integer(1), .integer(wOffset), .integer(2)])
             size = max(size, xobjNum + 1)
             trailerDict["Size"] = .integer(size)
             data.append(Data("\(xobjNum) 0 obj\n".utf8))
-            data.append(PDFValueSerializer.serializeObjectData(.stream(dict: trailerDict, data: payload2, compressed: true)))
+            data.append(PDFValueSerializer.serializeObjectData(.stream(dict: trailerDict, data: payload, compressed: true)))
             data.append(Data("\nendobj\nstartxref\n\(xrefOffset)\n%%EOF\n".utf8))
         } else {
             var xrefStr = "xref\n"
@@ -1292,7 +1467,8 @@ public final class PDFIncrementalUpdater {
                     while i + 1 < nums.count && nums[i + 1] == end + 1 { i += 1; end = nums[i] }
                     xrefStr += "\(start) \(end - start + 1)\n"
                     for n in start...end {
-                        xrefStr += String(format: "%010d 00000 n \n", allOffsets[n]!)
+                        let gen = min(65535, max(0, objectOffsets[n]?.gen ?? 0))
+                        xrefStr += String(format: "%010lld %05d n \n", Int64(allOffsets[n]!), gen)
                     }
                     i += 1
                 }

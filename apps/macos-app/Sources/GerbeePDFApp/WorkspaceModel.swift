@@ -86,7 +86,7 @@ final class DocumentTab: ObservableObject, Identifiable {
     }
 
     var isDirty: Bool {
-        state.hasUnsavedChanges || state.hasUnappliedTextEdits
+        state.hasUnsavedChanges || state.hasUnappliedTextEdits || state.hasUnappliedRichMediaEdits
     }
 
     var hasDocument: Bool {
@@ -405,6 +405,9 @@ final class WorkspaceCoordinator: ObservableObject {
     func activate(_ tab: DocumentTab, in window: WorkspaceWindowModel? = nil) {
         guard let model = tab.windowModel ?? window else { return }
         if model.tabs.contains(where: { $0.id == tab.id }) {
+            if let old = model.activeTab, old.id != tab.id {
+                RichMediaPlayerController.shared.stop(forOwnerDocumentID: old.state.id)
+            }
             model.activeTabID = tab.id
             model.rebindActiveTabObserver()
         }
@@ -423,14 +426,24 @@ final class WorkspaceCoordinator: ObservableObject {
     func selectNextTab(in window: WorkspaceWindowModel? = nil) {
         let model = window ?? keyWindowModel
         guard model.tabs.count > 1, let idx = model.activeIndex else { return }
-        model.activeTabID = model.tabs[(idx + 1) % model.tabs.count].id
+        let oldStateID = model.tabs[idx].state.id
+        let nextTab = model.tabs[(idx + 1) % model.tabs.count]
+        if nextTab.state.id != oldStateID {
+            RichMediaPlayerController.shared.stop(forOwnerDocumentID: oldStateID)
+        }
+        model.activeTabID = nextTab.id
         model.rebindActiveTabObserver()
     }
 
     func selectPreviousTab(in window: WorkspaceWindowModel? = nil) {
         let model = window ?? keyWindowModel
         guard model.tabs.count > 1, let idx = model.activeIndex else { return }
-        model.activeTabID = model.tabs[(idx - 1 + model.tabs.count) % model.tabs.count].id
+        let oldStateID = model.tabs[idx].state.id
+        let prevTab = model.tabs[(idx - 1 + model.tabs.count) % model.tabs.count]
+        if prevTab.state.id != oldStateID {
+            RichMediaPlayerController.shared.stop(forOwnerDocumentID: oldStateID)
+        }
+        model.activeTabID = prevTab.id
         model.rebindActiveTabObserver()
     }
 
@@ -463,7 +476,6 @@ final class WorkspaceCoordinator: ObservableObject {
         for tab in ordered {
             if tab.state.isTextEditMode { tab.state.isTextEditMode = false }
             if tab.state.isRichMediaMode { tab.state.isRichMediaMode = false }
-        if tab.state.isRichMediaMode { tab.state.isRichMediaMode = false }
             tab.state.dispose()
             window.remove(tab)
         }
@@ -826,7 +838,10 @@ struct WorkspaceShellView: View {
             DispatchQueue.main.async { AppDelegate.refreshMenuShortcuts() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { AppDelegate.refreshMenuShortcuts() }
         }
-        .onChange(of: windowModel.activeTabID) { _, _ in
+        .onChange(of: windowModel.activeTabID) { oldID, _ in
+            if let oldID, let oldTab = windowModel.tab(withID: oldID) {
+                RichMediaPlayerController.shared.stop(forOwnerDocumentID: oldTab.state.id)
+            }
             windowModel.rebindActiveTabObserver()
             if let win = windowModel.nsWindow, !windowModel.isMain {
                 win.title = windowModel.activeTab?.title ?? "GerbeePDF"

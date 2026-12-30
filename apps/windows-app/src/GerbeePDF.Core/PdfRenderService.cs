@@ -33,6 +33,10 @@ public static class PdfRenderService
     private const int FpdfGrayscale = 0x08;
     private const int FpdfErrPassword = 4;
 
+    // 防止超大页面或超高 DPI 触发 32 位整型溢出或单页位图耗尽内存
+    internal const int MaxRenderPixelDimension = 16384;
+    private const long MaxRenderBufferBytes = 512L * 1024 * 1024;
+
     public static void EnsureInitialized()
     {
         lock (PdfiumSync)
@@ -125,20 +129,36 @@ public static class PdfRenderService
 
     /// <summary>
     /// 在已打开的 PDFium 文档句柄上渲染单页（调用方负责持有句柄与线程同步，不重复打开文档）。
-    /// 返回 BGRx/BGRA 像素缓冲区；非透明模式下直接请求 FPDFBitmap 的 BGRx 格式以省去逐像素 Alpha 覆写。
+    /// 返回 BGRx/BGRA 像素缓冲区；非透明模式下默认无需逐像素覆写 Alpha（ensureOpaqueAlpha=true 时补齐 255）。
     /// </summary>
     internal static RenderedBitmapData RenderPageOnDocument(
-        FpdfDocumentT doc, int pageIndex, double dpi, bool grayscale = false, bool renderAnnotations = true)
+        FpdfDocumentT doc,
+        int pageIndex,
+        double dpi,
+        bool grayscale = false,
+        bool renderAnnotations = true,
+        int? maxPixelDimension = null,
+        bool transparentBackground = false,
+        bool ensureOpaqueAlpha = false)
     {
         // PDFiumCore 原生库未开启多进程内并发锁，所有 PDFium 调用必须串行化，否则并行 LoadPage 会导致内存损坏。
         lock (PdfiumSync)
         {
-            return RenderPageOnDocumentLocked(doc, pageIndex, dpi, grayscale, renderAnnotations);
+            return RenderPageOnDocumentLocked(
+                doc, pageIndex, dpi, grayscale, renderAnnotations,
+                maxPixelDimension, transparentBackground, ensureOpaqueAlpha);
         }
     }
 
     private static RenderedBitmapData RenderPageOnDocumentLocked(
-        FpdfDocumentT doc, int pageIndex, double dpi, bool grayscale, bool renderAnnotations)
+        FpdfDocumentT doc,
+        int pageIndex,
+        double dpi,
+        bool grayscale,
+        bool renderAnnotations,
+        int? maxPixelDimension = null,
+        bool transparentBackground = false,
+        bool ensureOpaqueAlpha = false)
     {
         var count = fpdfview.FPDF_GetPageCount(doc);
         if (pageIndex < 0 || pageIndex >= count)
@@ -152,22 +172,75 @@ public static class PdfRenderService
             var wPt = Math.Max(1.0, fpdfview.FPDF_GetPageWidth(page));
             var hPt = Math.Max(1.0, fpdfview.FPDF_GetPageHeight(page));
             var scale = Math.Max(12.0, dpi) / 72.0;
-            var pxW = Math.Max(1, (int)Math.Round(wPt * scale));
-            var pxH = Math.Max(1, (int)Math.Round(hPt * scale));
-            // 非透明输出：JpegBitmapEncoder 会忽略 Alpha 通道，因此无需逐像素把 Alpha 改写成 255。
-            var bmp = fpdfview.FPDFBitmapCreate(pxW, pxH, 0)
+
+            var rawW = Math.Max(1.0, Math.Round(wPt * scale));
+            var rawH = Math.Max(1.0, Math.Round(hPt * scale));
+            var capDim = maxPixelDimension.HasValue && maxPixelDimension.Value > 0
+                ? Math.Min(maxPixelDimension.Value, MaxRenderPixelDimension)
+                : MaxRenderPixelDimension;
+            var maxSide = Math.Max(rawW, rawH);
+            if (maxSide > capDim)
+            {
+                var ratio = capDim / maxSide;
+                rawW = Math.Max(1.0, Math.Round(rawW * ratio));
+                rawH = Math.Max(1.0, Math.Round(rawH * ratio));
+            }
+
+            // 二次像素总量上限保护（避免超大正方形触发 int 溢出或 OOM）
+            var estBytes = rawW * rawH * 4.0;
+            if (estBytes > MaxRenderBufferBytes)
+            {
+                var ratio = Math.Sqrt(MaxRenderBufferBytes / estBytes);
+                rawW = Math.Max(1.0, Math.Floor(rawW * ratio));
+                rawH = Math.Max(1.0, Math.Floor(rawH * ratio));
+            }
+
+            var pxW = Math.Max(1, (int)rawW);
+            var pxH = Math.Max(1, (int)rawH);
+
+            var bmp = fpdfview.FPDFBitmapCreate(pxW, pxH, transparentBackground ? 1 : 0)
                 ?? throw new PdfEngineException("PDFium 位图分配失败。");
             try
             {
-                fpdfview.FPDFBitmapFillRect(bmp, 0, 0, pxW, pxH, 0xFFFFFFFFu);
+                var fillColor = transparentBackground ? 0x00000000u : 0xFFFFFFFFu;
+                fpdfview.FPDFBitmapFillRect(bmp, 0, 0, pxW, pxH, fillColor);
                 var flags = FpdfLcdText;
                 if (renderAnnotations) flags |= FpdfAnnot;
                 if (grayscale) flags |= FpdfGrayscale;
                 fpdfview.FPDF_RenderPageBitmap(bmp, page, 0, 0, pxW, pxH, 0, flags);
 
                 var stride = fpdfview.FPDFBitmapGetStride(bmp);
-                var buffer = new byte[stride * pxH];
-                Marshal.Copy(fpdfview.FPDFBitmapGetBuffer(bmp), buffer, 0, buffer.Length);
+                long totalBytesLong;
+                try
+                {
+                    totalBytesLong = checked((long)stride * pxH);
+                }
+                catch (OverflowException ex)
+                {
+                    throw new PdfEngineException("渲染位图尺寸超出安全范围。", ex);
+                }
+                if (stride <= 0 || totalBytesLong <= 0 || totalBytesLong > int.MaxValue || totalBytesLong > MaxRenderBufferBytes)
+                {
+                    throw new PdfEngineException($"渲染位图缓冲区大小异常（{pxW}x{pxH}, stride={stride}）。");
+                }
+
+                var totalBytes = (int)totalBytesLong;
+                var buffer = new byte[totalBytes];
+                Marshal.Copy(fpdfview.FPDFBitmapGetBuffer(bmp), buffer, 0, totalBytes);
+
+                if (ensureOpaqueAlpha && !transparentBackground)
+                {
+                    // 确保非透明模式下 Alpha 通道为 255，方便 WIC/WPF 直接处理（尤其是 PNG 导出）
+                    for (var y = 0; y < pxH; y++)
+                    {
+                        var row = y * stride;
+                        for (var x = 0; x < pxW; x++)
+                        {
+                            buffer[row + x * 4 + 3] = 255;
+                        }
+                    }
+                }
+
                 return new RenderedBitmapData(buffer, pxW, pxH, stride);
             }
             finally
@@ -406,76 +479,54 @@ public static class PdfRenderService
         bool renderAnnotations = true)
     {
         return WithPdfiumDocument(pdfBytes, password, doc =>
-        {
-            var count = fpdfview.FPDF_GetPageCount(doc);
-            if (pageIndex < 0 || pageIndex >= count)
-            {
-                throw new ArgumentOutOfRangeException(nameof(pageIndex));
-            }
+            RenderPageOnDocumentLocked(
+                doc,
+                pageIndex,
+                dpi,
+                grayscale,
+                renderAnnotations,
+                maxPixelDimension,
+                transparentBackground,
+                ensureOpaqueAlpha: !transparentBackground));
+    }
 
-            var page = fpdfview.FPDF_LoadPage(doc, pageIndex)
-                ?? throw new PdfEngineException($"无法加载第 {pageIndex + 1} 页。");
+    /// <summary>
+    /// 使用单个 PDFium 文档句柄顺序渲染所有页（消除逐页重复 FPDF_LoadMemDocument 的 O(N²) 开销），
+    /// 且逐页加锁渲染并在每页间隙释放 PdfiumSync，避免阻塞其他页面渲染。
+    /// </summary>
+    public static void RenderPagesSequentially(
+        byte[] pdfBytes,
+        int pageCount,
+        double dpi,
+        int? maxPixelDimension,
+        string? password,
+        bool renderAnnotations,
+        Action<int, BitmapSource> onPageRendered,
+        CancellationToken ct = default)
+    {
+        using var handle = PdfiumDocumentHandle.Open(pdfBytes, password);
+        for (int p = 0; p < pageCount; p++)
+        {
+            if (ct.IsCancellationRequested) return;
+            RenderedBitmapData data;
             try
             {
-                var wPt = Math.Max(1.0, fpdfview.FPDF_GetPageWidth(page));
-                var hPt = Math.Max(1.0, fpdfview.FPDF_GetPageHeight(page));
-                var scale = Math.Max(12.0, dpi) / 72.0;
-                var pxW = Math.Max(1, (int)Math.Round(wPt * scale));
-                var pxH = Math.Max(1, (int)Math.Round(hPt * scale));
-
-                if (maxPixelDimension.HasValue && maxPixelDimension.Value > 0)
-                {
-                    var maxSide = Math.Max(pxW, pxH);
-                    if (maxSide > maxPixelDimension.Value)
-                    {
-                        var ratio = (double)maxPixelDimension.Value / maxSide;
-                        pxW = Math.Max(1, (int)Math.Round(pxW * ratio));
-                        pxH = Math.Max(1, (int)Math.Round(pxH * ratio));
-                    }
-                }
-
-                var bmp = fpdfview.FPDFBitmapCreate(pxW, pxH, transparentBackground ? 1 : 0)
-                    ?? throw new PdfEngineException("PDFium 位图分配失败。");
-                try
-                {
-                    var fillColor = transparentBackground ? 0x00000000u : 0xFFFFFFFFu;
-                    fpdfview.FPDFBitmapFillRect(bmp, 0, 0, pxW, pxH, fillColor);
-                    var flags = FpdfLcdText;
-                    if (renderAnnotations) flags |= FpdfAnnot;
-                    if (grayscale) flags |= FpdfGrayscale;
-                    fpdfview.FPDF_RenderPageBitmap(bmp, page, 0, 0, pxW, pxH, 0, flags);
-
-                    var bufPtr = fpdfview.FPDFBitmapGetBuffer(bmp);
-                    var stride = fpdfview.FPDFBitmapGetStride(bmp);
-                    var totalBytes = stride * pxH;
-                    var buffer = new byte[totalBytes];
-                    Marshal.Copy(bufPtr, buffer, 0, totalBytes);
-
-                    if (!transparentBackground)
-                    {
-                        // 确保非透明模式下 Alpha 通道为 255，方便 WIC/WPF 直接处理
-                        for (var y = 0; y < pxH; y++)
-                        {
-                            var row = y * stride;
-                            for (var x = 0; x < pxW; x++)
-                            {
-                                buffer[row + x * 4 + 3] = 255;
-                            }
-                        }
-                    }
-
-                    return new RenderedBitmapData(buffer, pxW, pxH, stride);
-                }
-                finally
-                {
-                    fpdfview.FPDFBitmapDestroy(bmp);
-                }
+                data = RenderPageOnDocument(
+                    handle.Document,
+                    p,
+                    dpi,
+                    grayscale: false,
+                    renderAnnotations: renderAnnotations,
+                    maxPixelDimension: maxPixelDimension,
+                    transparentBackground: false,
+                    ensureOpaqueAlpha: true);
             }
-            finally
-            {
-                fpdfview.FPDF_ClosePage(page);
-            }
-        });
+            catch (OperationCanceledException) { return; }
+            catch { continue; }
+            if (ct.IsCancellationRequested) return;
+            var bmp = ToFrozenBitmapSource(data, 96.0);
+            onPageRendered(p, bmp);
+        }
     }
 
     public static BitmapSource ToFrozenBitmapSource(RenderedBitmapData data, double dpi = 96.0)
@@ -534,7 +585,12 @@ public static class PdfRenderService
         }
 
         var pdfBytes = File.ReadAllBytes(filePath);
-        var total = WithPdfiumDocument(pdfBytes, password, fpdfview.FPDF_GetPageCount);
+        using var handle = PdfiumDocumentHandle.Open(pdfBytes, password);
+        int total;
+        lock (PdfiumSync)
+        {
+            total = fpdfview.FPDF_GetPageCount(handle.Document);
+        }
         if (total <= 0)
         {
             throw new PdfEngineException("文档没有任何页面。");
@@ -555,19 +611,22 @@ public static class PdfRenderService
             : options.FileNamePrefix!;
         var ext = options.Format == ExportImageFormat.Jpeg ? "jpg" : "png";
         var digits = Math.Max(3, total.ToString().Length);
+        var transparent = options.TransparentBackground && options.Format == ExportImageFormat.Png;
+        var ensureOpaque = !transparent && options.Format == ExportImageFormat.Png;
 
         var results = new List<ExportedImageResult>(indices.Count);
         for (var idx = 0; idx < indices.Count; idx++)
         {
             var pageIdx = indices[idx];
-            var rendered = RenderPageToBgra(
-                pdfBytes,
+            var rendered = RenderPageOnDocument(
+                handle.Document,
                 pageIdx,
                 dpi: options.Dpi,
-                transparentBackground: options.TransparentBackground && options.Format == ExportImageFormat.Png,
                 grayscale: options.Grayscale,
+                renderAnnotations: true,
                 maxPixelDimension: null,
-                password: password);
+                transparentBackground: transparent,
+                ensureOpaqueAlpha: ensureOpaque);
             var encoded = EncodeImageBytes(rendered, options.Format, options.JpegQuality);
             var fileName = $"{prefix}-{(pageIdx + 1).ToString().PadLeft(digits, '0')}.{ext}";
             var outPath = Path.Combine(options.OutputDirectory, fileName);
@@ -724,6 +783,160 @@ public static class PdfRenderService
             }
         }
         return matching;
+    }
+
+    /// <summary>
+    /// 在单次 PDFium 文档句柄内提取全部页面的可见词及其显示坐标（已由 FPDF_PageToDevice 自动应用 CropBox 与 /Rotate），
+    /// 供栅格化压缩保留隐藏可搜索文本层使用（O(N) 单次开文档，严格在 PdfiumSync 锁内执行）。
+    /// </summary>
+    internal static List<PdfDocumentOperations.InvisibleTextWord>[] ExtractInvisibleTextWordsForCompression(
+        byte[] pdfBytes,
+        string? password,
+        IReadOnlyList<PageDimensionInfo> dims)
+    {
+        return WithPdfiumDocument(pdfBytes, password, doc =>
+        {
+            const int normSize = 100000;
+            var count = Math.Min(fpdfview.FPDF_GetPageCount(doc), dims.Count);
+            var result = new List<PdfDocumentOperations.InvisibleTextWord>[count];
+
+            static (double U, double V) PageToNorm(FpdfPageT page, double x, double y)
+            {
+                int dx = 0, dy = 0;
+                fpdfview.FPDF_PageToDevice(page, 0, 0, normSize, normSize, 0, x, y, ref dx, ref dy);
+                return (dx / (double)normSize, dy / (double)normSize);
+            }
+
+            for (var p = 0; p < count; p++)
+            {
+                var words = new List<PdfDocumentOperations.InvisibleTextWord>();
+                result[p] = words;
+
+                var page = fpdfview.FPDF_LoadPage(doc, p);
+                if (page is null) continue;
+                try
+                {
+                    var tp = fpdf_text.FPDFTextLoadPage(page);
+                    if (tp is null) continue;
+                    try
+                    {
+                        var charCount = fpdf_text.FPDFTextCountChars(tp);
+                        if (charCount <= 0) continue;
+
+                        var pageW = Math.Max(36.0, dims[p].WidthPt);
+                        var pageH = Math.Max(36.0, dims[p].HeightPt);
+
+                        var sb = new System.Text.StringBuilder();
+                        double minU = double.MaxValue, minV = double.MaxValue;
+                        double maxU = double.MinValue, maxV = double.MinValue;
+                        bool hasBox = false;
+
+                        void FlushWord()
+                        {
+                            if (sb.Length > 0 && hasBox)
+                            {
+                                var text = sb.ToString().Trim();
+                                if (text.Length > 0 && maxU > 0 && minU < 1 && maxV > 0 && minV < 1)
+                                {
+                                    var dispLeft = Math.Clamp(minU, 0, 1) * pageW;
+                                    var dispTop = Math.Clamp(minV, 0, 1) * pageH;
+                                    var dispW = Math.Max(1.0, (Math.Clamp(maxU, 0, 1) - Math.Clamp(minU, 0, 1)) * pageW);
+                                    var dispH = Math.Max(1.0, (Math.Clamp(maxV, 0, 1) - Math.Clamp(minV, 0, 1)) * pageH);
+                                    var glyphSize = dispH > dispW * 2.5 ? dispW : dispH;
+                                    var fs = Math.Clamp(glyphSize * 0.85, 4.0, 72.0);
+                                    words.Add(new PdfDocumentOperations.InvisibleTextWord(text, dispLeft, dispTop, fs));
+                                }
+                            }
+                            sb.Clear();
+                            minU = double.MaxValue; minV = double.MaxValue;
+                            maxU = double.MinValue; maxV = double.MinValue;
+                            hasBox = false;
+                        }
+
+                        var i = 0;
+                        while (i < charCount)
+                        {
+                            var code = fpdf_text.FPDFTextGetUnicode(tp, i);
+                            var step = 1;
+                            if (code == 0 || code == '\r' || code == '\n' || char.IsWhiteSpace((char)code))
+                            {
+                                FlushWord();
+                                i++;
+                                continue;
+                            }
+
+                            string chText;
+                            if (code >= 0xD800 && code <= 0xDBFF && i + 1 < charCount)
+                            {
+                                var low = fpdf_text.FPDFTextGetUnicode(tp, i + 1);
+                                if (low >= 0xDC00 && low <= 0xDFFF)
+                                {
+                                    chText = char.ConvertFromUtf32(char.ConvertToUtf32((char)code, (char)low));
+                                    step = 2;
+                                }
+                                else { i++; continue; }
+                            }
+                            else if (code >= 0xDC00 && code <= 0xDFFF)
+                            {
+                                i++;
+                                continue;
+                            }
+                            else
+                            {
+                                chText = ((char)code).ToString();
+                            }
+
+                            double l = 0, r = 0, b = 0, t = 0;
+                            if (fpdf_text.FPDFTextGetCharBox(tp, i, ref l, ref r, ref b, ref t) != 0 && r > l && t > b)
+                            {
+                                double cMinU = double.MaxValue, cMinV = double.MaxValue;
+                                double cMaxU = double.MinValue, cMaxV = double.MinValue;
+                                void Acc(double cx, double cy)
+                                {
+                                    var (u, v) = PageToNorm(page, cx, cy);
+                                    if (u < cMinU) cMinU = u;
+                                    if (v < cMinV) cMinV = v;
+                                    if (u > cMaxU) cMaxU = u;
+                                    if (v > cMaxV) cMaxV = v;
+                                }
+                                Acc(l, b); Acc(l, t); Acc(r, b); Acc(r, t);
+
+                                // 若相邻字符跳跃过大（跨行或跨列），切分新词
+                                if (hasBox)
+                                {
+                                    var prevW = Math.Max(0.01, maxU - minU);
+                                    var prevH = Math.Max(0.01, maxV - minV);
+                                    var gapU = Math.Max(0, Math.Max(cMinU - maxU, minU - cMaxU));
+                                    var gapV = Math.Max(0, Math.Max(cMinV - maxV, minV - cMaxV));
+                                    if (gapU > Math.Max(0.08, prevW * 1.5) || gapV > Math.Max(0.05, prevH * 1.5))
+                                    {
+                                        FlushWord();
+                                    }
+                                }
+
+                                if (cMinU < minU) minU = cMinU;
+                                if (cMinV < minV) minV = cMinV;
+                                if (cMaxU > maxU) maxU = cMaxU;
+                                if (cMaxV > maxV) maxV = cMaxV;
+                                hasBox = true;
+                                sb.Append(chText);
+                            }
+                            i += step;
+                        }
+                        FlushWord();
+                    }
+                    finally
+                    {
+                        fpdf_text.FPDFTextClosePage(tp);
+                    }
+                }
+                finally
+                {
+                    fpdfview.FPDF_ClosePage(page);
+                }
+            }
+            return result;
+        });
     }
 
     private static string? NullIfEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();

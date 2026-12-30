@@ -92,6 +92,7 @@ public sealed class RichMediaObjectInfo
     public int? SoundSampleRate { get; set; }
     public int? SoundChannels { get; set; }
     public int? SoundBitsPerSample { get; set; }
+    public string? SoundEncoding { get; set; }
 
     /// <summary>草稿态：本地待嵌入的媒体文件路径（持久化对象为空）。</summary>
     public string? SourceFilePath { get; set; }
@@ -263,11 +264,17 @@ public static class PdfRichMediaAppearance
             // 注意：XObject Im0 的引用在外层服务中填充真实对象号（这里用占位键标记）
             resources["__HasIm0"] = PdfVal.Bool(true);
 
+            var barH = Math.Max(20, h * 0.17);
             var sb = new System.Text.StringBuilder();
             sb.AppendLine(RoundedRect(0, 0, w, h, radius) + " W n");
             sb.AppendLine($"q {F(dw)} 0 0 {F(dh)} {F(ox)} {F(oy)} cm /Im0 Do Q");
             sb.AppendLine("0 0 0 rg");
-            sb.AppendLine($"{F(0)} {F(0)} {F(w)} {F(Math.Max(20, h * 0.17))} re f");
+            sb.AppendLine($"{F(0)} {F(0)} {F(w)} {F(barH)} re f");
+            if (!string.IsNullOrWhiteSpace(label))
+            {
+                sb.AppendLine("1 1 1 rg");
+                sb.AppendLine(GlyphPaths(label, Math.Min(12, Math.Max(7, barH * 0.48)), w * 0.9, w / 2.0, barH / 2.0));
+            }
             sb.AppendLine(PlayTriangle(w, h, radius));
             sb.AppendLine("0.85 0.88 0.93 RG 0.8 w");
             sb.AppendLine(RoundedRect(0.4, 0.4, w - 0.8, h - 0.8, radius) + " S");
@@ -275,9 +282,15 @@ public static class PdfRichMediaAppearance
         }
         else
         {
+            var barH = Math.Max(20, h * 0.17);
             var sb = new System.Text.StringBuilder();
             sb.AppendLine("0.1 0.14 0.24 rg");
             sb.AppendLine(RoundedRect(0, 0, w, h, radius) + " f");
+            if (!string.IsNullOrWhiteSpace(label))
+            {
+                sb.AppendLine("1 1 1 rg");
+                sb.AppendLine(GlyphPaths(label, Math.Min(12, Math.Max(7, barH * 0.48)), w * 0.9, w / 2.0, barH / 2.0));
+            }
             sb.AppendLine(PlayTriangle(w, h, radius));
             sb.AppendLine("0.55 0.68 0.95 RG 1 w");
             sb.AppendLine(RoundedRect(0.5, 0.5, w - 1, h - 1, radius) + " S");
@@ -288,7 +301,7 @@ public static class PdfRichMediaAppearance
     private static string PlayTriangle(double w, double h, double radius)
     {
         var r = Math.Min(w, h) * 0.16;
-        var cx = w / 2 - r * 0.2; var cy = h * 0.54;
+        var cx = w / 2.0; var cy = h * 0.54;
         // 用圆角方块加三角形（纯矢量稳定）
         var sb = new System.Text.StringBuilder();
         sb.AppendLine("0.15 0.39 0.92 rg");
@@ -345,9 +358,9 @@ public static class PdfRichMediaAppearance
             }
             var placements = new List<(ushort Glyph, double Advance)>();
             double advanceSum = 0;
-            foreach (var ch in text)
+            foreach (var rune in text.EnumerateRunes())
             {
-                ushort gi = glyphTypeface.CharacterToGlyphMap.TryGetValue(ch, out var g) ? g : (ushort)0;
+                ushort gi = glyphTypeface.CharacterToGlyphMap.TryGetValue(rune.Value, out var g) ? g : (ushort)0;
                 var advRatio = glyphTypeface.AdvanceWidths.TryGetValue(gi, out var aw) ? aw : 0.6;
                 var advPt = advRatio * fontSize;
                 placements.Add((gi, advPt));
@@ -356,7 +369,7 @@ public static class PdfRichMediaAppearance
             var scale = advanceSum > fitWidth && advanceSum > 0 ? fitWidth / advanceSum : 1.0;
             var finalW = advanceSum * scale;
             var startX = centerX - finalW / 2.0;
-            var baselineY = centerY - fontSize * 0.36;
+            var baselineY = centerY - fontSize * scale * 0.36;
 
             var pg = new PathGeometry();
             var x = startX;

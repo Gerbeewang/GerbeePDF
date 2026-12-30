@@ -190,4 +190,66 @@ public sealed class UpdateFallbackTests : IDisposable
             UpdateCheckerService.VerifySha256IfAvailableAsync(check, asset, unverifiedFile, UpdateReleaseSource.Mirror, httpClient: failingClient));
         Assert.False(File.Exists(unverifiedFile));
     }
+
+    [Fact]
+    public async Task CheckAndDownload_RejectsUnsafeUrlsAndPathTraversalAssetNames()
+    {
+        // 1) JSON 中恶意 html_url 与恶意/穿越资产应被过滤与回退
+        var maliciousPayload = """
+            {
+              "tag_name": "v9.9.1",
+              "body": "notes",
+              "html_url": "file:///C:/Windows/System32/calc.exe",
+              "assets": [
+                {
+                  "name": "..\\..\\evil-Setup.exe",
+                  "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v9.9.1/GerbeePDF-Windows-x64-Setup.exe",
+                  "size": 1024
+                },
+                {
+                  "name": "GerbeePDF-Windows-x64-Setup.exe",
+                  "browser_download_url": "file:///C:/Windows/win.ini",
+                  "size": 1024
+                },
+                {
+                  "name": "GerbeePDF-Windows-x64-Setup2.exe",
+                  "browser_download_url": "http://evil.example.com/setup.exe",
+                  "size": 1024
+                }
+              ]
+            }
+            """;
+
+        using var client = new HttpClient(new StubHttpHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(maliciousPayload, Encoding.UTF8, "application/json")
+            })));
+
+        var check = await UpdateCheckerService.CheckForUpdateAsync(httpClient: client);
+        Assert.Equal(GerbeeAppInfo.ReleasesUrl, check.ReleasePageUrl);
+        Assert.NotNull(check.AllAssets);
+        Assert.Empty(check.AllAssets!);
+        Assert.Null(check.RecommendedAsset);
+
+        // 2) 直接调用 DownloadAssetAsync：拒绝 file:// URL
+        var fileUrlAsset = new ReleaseAssetInfo("GerbeePDF-Windows-x64-Setup.exe", "file:///C:/Windows/win.ini", 10);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            UpdateCheckerService.DownloadAssetAsync(fileUrlAsset, _dir, httpClient: client));
+
+        // 3) 直接调用 DownloadAssetAsync：拒绝 ..\ 路径穿越文件名
+        var traversalAsset = new ReleaseAssetInfo(
+            @"..\..\pwned.exe",
+            "https://github.com/Gerbeewang/GerbeePDF/releases/download/v9.9.1/pwned.exe",
+            10);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            UpdateCheckerService.DownloadAssetAsync(traversalAsset, _dir, httpClient: client));
+
+        // 4) IsAllowedUpdateUrl 白名单校验
+        Assert.True(UpdateCheckerService.IsAllowedUpdateUrl("https://github.com/Gerbeewang/GerbeePDF/releases"));
+        Assert.True(UpdateCheckerService.IsAllowedUpdateUrl("http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeePDF/latest.json"));
+        Assert.False(UpdateCheckerService.IsAllowedUpdateUrl("http://evil.example.com/setup.exe"));
+        Assert.False(UpdateCheckerService.IsAllowedUpdateUrl("file:///C:/Windows/calc.exe"));
+        Assert.False(UpdateCheckerService.IsAllowedUpdateUrl("ms-msdt:/id PCWDiagnostic"));
+    }
 }

@@ -37,7 +37,7 @@ public sealed class RichMediaTests : IDisposable
             if (i == 0 && rotationPage0 != 0) page.Rotate = rotationPage0;
             using var gfx = XGraphics.FromPdfPage(page);
             var font = new XFont(WindowsCjkFontResolver.SansFamily, 24, XFontStyleEx.Bold);
-            gfx.DrawString($"Chapter {i + 1} Hello PDF", font, XBrushes.Black, new XPoint(XUnit.FromPoint(60), XUnit.FromPoint(80)));
+            gfx.DrawString($"Chapter {i + 1} Hello PDF", font, XBrushes.Black, new XPoint(60, 80));
         }
         doc.Info.Title = "RichMedia Test";
         // 添加书签与表单文本字段 + 普通批注
@@ -372,7 +372,7 @@ public sealed class RichMediaTests : IDisposable
 
         // 先验证原 PDF 能被我们解析器打开
         var testUp = new PdfIncrementalUpdater(File.ReadAllBytes(srcPath));
-        Assert.Equal(1, testUp.PageReferences().Count);
+        Assert.Single(testUp.PageReferences());
 
         var wav = MakeSampleWav();
         var obj = new RichMediaObjectInfo
@@ -454,5 +454,261 @@ public sealed class RichMediaTests : IDisposable
         {
             File.Copy(outPath, Path.Combine(exportDir, "win_after_mac_edit.pdf"), overwrite: true);
         }
+    }
+
+    [Fact]
+    public void IncrementalUpdate_PreservesTrailerIdBinaryHex_AndSingleEscapesVideoMime_AndAutoActivateAn()
+    {
+        // 手工构造带二进制 hex /ID 的经典 PDF
+        using var ms = new MemoryStream();
+        void Put(string s) => ms.Write(Encoding.ASCII.GetBytes(s));
+        var offsets = new Dictionary<int, int>();
+        void Obj(int n, string body) { offsets[n] = (int)ms.Position; Put($"{n} 0 obj\n{body}\nendobj\n"); }
+        Put("%PDF-1.7\n");
+        Obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        Obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        Obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << >> /Contents 4 0 R >>");
+        offsets[4] = (int)ms.Position;
+        Put("4 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n");
+        var xrefOff = (int)ms.Position;
+        Put("xref\n0 5\n0000000000 65535 f \n");
+        for (int i = 1; i <= 4; i++) Put($"{offsets[i]:D10} 00000 n \n");
+        Put($"trailer\n<< /Size 5 /Root 1 0 R /ID [<01020304AABBCCDD> <FFEEDDCC99887766>] >>\nstartxref\n{xrefOff}\n%%EOF\n");
+
+        var srcPath = Path.Combine(_dir, "id_hex.pdf");
+        File.WriteAllBytes(srcPath, ms.ToArray());
+
+        var mp4 = MakeSampleMp4Bytes(out _);
+        var video = new RichMediaObjectInfo
+        {
+            Id = "vid-auto", Kind = RichMediaKind.Video, PageIndex = 0, X = 40, Y = 400, Width = 240, Height = 150,
+            Title = "自动播放", FileName = "clip.mp4", MimeType = "video/mp4", SourceFilePath = mp4, AutoActivate = true
+        };
+
+        var outPath = Apply(new RichMediaPageDraft
+        {
+            ObjectsByPage = new() { [0] = new() { video } },
+            ModifiedPageIndices = new() { 0 }
+        }, srcPath);
+
+        var outBytes = File.ReadAllBytes(outPath);
+        var outAscii = Encoding.Latin1.GetString(outBytes);
+
+        // 1) Trailer /ID 二进制 hex 完整保留，未被破坏为 <FEFF...>
+        Assert.Contains("<01020304AABBCCDD>", outAscii);
+        Assert.Contains("<FFEEDDCC99887766>", outAscii);
+        Assert.DoesNotContain("<FEFF00010002", outAscii);
+
+        // 2) MIME 单次转义 /video#2Fmp4，不能出现双重转义 #232F
+        Assert.Contains("/Subtype /video#2Fmp4", outAscii);
+        Assert.DoesNotContain("#232F", outAscii);
+
+        // 3) AutoActivate 的 /AA /PV 与 /PI 均包含指向该 Screen 批注的 /AN
+        var up = new PdfIncrementalUpdater(outBytes);
+        var listed = PdfRichMediaService.ListObjects(outBytes);
+        var vid = Assert.Single(listed);
+        Assert.True(vid.AutoActivate);
+        Assert.NotNull(vid.AnnotationObjectNumber);
+        var annDict = up.Object(vid.AnnotationObjectNumber!.Value)?.AsDict;
+        Assert.NotNull(annDict);
+        var aa = up.ResolvedDict(annDict!.GetValueOrDefault("AA"));
+        Assert.NotNull(aa);
+        var pv = up.ResolvedDict(aa!.GetValueOrDefault("PV"));
+        var pi = up.ResolvedDict(aa.GetValueOrDefault("PI"));
+        Assert.Equal(vid.AnnotationObjectNumber.Value, pv?.GetValueOrDefault("AN")?.RefValue.Number);
+        Assert.Equal(vid.AnnotationObjectNumber.Value, pi?.GetValueOrDefault("AN")?.RefValue.Number);
+    }
+
+    [Fact]
+    public void PreservesIndirectCatalogNamesKidsAndIndirectAcroFormFields()
+    {
+        // 手工构造含间接 /Names（含 /Dests 与 /EmbeddedFiles /Kids）及间接 /AcroForm /Fields 的 PDF
+        using var ms = new MemoryStream();
+        void Put(string s) => ms.Write(Encoding.ASCII.GetBytes(s));
+        var offsets = new Dictionary<int, int>();
+        void Obj(int n, string body) { offsets[n] = (int)ms.Position; Put($"{n} 0 obj\n{body}\nendobj\n"); }
+        Put("%PDF-1.7\n");
+        Obj(1, "<< /Type /Catalog /Pages 2 0 R /Names 10 0 R /AcroForm 20 0 R >>");
+        Obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        Obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << >> /Contents 4 0 R /Annots [22 0 R] >>");
+        offsets[4] = (int)ms.Position;
+        Put("4 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n");
+        // 间接 /Names + /Dests + /EmbeddedFiles (/Kids 树)
+        Obj(10, "<< /Dests 11 0 R /EmbeddedFiles 12 0 R >>");
+        Obj(11, "<< /Names [(BookmarkDest) [3 0 R /XYZ 0 800 null]] >>");
+        Obj(12, "<< /Kids [13 0 R] >>");
+        Obj(13, "<< /Names [(existing.txt) 14 0 R] >>");
+        Obj(14, "<< /Type /Filespec /F (existing.txt) /UF (existing.txt) >>");
+        // 间接 /AcroForm + 间接 /Fields
+        Obj(20, "<< /Fields 21 0 R /DA (/Helv 12 Tf 0 g) >>");
+        Obj(21, "[22 0 R]");
+        Obj(22, "<< /Type /Annot /Subtype /Widget /FT /Tx /T (CustomerName) /Rect [50 700 200 725] /P 3 0 R >>");
+
+        var xrefOff = (int)ms.Position;
+        Put("xref\n0 23\n0000000000 65535 f \n");
+        for (int i = 1; i <= 22; i++)
+            Put(offsets.TryGetValue(i, out var o) ? $"{o:D10} 00000 n \n" : "0000000000 65535 f \n");
+        Put($"trailer\n<< /Size 23 /Root 1 0 R >>\nstartxref\n{xrefOff}\n%%EOF\n");
+
+        var srcPath = Path.Combine(_dir, "indirect_names_acro.pdf");
+        File.WriteAllBytes(srcPath, ms.ToArray());
+
+        var wav = MakeSampleWav();
+        var snd = new RichMediaObjectInfo
+        {
+            Id = "snd-indirect", Kind = RichMediaKind.Sound, PageIndex = 0, X = 60, Y = 500, Width = 160, Height = 55,
+            Title = "提示音", FileName = "ding.wav", MimeType = "audio/wav", SourceFilePath = wav
+        };
+        var btn = new RichMediaObjectInfo
+        {
+            Id = "btn-indirect", Kind = RichMediaKind.Button, PageIndex = 0, X = 60, Y = 400, Width = 140, Height = 36,
+            Title = "播放", ButtonAction = RichMediaButtonAction.PlayMedia, TargetMediaId = "snd-indirect"
+        };
+
+        var out1 = Apply(new RichMediaPageDraft
+        {
+            ObjectsByPage = new() { [0] = new() { snd, btn } },
+            ModifiedPageIndices = new() { 0 }
+        }, srcPath);
+
+        var up1 = new PdfIncrementalUpdater(File.ReadAllBytes(out1));
+        var cat1 = up1.ResolvedObject(up1.RootRef.Number)?.AsDict;
+        Assert.NotNull(cat1);
+        var names1 = up1.ResolvedDict(cat1!.GetValueOrDefault("Names"));
+        Assert.NotNull(names1);
+        // 兄弟节点 /Dests 保留
+        Assert.NotNull(up1.ResolvedDict(names1!.GetValueOrDefault("Dests")));
+        // 原有 /Kids 叶子节点 existing.txt 与新增 ding.wav 均存在
+        var ef1 = up1.ResolvedDict(names1.GetValueOrDefault("EmbeddedFiles"));
+        var efArr1 = up1.ResolvedArray(ef1?.GetValueOrDefault("Names"));
+        Assert.NotNull(efArr1);
+        var efKeys1 = Enumerable.Range(0, efArr1!.Count / 2).Select(i => efArr1[i * 2].AsString).ToList();
+        Assert.Contains("existing.txt", efKeys1);
+        Assert.Contains("ding.wav", efKeys1);
+
+        // 原有间接 AcroForm 字段 22 0 R 保留，且新增按钮字段已加入
+        var af1 = up1.ResolvedDict(cat1.GetValueOrDefault("AcroForm"));
+        var fields1 = up1.ResolvedArray(af1?.GetValueOrDefault("Fields"));
+        Assert.NotNull(fields1);
+        Assert.Contains(fields1!, f => f.Kind == PdfVal.ValKind.Ref && f.RefValue.Number == 22);
+        Assert.True(fields1!.Count >= 2);
+
+        // 删除声音后，ding.wav 应从 /EmbeddedFiles 中清理，而 existing.txt 仍保留
+        var out2 = Apply(new RichMediaPageDraft
+        {
+            ObjectsByPage = new() { [0] = new List<RichMediaObjectInfo>() },
+            ModifiedPageIndices = new() { 0 }
+        }, out1);
+
+        var up2 = new PdfIncrementalUpdater(File.ReadAllBytes(out2));
+        var cat2 = up2.ResolvedObject(up2.RootRef.Number)?.AsDict;
+        var names2 = up2.ResolvedDict(cat2?.GetValueOrDefault("Names"));
+        var ef2 = up2.ResolvedDict(names2?.GetValueOrDefault("EmbeddedFiles"));
+        var efArr2 = up2.ResolvedArray(ef2?.GetValueOrDefault("Names"));
+        Assert.NotNull(efArr2);
+        var efKeys2 = Enumerable.Range(0, efArr2!.Count / 2).Select(i => efArr2[i * 2].AsString).ToList();
+        Assert.Contains("existing.txt", efKeys2);
+        Assert.DoesNotContain("ding.wav", efKeys2);
+    }
+
+    [Fact]
+    public void EncryptedPdf_RichMediaRoundTrip_WorksCleanly()
+    {
+        var encPath = Path.Combine(_dir, "encrypted.pdf");
+        using (var doc = new PdfDocument())
+        {
+            var page = doc.AddPage();
+            page.Width = XUnit.FromPoint(600);
+            page.Height = XUnit.FromPoint(800);
+            using (var gfx = XGraphics.FromPdfPage(page))
+            {
+                var font = new XFont(WindowsCjkFontResolver.SansFamily, 18, XFontStyleEx.Regular);
+                gfx.DrawString("Encrypted PDF", font, XBrushes.Black, new XPoint(60, 80));
+            }
+            doc.SecuritySettings.UserPassword = "secret";
+            doc.SecuritySettings.OwnerPassword = "owner";
+            doc.Save(encPath);
+        }
+
+        Assert.True(PdfRenderService.CheckEncryptionStatus(encPath).IsEncrypted);
+        Assert.Empty(PdfRichMediaService.ListObjects(encPath, "secret"));
+
+        var wav = MakeSampleWav();
+        var wavBytes = File.ReadAllBytes(wav);
+        var snd = new RichMediaObjectInfo
+        {
+            Id = "enc-snd", Kind = RichMediaKind.Sound, PageIndex = 0, X = 60, Y = 500, Width = 180, Height = 55,
+            Title = "加密文档声音", FileName = "tone.wav", MimeType = "audio/wav", SourceFilePath = wav
+        };
+
+        var outPath = Path.Combine(_dir, "nested-dir", "after_enc.pdf");
+        var after = PdfRichMediaService.ApplyDraft(
+            new RichMediaPageDraft { ObjectsByPage = new() { [0] = new() { snd } }, ModifiedPageIndices = new() { 0 } },
+            encPath, outPath, "secret");
+
+        var item = Assert.Single(after);
+        Assert.Equal("enc-snd", item.Id);
+        Assert.False(PdfRenderService.CheckEncryptionStatus(outPath).IsEncrypted);
+        var extracted = PdfRichMediaService.MaterializePlayableFile(item, outPath);
+        try
+        {
+            Assert.Equal(wavBytes, File.ReadAllBytes(extracted));
+        }
+        finally
+        {
+            PdfRichMediaService.CleanupPlaybackTempFile(extracted);
+        }
+    }
+
+    [Fact]
+    public void SafeUrlAndMediaExtensionAllowlist_BlockDangerousInputs()
+    {
+        Assert.True(PdfRichMediaService.IsSafeExternalUrl("https://gerbee.top/path?a=1", out var normHttps));
+        Assert.StartsWith("https://gerbee.top/", normHttps, StringComparison.Ordinal);
+        Assert.True(PdfRichMediaService.IsSafeExternalUrl("http://example.com/demo", out _));
+        Assert.True(PdfRichMediaService.IsSafeExternalUrl("mailto:support@gerbee.top", out _));
+
+        Assert.False(PdfRichMediaService.IsSafeExternalUrl("file:///C:/Windows/win.ini", out _));
+        Assert.False(PdfRichMediaService.IsSafeExternalUrl("javascript:alert(1)", out _));
+        Assert.False(PdfRichMediaService.IsSafeExternalUrl("ms-msdt:/id PCWDiagnostic", out _));
+        Assert.False(PdfRichMediaService.IsSafeExternalUrl(@"C:\Windows\System32\cmd.exe", out _));
+        Assert.False(PdfRichMediaService.IsSafeExternalUrl("ftp://example.com/a.bin", out _));
+
+        Assert.True(PdfRichMediaService.IsSafeMediaExtension(".mp4"));
+        Assert.True(PdfRichMediaService.IsSafeMediaExtension("mp3"));
+        Assert.True(PdfRichMediaService.IsSafeMediaExtension(".u3d"));
+        Assert.False(PdfRichMediaService.IsSafeMediaExtension(".exe"));
+        Assert.False(PdfRichMediaService.IsSafeMediaExtension(".bat"));
+        Assert.False(PdfRichMediaService.IsSafeMediaExtension(".ps1"));
+        Assert.False(PdfRichMediaService.IsSafeMediaExtension(".lnk"));
+
+        // 恶意文件名 ..\..\payload.exe 落地时强制回退到白名单扩展名，且仅位于临时播放目录内
+        var basePdf = MakeBasePdf(1);
+        var wav = MakeSampleWav();
+        var snd = new RichMediaObjectInfo
+        {
+            Id = "evil-ext", Kind = RichMediaKind.Sound, PageIndex = 0, X = 60, Y = 500, Width = 160, Height = 55,
+            Title = "测试", FileName = @"..\..\evil.exe", MimeType = "audio/wav", SourceFilePath = wav
+        };
+        var outPath = Apply(new RichMediaPageDraft
+        {
+            ObjectsByPage = new() { [0] = new() { snd } },
+            ModifiedPageIndices = new() { 0 }
+        }, basePdf);
+
+        var loaded = Assert.Single(PdfRichMediaService.ListObjects(outPath));
+        var playPath = PdfRichMediaService.MaterializePlayableFile(loaded, outPath);
+        try
+        {
+            Assert.EndsWith(".wav", playPath, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(".exe", Path.GetExtension(playPath), StringComparison.OrdinalIgnoreCase);
+            var tmpRoot = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "GerbeeRichMediaPlay"));
+            Assert.StartsWith(tmpRoot, Path.GetFullPath(playPath), StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            PdfRichMediaService.CleanupPlaybackTempFile(playPath);
+        }
+        Assert.False(File.Exists(playPath));
     }
 }
