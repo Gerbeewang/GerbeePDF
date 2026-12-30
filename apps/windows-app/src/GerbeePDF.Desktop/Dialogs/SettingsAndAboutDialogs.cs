@@ -89,7 +89,7 @@ internal static class SettingsAndAboutDialogs
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var brandRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        brandRow.Children.Add(WinIcons.MakeIconBadge(WinIcons.Doc, WinUiTokens.BrandBlue, Colors.White, 28, 15, 7));
+        brandRow.Children.Add(AppBrandIcons.CreateBrandImage(28));
         brandRow.Children.Add(new TextBlock
         {
             Text = "设置",
@@ -490,9 +490,30 @@ internal static class SettingsAndAboutDialogs
     private static UIElement BuildAboutPage(Window win, string mode, Action<int> navigateTo)
     {
         var body = new StackPanel { Margin = new Thickness(28, 22, 28, 22) };
-        body.Children.Add(MakePageHeader(
-            $"GerbeePDF v{GerbeeAppInfo.Version}",
-            $"Windows x64 · {mode} · MITNC-1.1"));
+        var aboutHeader = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 0, 16)
+        };
+        aboutHeader.Children.Add(AppBrandIcons.CreateBrandImage(56, new Thickness(0, 0, 14, 0)));
+        var aboutTitleStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        aboutTitleStack.Children.Add(new TextBlock
+        {
+            Text = $"GerbeePDF v{GerbeeAppInfo.Version}",
+            FontSize = 20,
+            FontWeight = FontWeights.Bold,
+            Foreground = WinUiTokens.TextPrimaryBrush
+        });
+        aboutTitleStack.Children.Add(new TextBlock
+        {
+            Text = $"Windows x64 · {mode} · MITNC-1.1",
+            FontSize = 12.5,
+            Foreground = WinUiTokens.TextMutedBrush,
+            Margin = new Thickness(0, 4, 0, 0)
+        });
+        aboutHeader.Children.Add(aboutTitleStack);
+        body.Children.Add(aboutHeader);
 
         var introStack = new StackPanel();
         introStack.Children.Add(new TextBlock

@@ -829,7 +829,8 @@ struct MetadataSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(spacing: 10) {
+                AppBrandIconView(size: 28)
                 Text("文档工具").font(.title2.bold())
                 Spacer()
                 if let dim = state.currentPageDimension {

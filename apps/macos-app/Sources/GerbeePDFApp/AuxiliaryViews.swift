@@ -6,6 +6,64 @@ import PDFConvertKit
 import PDFOCRKit
 import AppKit
 
+// MARK: - 共享品牌图标（直接使用透明底高清原图 gerbeepdf_icon_1024.png，不添加额外底色或重绘）
+
+enum AppBrandIconLoader {
+    private static let cachedImage: NSImage? = loadFromDisk()
+
+    static func loadNSImage() -> NSImage? {
+        cachedImage ?? NSApp?.applicationIconImage
+    }
+
+    private static func loadFromDisk() -> NSImage? {
+        let fm = FileManager.default
+        let candidates: [URL?] = [
+            Bundle.main.resourceURL?
+                .appendingPathComponent("assets")
+                .appendingPathComponent("app-icon")
+                .appendingPathComponent("gerbeepdf_icon_1024.png"),
+            URL(fileURLWithPath: fm.currentDirectoryPath)
+                .appendingPathComponent("assets")
+                .appendingPathComponent("app-icon")
+                .appendingPathComponent("gerbeepdf_icon_1024.png"),
+            Bundle.main.resourceURL?.appendingPathComponent("AppIcon.icns"),
+            URL(fileURLWithPath: fm.currentDirectoryPath)
+                .appendingPathComponent("packaging")
+                .appendingPathComponent("macos")
+                .appendingPathComponent("AppIcon.icns"),
+        ]
+        for url in candidates.compactMap({ $0 }) {
+            if fm.fileExists(atPath: url.path), let img = NSImage(contentsOf: url) {
+                return img
+            }
+        }
+        return nil
+    }
+}
+
+struct AppBrandIconView: View {
+    let size: CGFloat
+
+    var body: some View {
+        Group {
+            if let img = AppBrandIconLoader.loadNSImage() {
+                Image(nsImage: img)
+                    .resizable()
+                    .interpolation(.high)
+                    .antialiased(true)
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                Image(systemName: "doc.richtext.fill")
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .foregroundStyle(.tint)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityLabel("GerbeePDF")
+    }
+}
+
 // MARK: - 关于 GerbeePDF（含检查更新 + 请作者喝咖啡）
 
 struct AboutView: View {
@@ -16,7 +74,7 @@ struct AboutView: View {
 
     var body: some View {
         VStack(spacing: 16) {
-            Image(systemName: "doc.richtext.fill").font(.system(size: 64)).foregroundStyle(.tint)
+            AppBrandIconView(size: 76)
             Text("GerbeePDF").font(.largeTitle.bold())
             Text("版本 \(GerbeePDFInfo.version)（Build \(GerbeePDFInfo.build)）").foregroundStyle(.secondary)
             Text("本地离线 PDF 工作台 · 无云端、无账号、无上传").font(.callout).foregroundStyle(.secondary)
@@ -74,7 +132,8 @@ struct UpdatePromptSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
+            HStack(spacing: 10) {
+                AppBrandIconView(size: 28)
                 Text("软件更新").font(.title3.bold())
                 Spacer()
                 Button("关闭") { dismiss() }
@@ -430,8 +489,13 @@ struct SettingsView: View {
 
     private var generalTab: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("GerbeePDF v\(GerbeePDFInfo.version)").font(.headline)
-            Text("本地离线处理：所有 PDF 操作均在设备本地完成，不上传文件、不需要账号。").font(.callout).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                AppBrandIconView(size: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("GerbeePDF v\(GerbeePDFInfo.version)").font(.headline)
+                    Text("本地离线处理：所有 PDF 操作均在设备本地完成，不上传文件、不需要账号。").font(.callout).foregroundStyle(.secondary)
+                }
+            }
             Divider()
             HStack { Text("数据处理目录"); Spacer(); Text("仅当前文件所在目录与临时目录").font(.caption).foregroundStyle(.secondary) }
             Toggle("导出 Word 使用 LibreOffice（可选扩展，检测到后可用保版面）",
@@ -496,7 +560,8 @@ struct SettingsView: View {
 
     private var updateTab: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(spacing: 8) {
+                AppBrandIconView(size: 24)
                 Text("当前版本 v\(GerbeePDFInfo.version)").font(.headline)
                 Spacer()
                 Button("检查更新") { updater.check() }.buttonStyle(.borderedProminent)

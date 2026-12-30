@@ -208,6 +208,12 @@ public partial class MainWindow : FluentWindow
     {
         InitializeComponent();
 
+        // 绑定全新透明底品牌图标与全规格窗口/任务栏图标
+        Icon = AppBrandIcons.GetWindowIcon();
+        var brandPng = AppBrandIcons.GetBrandPng();
+        TitleBarBrandIcon.Source = brandPng;
+        WelcomeBrandIcon.Source = brandPng;
+
         RichMediaControl.ApplyRequested += OnRichMediaApplyRequested;
         RichMediaControl.ExitRequested += () => ExitRichMediaMode();
         RichMediaControl.DirtyStateChanged += dirty =>

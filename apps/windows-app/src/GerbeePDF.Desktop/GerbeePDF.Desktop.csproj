@@ -29,6 +29,16 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Resource Include="$(RepoRoot)/assets/app-icon/gerbeepdf_icon_1024.png"
+              Link="assets/app-icon/gerbeepdf_icon_1024.png" />
+    <Resource Include="$(RepoRoot)/packaging/windows/AppIcon.ico"
+              Link="assets/app-icon/AppIcon.ico" />
+    <Content Include="$(RepoRoot)/assets/app-icon/gerbeepdf_icon_1024.png"
+             Link="assets/app-icon/gerbeepdf_icon_1024.png"
+             CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(RepoRoot)/packaging/windows/AppIcon.ico"
+             Link="assets/app-icon/AppIcon.ico"
+             CopyToOutputDirectory="PreserveNewest" />
     <Content Include="$(RepoRoot)/assets/donate-qr-placeholder/donate-wechat.png"
              Link="assets/donate-qr-placeholder/donate-wechat.png"
              CopyToOutputDirectory="PreserveNewest" />

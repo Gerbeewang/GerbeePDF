@@ -482,6 +482,7 @@ internal static class PrintPreviewDialog
         {
             Owner = owner,
             Title = $"打印 — {titleSuffix}",
+            Icon = GerbeePDF.Desktop.Ui.AppBrandIcons.GetWindowIcon(),
             Width = winWidth,
             Height = winHeight,
             MinWidth = 760,

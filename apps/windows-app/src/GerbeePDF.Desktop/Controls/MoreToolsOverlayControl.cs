@@ -130,7 +130,7 @@ internal sealed class MoreToolsOverlayControl : Grid
         leftHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         leftHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var headerIcon = WinIcons.MakeIconBadge(WinIcons.Grid4, WinUiTokens.BrandBlueSoft, WinUiTokens.BrandBlue, 42, 20, 11);
+        var headerIcon = AppBrandIcons.CreateBrandImage(42);
         headerIcon.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(headerIcon, 0);
         leftHeader.Children.Add(headerIcon);

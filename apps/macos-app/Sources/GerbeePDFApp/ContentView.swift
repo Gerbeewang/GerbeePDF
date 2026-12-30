@@ -18,6 +18,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingOpenURLs: [URL] = []
     private var openCoalesceWork: DispatchWorkItem?
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // 确保开发态（swift run）与正式 .app 均展示统一透明底新图标
+        if let icon = AppBrandIconLoader.loadNSImage() {
+            NSApp.applicationIconImage = icon
+        }
+    }
+
     /// Finder “打开方式”、拖到 Dock、`open -a GerbeePDF file` 都会走这里。
     func application(_ application: NSApplication, open urls: [URL]) {
         guard !urls.isEmpty else { return }
@@ -399,9 +406,7 @@ struct EmptyStateView: View {
 
     var body: some View {
         VStack(spacing: 22) {
-            Image(systemName: "doc.richtext")
-                .font(.system(size: 74, weight: .light))
-                .foregroundStyle(.tint)
+            AppBrandIconView(size: 84)
             Text("GerbeePDF").font(.largeTitle.bold())
             Text("本地离线 PDF 工作台 · 查看 / 组织 / 压缩 / 导出")
                 .foregroundStyle(.secondary)

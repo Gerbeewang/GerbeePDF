@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 
 namespace GerbeePDF.Desktop.Ui;
@@ -611,5 +612,137 @@ internal static class WinUiControls
             });
         }
         return row;
+    }
+}
+
+/// <summary>
+/// 统一应用品牌图标加载器：
+/// - 界面 Logo 直接使用透明底高清原图 gerbeepdf_icon_1024.png（不额外加白底/黑底或重绘）；
+/// - 窗口标题栏、任务栏与系统托盘图标直接使用全规格 AppIcon.ico（16–256px）。
+/// </summary>
+internal static class AppBrandIcons
+{
+    private static readonly Uri BrandPngPackUri = new("pack://application:,,,/assets/app-icon/gerbeepdf_icon_1024.png", UriKind.Absolute);
+    private static readonly Uri AppIcoPackUri = new("pack://application:,,,/assets/app-icon/AppIcon.ico", UriKind.Absolute);
+    private static ImageSource? _cachedBrandPng;
+    private static ImageSource? _cachedWindowIcon;
+
+    public static ImageSource? GetBrandPng()
+    {
+        if (_cachedBrandPng is not null) return _cachedBrandPng;
+        try
+        {
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.UriSource = BrandPngPackUri;
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.EndInit();
+            bmp.Freeze();
+            _cachedBrandPng = bmp;
+            return _cachedBrandPng;
+        }
+        catch { }
+
+        try
+        {
+            var diskPath = System.IO.Path.Combine(AppContext.BaseDirectory, "assets", "app-icon", "gerbeepdf_icon_1024.png");
+            if (System.IO.File.Exists(diskPath))
+            {
+                var bmp = new BitmapImage();
+                bmp.BeginInit();
+                bmp.UriSource = new Uri(diskPath, UriKind.Absolute);
+                bmp.CacheOption = BitmapCacheOption.OnLoad;
+                bmp.EndInit();
+                bmp.Freeze();
+                _cachedBrandPng = bmp;
+                return _cachedBrandPng;
+            }
+        }
+        catch { }
+
+        return null;
+    }
+
+    public static ImageSource? GetWindowIcon()
+    {
+        if (_cachedWindowIcon is not null) return _cachedWindowIcon;
+        try
+        {
+            var frame = BitmapFrame.Create(AppIcoPackUri, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+            frame.Freeze();
+            _cachedWindowIcon = frame;
+            return _cachedWindowIcon;
+        }
+        catch { }
+
+        try
+        {
+            var diskPath = System.IO.Path.Combine(AppContext.BaseDirectory, "assets", "app-icon", "AppIcon.ico");
+            if (System.IO.File.Exists(diskPath))
+            {
+                var frame = BitmapFrame.Create(new Uri(diskPath, UriKind.Absolute), BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                frame.Freeze();
+                _cachedWindowIcon = frame;
+                return _cachedWindowIcon;
+            }
+        }
+        catch { }
+
+        return GetBrandPng();
+    }
+
+    public static Image CreateBrandImage(double size, Thickness? margin = null)
+    {
+        var img = new Image
+        {
+            Source = GetBrandPng(),
+            Width = size,
+            Height = size,
+            Stretch = Stretch.Uniform,
+            UseLayoutRounding = true,
+            SnapsToDevicePixels = true,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        if (margin.HasValue) img.Margin = margin.Value;
+        RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+        return img;
+    }
+
+    /// <summary>加载按系统托盘小图标精确尺寸匹配的多规格 .ico（优先资源内 AppIcon.ico，保证 16/24/32px 锐利清晰）。</summary>
+    public static System.Drawing.Icon? CreateTrayIcon()
+    {
+        var smallSize = System.Windows.Forms.SystemInformation.SmallIconSize;
+        try
+        {
+            var info = Application.GetResourceStream(AppIcoPackUri);
+            if (info?.Stream is not null)
+            {
+                using var stream = info.Stream;
+                return new System.Drawing.Icon(stream, smallSize);
+            }
+        }
+        catch { }
+
+        try
+        {
+            var diskPath = System.IO.Path.Combine(AppContext.BaseDirectory, "assets", "app-icon", "AppIcon.ico");
+            if (System.IO.File.Exists(diskPath))
+            {
+                using var fs = System.IO.File.OpenRead(diskPath);
+                return new System.Drawing.Icon(fs, smallSize);
+            }
+        }
+        catch { }
+
+        try
+        {
+            var exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+            if (!string.IsNullOrWhiteSpace(exePath))
+                return System.Drawing.Icon.ExtractAssociatedIcon(exePath);
+        }
+        catch { }
+
+        return null;
     }
 }

@@ -8,6 +8,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Threading;
 using GerbeePDF.Core;
+using GerbeePDF.Desktop.Ui;
 
 namespace GerbeePDF.Desktop.Dialogs;
 
@@ -24,6 +25,7 @@ public partial class FloatingMediaPlayerWindow : Window
     public FloatingMediaPlayerWindow(string title, string mediaPath, bool isAudio)
     {
         InitializeComponent();
+        Icon = AppBrandIcons.GetWindowIcon();
         _mediaPath = mediaPath;
         _isAudio = isAudio;
         Title = "富媒体 — " + title;

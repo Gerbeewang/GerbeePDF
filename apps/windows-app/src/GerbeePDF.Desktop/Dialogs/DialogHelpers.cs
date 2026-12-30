@@ -29,6 +29,7 @@ internal static class DialogHelpers
         {
             Owner = owner,
             Title = title,
+            Icon = AppBrandIcons.GetWindowIcon(),
             Width = finalW,
             Height = finalH,
             MinWidth = Math.Min(finalW, 420),

@@ -200,6 +200,16 @@ foreach ($qr in @('donate-wechat.png', 'donate-alipay.jpg')) {
         throw "发布目录缺少共享打赏资源: $qrPath"
     }
 }
+foreach ($iconAsset in @('gerbeepdf_icon_1024.png', 'AppIcon.ico')) {
+    $iconPath = Join-Path $MergedStage ("assets\app-icon\" + $iconAsset)
+    if (-not (Test-Path -LiteralPath $iconPath)) {
+        throw "发布目录缺少应用图标资源: $iconPath"
+    }
+}
+$SetupIcoPath = Join-Path $Root 'packaging\windows\AppIcon.ico'
+if (-not (Test-Path -LiteralPath $SetupIcoPath)) {
+    throw "缺少安装包图标: $SetupIcoPath"
+}
 
 # 4. 发布产物 CLI 冒烟验证
 Write-Host "==> CLI 发布产物冒烟验证"

@@ -180,17 +180,17 @@
                      ShowClose="True">
             <ui:TitleBar.Header>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0,0,0">
-                    <Border Width="22" Height="22" CornerRadius="6" Background="#2563EB" Margin="0,0,8,0">
-                        <Viewbox Width="13" Height="13" Stretch="Uniform">
-                            <Canvas Width="24" Height="24">
-                                <Path Data="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M8 13h8 M8 17h5"
-                                      Stroke="White" StrokeThickness="2" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
-                            </Canvas>
-                        </Viewbox>
-                    </Border>
+                    <Image x:Name="TitleBarBrandIcon"
+                           Width="22" Height="22"
+                           Margin="0,0,8,0"
+                           Stretch="Uniform"
+                           UseLayoutRounding="True"
+                           SnapsToDevicePixels="True"
+                           RenderOptions.BitmapScalingMode="HighQuality"
+                           VerticalAlignment="Center" />
                     <TextBlock Text="GerbeePDF" FontSize="13" FontWeight="SemiBold" Foreground="#0F172A" VerticalAlignment="Center" />
                     <Border Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="9" Padding="7,1" Margin="8,0,0,0" VerticalAlignment="Center">
-                        <TextBlock x:Name="TitleBarVersionText" Text="v1.4.1" FontSize="10.5" FontWeight="SemiBold" Foreground="#1D4ED8" />
+                        <TextBlock x:Name="TitleBarVersionText" Text="v1.5.0" FontSize="10.5" FontWeight="SemiBold" Foreground="#1D4ED8" />
                     </Border>
                     <TextBlock x:Name="TitleBarDocText"
                                Text=""
@@ -525,18 +525,15 @@
                                 BorderThickness="1"
                                 Padding="44,36">
                             <StackPanel>
-                                <!-- 品牌图标徽章 -->
-                                <Border Width="54" Height="54" CornerRadius="15" Background="#2563EB" HorizontalAlignment="Center" Margin="0,0,0,14">
-                                    <Border.Effect>
-                                        <DropShadowEffect BlurRadius="16" ShadowDepth="4" Opacity="0.28" Color="#2563EB" />
-                                    </Border.Effect>
-                                    <Viewbox Width="26" Height="26" Stretch="Uniform">
-                                        <Canvas Width="24" Height="24">
-                                            <Path Data="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M8 13h8 M8 17h5"
-                                                  Stroke="White" StrokeThickness="2" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
-                                        </Canvas>
-                                    </Viewbox>
-                                </Border>
+                                <!-- 品牌图标（透明底高清原图） -->
+                                <Image x:Name="WelcomeBrandIcon"
+                                       Width="68" Height="68"
+                                       HorizontalAlignment="Center"
+                                       Margin="0,0,0,14"
+                                       Stretch="Uniform"
+                                       UseLayoutRounding="True"
+                                       SnapsToDevicePixels="True"
+                                       RenderOptions.BitmapScalingMode="HighQuality" />
 
                                 <TextBlock Text="GerbeePDF"
                                            FontSize="30"

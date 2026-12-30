@@ -121,11 +121,16 @@ if [ "$APP_VER" != "$VERSION" ] || [ "$EXT_VER" != "$VERSION" ]; then
     echo "ERROR: 版本号不一致（期望 $VERSION，主 App $APP_VER，扩展 $EXT_VER）" >&2; exit 1
 fi
 
-# 资源：图标 + 打赏占位
-if [ -f "$ROOT/packaging/macos/AppIcon.icns" ]; then
-    cp "$ROOT/packaging/macos/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+# 资源：应用图标（透明底高清原图 + .icns）+ 打赏收款码
+if [ ! -f "$ROOT/packaging/macos/AppIcon.icns" ]; then
+    echo "ERROR: 缺少应用图标 $ROOT/packaging/macos/AppIcon.icns" >&2; exit 1
 fi
-mkdir -p "$APP/Contents/Resources/assets"
+cp "$ROOT/packaging/macos/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+mkdir -p "$APP/Contents/Resources/assets/app-icon"
+if [ ! -f "$ROOT/assets/app-icon/gerbeepdf_icon_1024.png" ]; then
+    echo "ERROR: 缺少透明底应用图标 $ROOT/assets/app-icon/gerbeepdf_icon_1024.png" >&2; exit 1
+fi
+cp "$ROOT/assets/app-icon/gerbeepdf_icon_1024.png" "$APP/Contents/Resources/assets/app-icon/gerbeepdf_icon_1024.png"
 cp -R "$ROOT/assets/donate-qr-placeholder" "$APP/Contents/Resources/assets/donate-qr-placeholder"
 mkdir -p "$APP/Contents/Resources/scripts"
 cp "$ROOT/packaging/macos/create-quick-action.sh" "$APP/Contents/Resources/scripts/create-quick-action.sh"

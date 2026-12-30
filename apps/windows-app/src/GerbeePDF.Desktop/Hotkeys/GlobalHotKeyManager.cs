@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using GerbeePDF.Core;
+using GerbeePDF.Desktop.Ui;
 
 namespace GerbeePDF.Desktop.Hotkeys;
 
@@ -301,10 +302,7 @@ public sealed class BossKeyCoordinator : IDisposable
         if (_trayIcon is not null) return;
         try
         {
-            System.Drawing.Icon? extracted = null;
-            var exePath = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
-            if (!string.IsNullOrWhiteSpace(exePath))
-                extracted = System.Drawing.Icon.ExtractAssociatedIcon(exePath);
+            var extracted = AppBrandIcons.CreateTrayIcon();
             _ownedTrayIcon = extracted;
             _trayIcon = new System.Windows.Forms.NotifyIcon
             {
@@ -384,6 +382,7 @@ public sealed class WindowVisibilityController : IDisposable
 {
     private readonly Window _window;
     private System.Windows.Forms.NotifyIcon? _trayIcon;
+    private System.Drawing.Icon? _ownedTrayIcon;
     private bool _hiddenByBossKey;
     private WindowState _savedState = WindowState.Normal;
     private bool _savedFullScreen;
@@ -476,10 +475,11 @@ public sealed class WindowVisibilityController : IDisposable
         if (_trayIcon is not null) return;
         try
         {
-            var icon = _window.Icon is not null ? System.Drawing.Icon.ExtractAssociatedIcon(System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName ?? "") ?? System.Drawing.SystemIcons.Application : System.Drawing.SystemIcons.Application;
+            var icon = AppBrandIcons.CreateTrayIcon();
+            _ownedTrayIcon = icon;
             _trayIcon = new System.Windows.Forms.NotifyIcon
             {
-                Icon = icon,
+                Icon = icon ?? System.Drawing.SystemIcons.Application,
                 Text = "GerbeePDF（老板键已隐藏，双击显示）",
                 Visible = true,
             };
@@ -501,14 +501,21 @@ public sealed class WindowVisibilityController : IDisposable
 
     private void CleanupTray()
     {
-        if (_trayIcon is null) return;
-        try
+        if (_trayIcon is not null)
         {
-            _trayIcon.Visible = false;
-            _trayIcon.Dispose();
+            try
+            {
+                _trayIcon.Visible = false;
+                _trayIcon.Dispose();
+            }
+            catch { }
+            _trayIcon = null;
         }
-        catch { }
-        _trayIcon = null;
+        if (_ownedTrayIcon is not null)
+        {
+            try { _ownedTrayIcon.Dispose(); } catch { }
+            _ownedTrayIcon = null;
+        }
     }
 
     [DllImport("user32.dll")]
