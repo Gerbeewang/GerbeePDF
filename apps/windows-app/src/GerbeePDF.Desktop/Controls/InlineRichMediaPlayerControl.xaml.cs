@@ -6,6 +6,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Threading;
 using GerbeePDF.Core;
 
@@ -32,11 +33,20 @@ public partial class InlineRichMediaPlayerControl : UserControl
     private double _volume = 0.85;
     private double _rate = 1.0;
     private bool _sliderDragging;
+    private bool _sliderPointerCaptured;
     private bool _suppressVolumeEvent;
     private bool _isFullscreenMode;
     private TimeSpan? _pendingInitialPosition;
     private bool _startPaused;
     private bool _disposed;
+    private TimeSpan _lastKnownPosition = TimeSpan.Zero;
+    private DateTime _seekHoldUntilUtc = DateTime.MinValue;
+    private DateTime _lastScrubSeekUtc = DateTime.MinValue;
+    private int _seekVerifySeq;
+    private DispatcherTimer? _seekVerifyTimer;
+    private bool _hadSingleClickToggle;
+    private bool _wasPlayingBeforeSingleClick;
+    private DateTime _lastSingleClickUtc = DateTime.MinValue;
 
     public string MediaPath => _mediaPath;
     public bool IsPlaying => _isPlaying;
@@ -68,6 +78,7 @@ public partial class InlineRichMediaPlayerControl : UserControl
         if (initialState != null)
         {
             _pendingInitialPosition = initialState.Position;
+            _lastKnownPosition = initialState.Position >= TimeSpan.Zero ? initialState.Position : TimeSpan.Zero;
             _startPaused = !initialState.IsPlaying;
             _rate = initialState.Rate > 0 ? initialState.Rate : 1.0;
             _volume = Math.Clamp(initialState.Volume, 0, 1);
@@ -76,6 +87,7 @@ public partial class InlineRichMediaPlayerControl : UserControl
         else
         {
             _pendingInitialPosition = null;
+            _lastKnownPosition = TimeSpan.Zero;
             _startPaused = false;
             _rate = 1.0;
             _volume = 0.85;
@@ -115,39 +127,123 @@ public partial class InlineRichMediaPlayerControl : UserControl
 
     public PlaybackSnapshot CaptureState()
     {
-        TimeSpan pos = TimeSpan.Zero;
-        try { pos = MediaPlayer.Position; } catch { }
+        TimeSpan pos = _lastKnownPosition;
+        try
+        {
+            var live = MediaPlayer.Position;
+            // 若窗口进入关闭/卸载阶段 MediaPlayer.Position 归零，则回退到最后一次有效播放位置，避免丢失进度
+            if (live > TimeSpan.Zero || _lastKnownPosition == TimeSpan.Zero)
+            {
+                pos = live;
+            }
+        }
+        catch { }
         return new PlaybackSnapshot(pos, _isPlaying && !_isEnded, _rate, _volume, _isMuted);
     }
 
     public void ApplyState(PlaybackSnapshot state)
     {
+        if (_disposed) return;
         _rate = state.Rate > 0 ? state.Rate : 1.0;
         _volume = Math.Clamp(state.Volume, 0, 1);
         _isMuted = state.IsMuted;
-        try
+
+        var targetPos = state.Position >= TimeSpan.Zero ? state.Position : TimeSpan.Zero;
+        if (MediaPlayer.NaturalDuration.HasTimeSpan)
         {
-            MediaPlayer.SpeedRatio = _rate;
-            MediaPlayer.Volume = _volume;
-            MediaPlayer.IsMuted = _isMuted;
-            if (state.Position >= TimeSpan.Zero) MediaPlayer.Position = state.Position;
+            var dur = MediaPlayer.NaturalDuration.TimeSpan;
+            if (targetPos > dur) targetPos = dur;
+            _isEnded = targetPos >= dur.Subtract(TimeSpan.FromMilliseconds(150));
         }
-        catch { }
+        else
+        {
+            _isEnded = false;
+        }
+
+        _lastKnownPosition = targetPos;
+        _seekHoldUntilUtc = DateTime.UtcNow.AddMilliseconds(360);
+
         _suppressVolumeEvent = true;
         VolumeSlider.Value = _isMuted ? 0 : _volume;
         _suppressVolumeEvent = false;
         BtnMute.Content = _isMuted || _volume <= 0.01 ? "🔇" : "🔊";
         BtnSpeed.Content = FormatRate(_rate);
 
-        if (state.IsPlaying)
+        if (MediaPlayer.NaturalDuration.HasTimeSpan)
         {
-            ResumePlayback();
+            var total = MediaPlayer.NaturalDuration.TimeSpan.TotalSeconds;
+            PositionSlider.Maximum = Math.Max(0.1, total);
+            PositionSlider.Value = Math.Clamp(targetPos.TotalSeconds, 0, Math.Max(0.1, total));
+            CurrentTimeText.Text = FormatTime(targetPos.TotalSeconds);
+            TotalTimeText.Text = FormatTime(total);
         }
-        else
+
+        var expectPlaying = state.IsPlaying && !_isEnded;
+        try
         {
-            PausePlayback();
+            MediaPlayer.Volume = _volume;
+            MediaPlayer.IsMuted = _isMuted;
+            if (expectPlaying)
+            {
+                // WPF MediaElement 从暂停态切回播放时，先 Play() 进入运行图再设置 Position，
+                // 防止 WMP/DirectShow 在 Play() 时丢弃暂停态排队的 Seek 而倒回进入全屏前的旧位置。
+                MediaPlayer.Play();
+                MediaPlayer.SpeedRatio = _rate;
+                MediaPlayer.Position = targetPos;
+                _isPlaying = true;
+                AudioStateText.Text = "正在播放音频";
+            }
+            else
+            {
+                MediaPlayer.Pause();
+                MediaPlayer.SpeedRatio = _rate;
+                MediaPlayer.Position = targetPos;
+                _isPlaying = false;
+                AudioStateText.Text = _isEnded ? "播放结束" : "已暂停";
+            }
         }
-        UpdateProgressUI();
+        catch { }
+
+        UpdatePlayButtonVisual();
+        ScheduleSeekVerification(targetPos, expectPlaying);
+    }
+
+    private void ScheduleSeekVerification(TimeSpan targetPos, bool expectPlaying)
+    {
+        var seq = ++_seekVerifySeq;
+        _seekVerifyTimer?.Stop();
+        var t = new DispatcherTimer(DispatcherPriority.Normal) { Interval = TimeSpan.FromMilliseconds(130) };
+        t.Tick += (_, _) =>
+        {
+            t.Stop();
+            if (_disposed || _seekVerifySeq != seq || _sliderDragging) return;
+            try
+            {
+                var cur = MediaPlayer.Position;
+                if (expectPlaying)
+                {
+                    // 正常已前进约 0.13s；若倒退回更早位置（如进入全屏前的时间点）或偏差 > 1.2s，强制补一次定位
+                    if (cur < targetPos - TimeSpan.FromMilliseconds(350) ||
+                        Math.Abs((cur - targetPos).TotalSeconds) > 1.25)
+                    {
+                        MediaPlayer.Position = targetPos;
+                        MediaPlayer.SpeedRatio = _rate;
+                        MediaPlayer.Play();
+                    }
+                }
+                else
+                {
+                    if (Math.Abs((cur - targetPos).TotalSeconds) > 0.35)
+                    {
+                        MediaPlayer.Position = targetPos;
+                        MediaPlayer.Pause();
+                    }
+                }
+            }
+            catch { }
+        };
+        _seekVerifyTimer = t;
+        t.Start();
     }
 
     public void PausePlayback()
@@ -189,6 +285,9 @@ public partial class InlineRichMediaPlayerControl : UserControl
     {
         if (_disposed) return;
         _disposed = true;
+        _seekVerifySeq++;
+        _seekVerifyTimer?.Stop();
+        _seekVerifyTimer = null;
         _timer.Stop();
         try
         {
@@ -222,9 +321,12 @@ public partial class InlineRichMediaPlayerControl : UserControl
     private void UpdateProgressUI()
     {
         if (_sliderDragging || _disposed) return;
+        if (DateTime.UtcNow < _seekHoldUntilUtc) return;
         if (!MediaPlayer.NaturalDuration.HasTimeSpan) return;
         var total = MediaPlayer.NaturalDuration.TimeSpan.TotalSeconds;
-        var pos = MediaPlayer.Position.TotalSeconds;
+        var posTs = MediaPlayer.Position;
+        _lastKnownPosition = posTs;
+        var pos = posTs.TotalSeconds;
         PositionSlider.Maximum = Math.Max(0.1, total);
         PositionSlider.Value = Math.Clamp(pos, 0, Math.Max(0.1, total));
         CurrentTimeText.Text = FormatTime(pos);
@@ -248,8 +350,12 @@ public partial class InlineRichMediaPlayerControl : UserControl
     private void OnMediaOpened(object sender, RoutedEventArgs e)
     {
         if (_disposed) return;
+        TimeSpan? appliedInitial = null;
         if (_pendingInitialPosition is { } initPos && initPos >= TimeSpan.Zero)
         {
+            appliedInitial = initPos;
+            _lastKnownPosition = initPos;
+            _seekHoldUntilUtc = DateTime.UtcNow.AddMilliseconds(300);
             try { MediaPlayer.Position = initPos; } catch { }
             _pendingInitialPosition = null;
         }
@@ -257,13 +363,24 @@ public partial class InlineRichMediaPlayerControl : UserControl
         {
             _startPaused = false;
             PausePlayback();
+            if (appliedInitial is { } p0) ScheduleSeekVerification(p0, expectPlaying: false);
         }
         else
         {
+            try { MediaPlayer.SpeedRatio = _rate; } catch { }
             _isPlaying = true;
             UpdatePlayButtonVisual();
+            if (appliedInitial is { } p0) ScheduleSeekVerification(p0, expectPlaying: true);
         }
-        UpdateProgressUI();
+        if (MediaPlayer.NaturalDuration.HasTimeSpan)
+        {
+            var total = MediaPlayer.NaturalDuration.TimeSpan.TotalSeconds;
+            var shown = (appliedInitial ?? MediaPlayer.Position).TotalSeconds;
+            PositionSlider.Maximum = Math.Max(0.1, total);
+            PositionSlider.Value = Math.Clamp(shown, 0, Math.Max(0.1, total));
+            CurrentTimeText.Text = FormatTime(shown);
+            TotalTimeText.Text = FormatTime(total);
+        }
     }
 
     private void OnMediaEnded(object sender, RoutedEventArgs e)
@@ -278,6 +395,7 @@ public partial class InlineRichMediaPlayerControl : UserControl
         if (MediaPlayer.NaturalDuration.HasTimeSpan)
         {
             var total = MediaPlayer.NaturalDuration.TimeSpan.TotalSeconds;
+            _lastKnownPosition = MediaPlayer.NaturalDuration.TimeSpan;
             PositionSlider.Value = total;
             CurrentTimeText.Text = FormatTime(total);
         }
@@ -296,10 +414,20 @@ public partial class InlineRichMediaPlayerControl : UserControl
         e.Handled = true;
         if (e.ClickCount >= 2)
         {
+            // 双击的第 1 下已经触发了 TogglePlayPause，切全屏前还原回双击前的播放/暂停状态
+            if (_hadSingleClickToggle && (DateTime.UtcNow - _lastSingleClickUtc).TotalMilliseconds < 650)
+            {
+                _hadSingleClickToggle = false;
+                if (_wasPlayingBeforeSingleClick && !_isPlaying) ResumePlayback();
+                else if (!_wasPlayingBeforeSingleClick && _isPlaying) PausePlayback();
+            }
             FullscreenRequested?.Invoke();
         }
         else if (e.ClickCount == 1)
         {
+            _wasPlayingBeforeSingleClick = _isPlaying;
+            _hadSingleClickToggle = true;
+            _lastSingleClickUtc = DateTime.UtcNow;
             TogglePlayPause();
         }
     }
@@ -317,10 +445,7 @@ public partial class InlineRichMediaPlayerControl : UserControl
         var next = MediaPlayer.Position + TimeSpan.FromSeconds(deltaSeconds);
         if (next < TimeSpan.Zero) next = TimeSpan.Zero;
         if (next > total) next = total;
-        MediaPlayer.Position = next;
-        _isEnded = next >= total.Subtract(TimeSpan.FromMilliseconds(100));
-        UpdatePlayButtonVisual();
-        UpdateProgressUI();
+        SeekToSeconds(next.TotalSeconds);
     }
 
     private void OnSpeedClick(object sender, RoutedEventArgs e)
@@ -367,24 +492,141 @@ public partial class InlineRichMediaPlayerControl : UserControl
         BtnMute.Content = _isMuted || _volume <= 0.01 ? "🔇" : "🔊";
     }
 
-    private void OnSliderDragStart(object sender, MouseButtonEventArgs e) => _sliderDragging = true;
-    private void OnSliderDragEnd(object sender, MouseButtonEventArgs e) => CommitSliderSeek();
-    private void OnSliderThumbDragStarted(object sender, DragStartedEventArgs e) => _sliderDragging = true;
+    private void OnVolumeSliderPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (IsInsideThumb(e.OriginalSource as DependencyObject, VolumeHitArea)) return;
+        var val = ComputeSliderValueAtPoint(VolumeSlider, e.GetPosition(VolumeSlider));
+        VolumeSlider.Value = val;
+        e.Handled = true;
+    }
+
+    private void OnSliderPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        _seekVerifySeq++;
+        _seekVerifyTimer?.Stop();
+
+        // 若直接点在滑块圆点（Thumb）上，交给 Thumb 正常拖动；点在时间线轨道任意位置则立即精准跳转并支持顺势拖拽
+        if (IsInsideThumb(e.OriginalSource as DependencyObject, TimelineHitArea))
+        {
+            _sliderDragging = true;
+            return;
+        }
+
+        _sliderDragging = true;
+        _sliderPointerCaptured = true;
+        var targetSec = ComputeSliderValueAtPoint(PositionSlider, e.GetPosition(PositionSlider));
+        PositionSlider.Value = targetSec;
+        SeekToSeconds(targetSec);
+        TimelineHitArea.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void OnSliderPreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_sliderPointerCaptured || e.LeftButton != MouseButtonState.Pressed) return;
+        var targetSec = ComputeSliderValueAtPoint(PositionSlider, e.GetPosition(PositionSlider));
+        PositionSlider.Value = targetSec;
+        CurrentTimeText.Text = FormatTime(targetSec);
+        if ((DateTime.UtcNow - _lastScrubSeekUtc).TotalMilliseconds >= 60)
+        {
+            _lastScrubSeekUtc = DateTime.UtcNow;
+            SeekToSeconds(targetSec);
+        }
+        e.Handled = true;
+    }
+
+    private void OnSliderPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_sliderPointerCaptured)
+        {
+            var targetSec = ComputeSliderValueAtPoint(PositionSlider, e.GetPosition(PositionSlider));
+            PositionSlider.Value = targetSec;
+            _sliderPointerCaptured = false;
+            _sliderDragging = false;
+            if (TimelineHitArea.IsMouseCaptured) TimelineHitArea.ReleaseMouseCapture();
+            SeekToSeconds(targetSec);
+            e.Handled = true;
+            return;
+        }
+        CommitSliderSeek();
+    }
+
+    private void OnSliderThumbDragStarted(object sender, DragStartedEventArgs e)
+    {
+        _seekVerifySeq++;
+        _seekVerifyTimer?.Stop();
+        _sliderDragging = true;
+    }
+
+    private void OnSliderThumbDragDelta(object sender, DragDeltaEventArgs e)
+    {
+        if (!_sliderDragging) return;
+        CurrentTimeText.Text = FormatTime(PositionSlider.Value);
+    }
+
     private void OnSliderThumbDragCompleted(object sender, DragCompletedEventArgs e) => CommitSliderSeek();
-    private void OnSliderLostMouseCapture(object sender, MouseEventArgs e) => CommitSliderSeek();
+
+    private void OnSliderLostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (_sliderPointerCaptured)
+        {
+            _sliderPointerCaptured = false;
+            _sliderDragging = false;
+            SeekToSeconds(PositionSlider.Value);
+            return;
+        }
+        CommitSliderSeek();
+    }
 
     private void CommitSliderSeek()
     {
         if (!_sliderDragging) return;
         _sliderDragging = false;
-        if (MediaPlayer.NaturalDuration.HasTimeSpan)
+        SeekToSeconds(PositionSlider.Value);
+    }
+
+    private void SeekToSeconds(double seconds)
+    {
+        if (_disposed || !MediaPlayer.NaturalDuration.HasTimeSpan) return;
+        var total = MediaPlayer.NaturalDuration.TimeSpan;
+        var clamped = Math.Clamp(seconds, 0, Math.Max(0, total.TotalSeconds));
+        var target = TimeSpan.FromSeconds(clamped);
+        _lastKnownPosition = target;
+        _seekHoldUntilUtc = DateTime.UtcNow.AddMilliseconds(220);
+        try { MediaPlayer.Position = target; } catch { }
+        _isEnded = target >= total.Subtract(TimeSpan.FromMilliseconds(100));
+        PositionSlider.Maximum = Math.Max(0.1, total.TotalSeconds);
+        PositionSlider.Value = clamped;
+        CurrentTimeText.Text = FormatTime(clamped);
+        TotalTimeText.Text = FormatTime(total.TotalSeconds);
+        UpdatePlayButtonVisual();
+    }
+
+    private static bool IsInsideThumb(DependencyObject? source, DependencyObject stopAt)
+    {
+        var cur = source;
+        while (cur != null && !ReferenceEquals(cur, stopAt))
         {
-            var target = TimeSpan.FromSeconds(PositionSlider.Value);
-            MediaPlayer.Position = target;
-            _isEnded = target >= MediaPlayer.NaturalDuration.TimeSpan.Subtract(TimeSpan.FromMilliseconds(100));
-            CurrentTimeText.Text = FormatTime(target.TotalSeconds);
-            UpdatePlayButtonVisual();
+            if (cur is Thumb) return true;
+            cur = VisualTreeHelper.GetParent(cur);
         }
+        return false;
+    }
+
+    private static double ComputeSliderValueAtPoint(Slider slider, Point ptInSlider)
+    {
+        var min = slider.Minimum;
+        var max = slider.Maximum;
+        if (max <= min) return min;
+        if (slider.Template?.FindName("PART_Track", slider) is Track track && track.ActualWidth > 1)
+        {
+            var ptInTrack = slider.TranslatePoint(ptInSlider, track);
+            var raw = track.ValueFromPoint(ptInTrack);
+            if (!double.IsNaN(raw) && !double.IsInfinity(raw))
+                return Math.Clamp(raw, min, max);
+        }
+        var ratio = Math.Clamp(ptInSlider.X / Math.Max(1.0, slider.ActualWidth), 0.0, 1.0);
+        return min + ratio * (max - min);
     }
 
     private void OnFullscreenClick(object sender, RoutedEventArgs e) => FullscreenRequested?.Invoke();

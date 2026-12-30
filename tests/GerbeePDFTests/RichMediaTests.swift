@@ -810,10 +810,12 @@ final class RichMediaTests: XCTestCase {
         let streamText = String(data: builtWithPoster.form.streamData, encoding: .utf8) ?? ""
         XCTAssertTrue(streamText.contains("0.06 0.09 0.16 rg 0 \(expectedBarY)"), "视频标题栏应绘在顶部 Y=\(expectedBarY)，实际流：\(streamText.prefix(240))")
         XCTAssertFalse(streamText.contains("0 0 \(Int(w)) \(barH) re f"), "旧版底部标题栏不应再出现")
+        XCTAssertFalse(streamText.contains("0.15 0.39 0.92 rg"), "视频 /AP 外观流不应烘焙静态蓝色播放按钮（避免双播放按钮）")
 
         let builtPlaceholder = RichMediaAppearanceBuilder.buildVideoAppearance(posterJPEG: nil, width: w, height: h, label: "无封面视频")
         let phText = String(data: builtPlaceholder.form.streamData, encoding: .utf8) ?? ""
         XCTAssertTrue(phText.contains("0 \(expectedBarY)"), "占位视频外观标题栏也应在顶部 Y=\(expectedBarY)")
+        XCTAssertFalse(phText.contains("0.15 0.39 0.92 rg"), "占位视频 /AP 外观流也不应烘焙静态蓝色播放按钮")
     }
 }
 

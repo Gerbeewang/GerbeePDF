@@ -103,14 +103,15 @@ public static class VideoPosterPickerDialog
         var btnPlayPause = new Button { Content = "▶", Width = 30, Height = 26, Cursor = Cursors.Hand };
         var curText = new TextBlock { Text = "00:00.0", FontFamily = new FontFamily("Consolas"), FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0) };
         var slider = new Slider { Minimum = 0, Maximum = 1, VerticalAlignment = VerticalAlignment.Center, IsMoveToPointEnabled = true };
+        var sliderHitArea = new Border { Background = Brushes.Transparent, MinHeight = 24, Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center, Child = slider };
         var totText = new TextBlock { Text = "00:00.0", FontFamily = new FontFamily("Consolas"), FontSize = 11.5, Foreground = Brushes.Gray, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) };
         Grid.SetColumn(btnPlayPause, 0);
         Grid.SetColumn(curText, 1);
-        Grid.SetColumn(slider, 2);
+        Grid.SetColumn(sliderHitArea, 2);
         Grid.SetColumn(totText, 3);
         sliderRow.Children.Add(btnPlayPause);
         sliderRow.Children.Add(curText);
-        sliderRow.Children.Add(slider);
+        sliderRow.Children.Add(sliderHitArea);
         sliderRow.Children.Add(totText);
         scrollerStack.Children.Add(sliderRow);
 
@@ -252,11 +253,80 @@ public static class VideoPosterPickerDialog
             };
         }
 
-        slider.PreviewMouseLeftButtonDown += (_, _) => { isScrubbing = true; PausePreview(); };
-        slider.PreviewMouseLeftButtonUp += (_, _) => { isScrubbing = false; SeekTo(slider.Value); };
+        double SliderValueAt(Point pt)
+        {
+            if (slider.Maximum <= slider.Minimum) return slider.Minimum;
+            if (slider.Template?.FindName("PART_Track", slider) is Track track && track.ActualWidth > 1)
+            {
+                var raw = track.ValueFromPoint(slider.TranslatePoint(pt, track));
+                if (!double.IsNaN(raw) && !double.IsInfinity(raw))
+                    return Math.Clamp(raw, slider.Minimum, slider.Maximum);
+            }
+            var ratio = Math.Clamp(pt.X / Math.Max(1.0, slider.ActualWidth), 0.0, 1.0);
+            return slider.Minimum + ratio * (slider.Maximum - slider.Minimum);
+        }
+        bool IsThumb(DependencyObject? src)
+        {
+            while (src != null && !ReferenceEquals(src, sliderHitArea))
+            {
+                if (src is Thumb) return true;
+                src = VisualTreeHelper.GetParent(src);
+            }
+            return false;
+        }
+        bool pointerCaptured = false;
+        sliderHitArea.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            PausePreview();
+            if (IsThumb(e.OriginalSource as DependencyObject))
+            {
+                isScrubbing = true;
+                return;
+            }
+            isScrubbing = true;
+            pointerCaptured = true;
+            var target = SliderValueAt(e.GetPosition(slider));
+            slider.Value = target;
+            SeekTo(target);
+            sliderHitArea.CaptureMouse();
+            e.Handled = true;
+        };
+        sliderHitArea.PreviewMouseMove += (_, e) =>
+        {
+            if (!pointerCaptured || e.LeftButton != MouseButtonState.Pressed) return;
+            var target = SliderValueAt(e.GetPosition(slider));
+            slider.Value = target;
+            SeekTo(target);
+            e.Handled = true;
+        };
+        sliderHitArea.PreviewMouseLeftButtonUp += (_, e) =>
+        {
+            if (pointerCaptured)
+            {
+                var target = SliderValueAt(e.GetPosition(slider));
+                pointerCaptured = false;
+                isScrubbing = false;
+                if (sliderHitArea.IsMouseCaptured) sliderHitArea.ReleaseMouseCapture();
+                slider.Value = target;
+                SeekTo(target);
+                e.Handled = true;
+                return;
+            }
+            isScrubbing = false;
+            SeekTo(slider.Value);
+        };
+        sliderHitArea.LostMouseCapture += (_, _) =>
+        {
+            if (pointerCaptured)
+            {
+                pointerCaptured = false;
+                isScrubbing = false;
+                SeekTo(slider.Value);
+            }
+        };
         slider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) => { isScrubbing = true; PausePreview(); }));
         slider.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => { isScrubbing = false; SeekTo(slider.Value); }));
-        slider.ValueChanged += (_, e) => { if (isScrubbing) SeekTo(e.NewValue); };
+        slider.ValueChanged += (_, e) => { if (isScrubbing && !pointerCaptured) SeekTo(e.NewValue); };
 
         previewMedia.MediaOpened += (_, _) =>
         {

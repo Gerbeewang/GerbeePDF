@@ -250,7 +250,7 @@ public static class PdfRichMediaAppearance
         var barY = h - barH;
         var padX = Math.Min(12, Math.Max(6, w * 0.04));
         var titleFont = Math.Min(12.5, Math.Max(8, barH * 0.46));
-        var playDia = Math.Min(56, Math.Max(28, Math.Min(w, Math.Max(20, h - barH)) * 0.30));
+        // v1.5.2：不再把蓝色播放圆钮烘焙进 /AP 外观流，播放按钮只由阅读叠加层在鼠标悬停时显示（避免双播放按钮）
 
         if (posterJpeg != null && TryDecodeJpegDimensions(posterJpeg, out var iw, out var ih) && iw > 0 && ih > 0)
         {
@@ -280,7 +280,6 @@ public static class PdfRichMediaAppearance
                 sb.AppendLine("1 1 1 rg");
                 sb.AppendLine(GlyphPathsLeft(label, titleFont, Math.Max(10, w - padX * 2), padX, barY + barH / 2.0));
             }
-            sb.AppendLine(PlayTriangle(w, (h - barH) / 2.0, playDia / 2.0));
             sb.AppendLine("0.85 0.88 0.93 RG 0.8 w");
             sb.AppendLine(RoundedRect(0.4, 0.4, w - 0.8, h - 0.8, radius) + " S");
             return (System.Text.Encoding.UTF8.GetBytes(sb.ToString()), resources, extras);
@@ -299,28 +298,10 @@ public static class PdfRichMediaAppearance
                 sb.AppendLine("0.95 0.97 1 rg");
                 sb.AppendLine(GlyphPathsLeft(label, titleFont, Math.Max(10, w - padX * 2), padX, barY + barH / 2.0));
             }
-            sb.AppendLine(PlayTriangle(w, (h - barH) / 2.0, playDia / 2.0));
             sb.AppendLine("0.55 0.68 0.95 RG 1 w");
             sb.AppendLine(RoundedRect(0.5, 0.5, w - 1, h - 1, radius) + " S");
             return (System.Text.Encoding.UTF8.GetBytes(sb.ToString()), resources, extras);
         }
-    }
-
-    private static string PlayTriangle(double w, double centerY, double radius)
-    {
-        var r = Math.Max(12, radius);
-        var cx = w / 2.0; var cy = centerY;
-        var sb = new System.Text.StringBuilder();
-        sb.AppendLine("0.15 0.39 0.92 rg");
-        var circlePts = Enumerable.Range(0, 40).Select(i =>
-        {
-            var a = i * 2 * Math.PI / 40.0;
-            return (cx + Math.Cos(a) * r, cy + Math.Sin(a) * r);
-        });
-        sb.AppendLine(Poly(circlePts) + " f");
-        sb.AppendLine("1 1 1 rg");
-        sb.AppendLine(Poly(new[] { (cx - r * 0.28, cy - r * 0.42), (cx - r * 0.28, cy + r * 0.42), (cx + r * 0.5, cy) }) + " f");
-        return sb.ToString();
     }
 
     private static string GlyphPathsLeft(string text, double fontSize, double fitWidth, double leftX, double centerY)

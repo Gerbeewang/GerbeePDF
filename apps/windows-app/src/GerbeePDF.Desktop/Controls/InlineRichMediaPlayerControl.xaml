@@ -64,17 +64,25 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <TextBlock x:Name="CurrentTimeText" Grid.Column="0" Text="00:00" Foreground="#F1F5F9" FontSize="10.5" FontFamily="Consolas" VerticalAlignment="Center" Margin="0,0,6,0" />
-                    <Slider x:Name="PositionSlider"
+                    <Border x:Name="TimelineHitArea"
                             Grid.Column="1"
-                            Minimum="0"
-                            Maximum="1"
+                            Background="Transparent"
+                            MinHeight="24"
+                            Cursor="Hand"
                             VerticalAlignment="Center"
-                            IsMoveToPointEnabled="True"
-                            PreviewMouseLeftButtonDown="OnSliderDragStart"
-                            PreviewMouseLeftButtonUp="OnSliderDragEnd"
-                            LostMouseCapture="OnSliderLostMouseCapture"
-                            Thumb.DragStarted="OnSliderThumbDragStarted"
-                            Thumb.DragCompleted="OnSliderThumbDragCompleted" />
+                            PreviewMouseLeftButtonDown="OnSliderPreviewMouseLeftButtonDown"
+                            PreviewMouseMove="OnSliderPreviewMouseMove"
+                            PreviewMouseLeftButtonUp="OnSliderPreviewMouseLeftButtonUp"
+                            LostMouseCapture="OnSliderLostMouseCapture">
+                        <Slider x:Name="PositionSlider"
+                                Minimum="0"
+                                Maximum="1"
+                                VerticalAlignment="Center"
+                                IsMoveToPointEnabled="True"
+                                Thumb.DragStarted="OnSliderThumbDragStarted"
+                                Thumb.DragDelta="OnSliderThumbDragDelta"
+                                Thumb.DragCompleted="OnSliderThumbDragCompleted" />
+                    </Border>
                     <TextBlock x:Name="TotalTimeText" Grid.Column="2" Text="00:00" Foreground="#CBD5E1" FontSize="10.5" FontFamily="Consolas" VerticalAlignment="Center" Margin="6,0,0,0" />
                 </Grid>
 
@@ -95,7 +103,9 @@
 
                     <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                         <Button x:Name="BtnMute" Content="🔊" Width="28" Height="24" Padding="0" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Background="Transparent" Foreground="White" BorderThickness="0" FontSize="12" Cursor="Hand" ToolTip="静音 / 取消静音" Click="OnMuteClick" />
-                        <Slider x:Name="VolumeSlider" Width="56" Minimum="0" Maximum="1" Value="0.85" VerticalAlignment="Center" Margin="2,0,6,0" IsMoveToPointEnabled="True" ValueChanged="OnVolumeSliderChanged" ToolTip="调整音量" />
+                        <Border x:Name="VolumeHitArea" Background="Transparent" MinHeight="24" Cursor="Hand" VerticalAlignment="Center" Margin="2,0,6,0" PreviewMouseLeftButtonDown="OnVolumeSliderPreviewMouseLeftButtonDown">
+                            <Slider x:Name="VolumeSlider" Width="56" Minimum="0" Maximum="1" Value="0.85" VerticalAlignment="Center" IsMoveToPointEnabled="True" ValueChanged="OnVolumeSliderChanged" ToolTip="调整音量" />
+                        </Border>
                         <Button x:Name="BtnFullscreen" Content="⛶" Width="28" Height="24" Padding="0" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Background="#40FFFFFF" Foreground="White" BorderThickness="0" FontSize="13" Cursor="Hand" ToolTip="全屏播放" Click="OnFullscreenClick" />
                     </StackPanel>
                 </Grid>

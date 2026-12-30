@@ -602,22 +602,24 @@ public partial class RichMediaWorkspaceControl : UserControl
                 };
                 grid.Children.Add(topBar);
 
-                // 居中蓝色播放大按钮（编辑态中本身是拖动目标，双击播放预览）
+                // 居中蓝色播放大按钮（仅鼠标悬停时浮现，平时保持干净封面）
                 var playRing = new Border
                 {
                     Width = 46, Height = 46,
                     CornerRadius = new CornerRadius(23),
                     Background = new SolidColorBrush(Color.FromArgb(235, 0x25, 0x63, 0xEB)),
                     BorderBrush = new SolidColorBrush(Color.FromArgb(220, 255, 255, 255)),
-                    BorderThickness = new Thickness(1),
+                    BorderThickness = new Thickness(1.5),
                     HorizontalAlignment = HorizontalAlignment.Center,
                     VerticalAlignment = VerticalAlignment.Center,
                     Margin = new Thickness(0, 8, 0, 0),
+                    Opacity = 0.0,
+                    IsHitTestVisible = false,
                     Child = new TextBlock { Text = "▶", Foreground = Brushes.White, FontSize = 18, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(3, 0, 0, 0) }
                 };
                 grid.Children.Add(playRing);
 
-                return new Border
+                var cardBorder = new Border
                 {
                     CornerRadius = radius,
                     BorderBrush = new SolidColorBrush(Color.FromArgb(110, 255, 255, 255)),
@@ -625,6 +627,9 @@ public partial class RichMediaWorkspaceControl : UserControl
                     ClipToBounds = true,
                     Child = grid
                 };
+                cardBorder.MouseEnter += (_, _) => playRing.Opacity = 1.0;
+                cardBorder.MouseLeave += (_, _) => playRing.Opacity = 0.0;
+                return cardBorder;
             }
 
             case RichMediaKind.Sound:
@@ -1421,18 +1426,25 @@ public partial class RichMediaWorkspaceControl : UserControl
         var r = FrameInCanvas(new Rect(_inlinePlayerObj.X, _inlinePlayerObj.Y, _inlinePlayerObj.Width, _inlinePlayerObj.Height), _inlinePlayerObj.PageIndex);
         double minW = _inlinePlayerObj.Kind == RichMediaKind.Sound ? 330 : 396;
         double minH = _inlinePlayerObj.Kind == RichMediaKind.Sound ? 116 : 238;
-        var maxW = EditorScrollViewer.ActualWidth > 160 ? EditorScrollViewer.ActualWidth - 32 : Math.Max(minW, overlay.Width);
-        var maxH = EditorScrollViewer.ActualHeight > 120 ? EditorScrollViewer.ActualHeight - 32 : Math.Max(minH, overlay.Height);
-        var playerW = Math.Min(Math.Max(r.Width, minW), Math.Max(minW, maxW));
-        var playerH = Math.Min(Math.Max(r.Height, minH), Math.Max(minH, maxH));
-        var left = playerW <= overlay.Width
-            ? Math.Clamp(r.X, 0, Math.Max(0, overlay.Width - playerW))
-            : r.X + (r.Width - playerW) / 2.0;
-        var top = playerH <= overlay.Height
-            ? Math.Clamp(r.Y, 0, Math.Max(0, overlay.Height - playerH))
-            : r.Y + (r.Height - playerH) / 2.0;
+        var coverW = r.Width + 1.0;
+        var coverH = r.Height + 1.0;
+        var playerW = Math.Max(coverW, minW);
+        var playerH = Math.Max(coverH, minH);
+        var left = playerW > coverW
+            ? (playerW <= overlay.Width
+                ? Math.Clamp(r.X + (r.Width - playerW) / 2.0, 0, Math.Max(0, overlay.Width - playerW))
+                : r.X + (r.Width - playerW) / 2.0)
+            : r.X - 0.5;
+        var top = playerH > coverH
+            ? (playerH <= overlay.Height
+                ? Math.Clamp(r.Y + (r.Height - playerH) / 2.0, 0, Math.Max(0, overlay.Height - playerH))
+                : r.Y + (r.Height - playerH) / 2.0)
+            : r.Y - 0.5;
         _inlinePlayerHost.Width = playerW;
         _inlinePlayerHost.Height = playerH;
+        var radius = Math.Min(10.0, Math.Min(playerW, playerH) * 0.06);
+        _inlinePlayerHost.CornerRadius = new CornerRadius(radius);
+        _inlinePlayerHost.Clip = new RectangleGeometry(new Rect(0, 0, playerW, playerH), radius, radius);
         Canvas.SetLeft(_inlinePlayerHost, left);
         Canvas.SetTop(_inlinePlayerHost, top);
     }

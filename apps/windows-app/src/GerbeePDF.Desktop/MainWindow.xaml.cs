@@ -1832,23 +1832,30 @@ public partial class MainWindow : FluentWindow
                 Background = Brushes.White,
                 BorderBrush = new SolidColorBrush(Color.FromRgb(206, 212, 222)),
                 BorderThickness = new Thickness(1),
-                Margin = new Thickness(0, 0, 0, 18),
                 Child = stack,
                 Tag = i
             };
-            // 超高倍率（1600%~6400%）下关闭大面积投影特效，防止 WPF 离屏位图溢出
+            // 独立兄弟阴影层（禁止把 DropShadowEffect 直接挂在包裹 MediaElement 的父 Border 上，
+            // 否则 WPF ShaderEffect 离屏缓存会导致内联视频出现底部白条/叠帧）
+            var pageOuter = new Grid { Margin = new Thickness(0, 0, 0, 18) };
             if (displayW <= 2200 && displayH <= 2200)
             {
-                card.Effect = new System.Windows.Media.Effects.DropShadowEffect
+                pageOuter.Children.Add(new Border
                 {
-                    BlurRadius = 10,
-                    ShadowDepth = 2,
-                    Opacity = 0.14,
-                    Color = Colors.Black
-                };
+                    Background = Brushes.White,
+                    IsHitTestVisible = false,
+                    Effect = new System.Windows.Media.Effects.DropShadowEffect
+                    {
+                        BlurRadius = 10,
+                        ShadowDepth = 2,
+                        Opacity = 0.14,
+                        Color = Colors.Black
+                    }
+                });
             }
+            pageOuter.Children.Add(card);
 
-            ReaderPagesPanel.Children.Add(card);
+            ReaderPagesPanel.Children.Add(pageOuter);
             _readerPageContainers.Add(card);
             _readerHighlightLayers.Add(overlay);
             _readerPageImages.Add(img);
@@ -4341,6 +4348,7 @@ public partial class MainWindow : FluentWindow
         _richMediaReaderCache = null;
         _richMediaReaderLoading = false;
         _readerFallbackPosters.Clear();
+        _readerEmbeddedPosters.Clear();
         _readerFallbackPosterRequested.Clear();
     }
 
@@ -4467,8 +4475,12 @@ public partial class MainWindow : FluentWindow
                 var captured = obj;
                 var card = BuildReaderVideoHitCard(captured, width, height, out var needsPoster);
                 if (needsPoster) missingVideoPosters.Add(captured);
-                Canvas.SetLeft(card, left);
-                Canvas.SetTop(card, top);
+                if (_activeReaderPlayerObj != null && _activeReaderPlayerObj.Id == captured.Id)
+                {
+                    card.Visibility = Visibility.Collapsed;
+                }
+                Canvas.SetLeft(card, left - 0.5);
+                Canvas.SetTop(card, top - 0.5);
                 canvas.Children.Add(card);
             }
             else
@@ -4529,70 +4541,98 @@ public partial class MainWindow : FluentWindow
         _ = dimWPx; _ = dimHPx;
     }
 
+    private System.Windows.Media.Imaging.BitmapImage? ResolveReaderVideoPoster(RichMediaObjectInfo obj)
+    {
+        if (obj.PosterJpeg != null && obj.PosterJpeg.Length > 0)
+        {
+            if (_readerEmbeddedPosters.TryGetValue(obj.Id, out var cached)) return cached;
+            var decoded = Dialogs.VideoPosterHelper.LoadBitmapFromBytes(obj.PosterJpeg);
+            if (decoded != null)
+            {
+                _readerEmbeddedPosters[obj.Id] = decoded;
+                return decoded;
+            }
+        }
+        return _readerFallbackPosters.TryGetValue(obj.Id, out var fb) ? fb : null;
+    }
+
     private FrameworkElement BuildReaderVideoHitCard(RichMediaObjectInfo obj, double width, double height, out bool needsPoster)
     {
         needsPoster = obj.PosterJpeg == null && !_readerFallbackPosters.ContainsKey(obj.Id);
+        var coverW = width + 1.0;
+        var coverH = height + 1.0;
+        var cornerR = Math.Min(10.0, Math.Min(coverW, coverH) * 0.06);
+        var posterBmp = ResolveReaderVideoPoster(obj);
+
         var root = new Grid
         {
-            Width = width,
-            Height = height,
+            Width = coverW,
+            Height = coverH,
             Background = Brushes.Transparent,
             Cursor = Cursors.Hand,
             ClipToBounds = true,
+            SnapsToDevicePixels = true,
+            Tag = "RMVideoCard:" + obj.Id,
             ToolTip = $"点击在页面内播放视频：{obj.Title}（{obj.FileName}）"
         };
 
-        // 旧版 PDF 缺失 /Im0 海报时，用异步抽取的真实视频帧 + 顶部标题栏覆盖暗蓝占位图
-        if (obj.PosterJpeg == null && _readerFallbackPosters.TryGetValue(obj.Id, out var fallbackBmp))
+        // v1.5.2：叠加层始终用干净的「封面 + 顶部标题栏」完整覆盖底层 PDF /AP 外观流，
+        // 兼容旧版 PDF 里烘焙的静态播放按钮；未悬停时不显示任何播放按钮，仅指针悬停时浮现唯一蓝色播放按钮。
+        Brush coverBg = posterBmp != null
+            ? new ImageBrush(posterBmp) { Stretch = Stretch.UniformToFill, AlignmentX = AlignmentX.Center, AlignmentY = AlignmentY.Center }
+            : new LinearGradientBrush(Color.FromRgb(0x10, 0x18, 0x2C), Color.FromRgb(0x1E, 0x29, 0x42), 45);
+        var coverBorder = new Border
         {
-            var bg = new Border
+            CornerRadius = new CornerRadius(cornerR),
+            Background = coverBg,
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0xD9, 0xE0, 0xED)),
+            BorderThickness = new Thickness(0.8),
+            Clip = new RectangleGeometry(new Rect(0, 0, coverW, coverH), cornerR, cornerR),
+            IsHitTestVisible = false
+        };
+        var barH = Math.Clamp(coverH * 0.14, 20, 34);
+        var titleBar = new Border
+        {
+            Height = barH,
+            VerticalAlignment = VerticalAlignment.Top,
+            Background = new SolidColorBrush(Color.FromArgb(232, 0x0F, 0x17, 0x2A)),
+            Padding = new Thickness(Math.Clamp(coverW * 0.04, 6, 12), 0, Math.Clamp(coverW * 0.04, 6, 12), 0),
+            Child = new TextBlock
             {
-                CornerRadius = new CornerRadius(6),
-                Background = new SolidColorBrush(Color.FromRgb(0x0B, 0x10, 0x20)),
-                ClipToBounds = true,
-                IsHitTestVisible = false
-            };
-            var inner = new Grid();
-            inner.Children.Add(new Image
-            {
-                Source = fallbackBmp,
-                Stretch = Stretch.Uniform,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            var barH = Math.Clamp(height * 0.14, 22, 34);
-            var titleBar = new Border
-            {
-                Height = barH,
-                VerticalAlignment = VerticalAlignment.Top,
-                Background = new SolidColorBrush(Color.FromArgb(204, 0x0F, 0x17, 0x2A)),
-                Padding = new Thickness(9, 0, 9, 0),
-                Child = new TextBlock
-                {
-                    Text = string.IsNullOrWhiteSpace(obj.Title) ? (string.IsNullOrWhiteSpace(obj.FileName) ? "视频" : obj.FileName) : obj.Title,
-                    Foreground = Brushes.White,
-                    FontSize = Math.Clamp(barH * 0.44, 10, 13.5),
-                    FontWeight = FontWeights.SemiBold,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    TextTrimming = TextTrimming.CharacterEllipsis
-                }
-            };
-            inner.Children.Add(titleBar);
-            bg.Child = inner;
-            root.Children.Add(bg);
-        }
+                Text = string.IsNullOrWhiteSpace(obj.Title) ? (string.IsNullOrWhiteSpace(obj.FileName) ? "视频" : obj.FileName) : obj.Title,
+                Foreground = Brushes.White,
+                FontSize = Math.Clamp(barH * 0.45, 9, 13),
+                FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            }
+        };
+        var coverInner = new Grid();
+        coverInner.Children.Add(titleBar);
+        coverBorder.Child = coverInner;
+        root.Children.Add(coverBorder);
 
-        // 居中蓝色播放按钮（鼠标悬停高亮放大；无海报兜底帧时常驻显示，有 PDF 海报时与 /AP /N 对齐并在悬停时清晰浮现）
-        var playDiam = Math.Clamp(Math.Min(width, height) * 0.30, 32, 64);
+        var hoverScrim = new Border
+        {
+            CornerRadius = new CornerRadius(cornerR),
+            Background = new SolidColorBrush(Color.FromArgb(28, 0, 0, 0)),
+            Opacity = 0.0,
+            IsHitTestVisible = false
+        };
+        root.Children.Add(hoverScrim);
+
+        // 唯一居中蓝色播放按钮：默认完全隐藏（Opacity=0），仅鼠标指向上方时浮现
+        var contentH = Math.Max(20, coverH - barH);
+        var playDiam = Math.Clamp(Math.Min(coverW, contentH) * 0.30, 32, 58);
         var playScale = new ScaleTransform(1, 1);
-        var triSize = playDiam * 0.38;
+        var triSize = playDiam * 0.36;
         var triangle = new System.Windows.Shapes.Polygon
         {
             Points = new PointCollection
             {
                 new Point(0, 0),
-                new Point(triSize, triSize * 0.6),
-                new Point(0, triSize * 1.2)
+                new Point(triSize, triSize * 0.58),
+                new Point(0, triSize * 1.16)
             },
             Fill = Brushes.White,
             HorizontalAlignment = HorizontalAlignment.Center,
@@ -4600,20 +4640,20 @@ public partial class MainWindow : FluentWindow
             Margin = new Thickness(playDiam * 0.08, 0, 0, 0),
             IsHitTestVisible = false
         };
-        var hasFallback = obj.PosterJpeg == null && _readerFallbackPosters.ContainsKey(obj.Id);
         var centerPlay = new Border
         {
             Width = playDiam,
             Height = playDiam,
             CornerRadius = new CornerRadius(playDiam / 2),
-            Background = new SolidColorBrush(Color.FromArgb(hasFallback ? (byte)235 : (byte)0, 0x25, 0x63, 0xEB)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(hasFallback ? (byte)150 : (byte)0, 255, 255, 255)),
-            BorderThickness = new Thickness(2),
+            Background = new SolidColorBrush(Color.FromArgb(242, 0x25, 0x63, 0xEB)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(210, 255, 255, 255)),
+            BorderThickness = new Thickness(1.8),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, barH, 0, 0),
             RenderTransformOrigin = new Point(0.5, 0.5),
             RenderTransform = playScale,
-            Opacity = hasFallback ? 1.0 : 0.0,
+            Opacity = 0.0,
             Child = triangle,
             IsHitTestVisible = false
         };
@@ -4621,7 +4661,7 @@ public partial class MainWindow : FluentWindow
 
         var borderHighlight = new Border
         {
-            CornerRadius = new CornerRadius(6),
+            CornerRadius = new CornerRadius(cornerR),
             BorderBrush = Brushes.Transparent,
             BorderThickness = new Thickness(2),
             IsHitTestVisible = false
@@ -4630,17 +4670,17 @@ public partial class MainWindow : FluentWindow
 
         root.MouseEnter += (_, _) =>
         {
-            borderHighlight.BorderBrush = new SolidColorBrush(Color.FromArgb(200, 0x3B, 0x82, 0xF6));
-            centerPlay.Background = new SolidColorBrush(Color.FromArgb(240, 0x25, 0x63, 0xEB));
-            centerPlay.BorderBrush = new SolidColorBrush(Color.FromArgb(190, 255, 255, 255));
+            borderHighlight.BorderBrush = new SolidColorBrush(Color.FromArgb(220, 0x3B, 0x82, 0xF6));
+            hoverScrim.Opacity = 1.0;
             centerPlay.Opacity = 1.0;
-            playScale.ScaleX = 1.08;
-            playScale.ScaleY = 1.08;
+            playScale.ScaleX = 1.06;
+            playScale.ScaleY = 1.06;
         };
         root.MouseLeave += (_, _) =>
         {
             borderHighlight.BorderBrush = Brushes.Transparent;
-            centerPlay.Opacity = hasFallback ? 1.0 : 0.0;
+            hoverScrim.Opacity = 0.0;
+            centerPlay.Opacity = 0.0;
             playScale.ScaleX = 1.0;
             playScale.ScaleY = 1.0;
         };
@@ -4713,21 +4753,45 @@ public partial class MainWindow : FluentWindow
 
         double minW = obj.Kind == RichMediaKind.Sound ? 330 : 396;
         double minH = obj.Kind == RichMediaKind.Sound ? 116 : 238;
-        var viewportW = ReaderScrollViewer.ActualWidth > 160 ? ReaderScrollViewer.ActualWidth - 32 : Math.Max(minW, canvas.Width);
-        var viewportH = ReaderScrollViewer.ActualHeight > 120 ? ReaderScrollViewer.ActualHeight - 32 : Math.Max(minH, canvas.Height);
-        var playerW = Math.Min(Math.Max(rectW, minW), Math.Max(minW, viewportW));
-        var playerH = Math.Min(Math.Max(rectH, minH), Math.Max(minH, viewportH));
-        var left = playerW <= canvas.Width
-            ? Math.Clamp(rectX, 0, Math.Max(0, canvas.Width - playerW))
-            : rectX + (rectW - playerW) / 2.0;
-        var top = playerH <= canvas.Height
-            ? Math.Clamp(rectY, 0, Math.Max(0, canvas.Height - playerH))
-            : rectY + (rectH - playerH) / 2.0;
+        // 严禁把播放器缩小到小于视频原容器 rectW/rectH（此前用 viewportH 截断导致高倍率下底部露出一截白条/原容器边框！）
+        // 播放器位于可滚动页面 Canvas 上：放大时 1:1 严丝合缝盖住整个视频容器（额外 +1px 消除亚像素缝隙），缩小时才温柔扩至 minW/minH。
+        var coverW = rectW + 1.0;
+        var coverH = rectH + 1.0;
+        var playerW = Math.Max(coverW, minW);
+        var playerH = Math.Max(coverH, minH);
+        double left = playerW > coverW
+            ? (playerW <= canvas.Width
+                ? Math.Clamp(rectX + (rectW - playerW) / 2.0, 0, Math.Max(0, canvas.Width - playerW))
+                : rectX + (rectW - playerW) / 2.0)
+            : rectX - 0.5;
+        double top = playerH > coverH
+            ? (playerH <= canvas.Height
+                ? Math.Clamp(rectY + (rectH - playerH) / 2.0, 0, Math.Max(0, canvas.Height - playerH))
+                : rectY + (rectH - playerH) / 2.0)
+            : rectY - 0.5;
 
         _activeReaderPlayerHost.Width = playerW;
         _activeReaderPlayerHost.Height = playerH;
+        var radius = Math.Min(10.0, Math.Min(playerW, playerH) * 0.06);
+        _activeReaderPlayerHost.CornerRadius = new CornerRadius(radius);
+        _activeReaderPlayerHost.Clip = new RectangleGeometry(new Rect(0, 0, playerW, playerH), radius, radius);
         Canvas.SetLeft(_activeReaderPlayerHost, left);
         Canvas.SetTop(_activeReaderPlayerHost, top);
+    }
+
+    private void SetReaderVideoCardVisibility(int pageIndex, string objectId, Visibility visibility)
+    {
+        var canvas = FindReaderCanvasForPage(pageIndex);
+        if (canvas == null) return;
+        var tag = "RMVideoCard:" + objectId;
+        foreach (UIElement el in canvas.Children)
+        {
+            if (el is FrameworkElement fe && Equals(fe.Tag, tag))
+            {
+                fe.Visibility = visibility;
+                break;
+            }
+        }
     }
 
     private List<RichMediaObjectInfo>? _richMediaReaderCache;
@@ -4735,6 +4799,7 @@ public partial class MainWindow : FluentWindow
     private bool _richMediaReaderLoading;
     private bool _isReaderRichMediaOverlayVisible = true;
     private readonly Dictionary<string, System.Windows.Media.Imaging.BitmapImage> _readerFallbackPosters = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, System.Windows.Media.Imaging.BitmapImage> _readerEmbeddedPosters = new(StringComparer.Ordinal);
     private readonly HashSet<string> _readerFallbackPosterRequested = new(StringComparer.Ordinal);
 
     private Controls.InlineRichMediaPlayerControl? _activeReaderPlayer;
@@ -4850,6 +4915,7 @@ public partial class MainWindow : FluentWindow
         _activeReaderPlayerHost = host;
         _activeReaderPlayerObj = obj;
         _activeReaderPlayerMediaPath = mediaFile;
+        SetReaderVideoCardVisibility(obj.PageIndex, obj.Id, Visibility.Collapsed);
         PositionActiveReaderPlayer(canvas, obj);
         ctrl.Load(obj.Title, mediaFile, obj.Kind == RichMediaKind.Sound, isFullscreenMode: false);
     }
@@ -4857,6 +4923,7 @@ public partial class MainWindow : FluentWindow
     private void StopActiveReaderPlayer()
     {
         _readerPlayerRequestSeq++;
+        var prevObj = _activeReaderPlayerObj;
         if (_activeReaderPlayer != null)
         {
             _activeReaderPlayer.DisposePlayer();
@@ -4869,6 +4936,10 @@ public partial class MainWindow : FluentWindow
         _activeReaderPlayerHost = null;
         _activeReaderPlayerObj = null;
         _activeReaderPlayerMediaPath = null;
+        if (prevObj != null)
+        {
+            SetReaderVideoCardVisibility(prevObj.PageIndex, prevObj.Id, Visibility.Visible);
+        }
     }
 
     private void HandleReaderRichMediaClick(RichMediaObjectInfo obj)

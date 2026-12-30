@@ -2,6 +2,30 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.5.2 — 2026-12-30
+
+### 中文（`[双端]` · 富媒体播放体验与 Windows 播放器缺陷修复）
+- **移除多余播放按钮，仅指针悬停时显示单个播放按钮（双端）**：
+  - 不再将静态蓝色播放圆钮烘焙进 PDF `/AP /N` 外观流（`RichMediaAppearanceBuilder` / `PdfRichMediaAppearance`），同时双端阅读叠加层始终以干净的「封面图 + 顶部标题栏」完整覆盖底层外观流（兼容旧版 v1.5.0/v1.5.1 已保存 PDF 中烘焙的旧播放按钮）；
+  - 鼠标未指向视频区域时不再显示任何播放按钮，仅当指针悬停在视频上方时浮现唯一居中蓝色播放按钮（编辑态视频卡片同步改为仅悬停显示）。
+- **修复 Windows 页内播放器下方出现白色圆角条及偶发叠画面问题**：
+  - 修复 `PositionActiveReaderPlayer` / `RepositionInlinePlayerIfAny` 在较高缩放倍率下误用 `viewportH` 截断播放器高度（导致播放器短于原视频框、底部露出原容器边缘）的问题，确保播放器始终 1:1 完整覆盖视频区域并应用精确圆角裁剪，播放期间自动隐藏底层命中卡片；
+  - 将阅读区页面 `DropShadowEffect` 迁至独立兄弟阴影层，彻底消除 WPF `ShaderEffect` 离屏缓存包裹 `MediaElement` 引起的残影与叠帧。
+- **修复 Windows 时间线只能拖动、不能点击跳转播放问题**：为 `InlineRichMediaPlayerControl`（页内与全屏共用）及封面选帧弹窗 `VideoPosterPickerDialog` 的进度条/音量条包裹全区域透明命中容器，点击时间线轨道任意位置立即精准跳转并支持顺势拖拽。
+- **修复 Windows 退出全屏播放倒回进入全屏前进度的问题**：在 `FloatingMediaPlayerWindow` 的 `Closing` 阶段（窗口与 `MediaElement` 卸载前）捕获实时进度并保留有效时间戳兜底；`ApplyState` 恢复播放时先 `Play()` 切入运行态再设置 `Position` 并附 130ms 一次性纠偏校验，确保无论点按钮还是按 `Esc` 退出全屏，页内播放都严格从退出全屏时的位置无缝续播。
+- **版本同步**：统一版本号升至 `1.5.2`（Build 24）。
+
+### English (`[Dual-Platform]` · Rich Media Playback & Windows Inline Player Bug Fixes)
+- **Eliminated duplicate play button & hide play button when not hovered (both platforms)**:
+  - Removed the statically baked blue play button from PDF `/AP /N` appearance streams (`RichMediaAppearanceBuilder` / `PdfRichMediaAppearance`), and updated reader overlays on both macOS and Windows to paint the clean cover + top title bar over the annotation rect (also covering legacy baked-in buttons in existing v1.5.0/v1.5.1 PDFs);
+  - No play button is shown unless the pointer hovers over the video, at which point a single centered blue play button appears (edit-mode video cards match this hover-only behavior).
+- **Fixed white strip & occasional frame overlap below inline video player (Windows)**:
+  - Fixed `PositionActiveReaderPlayer` / `RepositionInlinePlayerIfAny` clamping player height to `viewportH` below the annotation's `rectH` at higher zoom levels, added exact rounded `RectangleGeometry` clipping, and hid the underlying hit card while playing;
+  - Moved the reader page `DropShadowEffect` to an independent sibling shadow `Border` so `MediaElement` is never rendered through an ancestor WPF `ShaderEffect` offscreen surface.
+- **Fixed click-to-seek on the video timeline (Windows)**: Wrapped `PositionSlider` (inline + fullscreen) and `VideoPosterPickerDialog`'s scrubber in a full-height transparent hit container (`TimelineHitArea`) with direct click-and-drag seek calculation so clicking anywhere along the timeline jumps immediately.
+- **Fixed exiting fullscreen jumping back to pre-fullscreen position (Windows)**: Captured `FinalState` in `FloatingMediaPlayerWindow.Closing` before window/player teardown with a `_lastKnownPosition` fallback, updated `ApplyState` to transition `MediaElement` to `Play()` before setting `Position`, and added a one-shot 130ms seek verification guard so inline playback reliably resumes from the exact fullscreen exit position.
+- **Version alignment**: bumped unified version to `1.5.2` (Build 24).
+
 ## v1.5.1 — 2026-12-30
 
 ### 中文（`[双端]` · 富媒体 Bug 修复与体验升级：无限视频大小 / 居中播放与页内控制条 / 精准移动缩放 / 封面引导与选帧）

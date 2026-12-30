@@ -30,6 +30,8 @@ final class RichMediaReaderOverlayView: NSView {
     private var objectFrames: [(obj: RichMediaObject, frame: CGRect)] = []
     private var cachedFramesByObjID: [String: CGRect] = [:]
     private var fallbackPosters: [String: NSImage] = [:]
+    /// 已解码的 PDF /AP 封面缓存（按对象 ID），叠加层用它完整覆盖页面外观流，兼容旧版 PDF 中烘焙的播放按钮
+    private var embeddedPosterCache: [String: NSImage] = [:]
     private var posterExtractionStarted = Set<String>()
     private var hoveredObjectID: String?
 
@@ -404,6 +406,7 @@ final class RichMediaReaderOverlayView: NSView {
         if loadedCacheKey != cacheKey {
             loadedCacheKey = cacheKey
             fallbackPosters.removeAll()
+            embeddedPosterCache.removeAll()
             posterExtractionStarted.removeAll()
             loadGeneration += 1
             let gen = loadGeneration
@@ -532,40 +535,46 @@ final class RichMediaReaderOverlayView: NSView {
             let hovered = hoveredObjectID == obj.id
 
             if obj.kind == .video {
-                let radius = min(10, min(frame.width, frame.height) * 0.06)
-                let clipPath = NSBezierPath(roundedRect: frame, xRadius: radius, yRadius: radius)
-
-                // 若原 PDF 没有嵌入封面帧，用后台提取到的真实视频画面 + 顶部标题栏 + 居中播放按钮覆盖显示
-                if obj.posterJPEGData == nil, let posterImg = fallbackPosters[obj.id] {
-                    NSGraphicsContext.saveGraphicsState()
-                    clipPath.addClip()
-                    drawAspectFillImage(posterImg, in: frame)
-                    NSColor.black.withAlphaComponent(0.14).setFill()
-                    frame.fill()
-                    // 顶部标题栏（isFlipped == true，顶部位于 minY）
-                    let barH = min(34, max(20, frame.height * 0.14))
-                    let barRect = CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: barH)
-                    NSColor.black.withAlphaComponent(0.68).setFill()
-                    barRect.fill()
-                    let title = obj.title.isEmpty ? (obj.fileName as NSString).lastPathComponent : obj.title
-                    let attrs: [NSAttributedString.Key: Any] = [
-                        .font: NSFont.boldSystemFont(ofSize: min(12.5, max(8.5, barH * 0.45))),
-                        .foregroundColor: NSColor.white
-                    ]
-                    let str = NSAttributedString(string: title, attributes: attrs)
-                    str.draw(in: barRect.insetBy(dx: 10, dy: max(2, (barH - str.size().height) / 2)))
-                    drawCenterPlayButton(in: frame, topBarHeight: barH, hovered: hovered)
-                    NSGraphicsContext.restoreGraphicsState()
-                } else if hovered {
-                    // 已有 PDF /AP 封面时：仅在悬停时高亮边框和居中播放按钮（点击中间蓝色按钮即可直接播放）
-                    NSGraphicsContext.saveGraphicsState()
-                    clipPath.addClip()
-                    NSColor.black.withAlphaComponent(0.10).setFill()
-                    frame.fill()
-                    let barH = min(34, max(20, frame.height * 0.14))
-                    drawCenterPlayButton(in: frame, topBarHeight: barH, hovered: true)
-                    NSGraphicsContext.restoreGraphicsState()
-
+                // v1.5.2：叠加层始终用「封面 + 顶部标题栏」完整覆盖页面 /AP 外观流（旧版 PDF 里烘焙的播放按钮被盖住），
+                // 居中播放按钮只在鼠标悬停时绘制，始终只有一个播放按钮。
+                let cover = frame.insetBy(dx: -0.75, dy: -0.75)
+                let radius = min(10, min(cover.width, cover.height) * 0.06)
+                let clipPath = NSBezierPath(roundedRect: cover, xRadius: radius, yRadius: radius)
+                NSGraphicsContext.saveGraphicsState()
+                clipPath.addClip()
+                if let posterImg = posterImage(for: obj) {
+                    NSColor.black.setFill()
+                    cover.fill()
+                    drawAspectFillImage(posterImg, in: cover)
+                } else {
+                    NSGradient(starting: NSColor(calibratedRed: 0.10, green: 0.14, blue: 0.24, alpha: 1),
+                               ending: NSColor(calibratedRed: 0.18, green: 0.24, blue: 0.38, alpha: 1))?
+                        .draw(in: cover, angle: -45)
+                }
+                if hovered {
+                    NSColor.black.withAlphaComponent(0.12).setFill()
+                    cover.fill()
+                }
+                // 顶部标题栏（isFlipped == true，顶部位于 minY）
+                let barH = min(34, max(20, cover.height * 0.14))
+                let barRect = CGRect(x: cover.minX, y: cover.minY, width: cover.width, height: barH)
+                NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.92).setFill()
+                barRect.fill()
+                let title = obj.title.isEmpty ? (obj.fileName as NSString).lastPathComponent : obj.title
+                let paragraph = NSMutableParagraphStyle()
+                paragraph.lineBreakMode = .byTruncatingTail
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.boldSystemFont(ofSize: min(12.5, max(8.5, barH * 0.45))),
+                    .foregroundColor: NSColor.white,
+                    .paragraphStyle: paragraph
+                ]
+                let str = NSAttributedString(string: title, attributes: attrs)
+                str.draw(in: barRect.insetBy(dx: 10, dy: max(2, (barH - str.size().height) / 2)))
+                if hovered {
+                    drawCenterPlayButton(in: cover, topBarHeight: barH, hovered: true)
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                if hovered {
                     NSColor.controlAccentColor.withAlphaComponent(0.85).setStroke()
                     clipPath.lineWidth = 2
                     clipPath.stroke()
@@ -580,6 +589,18 @@ final class RichMediaReaderOverlayView: NSView {
                 path.stroke()
             }
         }
+    }
+
+    /// 视频封面：优先用 PDF 内嵌 /AP 封面（解码一次后缓存），其次用后台提取的真实视频帧。
+    private func posterImage(for obj: RichMediaObject) -> NSImage? {
+        if let data = obj.posterJPEGData {
+            if let cached = embeddedPosterCache[obj.id] { return cached }
+            if let img = NSImage(data: data) {
+                embeddedPosterCache[obj.id] = img
+                return img
+            }
+        }
+        return fallbackPosters[obj.id]
     }
 
     private func drawCenterPlayButton(in frame: CGRect, topBarHeight: CGFloat, hovered: Bool) {

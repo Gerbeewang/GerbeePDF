@@ -810,6 +810,7 @@ struct RichMediaObjectCardView: View {
     var fallbackPoster: NSImage? = nil
     var onPlayTapped: (() -> Void)? = nil
 
+    @State private var isHoveringCard = false
     @State private var isHoveringPlay = false
 
     var body: some View {
@@ -869,35 +870,38 @@ struct RichMediaObjectCardView: View {
                 Spacer(minLength: 0)
             }
 
-            // 居中蓝色播放大按钮（可点击播放）
-            if let onPlayTapped {
-                Button(action: onPlayTapped) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.accentColor.opacity(isHoveringPlay ? 1.0 : 0.92))
-                            .frame(width: 48, height: 48)
-                            .shadow(color: .black.opacity(0.35), radius: 6, x: 0, y: 2)
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 20))
-                            .foregroundStyle(.white)
-                            .offset(x: 2)
+            // 居中蓝色播放大按钮（仅鼠标悬停在卡片上时浮现，平时保持干净封面，避免多余播放按钮）
+            if isHoveringCard {
+                if let onPlayTapped {
+                    Button(action: onPlayTapped) {
+                        ZStack {
+                            Circle()
+                                .fill(Color.accentColor.opacity(isHoveringPlay ? 1.0 : 0.92))
+                                .frame(width: 48, height: 48)
+                                .shadow(color: .black.opacity(0.35), radius: 6, x: 0, y: 2)
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 20))
+                                .foregroundStyle(.white)
+                                .offset(x: 2)
+                        }
+                        .scaleEffect(isHoveringPlay ? 1.08 : 1.0)
+                        .animation(.easeOut(duration: 0.14), value: isHoveringPlay)
                     }
-                    .scaleEffect(isHoveringPlay ? 1.08 : 1.0)
-                    .animation(.easeOut(duration: 0.14), value: isHoveringPlay)
+                    .buttonStyle(.plain)
+                    .onHover { isHoveringPlay = $0 }
+                    .offset(y: 6)
+                    .help("点击播放视频")
+                } else {
+                    ZStack {
+                        Circle().fill(Color.accentColor.opacity(0.92)).frame(width: 48, height: 48)
+                        Image(systemName: "play.fill").font(.system(size: 20)).foregroundStyle(.white).offset(x: 2)
+                    }
+                    .offset(y: 6)
                 }
-                .buttonStyle(.plain)
-                .onHover { isHoveringPlay = $0 }
-                .offset(y: 6)
-                .help("点击播放视频")
-            } else {
-                ZStack {
-                    Circle().fill(Color.accentColor.opacity(0.92)).frame(width: 48, height: 48)
-                    Image(systemName: "play.fill").font(.system(size: 20)).foregroundStyle(.white).offset(x: 2)
-                }
-                .offset(y: 6)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: 10))
+        .onHover { isHoveringCard = $0 }
     }
 
     private var soundCard: some View {

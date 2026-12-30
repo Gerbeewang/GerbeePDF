@@ -21,9 +21,15 @@ public partial class FloatingMediaPlayerWindow : Window
         InitializeComponent();
         Icon = AppBrandIcons.GetWindowIcon();
         Title = "全屏播放 — " + title;
-        PlayerHost.CloseRequested += Close;
-        PlayerHost.FullscreenRequested += Close;
+        PlayerHost.CloseRequested += RequestCloseWithCapture;
+        PlayerHost.FullscreenRequested += RequestCloseWithCapture;
         Loaded += (_, _) => PlayerHost.Load(title, mediaPath, isAudio, isFullscreenMode: true, initialState: initialState);
+    }
+
+    private void RequestCloseWithCapture()
+    {
+        FinalState = PlayerHost.CaptureState();
+        Close();
     }
 
     public void PausePlayback() => PlayerHost.PausePlayback();
@@ -33,7 +39,7 @@ public partial class FloatingMediaPlayerWindow : Window
     {
         if (e.Key == Key.Escape)
         {
-            Close();
+            RequestCloseWithCapture();
             e.Handled = true;
         }
         else if (e.Key == Key.Space)
@@ -43,9 +49,15 @@ public partial class FloatingMediaPlayerWindow : Window
         }
     }
 
+    private void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        // 在窗口销毁和 MediaElement 卸载之前捕获实时播放进度，确保退出全屏后能精确衔接
+        FinalState ??= PlayerHost.CaptureState();
+    }
+
     private void OnWindowClosed(object sender, EventArgs e)
     {
-        FinalState = PlayerHost.CaptureState();
+        FinalState ??= PlayerHost.CaptureState();
         PlayerHost.DisposePlayer();
     }
 }

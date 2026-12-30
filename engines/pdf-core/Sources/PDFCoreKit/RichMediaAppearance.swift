@@ -52,7 +52,8 @@ public enum RichMediaAppearanceBuilder {
     }
 
     /// 完整的视频海报（返回 PDF 流列表：第一个是 Form XObject 主外观流，后续是引用的图片流）
-    /// 布局：封面图铺满 + 顶部深色标题条（左对齐标题）+ 居中蓝色播放圆钮。
+    /// 布局：封面图铺满 + 顶部深色标题条（左对齐标题）。
+    /// 不再把蓝色播放圆钮烘焙进外观流：播放按钮只由阅读叠加层在鼠标悬停时绘制，避免出现两个播放按钮（v1.5.2）。
     public static func buildVideoAppearance(posterJPEG: Data?, width: CGFloat, height: CGFloat, label: String) -> (form: GeneratedAppearance, extraStreams: [(name: String, value: PDFValue)]) {
         let w = max(32, width), h = max(32, height)
         if let jpeg = posterJPEG, let cgImg = decodeJPEGToRGB(jpeg) {
@@ -72,12 +73,6 @@ public enum RichMediaAppearanceBuilder {
             let padX = min(12, max(6, w * 0.04))
             let fontSize = min(12.5, max(8, barH * 0.46))
             cmd += "1 1 1 rg\n" + makeLeftAlignedGlyphPaths(for: labelText, fontSize: fontSize, fitWidth: max(10, w - padX * 2))(padX, barY + barH / 2)
-            let btnDiameter = min(56, max(28, min(w, h - barH) * 0.30))
-            let btnRadius = btnDiameter / 2
-            cmd += playTriangle(
-                in: CGRect(x: w / 2 - btnRadius, y: (h - barH) / 2 - btnRadius, width: btnDiameter, height: btnDiameter),
-                backgroundRadius: btnRadius
-            )
             cmd += "0.85 0.88 0.93 RG 0.8 w\n" + roundedRectPath(x: 0.4, y: 0.4, w: w - 0.8, h: h - 0.8, radius: radius) + " S\n"
 
             var res: [String: PDFValue] = ["ProcSet": .array([.name("PDF"), .name("ImageC")])]
@@ -189,32 +184,6 @@ public enum RichMediaAppearanceBuilder {
         return s + "S\n"
     }
 
-    private static func playTriangle(in rect: CGRect, backgroundRadius: CGFloat) -> String {
-        let cx = rect.midX - rect.width * 0.2, cy = rect.midY
-        let r = backgroundRadius
-        let bcx = cx + rect.width * 0.2
-        var out = "0.15 0.39 0.92 rg\n" + circleApprox(cx: bcx, cy: cy, r: r) + " f\n"
-        out += "1 1 1 rg\n"
-        let triCx = bcx + r * 0.06
-        out += polyPath([
-            CGPoint(x: triCx - r * 0.32, y: cy - r * 0.42),
-            CGPoint(x: triCx - r * 0.32, y: cy + r * 0.42),
-            CGPoint(x: triCx + r * 0.5, y: cy)
-        ]) + " f\n"
-        return out
-    }
-
-    private static func circleApprox(cx: CGFloat, cy: CGFloat, r: CGFloat) -> String {
-        let k: CGFloat = 0.55228475 * r
-        return """
-        \(fmt(cx + r)) \(fmt(cy)) m
-        \(fmt(cx + r)) \(fmt(cy + k)) \(fmt(cx + k)) \(fmt(cy + r)) \(fmt(cx)) \(fmt(cy + r)) c
-        \(fmt(cx - k)) \(fmt(cy + r)) \(fmt(cx - r)) \(fmt(cy + k)) \(fmt(cx - r)) \(fmt(cy)) c
-        \(fmt(cx - r)) \(fmt(cy - k)) \(fmt(cx - k)) \(fmt(cy - r)) \(fmt(cx)) \(fmt(cy - r)) c
-        \(fmt(cx + k)) \(fmt(cy - r)) \(fmt(cx + r)) \(fmt(cy - k)) \(fmt(cx + r)) \(fmt(cy)) c h
-        """
-    }
-
     private static func videoPlaceholder(width w: CGFloat, height h: CGFloat, label: String, posterJPEG: Data?) -> GeneratedAppearance {
         let radius = min(10, min(w, h) * 0.06)
         let barH = min(34, max(20, h * 0.14))
@@ -226,12 +195,6 @@ public enum RichMediaAppearanceBuilder {
         let padX = min(12, max(6, w * 0.04))
         let fontSize = min(12.5, max(8, barH * 0.46))
         cmd += "0.95 0.97 1 rg\n" + makeLeftAlignedGlyphPaths(for: text, fontSize: fontSize, fitWidth: max(10, w - padX * 2))(padX, barY + barH / 2)
-        let btnDiameter = min(56, max(28, min(w, h - barH) * 0.30))
-        let btnRadius = btnDiameter / 2
-        cmd += playTriangle(
-            in: CGRect(x: w / 2 - btnRadius, y: (h - barH) / 2 - btnRadius, width: btnDiameter, height: btnDiameter),
-            backgroundRadius: btnRadius
-        )
         cmd += "0.55 0.68 0.95 RG 1 w\n" + roundedRectPath(x: 0.5, y: 0.5, w: w - 1, h: h - 1, radius: radius) + " S\n"
         return GeneratedAppearance(streamData: Data(cmd.utf8), resourcesDict: ["ProcSet": .array([.name("PDF")])])
     }

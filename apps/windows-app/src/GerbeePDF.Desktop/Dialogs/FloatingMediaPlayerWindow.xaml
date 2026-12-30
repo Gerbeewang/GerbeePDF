@@ -8,6 +8,7 @@
         WindowState="Maximized"
         ResizeMode="NoResize"
         KeyDown="OnWindowKeyDown"
+        Closing="OnWindowClosing"
         Closed="OnWindowClosed">
     <controls:InlineRichMediaPlayerControl x:Name="PlayerHost" />
 </Window>

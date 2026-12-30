@@ -760,5 +760,6 @@ public sealed class RichMediaTests : IDisposable
         var formText = Encoding.UTF8.GetString(formBytes);
         Assert.Contains($"0 {expectedBarY}", formText);
         Assert.DoesNotContain($"0 0 {w} {barH.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} re f", formText);
+        Assert.DoesNotContain("0.15 0.39 0.92 rg", formText);
     }
 }
