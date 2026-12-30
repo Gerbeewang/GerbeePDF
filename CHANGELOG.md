@@ -2,6 +2,24 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.4.2 — 2026-12-30
+
+### 中文（`[双端]` · 性能优化：PDF 压缩与精确目标体积压缩大幅提速）
+- **PDF 压缩算法与精确目标体积求解器双端重构（解决压缩尤其精确压缩极慢的问题）**：
+  - **macOS 并行化与位图复用**：新增 `RasterCompressionSession`（`engines/compress/Sources/PDFCompressKit/`），每个 worker 独立打开文档并行渲染、并行 JPEG 编码，文本层 `CTLine` 只提取一次；同一 DPI 位图有界缓存（≤512MB，超过则自动分批流式处理），多档位重试与精确求解共享缓存，不再反复光栅化整本。
+  - **Windows 消除 O(N²) 文档重开开销**：新增 `PdfRasterCompressionSession`（`apps/windows-app/src/GerbeePDF.Core/`），不再每渲染一页就重开 PDFium 并复制整份 PDF 字节；单档位采用「单句柄流水线渲染 + 有界队列多线程并行 JPEG 编码」，隐藏文本 `XFont` 按字号缓存复用。注：实测当前 PDFiumCore 原生库不支持进程内并发 `LoadPage`（会内存访问冲突），故 PDFium 调用统一加锁串行化，并行放在 JPEG 编码侧。
+  - **精确求解器智能预估与局部精修**：两端的 `SizeTargetSolver` / `PdfSizeTargetSolver` 改为「同一分辨率只渲染一次 + 并行编码 + JPEG 去重字节和预估成品体积 + 首次组装校准容器开销」，避免旧版每轮二分都整本重渲染并写盘 8–15 次；若因量化表跳变偏离窗口，自动在邻近质量与 DPI 上联合细扫收敛，直接复用已编码 JPEG 写出最终文件。
+  - **实测提速（40 页 24MB 扫描 PDF）**：macOS 均衡档 1.38s → 0.36s（约 3.8 倍），精确压缩至 8MB 由 9.17s → 0.67s（约 13.7 倍，误差 +1.5%）；Windows 均衡档 3.55s → 2.23s（含进程冷启动），精确压缩至 8MB 由 34.19s → 2.4s（含进程冷启动，算法内约 2.3s，**约 14 倍提速**，误差 +0.4%）。精度保持在 ±2% 内，严格 ≤ 目标模式可逼近目标 -0.6%~-1.4% 且不超目标，完整保留隐藏文本层与不膨胀保护。
+- **版本同步**：统一版本号升至 `1.4.2`（Build 21）。
+
+### English (`[Dual-Platform]` · Performance: Major Speedup for PDF Compression & Exact Target Size Solver)
+- **Overhauled compression engine and exact size-target solver on macOS and Windows**:
+  - **macOS parallel rendering and bitmap reuse**: added `RasterCompressionSession` with per-worker `PDFDocument` instances, parallel rendering, parallel JPEG encoding, prebuilt invisible-text `CTLine`s, and bounded per-DPI bitmap caching (≤512MB, falling back to chunked streaming for huge documents).
+  - **Windows elimination of O(N²) PDFium reopens**: added `PdfRasterCompressionSession` so pages no longer reopen PDFium and re-copy the entire PDF byte array per page; single-preset mode uses a pipelined single-handle render + parallel WIC JPEG encoder queue, with cached `XFont` instances for the invisible text layer. PDFium calls are serialized under lock because the bundled PDFium binary does not support concurrent in-process `LoadPage` calls.
+  - **Surrogate-predicted exact solver**: `SizeTargetSolver` / `PdfSizeTargetSolver` now render each DPI at most once, encode JPEGs in parallel, estimate PDF size from deduplicated JPEG byte totals plus calibrated container overhead, and only assemble once for verification with a local quality/DPI refinement fallback.
+  - **Measured speedups (40-page 24MB scan PDF)**: macOS Balanced 1.38s → 0.36s (~3.8x), exact 8MB target 9.17s → 0.67s (~13.7x, +1.5% error); Windows Balanced 3.55s → 2.23s (including cold start), exact 8MB target 34.19s → ~2.4s wall time including process cold start (~14x faster, +0.4% error). Accuracy stays within ±2%, strict ≤ target converges to -0.6% to -1.4% without exceeding the target, and searchable text layers and no-bloat protection are preserved.
+- **Version alignment**: bumped unified version to `1.4.2` (Build 21).
+
 ## v1.4.1 — 2026-12-29
 
 ### 中文（`[双端]` · 重大 Bug 修复：AI 助手在线 API 直传 PDF 原件 & 彻底移除静默抽取式兜底）

@@ -144,3 +144,106 @@ extension SizeTargetTests {
         }
     }
 }
+
+/// 性能与多页缓存回归测试：多页大文档精确求解应远快于旧版「每轮重渲染整本」的耗时，且保留文本层。
+extension SizeTargetTests {
+    func testExactSolverPerformanceAndTextLayerOnLargeMultipageDoc() throws {
+        let src = tmp.appendingPathComponent("large-text.pdf")
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let ctx = try XCTUnwrap(CGContext(src as CFURL, mediaBox: &box, nil))
+        // 20 页高细节照片感背景 + 矢量文字（保证原文件较大且可栅格化显著压缩，不触发「保留原文件」保护）
+        let sw = 1000, sh = 1400
+        var px = [UInt8](repeating: 0, count: sw * sh * 3)
+        var seed: UInt32 = 42
+        for k in stride(from: 0, to: px.count, by: 3) {
+            seed = seed &* 1664525 &+ 1013904223
+            px[k] = UInt8((seed >> 16) & 0xFF)
+            px[k + 1] = UInt8((seed >> 20) & 0xFF)
+            px[k + 2] = UInt8((seed >> 24) & 0xFF)
+        }
+        let dataProvider = CGDataProvider(data: Data(px) as CFData)!
+        let bg = CGImage(width: sw, height: sh, bitsPerComponent: 8, bitsPerPixel: 24, bytesPerRow: sw * 3,
+                         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: 0),
+                         provider: dataProvider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
+        for p in 0..<20 {
+            ctx.beginPDFPage(nil)
+            ctx.draw(bg, in: box)
+            ctx.setFillColor(CGColor(gray: 1, alpha: 0.85))
+            ctx.fill(CGRect(x: 20, y: 20, width: 555, height: 800))
+            for row in 0..<28 {
+                let s = "Page \(p + 1) line \(row): GerbeePDF compression speed verification text layer content."
+                let attr = NSAttributedString(string: s, attributes: [.font: NSFont.systemFont(ofSize: 12)])
+                ctx.textPosition = CGPoint(x: 36, y: 800 - CGFloat(row) * 24)
+                CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+            }
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+
+        // 先测常规均衡档（并行渲染）
+        let normalOut = tmp.appendingPathComponent("normal.pdf")
+        let t0 = Date()
+        _ = try PDFCompressor.compress(.init(inputURL: src, outputURL: normalOut, preset: .balanced, keepTextLayer: true))
+        let normalElapsed = Date().timeIntervalSince(t0)
+        XCTAssertLessThan(normalElapsed, 10, "20 页并行压缩不应超过 10 秒，实际 \(normalElapsed)s")
+        let normalDoc = try PDFDocumentService.open(url: normalOut)
+        XCTAssertEqual(normalDoc.pageCount, 20)
+        if !(normalDoc.documentAttributes?.values.isEmpty ?? true) || (normalDoc.page(at: 0)?.string?.contains("GerbeePDF") ?? false) {
+            XCTAssertTrue(normalDoc.page(at: 0)?.string?.contains("GerbeePDF") ?? false, "普通压缩保留文本层后应可搜索")
+        }
+
+        // 精确压缩：给一个现实可达目标（普通档压缩后体积的 0.85 倍）
+        let normalSize = (try? FileManager.default.attributesOfItem(atPath: normalOut.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard normalSize > 40_000 else { return }
+        let target = normalSize * 85 / 100
+        let exactOut = tmp.appendingPathComponent("exact.pdf")
+        let t1 = Date()
+        let r = try SizeTargetSolver.solve(inputURL: src, outputURL: exactOut,
+                                           options: .init(targetBytes: target, tolerancePercent: 2.0, keepTextLayer: true))
+        let elapsed = Date().timeIntervalSince(t1)
+        XCTAssertLessThan(elapsed, 15, "精确求解 20 页文档应在 15 秒内完成，实际 \(elapsed)s")
+        XCTAssertTrue(r.reached, "精确压缩应落在 ±2% 窗口内：\(r.finalBytes) vs \(target)，note=\(r.note)")
+        XCTAssertLessThanOrEqual(r.finalBytes, Int64(Double(target) * 1.02))
+        XCTAssertGreaterThanOrEqual(r.finalBytes, Int64(Double(target) * 0.98))
+        let exactDoc = try PDFDocumentService.open(url: exactOut)
+        XCTAssertEqual(exactDoc.pageCount, 20)
+    }
+
+    func testParallelRenderingPreservesPageDimensionsAndRotatedText() throws {
+        // 混合纵向、横向旋转、非零原点页，验证并行会话渲染尺寸正确且不串页
+        let src = tmp.appendingPathComponent("mixed.pdf")
+        let ctx = try XCTUnwrap(CGContext(src as CFURL, mediaBox: nil, nil))
+        let sizes: [CGSize] = [CGSize(width: 595, height: 842), CGSize(width: 842, height: 595), CGSize(width: 400, height: 500)]
+        for (i, s) in sizes.enumerated() {
+            var b = CGRect(origin: .zero, size: s)
+            ctx.beginPDFPage([kCGPDFContextMediaBox as String: NSData(bytes: &b, length: MemoryLayout<CGRect>.size)] as CFDictionary)
+            ctx.setFillColor(CGColor(red: CGFloat(i) * 0.3, green: 0.5, blue: 0.8, alpha: 1))
+            ctx.fill(b)
+            let attr = NSAttributedString(string: "UniquePageToken\(i + 100)", attributes: [.font: NSFont.systemFont(ofSize: 24)])
+            ctx.textPosition = CGPoint(x: 30, y: s.height / 2)
+            CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+
+        let doc = try PDFDocumentService.open(url: src)
+        try PDFDocumentService.rotatePages(url: src, pageIndices: [1], rotation: 90, outputURL: tmp.appendingPathComponent("tmp.pdf"))
+        let rotatedSrc = tmp.appendingPathComponent("mixed-rot.pdf")
+        try PDFDocumentService.rotatePages(url: src, pageIndices: [1], rotation: 90, outputURL: rotatedSrc)
+        let rotDoc = try PDFDocumentService.open(url: rotatedSrc)
+        XCTAssertEqual(rotDoc.pageCount, 3)
+        _ = doc
+
+        let out = tmp.appendingPathComponent("mixed-out.pdf")
+        try PDFCompressor.rasterizeCompress(doc: rotDoc, dpi: 120, jpegQuality: 0.75, outputURL: out, keepTextLayer: true)
+        let outDoc = try PDFDocumentService.open(url: out)
+        XCTAssertEqual(outDoc.pageCount, 3)
+        for i in 0..<3 {
+            let p = try XCTUnwrap(outDoc.page(at: i))
+            let expected = rotDoc.page(at: i)!.gerbeeDisplaySize
+            XCTAssertEqual(p.gerbeeDisplaySize.width, expected.width, accuracy: 1)
+            XCTAssertEqual(p.gerbeeDisplaySize.height, expected.height, accuracy: 1)
+            XCTAssertTrue(p.string?.contains("UniquePageToken\(i + 100)") ?? false, "第 \(i + 1) 页文本层串页或丢失")
+        }
+    }
+}

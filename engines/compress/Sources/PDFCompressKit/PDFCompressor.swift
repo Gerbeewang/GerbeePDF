@@ -144,6 +144,9 @@ public enum PDFCompressor {
             candidates = [.lossless]
         }
 
+        let session = RasterCompressionSession(doc: doc, sourceURL: request.inputURL, password: request.password,
+                                               keepTextLayer: request.keepTextLayer)
+
         var bestURL: URL?
         var bestBytes: Int64 = .max
         var bestPreset = request.preset
@@ -154,7 +157,7 @@ public enum PDFCompressor {
         for (ci, preset) in candidates.enumerated() {
             let attemptURL = tmpDir.appendingPathComponent("attempt-\(preset.rawValue).pdf")
             let bytes = try compressOnce(doc: doc, sourceURL: request.inputURL, preset: preset,
-                                         outputURL: attemptURL, request: request,
+                                         outputURL: attemptURL, request: request, session: session,
                                          progress: { p in
                                             let segment = 1.0 / Double(candidateCount)
                                             progress?(Double(ci) * segment + p * segment)
@@ -204,6 +207,7 @@ public enum PDFCompressor {
     /// 单档位压缩，返回输出字节数。
     private static func compressOnce(doc: PDFDocument, sourceURL: URL, preset: CompressionPreset,
                                      outputURL: URL, request: CompressionRequest,
+                                     session: RasterCompressionSession,
                                      progress: @escaping ProgressHandler) throws -> Int64 {
         let fm = FileManager.default
         if preset == .lossless {
@@ -224,105 +228,44 @@ public enum PDFCompressor {
         }
 
         guard let dpi = preset.rasterDPI else { throw PDFEngineError.unsupported("未知压缩档位") }
-        try rasterizeCompress(doc: doc, dpi: dpi, jpegQuality: preset.jpegQuality, outputURL: outputURL,
-                              keepTextLayer: request.keepTextLayer, progress: progress)
+        progress(0.05)
+        if session.estimatedBitmapBytes(dpi: dpi) > 512 * 1024 * 1024 {
+            try session.streamCompress(dpi: dpi, quality: preset.jpegQuality, to: outputURL)
+            progress(1.0)
+            let size = (try? fm.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            return size
+        }
+        let level = try session.renderedLevel(dpi: dpi)
+        progress(0.6)
+        let jpegs = try session.encodeJPEGs(for: level, quality: preset.jpegQuality)
+        progress(0.85)
+        try session.writePDF(jpegs: jpegs, to: outputURL)
+        progress(1.0)
         let size = (try? fm.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? 0
         return size
     }
 
     /// 整页栅格化压缩：按 DPI 渲染每页 -> JPEG 编码 -> 以 JPEG 流直接写入 PDF（DCTDecode）。
-    /// - 逐页流式处理（渲染、编码、绘制、释放），不把整本 PDF 的位图同时缓存在内存中。
+    /// - 内部走并行渲染 + 并行 JPEG 编码 + 单页流式组装（页数较少或无法独立重开文档时自动回退串行）。
     /// - 画布与新页面框使用页面「显示尺寸」（已考虑 /Rotate 旋转），旋转页不会被裁切。
     /// - keepTextLayer == true 时把原页文本词框以不可见文字叠加，保留可搜索/可选中。
     public static func rasterizeCompress(doc: PDFDocument, dpi: CGFloat, jpegQuality: CGFloat,
                                          outputURL: URL, keepTextLayer: Bool = false,
                                          progress: ProgressHandler? = nil) throws {
-        let count = doc.pageCount
-        guard count > 0 else { throw PDFEngineError.emptyDocument }
-        guard let firstPage = doc.page(at: 0) else { throw PDFEngineError.emptyDocument }
-        var firstBox = CGRect(origin: .zero, size: firstPage.gerbeeDisplaySize)
-        guard let ctx = CGContext(outputURL as CFURL, mediaBox: &firstBox, nil) else {
-            throw PDFEngineError.writeFailed("无法创建输出 PDF")
+        let sourceURL = doc.documentURL
+        let session = RasterCompressionSession(doc: doc, sourceURL: sourceURL, password: nil, keepTextLayer: keepTextLayer)
+        progress?(0.05)
+        if session.estimatedBitmapBytes(dpi: dpi) > 512 * 1024 * 1024 {
+            try session.streamCompress(dpi: dpi, quality: jpegQuality, to: outputURL)
+            progress?(1.0)
+            return
         }
-        var wrote = 0
-        for i in 0..<count {
-            try autoreleasepool {
-                guard let page = doc.page(at: i) else { return }
-                let disp = page.gerbeeDisplaySize
-                var box = CGRect(origin: .zero, size: disp)
-                let boxData = NSData(bytes: &box, length: MemoryLayout<CGRect>.size)
-                guard let cg = Rasterizer.render(page: page, dpi: dpi) else {
-                    throw PDFEngineError.writeFailed("第 \(i + 1) 页渲染失败")
-                }
-                // 经过 JPEG 编解码，使 CGPDFContext 以 DCTDecode 流嵌入（大幅缩小体积）
-                guard let srcJpeg = encodeJPEGData(cg, quality: jpegQuality),
-                      let src = CGImageSourceCreateWithData(srcJpeg as CFData, nil),
-                      let jpegCG = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-                    throw PDFEngineError.writeFailed("第 \(i + 1) 页 JPEG 编码失败")
-                }
-                ctx.beginPDFPage([kCGPDFContextMediaBox as String: boxData] as CFDictionary)
-                ctx.draw(jpegCG, in: box)
-                if keepTextLayer {
-                    overlayInvisibleText(from: page, pageBox: box, in: ctx)
-                }
-                ctx.endPDFPage()
-                wrote += 1
-            }
-            progress?(Double(i + 1) / Double(count))
-        }
-        ctx.closePDF()
-        guard wrote > 0 else { throw PDFEngineError.emptyDocument }
-    }
-
-    /// 保留文本层：按行把原页文字以不可见文本写入输出页（保留可搜索/可选中）。
-    /// - 通过 PDFPage.selection 取逐行选区，并用 `page.transform(for:)` 把原始页面坐标变换到
-    ///   输出页的显示坐标系（自动处理 /Rotate 旋转与 MediaBox 原点偏移），旋转页文字不再飞出画布；
-    /// - 文字沿原页 +x 轴方向绘制（旋转页按页面旋转角旋转文字方向），字号取原始行高，
-    ///   避免旋转页被横向压缩成大字号窄条；
-    /// - 整行绘制，不劈裂 UTF-16 代理对，且每页仅几十条绘制指令，避免流膨胀。
-    static func overlayInvisibleText(from page: PDFPage, pageBox: CGRect, in ctx: CGContext) {
-        struct Row {
-            let text: String
-            let origin: CGPoint
-            let angle: CGFloat
-            let fontSize: CGFloat
-            let width: CGFloat
-        }
-        var rows: [Row] = []
-        let mediaBox = page.bounds(for: .mediaBox)
-        let displayTransform = page.transform(for: .mediaBox)
-        // 原页 +x 方向在显示坐标系中的方向角（0 → 0，/Rotate 90 → -90°，180 → 180°，270 → +90°）
-        let angle = atan2(displayTransform.b, displayTransform.a)
-        if let whole = page.selection(for: mediaBox) {
-            for line in whole.selectionsByLine() {
-                let text = line.string ?? ""
-                if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-                let raw = line.bounds(for: page)
-                guard raw.width > 0.5, raw.height > 0.5 else { continue }
-                let baseline = CGPoint(x: raw.minX, y: raw.minY + raw.height * 0.15).applying(displayTransform)
-                rows.append(Row(text: text, origin: baseline, angle: angle,
-                                fontSize: max(4, raw.height * 0.8), width: raw.width))
-            }
-        }
-        // 兜底：选区不可用（例如纯图像页），不写文本层（avoid misaligned garbage）
-        if rows.isEmpty { return }
-        ctx.saveGState()
-        ctx.setTextDrawingMode(.invisible)
-        for row in rows {
-            let font = NSFont.systemFont(ofSize: row.fontSize)
-            let attr = NSAttributedString(string: row.text, attributes: [.font: font])
-            let line = CTLineCreateWithAttributedString(attr)
-            let natural = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-            guard natural > 0 else { continue }
-            ctx.saveGState()
-            ctx.translateBy(x: row.origin.x, y: row.origin.y)
-            if row.angle != 0 { ctx.rotate(by: row.angle) }
-            ctx.scaleBy(x: row.width / natural, y: 1)
-            ctx.textPosition = .zero
-            CTLineDraw(line, ctx)
-            ctx.restoreGState()
-        }
-        ctx.restoreGState()
+        let level = try session.renderedLevel(dpi: dpi)
+        progress?(0.6)
+        let jpegs = try session.encodeJPEGs(for: level, quality: jpegQuality)
+        progress?(0.85)
+        try session.writePDF(jpegs: jpegs, to: outputURL)
+        progress?(1.0)
     }
 
     static func encodeJPEGData(_ image: CGImage, quality: CGFloat) -> Data? {

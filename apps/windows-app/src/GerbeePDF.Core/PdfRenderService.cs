@@ -51,7 +51,37 @@ public static class PdfRenderService
     internal static T WithPdfiumDocument<T>(byte[] pdfBytes, string? password, Func<FpdfDocumentT, T> action)
     {
         EnsureInitialized();
+        // 可重入锁（Monitor 支持同线程递归进入），供页级渲染器在已持有 PDFium 会话时安全调用。
         lock (PdfiumSync)
+        {
+            using var handle = PdfiumDocumentHandle.Open(pdfBytes, password);
+            return action(handle.Document);
+        }
+    }
+
+    /// <summary>已打开的非托管 PDFium 文档句柄（自持内存缓冲区，Dispose 时自动关闭并释放内存）。</summary>
+    internal sealed class PdfiumDocumentHandle : IDisposable
+    {
+        private IntPtr _memory;
+        public FpdfDocumentT Document { get; }
+        private bool _disposed;
+
+        private PdfiumDocumentHandle(IntPtr memory, FpdfDocumentT document)
+        {
+            _memory = memory;
+            Document = document;
+        }
+
+        public static PdfiumDocumentHandle Open(byte[] pdfBytes, string? password)
+        {
+            EnsureInitialized();
+            lock (PdfiumSync)
+            {
+                return OpenLocked(pdfBytes, password);
+            }
+        }
+
+        private static PdfiumDocumentHandle OpenLocked(byte[] pdfBytes, string? password)
         {
             var ptr = Marshal.AllocHGlobal(pdfBytes.Length);
             try
@@ -63,29 +93,91 @@ public static class PdfRenderService
                     var err = fpdfview.FPDF_GetLastError();
                     if (err == FpdfErrPassword)
                     {
-                        if (string.IsNullOrEmpty(password))
-                        {
-                            throw new PdfPasswordRequiredException();
-                        }
+                        if (string.IsNullOrEmpty(password)) throw new PdfPasswordRequiredException();
                         throw new PdfWrongPasswordException();
                     }
-
                     throw new PdfEngineException($"PDFium 无法打开文档（错误码：{err}）。");
                 }
+                return new PdfiumDocumentHandle(ptr, doc);
+            }
+            catch
+            {
+                Marshal.FreeHGlobal(ptr);
+                throw;
+            }
+        }
 
-                try
+        public void Dispose()
+        {
+            lock (PdfiumSync)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                if (Document is not null) fpdfview.FPDF_CloseDocument(Document);
+                if (_memory != IntPtr.Zero)
                 {
-                    return action(doc);
+                    Marshal.FreeHGlobal(_memory);
+                    _memory = IntPtr.Zero;
                 }
-                finally
-                {
-                    fpdfview.FPDF_CloseDocument(doc);
-                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// 在已打开的 PDFium 文档句柄上渲染单页（调用方负责持有句柄与线程同步，不重复打开文档）。
+    /// 返回 BGRx/BGRA 像素缓冲区；非透明模式下直接请求 FPDFBitmap 的 BGRx 格式以省去逐像素 Alpha 覆写。
+    /// </summary>
+    internal static RenderedBitmapData RenderPageOnDocument(
+        FpdfDocumentT doc, int pageIndex, double dpi, bool grayscale = false, bool renderAnnotations = true)
+    {
+        // PDFiumCore 原生库未开启多进程内并发锁，所有 PDFium 调用必须串行化，否则并行 LoadPage 会导致内存损坏。
+        lock (PdfiumSync)
+        {
+            return RenderPageOnDocumentLocked(doc, pageIndex, dpi, grayscale, renderAnnotations);
+        }
+    }
+
+    private static RenderedBitmapData RenderPageOnDocumentLocked(
+        FpdfDocumentT doc, int pageIndex, double dpi, bool grayscale, bool renderAnnotations)
+    {
+        var count = fpdfview.FPDF_GetPageCount(doc);
+        if (pageIndex < 0 || pageIndex >= count)
+        {
+            throw new ArgumentOutOfRangeException(nameof(pageIndex));
+        }
+        var page = fpdfview.FPDF_LoadPage(doc, pageIndex)
+            ?? throw new PdfEngineException($"无法加载第 {pageIndex + 1} 页。");
+        try
+        {
+            var wPt = Math.Max(1.0, fpdfview.FPDF_GetPageWidth(page));
+            var hPt = Math.Max(1.0, fpdfview.FPDF_GetPageHeight(page));
+            var scale = Math.Max(12.0, dpi) / 72.0;
+            var pxW = Math.Max(1, (int)Math.Round(wPt * scale));
+            var pxH = Math.Max(1, (int)Math.Round(hPt * scale));
+            // 非透明输出：JpegBitmapEncoder 会忽略 Alpha 通道，因此无需逐像素把 Alpha 改写成 255。
+            var bmp = fpdfview.FPDFBitmapCreate(pxW, pxH, 0)
+                ?? throw new PdfEngineException("PDFium 位图分配失败。");
+            try
+            {
+                fpdfview.FPDFBitmapFillRect(bmp, 0, 0, pxW, pxH, 0xFFFFFFFFu);
+                var flags = FpdfLcdText;
+                if (renderAnnotations) flags |= FpdfAnnot;
+                if (grayscale) flags |= FpdfGrayscale;
+                fpdfview.FPDF_RenderPageBitmap(bmp, page, 0, 0, pxW, pxH, 0, flags);
+
+                var stride = fpdfview.FPDFBitmapGetStride(bmp);
+                var buffer = new byte[stride * pxH];
+                Marshal.Copy(fpdfview.FPDFBitmapGetBuffer(bmp), buffer, 0, buffer.Length);
+                return new RenderedBitmapData(buffer, pxW, pxH, stride);
             }
             finally
             {
-                Marshal.FreeHGlobal(ptr);
+                fpdfview.FPDFBitmapDestroy(bmp);
             }
+        }
+        finally
+        {
+            fpdfview.FPDF_ClosePage(page);
         }
     }
 

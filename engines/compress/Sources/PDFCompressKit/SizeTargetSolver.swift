@@ -4,12 +4,15 @@ import Foundation
 import PDFCoreKit
 import PDFKit
 import CoreGraphics
-import ImageIO
-import UniformTypeIdentifiers
 
-/// 精确体积控制（#3）：目标体积 ±2% 求解器。
-/// 策略：固定 DPI 对 JPEG 质量 q ∈ [0.05, 1.0] 做二分求「不超过目标的最大 q」；
-/// q 到下限仍超标 → 对 DPI 再做二分（72~600）；每轮评估渲染+编码整本 PDF。
+/// 精确体积控制（#3）：目标体积 ±tolerance% 求解器。
+///
+/// 性能优化策略（替代原先「每轮二分都整本重新渲染+编码+落盘」的慢路径）：
+/// 1. 每个 DPI 档位只并行渲染一次，位图有界缓存在内存中；同一 DPI 下调 JPEG 质量只做并行编码，不重复光栅化页面。
+/// 2. 体积预估公式 `sum(JPEG bytes) + 容器开销`（文本层流开销在首次组装后校准），试探阶段不反复组装/落盘整本 PDF；
+///    仅对最终候选做内存/文件组装验证，若真实字节偏出窗口再用已缓存位图做最多几轮质量精修。
+/// 3. 先二分 JPEG 质量；若 q=0.05 仍超标则在 [minDPI, dpi] 二分 DPI；若清晰优先且结果远低于目标下限则提高 DPI 二分。
+/// 4. 最终输出直接复用已编码的最优 JPEG 字节，不再重渲染整本。
 public enum SizeTargetSolver {
 
     public struct Options: Sendable {
@@ -19,7 +22,7 @@ public enum SizeTargetSolver {
         public var tolerancePercent: Double
         /// 误差策略：strictBelow（严格 ≤ 目标）或 symmetric（目标 ±tolerance）
         public var strictBelow: Bool
-        /// 优先级：体积优先（允许更低质量尽快达标）或清晰优先（在达标前提下尽量高质量）
+        /// 优先级：清晰优先（尽量高 DPI/高质量）或体积优先
         public var preferQuality: Bool
         /// 保留文本层（不可见文字叠加）
         public var keepTextLayer: Bool
@@ -28,10 +31,10 @@ public enum SizeTargetSolver {
         /// 最小/最大 DPI
         public var minDPI: CGFloat
         public var maxDPI: CGFloat
-        /// 最大迭代次数（每阶段）与总时间预算（秒）
+        /// 单档质量二分最大迭代次数
         public var maxIterations: Int
         public var timeBudget: TimeInterval
-        /// 可选取消回调（每轮评估前检查；命中后抛出 PDFEngineError.cancelled）
+        /// 可选取消回调
         public var isCancelled: (@Sendable () -> Bool)?
 
         public init(targetBytes: Int64, tolerancePercent: Double = 2.0, strictBelow: Bool = false,
@@ -59,9 +62,7 @@ public enum SizeTargetSolver {
         public var finalBytes: Int64
         public var usedDPI: CGFloat
         public var usedQuality: CGFloat
-        /// 是否达成目标（在误差容限内或 ≤ 目标）
         public var reached: Bool
-        /// 最小可达体积（若未达成目标）
         public var minimumReachableBytes: Int64
         public var iterations: Int
         public var elapsed: TimeInterval
@@ -74,181 +75,331 @@ public enum SizeTargetSolver {
         }
     }
 
-    /// 求解并输出：生成落在目标附近的压缩 PDF（写新文件，不改原文件）。
     public static func solve(inputURL: URL, outputURL: URL, options: Options,
                              progress: ProgressHandler? = nil) throws -> SolveResult {
         let started = Date()
-        guard FileManager.default.fileExists(atPath: inputURL.path) else {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: inputURL.path) else {
             throw PDFEngineError.fileNotFound(inputURL.path)
         }
-        let originalBytes = (try? FileManager.default.attributesOfItem(atPath: inputURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        let originalBytes = (try? fm.attributesOfItem(atPath: inputURL.path)[.size] as? NSNumber)?.int64Value ?? 0
         let doc = try PDFDocumentService.open(url: inputURL, password: options.password)
-        let pageCount = doc.pageCount
-        guard pageCount > 0 else { throw PDFEngineError.emptyDocument }
-        let fm = FileManager.default
+        guard doc.pageCount > 0 else { throw PDFEngineError.emptyDocument }
+
         let work = fm.temporaryDirectory.appendingPathComponent("gerbee-sizesolver-\(UUID().uuidString)")
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: work) }
 
-        var iterations = 0
         func checkCancelled() throws {
             if options.isCancelled?() == true { throw PDFEngineError.cancelled }
         }
         try checkCancelled()
-        // 单次评估：按 (dpi, quality) 渲染+编码整本，返回输出 PDF 字节数
-        func evaluate(dpi: CGFloat, quality: CGFloat, to url: URL) throws -> Int64 {
+
+        let target = Double(options.targetBytes)
+        let upperLimit = options.strictBelow ? target : target * (1.0 + options.tolerancePercent / 100.0)
+        let lowerLimit = options.strictBelow ? 0.0 : target * (1.0 - options.tolerancePercent / 100.0)
+
+        let session = RasterCompressionSession(doc: doc, sourceURL: inputURL, password: options.password,
+                                               keepTextLayer: options.keepTextLayer)
+        var overhead = Double(session.pageCount * 700 + 1200)
+        var iterations = 0
+
+        func outOfTime() -> Bool { Date().timeIntervalSince(started) > options.timeBudget }
+        func isInWindow(_ bytes: Double) -> Bool { bytes >= lowerLimit && bytes <= upperLimit }
+
+        struct Candidate {
+            var bytes: Int64
+            var dpi: CGFloat
+            var quality: CGFloat
+        }
+        var bestMatch: Candidate? = nil
+        var bestUnder: Candidate? = nil
+        var minCand: Candidate? = nil
+
+        func isBetter(_ a: Candidate, than b: Candidate?) -> Bool {
+            guard let b else { return true }
+            if isInWindow(Double(a.bytes)) != isInWindow(Double(b.bytes)) {
+                return isInWindow(Double(a.bytes))
+            }
+            if options.strictBelow {
+                let au = Double(a.bytes) <= target, bu = Double(b.bytes) <= target
+                if au != bu { return au }
+                if au { return a.bytes > b.bytes }
+                return a.bytes < b.bytes
+            }
+            return abs(Double(a.bytes) - target) < abs(Double(b.bytes) - target)
+        }
+
+        func record(_ c: Candidate) {
+            if minCand == nil || c.bytes < minCand!.bytes { minCand = c }
+            if Double(c.bytes) <= upperLimit {
+                if bestUnder == nil || c.bytes > bestUnder!.bytes { bestUnder = c }
+            }
+            if isBetter(c, than: bestMatch) { bestMatch = c }
+        }
+
+        /// CGPDFContext 会把字节完全相同的 JPEG 合并成共享 XObject 只存一份，因此体积预估必须对 JPEG 去重求和。
+        func uniqueJpegBytes(_ jpegs: [Data]) -> Double {
+            var seen = Set<Data>()
+            var total = 0.0
+            for d in jpegs where seen.insert(d).inserted {
+                total += Double(d.count)
+            }
+            return total
+        }
+
+        @discardableResult
+        func eval(level: RasterCompressionSession.RenderedLevel, dpi: CGFloat, quality: CGFloat,
+                  exact: Bool = false) throws -> (bytes: Int64, quality: CGFloat) {
             try checkCancelled()
             iterations += 1
-            try PDFCompressor.rasterizeCompress(doc: doc, dpi: dpi, jpegQuality: quality,
-                                                outputURL: url, keepTextLayer: options.keepTextLayer)
-            return (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-        }
-
-        // 指数剩余时间预算
-        func outOfTime() -> Bool { Date().timeIntervalSince(started) > options.timeBudget }
-        let workFile = work.appendingPathComponent("candidate.pdf")
-        let target = options.targetBytes
-        let upperLimit: Double = options.strictBelow ? Double(target) : Double(target) * (1.0 + options.tolerancePercent / 100.0)
-        let lowerLimit: Double = options.strictBelow ? 0 : Double(target) * (1.0 - options.tolerancePercent / 100.0)
-
-        // 阶段 1：固定初始 DPI，对质量 q 二分求 ≤ 目标的最大 q
-        // 初始 DPI 取决于目标比原文件小多少：小幅度用高 DPI，大幅度用低 DPI 起步
-        let ratio = originalBytes > 0 ? Double(target) / Double(originalBytes) : 0.5
-        var dpi: CGFloat = ratio > 0.7 ? 200 : (ratio > 0.4 ? 150 : (ratio > 0.2 ? 120 : 96))
-        dpi = max(options.minDPI, min(options.maxDPI, dpi))
-
-        var best: (bytes: Int64, dpi: CGFloat, quality: CGFloat)? = nil
-        var bestInWindow: (bytes: Int64, dpi: CGFloat, quality: CGFloat)? = nil
-        var minReachable: Int64 = .max
-
-        func record(bytes: Int64, dpi d: CGFloat, quality q: CGFloat) {
-            minReachable = min(minReachable, bytes)
-            // 若在目标窗口内（≤ upperLimit 且 ≥ lowerLimit[若未 strict]）则优先选「最接近 target 且质量更高」的
-            let inUpper = Double(bytes) <= upperLimit
-            if inUpper {
-                if best == nil || bytes > best!.bytes { best = (bytes, d, q) }
-                // 越接近目标越好：选择 |bytes - target| 最小的
-                let dist = abs(Double(bytes) - Double(target))
-                if bestInWindow == nil || dist < abs(Double(bestInWindow!.bytes) - Double(target)) {
-                    bestInWindow = (bytes, d, q)
-                }
+            progress?(min(0.9, Double(iterations) / Double(max(12, options.maxIterations * 2))))
+            let q = max(0.05, min(1.0, quality))
+            let jpegs = try session.encodeJPEGs(for: level, quality: q)
+            let sum = uniqueJpegBytes(jpegs)
+            var bytes = Int64((sum + overhead).rounded())
+            if exact || !didCalibrateOverhead {
+                let data = try session.buildPDFData(jpegs: jpegs)
+                bytes = Int64(data.count)
+                overhead = max(0, Double(data.count) - sum)
+                didCalibrateOverhead = true
             }
+            record(Candidate(bytes: bytes, dpi: dpi, quality: q))
+            return (bytes, q)
         }
+        var didCalibrateOverhead = false
 
-        // 如果优先体积：先试最低质量看是否已低于目标；若可以，再向上二分提高质量
         let qMin: CGFloat = 0.05, qMax: CGFloat = 1.0
-        // 先评估几个采样点，拟合体积-质量关系（粗略），避免过多整本渲染
-        var foundAtDpi = false
-        // 检查最低质量在初始 DPI 下是否仍超标
-        let bytesAtMinQ = try evaluate(dpi: dpi, quality: qMin, to: workFile)
-        record(bytes: bytesAtMinQ, dpi: dpi, quality: qMin)
-        if bytesAtMinQ > Int64(upperLimit) {
-            // 当前 DPI 无法达标 → 阶段 2：降低 DPI 直到达标（二分 DPI）
-            let lowD = options.minDPI
-            let highD = dpi
-            let bytesAtMinD: Int64
-            do { bytesAtMinD = try evaluate(dpi: lowD, quality: qMin, to: workFile) }
-            catch { throw error }
-            record(bytes: bytesAtMinD, dpi: lowD, quality: qMin)
-            if bytesAtMinD > Int64(upperLimit) {
-                // 即使最低 DPI + 最低质量也超标：返回最小可达
-                dpi = lowD
-                foundAtDpi = true
+
+        /// 在固定 DPI 下二分质量求「≤ upperLimit 的最大 q」，返回 (qMin 字节, 该档最优质量, 该档最优质量预估字节)。
+        func searchQuality(dpi: CGFloat, level: RasterCompressionSession.RenderedLevel, seedQ: CGFloat? = nil) throws -> (Int64, CGFloat, Int64) {
+            let low = try eval(level: level, dpi: dpi, quality: qMin)
+            if Double(low.bytes) > upperLimit { return (low.bytes, qMin, low.bytes) }
+
+            // 优先探测清晰优先常用的中高质量点，可直接命中窗口
+            let hiStart = seedQ ?? 0.7
+            let probe = try eval(level: level, dpi: dpi, quality: hiStart)
+            var lo = low.quality, hi = qMax
+            var bestQ = low.quality, bestBytes = low.bytes
+            if Double(probe.bytes) <= upperLimit {
+                lo = max(lo, probe.quality)
+                bestQ = probe.quality
+                bestBytes = probe.bytes
             } else {
-                // 二分 DPI（lowD 可达标，highD 不达标）求最大可达标 DPI
-                var lo = lowD, hi = highD
-                for _ in 0..<6 where !outOfTime() {
-                    let mid = (lo + hi) / 2
-                    let b = try evaluate(dpi: mid, quality: qMin, to: workFile)
-                    record(bytes: b, dpi: mid, quality: qMin)
-                    if Double(b) <= upperLimit { lo = mid } else { hi = mid }
-                }
-                dpi = lo
-                foundAtDpi = true
+                hi = min(hi, probe.quality)
             }
-        }
-        if !foundAtDpi {
-            // 当前 DPI 下最低质量已 ≤ 目标：二分质量求最大 q 使 bytes ≤ upperLimit
-            var lo = qMin, hi = qMax
-            for _ in 0..<options.maxIterations where !outOfTime() {
-                let mid = (lo + hi) / 2
-                let b = try evaluate(dpi: dpi, quality: mid, to: workFile)
-                record(bytes: b, dpi: dpi, quality: mid)
-                progress?(min(0.95, Double(iterations) / Double(options.maxIterations + 4)))
-                if Double(b) <= upperLimit {
-                    lo = mid
+
+            let steps = max(4, min(10, options.maxIterations))
+            let effectiveLower = options.strictBelow
+                ? max(0, target * (1.0 - min(max(1.0, options.tolerancePercent), 2.0) / 100.0))
+                : lowerLimit
+            let halfWindow = max(1.0, (upperLimit - effectiveLower) / 2.0)
+            for _ in 0..<steps {
+                if outOfTime() || hi - lo < 0.012 { break }
+                let mid = ((lo + hi) / 2 * 100).rounded() / 100
+                let c = try eval(level: level, dpi: dpi, quality: mid)
+                if Double(c.bytes) <= upperLimit {
+                    lo = CGFloat(c.quality)
+                    bestQ = CGFloat(c.quality)
+                    bestBytes = c.bytes
                 } else {
-                    hi = mid
+                    hi = CGFloat(c.quality)
                 }
-                if abs(hi - lo) < 0.01 { break }
-            }
-            // 若二分后最佳仍未进入窗口下限（过度压缩），尝试在「不超过 upperLimit 的前提下」能否提高质量到接近 target：
-            // 实际上 lo 已经是满足 ≤upperLimit 的最大 q（在迭代精度内），若 bytes 远低于 target 说明该 DPI 下 q=1 也达不到 target：
-            if let b = best?.bytes, options.preferQuality, Double(b) < lowerLimit, dpi < options.maxDPI, !outOfTime() {
-                // 提高 DPI（重新二分一次 DPI 并配合质量）
-                var loD = dpi, hiD = options.maxDPI
-                for _ in 0..<4 where !outOfTime() {
-                    let midD = (loD + hiD) / 2
-                    // 在该 DPI 下试 q=0.9 与 q=0.5，取接近目标的
-                    let b1 = try evaluate(dpi: midD, quality: 0.85, to: workFile)
-                    record(bytes: b1, dpi: midD, quality: 0.85)
-                    if Double(b1) < upperLimit && Double(b1) > Double(best?.bytes ?? 0) {
-                        loD = midD
-                    } else {
-                        hiD = midD
-                    }
+                if Double(c.bytes) >= effectiveLower && Double(c.bytes) <= upperLimit && abs(Double(c.bytes) - target) <= halfWindow * 0.35 {
+                    break
                 }
             }
+            // 二分结果太低于目标且 probe 曾落在窗口内时，取更接近目标的候选（record 已记录两者，最终按 bestMatch 挑选）
+            _ = bestBytes
+            return (low.bytes, bestQ, bestBytes)
         }
 
-        // 选最终结果：优先 bestInWindow（最接近 target），否则 best（≤ 目标的最大体积），再否则最低可达
-        let chosen: (bytes: Int64, dpi: CGFloat, quality: CGFloat)
-        if let w = bestInWindow { chosen = w }
-        else if let b = best { chosen = b }
-        else {
-            // 全部超标：返回最小可达（最低 DPI + 最低质量）
-            let b = try evaluate(dpi: options.minDPI, quality: qMin, to: workFile)
-            chosen = (b, options.minDPI, qMin)
+        // 初始 DPI：兼顾目标/原体积比值
+        let ratio = originalBytes > 0 ? target / Double(originalBytes) : 0.5
+        // 位图内存上限保护：避免高 DPI 大页数文档一次缓存全部位图撑爆内存
+        var startDPI: CGFloat = ratio > 0.7 ? 170 : (ratio > 0.4 ? 135 : (ratio > 0.2 ? 105 : 80))
+        var effectiveMaxDPI = options.maxDPI
+        while effectiveMaxDPI > options.minDPI && session.estimatedBitmapBytes(dpi: effectiveMaxDPI) > 420 * 1024 * 1024 {
+            effectiveMaxDPI = max(options.minDPI, effectiveMaxDPI * 0.8)
         }
+        startDPI = max(options.minDPI, min(effectiveMaxDPI, startDPI))
+
+        let startLevel = try session.renderedLevel(dpi: startDPI)
+        let initial = try searchQuality(dpi: startDPI, level: startLevel)
+
+        if Double(initial.0) > upperLimit {
+            // 需要降 DPI：在 [minDPI, startDPI] 二分最大可达 DPI
+            var loD = options.minDPI, hiD = startDPI
+            var bestD = options.minDPI
+            for _ in 0..<8 {
+                if outOfTime() || hiD - loD < 3 { break }
+                let mid = ((loD + hiD) / 2).rounded()
+                let lv = try session.renderedLevel(dpi: mid)
+                let r = try searchQuality(dpi: mid, level: lv)
+                if Double(r.0) <= upperLimit {
+                    loD = mid
+                    bestD = mid
+                } else {
+                    hiD = mid
+                }
+            }
+            let bestLv = try session.renderedLevel(dpi: bestD)
+            _ = try searchQuality(dpi: bestD, level: bestLv)
+        } else if options.preferQuality, let bm = bestMatch, Double(bm.bytes) < lowerLimit, startDPI < effectiveMaxDPI {
+            // 初始 DPI 下 q=1 都填不满目标下限：升 DPI（保持尽量高的质量/清晰度）
+            var loD = startDPI, hiD = min(effectiveMaxDPI, startDPI * 3)
+            var bestD = startDPI
+            for _ in 0..<5 {
+                if outOfTime() || hiD - loD < 3 { break }
+                let mid = ((loD + hiD) / 2).rounded()
+                let lv = try session.renderedLevel(dpi: mid)
+                let r = try searchQuality(dpi: mid, level: lv)
+                if Double(r.0) <= upperLimit {
+                    loD = mid
+                    bestD = mid
+                } else {
+                    hiD = mid
+                }
+            }
+            let bestLv = try session.renderedLevel(dpi: bestD)
+            _ = try searchQuality(dpi: bestD, level: bestLv)
+        }
+
         try checkCancelled()
-        // 按最终参数重新输出到目标路径（若最后一次评估的参数即 chosen，可直接复制；为稳妥重新生成一次）
-        let finalBytes: Int64
-        if chosen.bytes > 0 {
-            try PDFCompressor.rasterizeCompress(doc: doc, dpi: chosen.dpi, jpegQuality: chosen.quality,
-                                                outputURL: outputURL, keepTextLayer: options.keepTextLayer)
-            finalBytes = (try? fm.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? chosen.bytes
-        } else {
-            throw PDFEngineError.writeFailed("无法生成压缩结果")
+        let anchor = bestMatch ?? bestUnder ?? minCand ?? Candidate(bytes: Int64(target), dpi: startDPI, quality: initial.1)
+        var finalDPI = anchor.dpi
+        var finalQ = anchor.quality
+
+        // 输出前用已编码 JPEG 组装一次（同时校准文本流开销），若偏出窗口再用缓存位图做局部质量精修
+        let anchorLevel = try session.renderedLevel(dpi: finalDPI)
+        let anchorJpegs = try session.encodeJPEGs(for: anchorLevel, quality: finalQ)
+        let tmpFile = work.appendingPathComponent("best.pdf")
+        try session.writePDF(jpegs: anchorJpegs, to: tmpFile)
+        var bestRealBytes = (try? fm.attributesOfItem(atPath: tmpFile.path)[.size] as? NSNumber)?.int64Value ?? Int64.max
+        didCalibrateOverhead = true
+        overhead = max(0, Double(bestRealBytes) - uniqueJpegBytes(anchorJpegs))
+
+        func betterReal(_ b1: Int64, _ b2: Int64) -> Bool {
+            let aIn = isInWindow(Double(b1)), bIn = isInWindow(Double(b2))
+            if aIn != bIn { return aIn }
+            if options.strictBelow {
+                let au = Double(b1) <= target, bu = Double(b2) <= target
+                if au != bu { return au }
+                return au ? b1 > b2 : b1 < b2
+            }
+            return abs(Double(b1) - target) < abs(Double(b2) - target)
         }
 
-        // 若所有方案都不比原文件小 → 保留原文件（沿用现有兜底，并提示）
-        var finalUsedDPI = chosen.dpi, finalUsedQ = chosen.quality
+        let refineLower = options.strictBelow
+            ? max(0, target * (1.0 - min(max(1.0, options.tolerancePercent), 2.0) / 100.0))
+            : lowerLimit
+        func inTargetWindow(_ b: Double) -> Bool {
+            return b >= refineLower && b <= upperLimit && (!options.strictBelow || b <= target)
+        }
+        func needsRefinement(_ b: Int64) -> Bool { return !inTargetWindow(Double(b)) }
+
+        if needsRefinement(bestRealBytes), !outOfTime() {
+            let baseD = finalDPI
+            let lvAnchor = anchorLevel
+            var tested: [(CGFloat, Int64)] = []
+
+            func tryPoint(_ qRaw: CGFloat) throws {
+                if outOfTime() { return }
+                let q = min(qMax, max(qMin, (qRaw * 10000).rounded() / 10000))
+                if tested.contains(where: { abs($0.0 - q) < 0.0004 }) { return }
+                iterations += 1
+                let jpegs = try session.encodeJPEGs(for: lvAnchor, quality: q)
+                let data = try session.buildPDFData(jpegs: jpegs)
+                let actual = Int64(data.count)
+                overhead = max(0, Double(actual) - uniqueJpegBytes(jpegs))
+                tested.append((q, actual))
+                record(Candidate(bytes: actual, dpi: baseD, quality: q))
+                if betterReal(actual, bestRealBytes) {
+                    bestRealBytes = actual
+                    finalDPI = baseD
+                    finalQ = q
+                    try data.write(to: tmpFile, options: .atomic)
+                }
+            }
+
+            try tryPoint(finalQ)
+            for i in 0...12 {
+                if inTargetWindow(Double(bestRealBytes)) || outOfTime() { break }
+                try tryPoint(qMin + (qMax - qMin) * CGFloat(i) / 12.0)
+            }
+
+            for round in 0..<14 {
+                if !needsRefinement(bestRealBytes) || outOfTime() { break }
+                let below = tested.filter { Double($0.1) < target }.max(by: { $0.1 < $1.1 })
+                let above = tested.filter { Double($0.1) >= target }.min(by: { $0.1 < $1.1 })
+                var nextQ: CGFloat = 0.5
+                if let b = below, let a = above, b.0 < a.0 {
+                    let ratioQ = b.0 + (a.0 - b.0) * CGFloat((target - Double(b.1)) / max(1.0, Double(a.1 - b.1)))
+                    nextQ = (round % 2 == 0) ? ratioQ : (b.0 + a.0) / 2.0
+                    if abs(nextQ - b.0) < 0.0004 || abs(a.0 - nextQ) < 0.0004 {
+                        nextQ = b.0 + (a.0 - b.0) * CGFloat(max(0.1, 0.37 - Double(round) * 0.06))
+                    }
+                } else if let closest = tested.min(by: { abs(Double($0.1) - target) < abs(Double($1.1) - target) }) {
+                    nextQ = closest.0 + (round % 2 == 0 ? 1 : -1) * CGFloat(0.003 * Double(round / 2 + 1))
+                }
+                try tryPoint(nextQ)
+            }
+
+            if needsRefinement(bestRealBytes), !outOfTime() {
+                for dc in [baseD * 1.04, baseD * 0.96] {
+                    let d = min(effectiveMaxDPI, max(options.minDPI, dc.rounded()))
+                    if abs(d - baseD) < 1 { continue }
+                    let lv2 = try session.renderedLevel(dpi: d)
+                    for i in 0...14 {
+                        if !needsRefinement(bestRealBytes) || outOfTime() { break }
+                        iterations += 1
+                        let q = min(qMax, max(qMin, qMin + (qMax - qMin) * CGFloat(i) / 14.0))
+                        let jpegs = try session.encodeJPEGs(for: lv2, quality: q)
+                        let data = try session.buildPDFData(jpegs: jpegs)
+                        let actual = Int64(data.count)
+                        record(Candidate(bytes: actual, dpi: d, quality: q))
+                        if betterReal(actual, bestRealBytes) {
+                            bestRealBytes = actual
+                            finalDPI = d
+                            finalQ = q
+                            try data.write(to: tmpFile, options: .atomic)
+                        }
+                    }
+                    if !needsRefinement(bestRealBytes) { break }
+                }
+            }
+        }
+
+        var outputBytes = bestRealBytes
         var keptOriginal = false
-        if originalBytes > 0 && finalBytes >= originalBytes {
-            if fm.fileExists(atPath: outputURL.path) { try? fm.removeItem(at: outputURL) }
+        var reached: Bool
+        if fm.fileExists(atPath: outputURL.path) { try? fm.removeItem(at: outputURL) }
+        if originalBytes > 0 && outputBytes >= originalBytes {
             try fm.copyItem(at: inputURL, to: outputURL)
             keptOriginal = true
-            finalUsedDPI = 0; finalUsedQ = 1
-        }
-        let reached: Bool
-        if keptOriginal {
-            reached = Double(originalBytes) <= upperLimit && (options.strictBelow ? originalBytes <= target : true)
+            outputBytes = originalBytes
+            finalDPI = 0; finalQ = 1
+            reached = Double(originalBytes) <= upperLimit && (options.strictBelow ? Double(originalBytes) <= target : true)
         } else {
-            reached = options.strictBelow ? finalBytes <= target : (Double(finalBytes) >= lowerLimit && Double(finalBytes) <= upperLimit)
+            try fm.moveItem(at: tmpFile, to: outputURL)
+            outputBytes = (try? fm.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.int64Value ?? outputBytes
+            reached = options.strictBelow ? Double(outputBytes) <= target : (Double(outputBytes) >= lowerLimit && Double(outputBytes) <= upperLimit)
         }
+
+        let minReachable = min(minCand?.bytes ?? outputBytes, keptOriginal ? originalBytes : outputBytes)
         let elapsed = Date().timeIntervalSince(started)
-        var note: String
-        if reached {
-            note = String(format: "已达成目标（误差 %+.1f%%，DPI %.0f，质量 %.2f）", (Double(finalBytes - target) / Double(target)) * 100, finalUsedDPI, finalUsedQ)
+        let note: String
+        if keptOriginal {
+            note = "原文件已是较小形态，栅格化后无法更小，已保留原文件"
+        } else if reached {
+            note = String(format: "已达成目标（误差 %+.1f%%，DPI %.0f，质量 %.2f）", (Double(outputBytes) - target) / target * 100, finalDPI, finalQ)
         } else {
-            note = "未能达成目标：最小可达 \(PDFCompressor.formatBytes(minReachable == .max ? finalBytes : minReachable))，目标 \(PDFCompressor.formatBytes(target))；建议降低 DPI / 转灰度 / 去除大图"
+            note = "未能达成目标：最接近体积 \(PDFCompressor.formatBytes(outputBytes))，目标 \(PDFCompressor.formatBytes(options.targetBytes))；建议适当放宽目标体积"
         }
-        if keptOriginal { note = "原文件已是较小形态，栅格化后无法更小，已保留原文件" }
         progress?(1.0)
-        return SolveResult(outputURL: outputURL, originalBytes: originalBytes, targetBytes: target,
-                           finalBytes: keptOriginal ? originalBytes : finalBytes,
-                           usedDPI: finalUsedDPI, usedQuality: finalUsedQ, reached: reached,
-                           minimumReachableBytes: minReachable == .max ? finalBytes : minReachable,
-                           iterations: iterations, elapsed: elapsed, note: note, keptOriginal: keptOriginal)
+        return SolveResult(outputURL: outputURL, originalBytes: originalBytes, targetBytes: options.targetBytes,
+                           finalBytes: outputBytes, usedDPI: finalDPI, usedQuality: finalQ, reached: reached,
+                           minimumReachableBytes: minReachable, iterations: iterations, elapsed: elapsed,
+                           note: note, keptOriginal: keptOriginal)
     }
 }

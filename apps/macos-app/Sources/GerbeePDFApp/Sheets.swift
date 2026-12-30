@@ -360,7 +360,7 @@ struct CompressSheet: View {
                         Text("清晰优先").tag(true); Text("体积优先").tag(false)
                     }.frame(width: 180)
                 }.font(.callout)
-                Text("连续参数二分求解：先固定 DPI 二分 JPEG 质量，仍超标再二分 DPI（72–600）；每轮整本渲染评估。达不到目标时会给出最小可达体积与建议。")
+                Text("多核并行渲染 + 位图缓存二分求解：同一分辨率只渲染一次，连续调节 JPEG 质量与 DPI 逼近目标；达不到目标时给出最接近体积与建议。")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 Text("说明：轻度及以上档位会把页面重编码为 JPEG（默认保留隐藏文本层，仍可搜索/选中；无损档保留文本与矢量）。")

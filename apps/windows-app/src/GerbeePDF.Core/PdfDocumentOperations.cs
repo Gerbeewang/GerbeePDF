@@ -661,6 +661,8 @@ public static class PdfDocumentOperations
             var reached = true;
             var note = string.Empty;
 
+            using var session = new PdfRasterCompressionSession(pdfBytes, request.Password, request.KeepTextLayer);
+
             for (var ci = 0; ci < candidates.Count; ci++)
             {
                 var preset = candidates[ci];
@@ -668,7 +670,7 @@ public static class PdfDocumentOperations
                 var seg = 1.0 / candidates.Count;
                 var segBase = ci * seg;
 
-                var bytes = CompressOnce(pdfBytes, request, preset, attemptPath, p => progress?.Invoke(segBase + p * seg));
+                var bytes = CompressOnce(session, pdfBytes, request, preset, attemptPath, p => progress?.Invoke(segBase + p * seg));
                 if (bytes < bestBytes)
                 {
                     bestBytes = bytes;
@@ -732,6 +734,7 @@ public static class PdfDocumentOperations
     }
 
     private static long CompressOnce(
+        PdfRasterCompressionSession session,
         byte[] pdfBytes,
         CompressionRequest request,
         CompressionPreset preset,
@@ -760,7 +763,10 @@ public static class PdfDocumentOperations
 
         var dpi = preset.RasterDpi() ?? 120.0;
         var quality = preset.JpegQuality();
-        RasterizeCompress(pdfBytes, dpi, quality, attemptPath, request.KeepTextLayer, request.Password, progress);
+        progress(0.05);
+        var jpegs = session.RenderAndEncodeStream(dpi, quality, progress: p => progress(0.05 + p * 0.85));
+        session.WritePdfFile(jpegs, attemptPath);
+        progress(1.0);
         return new FileInfo(attemptPath).Length;
     }
 
@@ -773,62 +779,11 @@ public static class PdfDocumentOperations
         string? password,
         Action<double>? progress = null)
     {
-        WindowsCjkFontResolver.EnsureRegistered();
-        var pageCount = PdfRenderService.WithPdfiumDocument(pdfBytes, password, PDFiumCore.fpdfview.FPDF_GetPageCount);
-        UglyToad.PdfPig.PdfDocument? pigDoc = null;
-        if (keepTextLayer)
-        {
-            try
-            {
-                var opt = string.IsNullOrEmpty(password)
-                    ? new PdfPigParsingOptions()
-                    : new PdfPigParsingOptions { Password = password };
-                pigDoc = PdfPigDocument.Open(pdfBytes, opt);
-            }
-            catch
-            {
-                pigDoc = null;
-            }
-        }
-
-        using var outDoc = new PdfDocument();
-        outDoc.Options.FlateEncodeMode = PdfFlateEncodeMode.BestCompression;
-        outDoc.Options.CompressContentStreams = true;
-        var streams = new List<MemoryStream>();
-
-        try
-        {
-            for (var i = 0; i < pageCount; i++)
-            {
-                var dim = PdfRenderService.GetPageDimensions(pdfBytes, i, password);
-                var rendered = PdfRenderService.RenderPageToBgra(pdfBytes, i, dpi, false, false, null, password);
-                var jpeg = PdfRenderService.EncodeImageBytes(rendered, ExportImageFormat.Jpeg, jpegQuality);
-                var imgStream = new MemoryStream(jpeg);
-                streams.Add(imgStream);
-
-                var page = outDoc.AddPage();
-                page.Width = XUnit.FromPoint(Math.Max(36, dim.WidthPt));
-                page.Height = XUnit.FromPoint(Math.Max(36, dim.HeightPt));
-
-                using var gfx = XGraphics.FromPdfPage(page);
-                using var ximg = XImage.FromStream(imgStream);
-                gfx.DrawImage(ximg, 0, 0, page.Width.Point, page.Height.Point);
-
-                if (keepTextLayer && pigDoc is not null && i < pigDoc.NumberOfPages)
-                {
-                    OverlayInvisibleText(pigDoc.GetPage(i + 1), page.Width.Point, page.Height.Point, gfx);
-                }
-
-                progress?.Invoke((double)(i + 1) / pageCount);
-            }
-
-            SaveAtomically(outDoc, outputPath);
-        }
-        finally
-        {
-            pigDoc?.Dispose();
-            foreach (var s in streams) s.Dispose();
-        }
+        using var session = new PdfRasterCompressionSession(pdfBytes, password, keepTextLayer);
+        progress?.Invoke(0.05);
+        var jpegs = session.RenderAndEncodeStream(dpi, jpegQuality, progress: p => progress?.Invoke(0.05 + p * 0.85));
+        session.WritePdfFile(jpegs, outputPath);
+        progress?.Invoke(1.0);
     }
 
     internal static void OverlayInvisibleText(UglyToad.PdfPig.Content.Page pigPage, double pageWidthPt, double pageHeightPt, XGraphics gfx)
