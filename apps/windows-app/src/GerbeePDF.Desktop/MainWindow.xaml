@@ -272,6 +272,12 @@
                             <TextBlock Text="编辑文字" VerticalAlignment="Center" />
                         </StackPanel>
                     </Button>
+                    <Button x:Name="BtnRichMedia" Tag="富媒体" AutomationProperties.Name="富媒体" AutomationProperties.AutomationId="BtnRichMedia" Style="{StaticResource ToolbarBtn}" IsEnabled="False" ToolTip="进入富媒体独立编辑通道：添加 3D、按钮、声音、视频并管理对象" Click="OnRichMediaClick">
+                        <StackPanel Orientation="Horizontal">
+                            <Viewbox Width="14" Height="14" Margin="0,0,5,0"><Canvas Width="24" Height="24"><Path Data="M15 10l4.553-2.276A1 1 0 0 1 21 8.618v6.764a1 1 0 0 1-1.447.894L15 14M5 18h8a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2z" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.85" StrokeLineJoin="Round" StrokeStartLineCap="Round" /></Canvas></Viewbox>
+                            <TextBlock Text="富媒体" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
                     <Button x:Name="BtnPrint" Tag="打印" Style="{StaticResource ToolbarBtn}" IsEnabled="False" ToolTip="打开 PDF 后可用" Click="OnPrintClick">
                         <StackPanel Orientation="Horizontal">
                             <Viewbox Width="14" Height="14" Margin="0,0,5,0"><Canvas Width="24" Height="24"><Path Data="M6 9V3h12v6 M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2 M6 14h12v7H6z" Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.85" StrokeLineJoin="Round" /></Canvas></Viewbox>
@@ -741,6 +747,9 @@
 
                     <!-- 模式 3：交互式编辑 PDF 文字工作区 -->
                     <controls:TextEditorWorkspaceControl x:Name="TextEditorControl" Visibility="Collapsed" />
+
+                    <!-- 模式 4：富媒体独立编辑工作区 -->
+                    <controls:RichMediaWorkspaceControl x:Name="RichMediaControl" Visibility="Collapsed" />
 
                     <!-- 仿 Adobe Acrobat 左下角高对比度当前页尺寸浮层 -->
                     <Border x:Name="PageDimHud"

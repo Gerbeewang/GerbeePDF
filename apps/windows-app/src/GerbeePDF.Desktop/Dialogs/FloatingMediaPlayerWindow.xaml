@@ -1,0 +1,57 @@
+<Window x:Class="GerbeePDF.Desktop.Dialogs.FloatingMediaPlayerWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="富媒体播放器" Width="640" Height="420"
+        Background="#0F172A"
+        WindowStartupLocation="CenterOwner"
+        ResizeMode="CanResizeWithGrip"
+        Closed="OnWindowClosed">
+    <Grid Margin="0">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="40" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="44" />
+        </Grid.RowDefinitions>
+
+        <!-- 标题栏 -->
+        <Border Grid.Row="0" Background="#1E293B" Padding="12,0">
+            <DockPanel LastChildFill="False">
+                <TextBlock x:Name="TitleText" DockPanel.Dock="Left" Text="富媒体播放" Foreground="#F8FAFC" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" />
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BtnMin" Width="30" Height="26" Margin="2,0" Background="Transparent" BorderThickness="0" Foreground="#CBD5E1" Cursor="Hand" Content="—" Click="OnMinimizeClick" />
+                    <Button x:Name="BtnClose" Width="30" Height="26" Margin="2,0" Background="Transparent" BorderThickness="0" Foreground="#CBD5E1" Cursor="Hand" Content="✕" Click="OnCloseClick" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+
+        <!-- 播放区：MediaElement（基于 Windows Media Foundation） -->
+        <Grid Grid.Row="1" Background="Black">
+            <MediaElement x:Name="MediaPlayer"
+                          LoadedBehavior="Manual"
+                          UnloadedBehavior="Close"
+                          Stretch="Uniform"
+                          MediaOpened="OnMediaOpened"
+                          MediaEnded="OnMediaEnded"
+                          MediaFailed="OnMediaFailed" />
+            <Border x:Name="AudioCoverPanel" Background="#161E33" Visibility="Collapsed">
+                <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                    <TextBlock Text="🔊" FontSize="54" HorizontalAlignment="Center" Margin="0,0,0,12" />
+                    <TextBlock x:Name="AudioNameText" Text="音频播放中" Foreground="#E2E8F0" FontSize="15" FontWeight="Medium" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="360" />
+                    <TextBlock Text="音频来自 PDF 内嵌文件 · 本地解码播放" Foreground="#94A3B8" FontSize="11" HorizontalAlignment="Center" Margin="0,8,0,0" />
+                </StackPanel>
+            </Border>
+        </Grid>
+
+        <!-- 底部控制条 -->
+        <Border Grid.Row="2" Background="#1E293B" Padding="10,6">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Button x:Name="BtnPlayPause" Content="暂停" Width="64" Height="28" Background="#2563EB" Foreground="White" BorderThickness="0" Cursor="Hand" Click="OnPlayPauseClick" />
+                <Button Content="停止" Width="56" Height="28" Margin="6,0,0,0" Background="#334155" Foreground="White" BorderThickness="0" Cursor="Hand" Click="OnStopClick" />
+                <Slider x:Name="PositionSlider" Width="280" Margin="12,0,8,0" Minimum="0" Maximum="100" VerticalAlignment="Center" IsMoveToPointEnabled="True" PreviewMouseLeftButtonDown="OnSliderDragStart" PreviewMouseLeftButtonUp="OnSliderDragEnd" />
+                <TextBlock x:Name="TimeText" Text="00:00 / 00:00" Foreground="#CBD5E1" FontSize="11.5" VerticalAlignment="Center" FontFamily="Consolas" Margin="4,0,10,0" />
+                <Button x:Name="BtnMute" Content="🔊" Width="34" Height="28" Background="#334155" Foreground="White" BorderThickness="0" Cursor="Hand" ToolTip="静音切换" Click="OnMuteClick" />
+                <Button Content="外部播放器打开" Margin="10,0,0,0" Padding="8,4" Height="28" Background="#334155" Foreground="#CBD5E1" BorderThickness="0" FontSize="11.5" Cursor="Hand" ToolTip="用系统默认媒体播放器打开该内嵌文件" Click="OnOpenExternalClick" />
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

@@ -81,6 +81,11 @@ public partial class MainWindow : FluentWindow
         get => ActiveTab?.IsTextEditMode ?? false;
         set { if (ActiveTab is not null) ActiveTab.IsTextEditMode = value; }
     }
+    private bool _isRichMediaMode
+    {
+        get => ActiveTab?.IsRichMediaMode ?? false;
+        set { if (ActiveTab is not null) ActiveTab.IsRichMediaMode = value; }
+    }
     private bool _sidebarVisible
     {
         get => ActiveTab?.SidebarVisible ?? true;
@@ -202,6 +207,10 @@ public partial class MainWindow : FluentWindow
     public MainWindow()
     {
         InitializeComponent();
+
+        RichMediaControl.ApplyRequested += OnRichMediaApplyRequested;
+        RichMediaControl.ExitRequested += () => ExitRichMediaMode();
+        RichMediaControl.DirtyStateChanged += _ => { ActiveTab?.NotifyStateChanged(); RebuildTabStrip(); };
         ClampWindowToWorkArea();
         var mode = GerbeeAppInfo.IsPortableMode() ? "便携版 (Portable)" : "安装版 (Installed)";
         TitleBarVersionText.Text = $"v{GerbeeAppInfo.Version}";
@@ -478,6 +487,11 @@ public partial class MainWindow : FluentWindow
             old.TextEditorZoom = TextEditorControl.EditorZoom;
             old.RemoveUnderlyingTextDraft = TextEditorControl.RemoveUnderlyingText;
         }
+        if (old.IsRichMediaMode && RichMediaControl.IsLoaded)
+        {
+            RichMediaControl.SnapshotDraftTo(old.RichMediaDraft, old.RichMediaModifiedPages, out var rmZoom);
+            old.RichMediaZoom = rmZoom;
+        }
         old.ReaderVerticalOffset = ReaderScrollViewer.VerticalOffset;
         old.ReaderHorizontalOffset = ReaderScrollViewer.HorizontalOffset;
         if (old.HasDocument)
@@ -513,6 +527,11 @@ public partial class MainWindow : FluentWindow
         {
             CaptureTabViewState(_displayedTab);
         }
+
+        // 切标签时停止浮动播放器并清空阅读态富媒体缓存
+        StopFloatingMediaPlayers();
+        _richMediaReaderCache = null;
+        RichMediaControl.StopPlayerAndCleanup();
 
         // 停止并释放旧标签的后台渲染（含组织网格，W-18/W-22）
         CancelAndDisposeCts(ref _renderCts);
@@ -611,6 +630,22 @@ public partial class MainWindow : FluentWindow
         else
         {
             TextEditorControl.ResetState();
+        }
+        if (tab.IsRichMediaMode && !string.IsNullOrEmpty(tab.Session.ActiveWorkingPath))
+        {
+            RichMediaControl.LoadDocument(
+                tab.Session.ActiveWorkingPath!,
+                tab.Session.CurrentPassword,
+                tab.PageCount,
+                tab.PageDims,
+                tab.CurrentPageIndex,
+                tab.RichMediaDraft,
+                tab.RichMediaModifiedPages,
+                tab.RichMediaZoom);
+        }
+        else
+        {
+            RichMediaControl.ResetDraftState();
         }
 
         UpdateChromeState();
@@ -844,6 +879,7 @@ public partial class MainWindow : FluentWindow
             case CommandId.EditUndo: OnUndoClick(this, routed); return true;
             case CommandId.EditRedo: OnRedoClick(this, routed); return true;
             case CommandId.EditTextToggle: OnEditTextClick(this, routed); return true;
+            case CommandId.RichMediaToggle: OnRichMediaClick(this, routed); return true;
 
             case CommandId.PageOrganizerMode: OnSwitchOrganizerClick(this, routed); return true;
             case CommandId.ViewReaderMode: OnSwitchReaderClick(this, routed); return true;
@@ -1017,6 +1053,20 @@ public partial class MainWindow : FluentWindow
     /// <summary>确认单个标签是否有未保存修改（文字编辑草稿 + 会话脏状态）；支持非活动标签草稿检查（W-10）。</summary>
     private bool ConfirmDiscardTab(DocumentTab tab)
     {
+        if (tab.IsRichMediaMode && ReferenceEquals(tab, ActiveTab))
+        {
+            if (!RichMediaControl.ConfirmDiscardIfDirty()) return false;
+            RichMediaControl.ResetDraftState();
+            tab.IsRichMediaMode = false;
+        }
+        else if (tab.HasUnappliedRichMediaDraft)
+        {
+            var ansRm = MessageBox.Show(this, $"「{tab.Title}」中有尚未应用的富媒体修改。关闭将丢失这些修改，是否放弃？", "未应用的富媒体修改", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (ansRm != MessageBoxResult.Yes) return false;
+            tab.RichMediaDraft.Clear();
+            tab.RichMediaModifiedPages.Clear();
+            tab.IsRichMediaMode = false;
+        }
         if (tab.IsTextEditMode && ReferenceEquals(tab, ActiveTab))
         {
             if (!TextEditorControl.ConfirmDiscardIfDirty()) return false;
@@ -1412,6 +1462,7 @@ public partial class MainWindow : FluentWindow
     private bool PerformSaveTab(DocumentTab tab, bool saveAs)
     {
         if (!tab.Session.HasDocument) return false;
+        if (!EnsureRichMediaDraftAppliedBeforeSave(tab)) return false;
 
         string? target = (!saveAs && tab.Session.SaveTargetPath is not null)
             ? tab.Session.SaveTargetPath
@@ -1449,12 +1500,13 @@ public partial class MainWindow : FluentWindow
         WorkspaceView.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
         DocSubBar.Visibility = has ? Visibility.Visible : Visibility.Collapsed;
 
-        var docBtns = new[] { BtnSplit, BtnExportImages, BtnCompress, BtnAnnotate, BtnEditText, BtnPrint, BtnSaveAs };
+        var docBtns = new[] { BtnSplit, BtnExportImages, BtnCompress, BtnAnnotate, BtnEditText, BtnRichMedia, BtnPrint, BtnSaveAs };
         BtnSplit.IsEnabled = has;
         BtnExportImages.IsEnabled = has;
         BtnCompress.IsEnabled = has;
         BtnAnnotate.IsEnabled = has;
         BtnEditText.IsEnabled = has;
+        BtnRichMedia.IsEnabled = has;
         BtnPrint.IsEnabled = has;
         BtnModeOrganizer.IsEnabled = has;
         BtnUndo.IsEnabled = has && _session.CanUndo;
@@ -1468,6 +1520,7 @@ public partial class MainWindow : FluentWindow
         BtnCompress.ToolTip = has ? "压缩 PDF 体积" : "打开 PDF 后可用";
         BtnAnnotate.ToolTip = has ? "添加批注" : "打开 PDF 后可用";
         BtnEditText.ToolTip = has ? "交互式编辑 PDF 已有文字与字体" : "打开 PDF 后可用";
+        BtnRichMedia.ToolTip = has ? "富媒体：添加 3D、按钮、声音、视频并管理对象" : "打开 PDF 后可用";
         BtnPrint.ToolTip = has ? "打印或 N 合 1 拼版打印" : "打开 PDF 后可用";
         BtnModeOrganizer.ToolTip = has ? "组织视图（多列缩略图网格）" : "打开 PDF 后可用";
         BtnUndo.ToolTip = !has ? "打开 PDF 后可用" : (_session.CanUndo ? $"撤销：{_session.NextUndoLabel} (Ctrl+Z)" : "当前暂无可撤销步骤");
@@ -1506,8 +1559,12 @@ public partial class MainWindow : FluentWindow
             : Brushes.Transparent;
         BtnHandTool.FontWeight = _isHandPanMode ? FontWeights.SemiBold : FontWeights.Normal;
 
-        var inReader = !_isOrganizerMode && !_isTextEditMode;
-        var isOrgActive = _isOrganizerMode && !_isTextEditMode;
+        BtnRichMedia.Background = _isRichMediaMode ? new SolidColorBrush(Color.FromRgb(0xDB, 0xEA, 0xFE)) : Brushes.Transparent;
+        BtnRichMedia.BorderBrush = _isRichMediaMode ? WinUiTokens.BrandBlueBorderBrush : Brushes.Transparent;
+        BtnRichMedia.FontWeight = _isRichMediaMode ? FontWeights.SemiBold : FontWeights.Medium;
+
+        var inReader = !_isOrganizerMode && !_isTextEditMode && !_isRichMediaMode;
+        var isOrgActive = _isOrganizerMode && !_isTextEditMode && !_isRichMediaMode;
         BtnModeReader.Foreground = inReader ? WinUiTokens.TextPrimaryBrush : WinUiTokens.TextSecondaryBrush;
         BtnModeReader.FontWeight = inReader ? FontWeights.SemiBold : FontWeights.Medium;
         BtnModeOrganizer.Foreground = isOrgActive ? WinUiTokens.TextPrimaryBrush : WinUiTokens.TextSecondaryBrush;
@@ -1518,6 +1575,8 @@ public partial class MainWindow : FluentWindow
         ReaderScrollViewer.Visibility = inReader ? Visibility.Visible : Visibility.Collapsed;
         OrganizerPanel.Visibility = isOrgActive ? Visibility.Visible : Visibility.Collapsed;
         TextEditorControl.Visibility = _isTextEditMode ? Visibility.Visible : Visibility.Collapsed;
+        RichMediaControl.Visibility = _isRichMediaMode ? Visibility.Visible : Visibility.Collapsed;
+        if (!_isRichMediaMode) RichMediaControl.StopPlayerAndCleanup();
         if (!inReader)
         {
             PageDimHud.Visibility = Visibility.Collapsed;
@@ -1561,7 +1620,7 @@ public partial class MainWindow : FluentWindow
             _thumbCards[idx].BringIntoView();
         }
 
-        if (flashHud && !_isOrganizerMode && !_isTextEditMode)
+        if (flashHud && !_isOrganizerMode && !_isTextEditMode && !_isRichMediaMode)
         {
             PageDimHud.Visibility = Visibility.Visible;
             _hudHideTimer.Stop();
@@ -1571,7 +1630,7 @@ public partial class MainWindow : FluentWindow
 
     private void OnReaderHostMouseMove(object sender, MouseEventArgs e)
     {
-        if (!_session.HasDocument || _isOrganizerMode || _isTextEditMode) return;
+        if (!_session.HasDocument || _isOrganizerMode || _isTextEditMode || _isRichMediaMode) return;
         var pos = e.GetPosition(ReaderHostGrid);
         var inBottomLeft = pos.X <= 260 && pos.Y >= ReaderHostGrid.ActualHeight - 135;
         if (inBottomLeft)
@@ -1659,6 +1718,7 @@ public partial class MainWindow : FluentWindow
             stack.Children.Add(overlay);
             stack.Children.Add(selectionVisual);
             stack.Children.Add(hitLayer);
+            stack.Children.Add(BuildRichMediaReaderOverlay(i, dim.WidthPt, dim.HeightPt));
 
             var card = new Border
             {
@@ -2110,7 +2170,7 @@ public partial class MainWindow : FluentWindow
 
     private void OnReaderPreviewMouseRightButtonUp(object sender, MouseButtonEventArgs e)
     {
-        if (!_session.HasDocument || _isOrganizerMode || _isTextEditMode) return;
+        if (!_session.HasDocument || _isOrganizerMode || _isTextEditMode || _isRichMediaMode) return;
         var ok = TryResolvePageAtViewportPoint(e.GetPosition(ReaderScrollViewer), out var pageIndex, out var u, out var v);
         if (!ok) return;
 
@@ -2155,7 +2215,7 @@ public partial class MainWindow : FluentWindow
     private void OnReaderContextMenuOpening(object sender, ContextMenuEventArgs e)
     {
         // 选区菜单由 PreviewMouseRightButtonUp 显式打开；禁止默认/旧菜单覆盖
-        if (_session.HasDocument && !_isOrganizerMode && !_isTextEditMode)
+        if (_session.HasDocument && !_isOrganizerMode && !_isTextEditMode && !_isRichMediaMode)
         {
             e.Handled = true;
         }
@@ -2427,7 +2487,7 @@ public partial class MainWindow : FluentWindow
         {
             ReaderScrollViewer.Cursor = Cursors.Hand;
         }
-        else if (_session.HasDocument && !_isOrganizerMode && !_isTextEditMode)
+        else if (_session.HasDocument && !_isOrganizerMode && !_isTextEditMode && !_isRichMediaMode)
         {
             ReaderScrollViewer.Cursor = Cursors.IBeam;
         }
@@ -2451,7 +2511,7 @@ public partial class MainWindow : FluentWindow
 
     private void OnReaderPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (_isOrganizerMode || _isTextEditMode) return;
+        if (_isOrganizerMode || _isTextEditMode || _isRichMediaMode) return;
         if (_isHandPanMode || _isSpaceHeld)
         {
             // 抓手 / 空格+左键：平移优先，不触发文本选择
@@ -2464,7 +2524,7 @@ public partial class MainWindow : FluentWindow
 
     private void OnReaderPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.ChangedButton == MouseButton.Middle && !_isOrganizerMode && !_isTextEditMode)
+        if (e.ChangedButton == MouseButton.Middle && !_isOrganizerMode && !_isTextEditMode && !_isRichMediaMode)
         {
             BeginReaderPan(e);
         }
@@ -2670,7 +2730,7 @@ public partial class MainWindow : FluentWindow
 
     private void UpdateReaderHoverCursor(MouseEventArgs e)
     {
-        if (!_session.HasDocument || _isOrganizerMode || _isTextEditMode) return;
+        if (!_session.HasDocument || _isOrganizerMode || _isTextEditMode || _isRichMediaMode) return;
         if (_isHandPanMode || _isSpaceHeld || _isPanningReader)
         {
             return;
@@ -3284,6 +3344,11 @@ public partial class MainWindow : FluentWindow
 
     private void OnSwitchReaderClick(object sender, RoutedEventArgs e)
     {
+        if (_isRichMediaMode)
+        {
+            if (!RichMediaControl.ConfirmDiscardIfDirty()) return;
+            ExitRichMediaMode();
+        }
         if (_isTextEditMode)
         {
             if (!TextEditorControl.ConfirmDiscardIfDirty()) return;
@@ -3297,6 +3362,11 @@ public partial class MainWindow : FluentWindow
     private void OnSwitchOrganizerClick(object sender, RoutedEventArgs e)
     {
         if (!_session.HasDocument) return;
+        if (_isRichMediaMode)
+        {
+            if (!RichMediaControl.ConfirmDiscardIfDirty()) return;
+            ExitRichMediaMode();
+        }
         if (_isTextEditMode)
         {
             if (!TextEditorControl.ConfirmDiscardIfDirty()) return;
@@ -3781,6 +3851,7 @@ public partial class MainWindow : FluentWindow
             // 结果始终提交回发起任务的标签；清空该标签过期的 OCR 缓存并使页数元数据失效（W-05/W-08）
             if (!Workspace.Tabs.Contains(tab)) return;
             tab.Session.CommitEditSnapshot(produced, actionLabel, newPassword: null);
+            _richMediaReaderCache = null;
             tab.CachedTextLayouts.Clear();
             afterCommitBeforeReload?.Invoke();
             tab.NotifyStateChanged();
@@ -4067,6 +4138,11 @@ public partial class MainWindow : FluentWindow
     private void EnterTextEditMode()
     {
         if (!_session.HasDocument || _session.ActiveWorkingPath is null) return;
+        if (_isRichMediaMode)
+        {
+            if (!RichMediaControl.ConfirmDiscardIfDirty()) return;
+            ExitRichMediaMode();
+        }
         CancelSelectionDrag();
         ClearTextSelection();
         _isOrganizerMode = false;
@@ -4108,6 +4184,338 @@ public partial class MainWindow : FluentWindow
             tab.IsTextEditMode = false;
             tab.TextEditDraft.Clear();
         }, $"已应用 {editCount} 处文字修改（已暂存，按 Ctrl+Z 撤销、Ctrl+S 保存）", targetTab: tab);
+    }
+
+
+
+    private Canvas BuildRichMediaReaderOverlay(int pageIndex, double pageWidthPt, double pageHeightPt)
+    {
+        var canvas = new Canvas
+        {
+            Width = Math.Max(24, pageWidthPt * (96.0 / 72.0) * _zoom),
+            Height = Math.Max(24, pageHeightPt * (96.0 / 72.0) * _zoom),
+            IsHitTestVisible = false // 容器本身穿透鼠标，只让子按钮命中，绝不影响文字划选
+        };
+        // 富媒体对象缓存：构建页面时如果已有缓存直接填，否则异步加载一次
+        if (_richMediaReaderCache != null)
+        {
+            PopulateRichMediaOverlay(canvas, pageIndex, pageWidthPt, pageHeightPt);
+        }
+        else
+        {
+            // 后台线程解析一次整本富媒体列表，完成后填充所有阅读页
+            var path = _session.ActiveWorkingPath;
+            var pw = _session.CurrentPassword;
+            if (path != null && !_richMediaReaderLoading)
+            {
+                _richMediaReaderLoading = true;
+                _ = Task.Run(() =>
+                {
+                    List<RichMediaObjectInfo>? list = null;
+                    try { list = PdfRichMediaService.ListObjects(path, pw); } catch { }
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        _richMediaReaderLoading = false;
+                        if (!_isReaderRichMediaOverlayVisible) return;
+                        _richMediaReaderCache = list ?? new List<RichMediaObjectInfo>();
+                        // 刷新所有阅读页的叠层
+                        foreach (var card in _readerPageContainers)
+                        {
+                            if (card.Child is Grid st)
+                            {
+                                var rm = st.Children.OfType<Canvas>().LastOrDefault(c => Equals(c.Tag, "RichMediaReaderCanvas"));
+                                if (rm != null)
+                                {
+                                    var idx = card.Tag is int pIdx ? pIdx : -1;
+                                    rm.Children.Clear();
+                                    if (idx >= 0) PopulateRichMediaOverlay(rm, idx, 0, 0);
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+        }
+        canvas.Tag = "RichMediaReaderCanvas";
+        return canvas;
+    }
+
+    private void PopulateRichMediaOverlay(Canvas canvas, int pageIndex, double dimWPx, double dimHPx)
+    {
+        var items = _richMediaReaderCache?.Where(o => o.PageIndex == pageIndex).ToList();
+        if (items == null || items.Count == 0 || _pageDims.Count <= pageIndex) return;
+        // 使用对象真实显示宽换算比例（与页面像素宽对齐）
+        var dim = _pageDims[pageIndex];
+        var sx = canvas.Width / Math.Max(1, dim.WidthPt);
+        var sy = canvas.Height / Math.Max(1, dim.HeightPt);
+        foreach (var obj in items)
+        {
+            if (obj.Kind == RichMediaKind.Button)
+            {
+                // 按钮：本体一个小热区覆盖按钮文字（只在按钮面积较小且非文本框时），单击触发配置动作
+                var btnRect = new Button
+                {
+                    Width = Math.Max(24, obj.Width * sx),
+                    Height = Math.Max(20, obj.Height * sy),
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Cursor = Cursors.Hand,
+                    Opacity = 0.01, // 透明热区，视觉完全用 /AP 外观
+                    ToolTip = $"富媒体按钮：{obj.Title}",
+                    IsHitTestVisible = true,
+                    Focusable = false
+                };
+                btnRect.Click += (_, e) => { e.Handled = true; HandleReaderRichMediaClick(obj); };
+                Canvas.SetLeft(btnRect, obj.X * sx);
+                Canvas.SetTop(btnRect, (dim.HeightPt - obj.Y - obj.Height) * sy);
+                canvas.Children.Add(btnRect);
+            }
+            else
+            {
+                var label = obj.Kind switch
+                {
+                    RichMediaKind.Video => "▶ 播放视频",
+                    RichMediaKind.Sound => "🔊 播放声音",
+                    RichMediaKind.ThreeD => "🧊 3D 模型",
+                    _ => "查看附件"
+                };
+                var pill = new Button
+                {
+                    Content = label,
+                    Padding = new Thickness(6, 2, 6, 2),
+                    FontSize = 11,
+                    Foreground = Brushes.White,
+                    Background = new SolidColorBrush(Color.FromArgb(215, 0x25, 0x63, 0xEB)),
+                    BorderBrush = Brushes.White,
+                    BorderThickness = new Thickness(1),
+                    Cursor = Cursors.Hand,
+                    ToolTip = $"点击播放/查看：{obj.Title}（{obj.FileName}）",
+                    IsHitTestVisible = true,
+                    Focusable = false
+                };
+                pill.Click += (_, e) => { e.Handled = true; HandleReaderRichMediaClick(obj); };
+                Canvas.SetLeft(pill, Math.Max(2, obj.X * sx + obj.Width * sx - 96));
+                Canvas.SetTop(pill, Math.Max(2, (dim.HeightPt - obj.Y - obj.Height) * sy + 4));
+                canvas.Children.Add(pill);
+            }
+        }
+        _ = dimWPx; _ = dimHPx;
+    }
+
+    private List<RichMediaObjectInfo>? _richMediaReaderCache;
+    private bool _richMediaReaderLoading;
+    private bool _isReaderRichMediaOverlayVisible = true;
+
+    private void HandleReaderRichMediaClick(RichMediaObjectInfo obj)
+    {
+        var tab = ActiveTab;
+        if (tab?.Session.ActiveWorkingPath is null) return;
+        var path = tab.Session.ActiveWorkingPath;
+        var pw = tab.Session.CurrentPassword;
+        switch (obj.Kind)
+        {
+            case RichMediaKind.Video:
+            case RichMediaKind.Sound:
+            {
+                try
+                {
+                    var mediaFile = PdfRichMediaService.MaterializePlayableFile(obj, path, pw);
+                    ShowFloatingMediaPlayer(obj.Title, mediaFile, obj.Kind == RichMediaKind.Sound);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, ex.Message, "富媒体播放", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                break;
+            }
+            case RichMediaKind.ThreeD:
+                Dialogs.RichMediaDialogs.ShowModelPreview(this, obj, ResolveModelExtracted(obj, path, pw));
+                break;
+            case RichMediaKind.Button:
+                HandleReaderButtonAction(obj, tab);
+                break;
+        }
+    }
+
+    private static string? ResolveModelExtracted(RichMediaObjectInfo obj, string path, string? pw)
+    {
+        try { return PdfRichMediaService.MaterializePlayableFile(obj, path, pw); } catch { return null; }
+    }
+
+    private void HandleReaderButtonAction(RichMediaObjectInfo obj, DocumentTab tab)
+    {
+        switch (obj.ButtonAction)
+        {
+            case RichMediaButtonAction.OpenUrl:
+            {
+                var raw = (obj.TargetUrl ?? "").Trim();
+                if (raw.Length == 0) break;
+                if (!raw.Contains("://")) raw = "https://" + raw;
+                try
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(raw) { UseShellExecute = true });
+                }
+                catch (Exception ex) { ShowToast($"无法打开链接：{ex.Message}"); }
+                break;
+            }
+            case RichMediaButtonAction.GoToPage:
+            {
+                var target = Math.Clamp(obj.TargetPageIndex, 0, Math.Max(0, _pageCount - 1));
+                ScrollToPage(target);
+                ShowToast($"已跳转到第 {target + 1} 页");
+                break;
+            }
+            case RichMediaButtonAction.PlayMedia:
+            case RichMediaButtonAction.PauseMedia:
+            case RichMediaButtonAction.StopMedia:
+            {
+                if (_richMediaReaderCache == null) return;
+                var candidates = _richMediaReaderCache.Where(o => o.Kind is RichMediaKind.Video or RichMediaKind.Sound).ToList();
+                var target = (!string.IsNullOrEmpty(obj.TargetMediaId) ? candidates.FirstOrDefault(o => o.Id == obj.TargetMediaId) : null)
+                    ?? candidates.FirstOrDefault(o => o.PageIndex == obj.PageIndex)
+                    ?? candidates.FirstOrDefault();
+                if (target == null) { ShowToast("未找到可控制的媒体对象"); break; }
+                if (obj.ButtonAction == RichMediaButtonAction.StopMedia)
+                {
+                    StopFloatingMediaPlayers();
+                    ShowToast("已停止播放");
+                }
+                else
+                {
+                    var f = PdfRichMediaService.MaterializePlayableFile(target, tab.Session.ActiveWorkingPath!, tab.Session.CurrentPassword);
+                    var win = ShowFloatingMediaPlayer(target.Title, f, target.Kind == RichMediaKind.Sound);
+                    if (obj.ButtonAction == RichMediaButtonAction.PauseMedia) win?.PausePlayback();
+                }
+                break;
+            }
+            default:
+                ShowToast($"按钮「{obj.Title}」已触发");
+                break;
+        }
+    }
+
+    private readonly List<FloatingMediaPlayerWindow> _floatingPlayers = new();
+
+    private FloatingMediaPlayerWindow? ShowFloatingMediaPlayer(string title, string filePath, bool isAudio)
+    {
+        try
+        {
+            var win = new FloatingMediaPlayerWindow(title, filePath, isAudio) { Owner = this };
+            _floatingPlayers.Add(win);
+            win.Closed += (_, _) => _floatingPlayers.Remove(win);
+            win.Show();
+            return win;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"播放器启动失败：{ex.Message}", "富媒体", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return null;
+        }
+    }
+
+    private void StopFloatingMediaPlayers()
+    {
+        foreach (var w in _floatingPlayers.ToList())
+        {
+            try { w.Close(); } catch { }
+        }
+        _floatingPlayers.Clear();
+    }
+
+    private void OnRichMediaClick(object sender, RoutedEventArgs e)
+    {
+        if (!_session.HasDocument) return;
+        if (_isRichMediaMode)
+        {
+            if (RichMediaControl.HasUnappliedChanges)
+            {
+                var draft = RichMediaControl.BuildDraftForApply();
+                OnRichMediaApplyRequested(draft);
+            }
+            ExitRichMediaMode();
+            return;
+        }
+        EnterRichMediaMode();
+    }
+
+    private void EnterRichMediaMode()
+    {
+        if (!_session.HasDocument || _session.ActiveWorkingPath is null) return;
+        if (_isTextEditMode)
+        {
+            if (!TextEditorControl.ConfirmDiscardIfDirty()) return;
+            TextEditorControl.ResetState();
+            _isTextEditMode = false;
+        }
+        CancelSelectionDrag();
+        ClearTextSelection();
+        _isOrganizerMode = false;
+        _isRichMediaMode = true;
+        PageDimHud.Visibility = Visibility.Collapsed;
+        UpdateChromeState();
+        var tab = ActiveTab;
+        if (tab != null)
+        {
+            RichMediaControl.LoadDocument(
+                tab.Session.ActiveWorkingPath!,
+                tab.Session.CurrentPassword,
+                _pageCount,
+                _pageDims,
+                _currentPageIndex,
+                tab.RichMediaDraft.Count > 0 ? tab.RichMediaDraft : null,
+                tab.RichMediaModifiedPages.Count > 0 ? tab.RichMediaModifiedPages : null,
+                tab.RichMediaZoom);
+        }
+        SetStatus("已进入富媒体模式：使用顶部富媒体工具栏添加 3D、按钮、声音、视频，或选择对象后拖动调整");
+    }
+
+    private void ExitRichMediaMode()
+    {
+        RichMediaControl.StopPlayerAndCleanup();
+        RichMediaControl.ResetDraftState();
+        _isRichMediaMode = false;
+        UpdateChromeState();
+        UpdateCurrentPageDisplays(flashHud: false);
+    }
+
+    private void OnRichMediaApplyRequested(RichMediaPageDraft draft)
+    {
+        var tab = ActiveTab;
+        if (tab is null || !tab.Session.HasDocument) return;
+        var modifiedCount = draft.ModifiedPageIndices.Count;
+        var objsCount = draft.ObjectsByPage.Values.Sum(list => list.Count);
+        StageInPlaceEdit($"富媒体修改（{objsCount} 个对象 / {modifiedCount} 页）", (src, dst, pw, progress) =>
+        {
+            PdfRichMediaService.ApplyDraft(draft, src, dst, pw);
+        }, () =>
+        {
+            tab.RichMediaDraft.Clear();
+            tab.RichMediaModifiedPages.Clear();
+            if (ReferenceEquals(tab, ActiveTab)) RichMediaControl.ApplyCommittedRefresh();
+        }, $"已写入 {modifiedCount} 页的富媒体修改（增量保留原书签与批注，按 Ctrl+Z 撤销、Ctrl+S 保存）", targetTab: tab);
+    }
+
+    private bool EnsureRichMediaDraftAppliedBeforeSave(DocumentTab tab)
+    {
+        if (!ReferenceEquals(tab, ActiveTab) || !tab.IsRichMediaMode || !RichMediaControl.HasUnappliedChanges) return true;
+        var draft = RichMediaControl.BuildDraftForApply();
+        var dst = tab.Session.AllocateTempOutputPath("richmedia");
+        try
+        {
+            PdfRichMediaService.ApplyDraft(draft, tab.Session.ActiveWorkingPath!, dst, tab.Session.CurrentPassword);
+            tab.Session.CommitEditSnapshot(dst, "富媒体修改（自动应用）", newPassword: null);
+            tab.RichMediaDraft.Clear();
+            tab.RichMediaModifiedPages.Clear();
+            RichMediaControl.ApplyCommittedRefresh();
+            tab.NotifyStateChanged();
+            ShowToast("已自动应用富媒体修改并保存", showUndo: true);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"写入富媒体修改失败：{ex.Message}", "保存失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            return false;
+        }
     }
 
     private void OnPrintClick(object sender, RoutedEventArgs e)
@@ -4892,7 +5300,7 @@ public partial class MainWindow : FluentWindow
             return;
         }
         // Issue #29：Esc 清除文本选区（保留原有「全屏优先退出」语义：上面已先处理全屏）
-        if (e.Key == Key.Escape && !ctrl && !alt && !shift && !inTextInput && _textSelection.HasSelection && !_isOrganizerMode && !_isTextEditMode)
+        if (e.Key == Key.Escape && !ctrl && !alt && !shift && !inTextInput && _textSelection.HasSelection && !_isOrganizerMode && !_isTextEditMode && !_isRichMediaMode)
         {
             CancelSelectionDrag();
             ClearTextSelection();
@@ -4905,7 +5313,7 @@ public partial class MainWindow : FluentWindow
             e.Handled = true;
             return;
         }
-        if (e.Key == Key.Space && !ctrl && !alt && !shift && !inTextInput && _session.HasDocument && !_isOrganizerMode && !_isTextEditMode)
+        if (e.Key == Key.Space && !ctrl && !alt && !shift && !inTextInput && _session.HasDocument && !_isOrganizerMode && !_isTextEditMode && !_isRichMediaMode)
         {
             if (!_isSpaceHeld)
             {

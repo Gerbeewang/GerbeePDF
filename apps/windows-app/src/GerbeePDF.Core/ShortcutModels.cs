@@ -194,7 +194,7 @@ public enum CommandId
 {
     FileOpen, FileMerge, FileRename, FileSplit, FileExportImages, FileCompress,
     FileSave, FileSaveAs, FilePrint, FileBatchPrint, FileImportDocument, FileRepair,
-    EditUndo, EditRedo, EditTextToggle,
+    EditUndo, EditRedo, EditTextToggle, RichMediaToggle,
     PageOrganizerMode, ViewReaderMode, PageSelectAll, PageClearSelection, PageRotate90,
     PageExtract, PageDelete, PagePrev, PageNext,
     ViewZoomIn, ViewZoomOut, ViewZoomActual, ViewZoomFitPage, ViewZoomFitWidth,
@@ -258,6 +258,7 @@ public static class CommandRegistry
             new(CommandId.EditUndo, "edit.undo", "撤销", "编辑", "撤销上一步文档修改", true),
             new(CommandId.EditRedo, "edit.redo", "重做", "编辑", "重做已撤销的文档修改", true),
             new(CommandId.EditTextToggle, "edit.textToggle", "编辑 PDF 文字", "编辑", "进入 / 退出 PDF 文字就地编辑（切换）", true, "批注、表单与印章", "编辑 PDF 文字", 9),
+            new(CommandId.RichMediaToggle, "edit.richMediaToggle", "富媒体", "编辑", "进入 / 退出富媒体独立编辑通道（添加 3D、按钮、声音、视频与对象管理）", true),
 
             // 页面与视图
             new(CommandId.PageOrganizerMode, "page.organizerMode", "组织页面", "页面与视图", "切换到组织视图（缩略图网格）", true),

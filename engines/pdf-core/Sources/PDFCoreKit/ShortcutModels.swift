@@ -310,6 +310,7 @@ public enum CommandID: String, CaseIterable, Codable, Hashable, Identifiable, Se
     case editUndo = "edit.undo"
     case editRedo = "edit.redo"
     case editTextToggle = "edit.textToggle"
+    case richMediaToggle = "edit.richMediaToggle"
     // 页面与视图
     case pageOrganizerMode = "page.organizerMode"
     case viewReaderMode = "view.readerMode"
@@ -446,6 +447,7 @@ public enum CommandRegistry {
         .init(id: .editRedo, title: "重做", category: "编辑", detail: "重做已撤销的文档修改", sheetFlag: nil),
         .init(id: .editTextToggle, title: "编辑 PDF 文字", category: "编辑", detail: "进入 / 退出 PDF 文字就地编辑（切换）", sheetFlag: nil,
               morePanelGroup: "批注、表单与印章", morePanelTitle: "编辑 PDF 文字", morePanelOrder: 9, icon: "character.textbox", accent: "blue"),
+        .init(id: .richMediaToggle, title: "富媒体", category: "编辑", detail: "进入 / 退出富媒体独立编辑通道（添加 3D、按钮、声音、视频与对象管理）", sheetFlag: nil),
 
         // MARK: 页面与视图
         .init(id: .pageOrganizerMode, title: "组织页面", category: "页面与视图", detail: "切换到组织视图（缩略图网格）", sheetFlag: nil),

@@ -623,15 +623,26 @@ enum ShortcutExecutor {
         case .editTextToggle:
             guard state.document != nil else { return false }
             state.isSelectionMode = false
+            state.isRichMediaMode = false
             state.isTextEditMode.toggle()
+        case .richMediaToggle:
+            guard state.document != nil else { return false }
+            state.isSelectionMode = false
+            state.isTextEditMode = false
+            state.isRichMediaMode.toggle()
+            if state.isRichMediaMode {
+                state.richMediaActiveTool = .select
+            }
 
         case .pageOrganizerMode:
             guard state.document != nil else { return false }
             state.isSelectionMode = true
             state.isTextEditMode = false
+            state.isRichMediaMode = false
         case .viewReaderMode:
             state.isSelectionMode = false
             state.isTextEditMode = false
+            state.isRichMediaMode = false
         case .pageSelectAll:
             guard state.document != nil else { return false }
             state.selectAllPages()

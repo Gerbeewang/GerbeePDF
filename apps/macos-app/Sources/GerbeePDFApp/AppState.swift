@@ -71,6 +71,13 @@ final class AppState: ObservableObject {
     @Published var isSelectionMode = false
     /// 进入「编辑 PDF 文字」模式（与「组织」模式互斥）。
     @Published var isTextEditMode = false
+    /// 进入「富媒体」独立编辑模式（与文字编辑、组织页互斥）。
+    @Published var isRichMediaMode = false
+    @Published var isRichMediaDraftDirty = false
+    /// 富媒体当前激活的工具（选择对象 / 放置 3D / 按钮 / 声音 / 视频）。
+    @Published var richMediaActiveTool: RichMediaToolMode = .select
+    /// 富媒体跨视图保留的选中对象 ID（切标签/缩放不丢失选中态）。
+    @Published var richMediaSelectedObjectID: String?
     /// 抓手拖动画布模式（放大页面后拖动查看，或在阅读区按住空格/鼠标中键临时启用）。
     @Published var isHandPanTool = false
     /// 当前内部拖拽会话涉及的页面索引（0-based，支持单页或多选批量拖拽重排/拖出）。
@@ -271,6 +278,8 @@ final class AppState: ObservableObject {
             let sum = try PDFDocumentService.summary(url: url, password: password)
             resetHistorySession()
             isTextEditMode = false
+            isRichMediaMode = false
+            richMediaActiveTool = .select
             isHandPanTool = false
             let isTemp = isTemporaryURL(url)
             if !isTemp { originalDisplayName = nil }
@@ -493,6 +502,7 @@ final class AppState: ObservableObject {
         activeSearchHit = nil
         textEditBlocksByPage = [:]
         textEditSelectedBlockID = nil
+        richMediaSelectedObjectID = nil
         openError = nil
         needsPassword = false
         pendingPassword = ""
@@ -640,6 +650,8 @@ final class AppState: ObservableObject {
         activeInternalDragPages = nil
         activeDragSession = nil
         isTextEditMode = false
+        isRichMediaMode = false
+        richMediaActiveTool = .select
         textEditBlocksByPage = [:]
         textEditSelectedBlockID = nil
         isHandPanTool = false
@@ -843,6 +855,10 @@ final class AppState: ObservableObject {
     /// ⌘S：把当前文档写回目标文件（含已拖拽重排/旋转/删页后的内容）。
     /// - 加密文档（解锁后直接写回会丢失密码保护）与无原始保存路径的临时转换文档自动转为「另存为」。
     func saveDocument() {
+        if isRichMediaMode && isRichMediaDraftDirty {
+            notifications.post(name: .gerbeeRichMediaRequestSave, object: nil)
+            return
+        }
         guard !needsPassword else { return }
         guard let doc = document else { return }
         guard let target = saveTargetURL, !sourceWasEncrypted, !doc.isEncrypted, !isTemporaryURL(target) else {

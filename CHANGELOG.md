@@ -2,6 +2,27 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.5.0 — 2026-12-30
+
+### 中文（`[双端]` · 新增功能：富媒体独立编辑通道 — 3D / 按钮 / 声音 / 视频）
+- **富媒体独立编辑模式（macOS + Windows 同步上线）**：在顶栏「编辑文字」旁新增 **「富媒体」** 入口（菜单栏「编辑 → 富媒体」、快捷键面板可自定义 `富媒体` 快捷键），进入独立富媒体工具条：`添加 3D` / `添加按钮` / `添加声音` / `添加视频` / `选择对象`，与「阅读」「组织」「编辑文字」模式严格互斥，每个标签页独立保留编辑草稿与状态。
+- **添加视频**：选择本地视频（MP4 / MOV / M4V / MKV / WebM / AVI 等，单文件上限 512 MB）嵌入 PDF 为 ISO 32000 标准 `/Screen` 批注（Rendition 动作 + MediaClipData + EmbeddedFile），并同步写入 `/RichMediaContent` 与自动生成的封面海报 `/AP` 外观流（macOS 自动截取首帧，Windows 使用系统原生缩略图）；GerbeePDF 阅读态点击对象旁「▶ 播放视频」角标可弹出播放器原位/浮动播放，双击富媒体框也可预览。
+- **添加声音**：嵌入 MP3 / WAV / M4A 等音频文件（`/Screen` + `audio/*` Rendition 同时兼容 PDF.js `<audio>` 与 Acrobat），阅读态点击「🔊 播放声音」角标播放；兼容解析老式 `/Sound` PCM 样本批注（自动封装 WAV 播放）。
+- **添加 3D**：嵌入标准 U3D / PRC 三维模型为 `/Subtype /3D` 批注 + `/3DD` 模型流 + `/3DA` 激活字典，生成 2D 海报外观流，支持在 GerbeePDF 中管理（移动/缩放/删除/提取模型到本地）；在 Adobe Acrobat / 福昕等阅读器中可直接交互旋转查看 3D 模型。
+- **添加按钮（Pushbutton）**：写入标准 `/Widget` + `/FT /Btn` + `/Ff 65536` 按钮批注并注册到 `AcroForm`；按钮中文文案用 **矢量字形轮廓路径** 写入 `/AP` 外观流（不依赖任何字体资源，在任意阅读器中文都不变方框）。按钮可配置 **播放/暂停/停止指定富媒体、打开网页链接、跳转到指定页、打开绑定附件** 等动作，支持自定义文字与填充颜色；在 GerbeePDF 中单击按钮即可执行对应动作。
+- **对象选择与无损增量写回**：「选择对象」工具下点击对象可点选、拖动移动、8 向手柄缩放（或属性栏精确输入宽高），支持 `Delete` 键或右键菜单删除、双击编辑详细属性；编辑态画布只绘制页面内容（不画批注层），拖动时无残影。点击「应用修改」或 `⌘S`/`Ctrl+S` 时一次性通过 **标准 PDF 增量更新（Incremental Update）** 写回：原文件字节、书签大纲（Outlines）、原有批注与普通表单字段、元数据 **100% 保留**；写入器兼容 classic xref、xref stream 与 `/ObjStm` 对象流，输出经 `qpdf --check` 与 PDFKit / PDFsharp 双重验证。移动/缩放已嵌入媒体时直接复用原内嵌流，绝不重复追加膨胀文件。
+- **版本同步**：统一版本号升至 `1.5.0`（Build 22）。
+
+### English (`[Dual-Platform]` · New Feature: Rich Media Editing Mode — 3D / Buttons / Sound / Video)
+- **Dedicated Rich Media editing channel (macOS + Windows)**:
+  - Added a **"Rich Media" (富媒体)** button next to "Edit Text" in the top toolbar (also in the Edit menu and customizable in Shortcuts settings) that opens a dedicated Rich Media toolbar: **Add 3D / Add Button / Add Sound / Add Video / Select Object**.
+  - Strictly mutually exclusive with Reader, Organizer, and Text Edit modes; each document tab keeps its own independent draft and state.
+- **Add Video & Sound**: Embed MP4 / MOV / M4V / MKV / WebM and MP3 / WAV / M4A files into PDF pages as ISO 32000 `Screen` annotations with Rendition actions, MediaClipData, and `EmbeddedFile` streams, plus companion `RichMediaContent` and cover poster `/AP` appearance streams (video first frame on macOS, native thumbnail on Windows). Click the in-page play badge to play in place or in a floating media player (WPF `MediaElement` / `AVPlayerView`). Legacy `/Sound` PCM annotations are also parsed and wrapped into WAV on the fly.
+- **Add 3D**: Embed U3D / PRC models into `/3D` annotations (`/3DD` stream + `/3DA` activation dictionary) with a 2D poster `/AP` stream. Interactive playback in Acrobat/Foxit and model export management inside GerbeePDF.
+- **Add Button (Pushbutton)**: Create standard pushbutton widgets (`/FT /Btn`, `/Ff 65536`, registered in `AcroForm`) with vector-outlined button captions (Chinese text renders identically in every viewer without font dependencies). Configurable actions include **Play / Pause / Stop a rich media object, Open URL, Go to Page, and Open Attachment**, plus custom caption and fill color.
+- **Object selection & lossless incremental save**: Drag to move, 8-handle resize, Delete key or context menu to remove, and double-click to edit properties. The edit canvas renders page content without annotation overlays to prevent ghosting while dragging. Applying changes (or `Ctrl+S` / `⌘S`) writes via standard **PDF Incremental Update**, preserving **100% of original bytes, bookmarks, annotations, form fields, and metadata**. Supports classic xref, xref streams, and `/ObjStm` compressed object streams, and reuses existing embedded streams when moving/resizing so media is never duplicated.
+- **Version alignment**: bumped unified version to `1.5.0` (Build 22).
+
 ## v1.4.2 — 2026-12-30
 
 ### 中文（`[双端]` · 性能优化：PDF 压缩与精确目标体积压缩大幅提速）

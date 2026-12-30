@@ -444,6 +444,7 @@ final class WorkspaceCoordinator: ObservableObject {
         let ok = tab.state.confirmSaveOrDiscardIfNeeded(promptTitle: "关闭标签「\(tab.title)」前是否保存修改？")
         guard ok else { return false }
         if tab.state.isTextEditMode { tab.state.isTextEditMode = false }
+        if tab.state.isRichMediaMode { tab.state.isRichMediaMode = false }
         tab.state.dispose()
         model.remove(tab)
         if model.tabs.isEmpty && !model.isMain {
@@ -461,6 +462,8 @@ final class WorkspaceCoordinator: ObservableObject {
         }
         for tab in ordered {
             if tab.state.isTextEditMode { tab.state.isTextEditMode = false }
+            if tab.state.isRichMediaMode { tab.state.isRichMediaMode = false }
+        if tab.state.isRichMediaMode { tab.state.isRichMediaMode = false }
             tab.state.dispose()
             window.remove(tab)
         }
@@ -617,8 +620,9 @@ final class WorkspaceCoordinator: ObservableObject {
             }
         }
         for model in windows {
-            for tab in model.tabs where tab.state.isTextEditMode {
+            for tab in model.tabs where tab.state.isTextEditMode || tab.state.isRichMediaMode {
                 tab.state.isTextEditMode = false
+                tab.state.isRichMediaMode = false
             }
         }
         return true

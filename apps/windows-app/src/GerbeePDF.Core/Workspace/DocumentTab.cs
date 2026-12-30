@@ -23,6 +23,7 @@ public sealed class DocumentTab : INotifyPropertyChanged, IDisposable
     private double _zoom = 1.0;
     private bool _isOrganizerMode;
     private bool _isTextEditMode;
+    private bool _isRichMediaMode;
     private bool _isHandPanMode;
     private bool _sidebarVisible = true;
     private int? _selectionAnchor;
@@ -40,6 +41,11 @@ public sealed class DocumentTab : INotifyPropertyChanged, IDisposable
     public Dictionary<int, IReadOnlyList<EditableTextBlock>> TextEditDraft { get; set; } = new();
     public double TextEditorZoom { get; set; } = 1.25;
     public bool RemoveUnderlyingTextDraft { get; set; }
+    /// <summary>富媒体未应用草稿（按页）与已修改页集合，切标签不丢失。</summary>
+    public Dictionary<int, List<RichMediaObjectInfo>> RichMediaDraft { get; set; } = new();
+    public HashSet<int> RichMediaModifiedPages { get; set; } = new();
+    public double RichMediaZoom { get; set; } = 0.9;
+    public bool HasUnappliedRichMediaDraft => RichMediaModifiedPages.Count > 0;
     /// <summary>标签级轻量文本/OCR 选择层缓存，切换标签再切回时无需重新 OCR（W-08）。</summary>
     public Dictionary<int, TextSelection.PageTextLayout> CachedTextLayouts { get; set; } = new();
     public bool HasUnappliedTextDraft => TextEditDraft.Values.Any(list => list.Any(b => b.IsModified));
@@ -68,7 +74,13 @@ public sealed class DocumentTab : INotifyPropertyChanged, IDisposable
         set { if (_isTextEditMode != value) { _isTextEditMode = value; OnPropertyChanged(); OnPropertyChanged(nameof(IsReaderMode)); } }
     }
 
-    public bool IsReaderMode => !_isOrganizerMode && !_isTextEditMode;
+    public bool IsRichMediaMode
+    {
+        get => _isRichMediaMode;
+        set { if (_isRichMediaMode != value) { _isRichMediaMode = value; OnPropertyChanged(); OnPropertyChanged(nameof(IsReaderMode)); } }
+    }
+
+    public bool IsReaderMode => !_isOrganizerMode && !_isTextEditMode && !_isRichMediaMode;
 
     public bool IsHandPanMode
     {
@@ -122,7 +134,7 @@ public sealed class DocumentTab : INotifyPropertyChanged, IDisposable
     public WorkspaceViewModel? Owner { get; internal set; }
 
     public string Title => string.IsNullOrWhiteSpace(Session.DisplayFileName) ? "未命名" : Session.DisplayFileName;
-    public bool IsDirty => Session.HasUnsavedChanges || HasUnappliedTextDraft;
+    public bool IsDirty => Session.HasUnsavedChanges || HasUnappliedTextDraft || HasUnappliedRichMediaDraft;
     public bool HasDocument => Session.HasDocument;
 
     /// <summary>文档状态变化后由 MainWindow 调用，通知标题/脏标记/关闭按钮刷新。</summary>
@@ -143,6 +155,8 @@ public sealed class DocumentTab : INotifyPropertyChanged, IDisposable
         }
         DragExtractTempDirs.Clear();
         TextEditDraft.Clear();
+        RichMediaDraft.Clear();
+        RichMediaModifiedPages.Clear();
         CachedTextLayouts.Clear();
         SelectedPages.Clear();
     }

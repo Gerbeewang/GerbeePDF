@@ -201,6 +201,10 @@ struct GerbeePDFApp: App {
                     ShortcutCenter.shared.perform(.editTextToggle)
                 }
                 .disabled(coordinator.activeState?.document == nil)
+                Button((coordinator.activeState?.isRichMediaMode ?? false) ? "退出富媒体" : "富媒体（视频 / 声音 / 3D / 按钮）") {
+                    ShortcutCenter.shared.perform(.richMediaToggle)
+                }
+                .disabled(coordinator.activeState?.document == nil)
             }
         }
         Settings {
@@ -500,6 +504,9 @@ struct MainWorkspace: View {
                         } else if state.isTextEditMode {
                             PDFTextEditorWorkspaceView(doc: doc)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if state.isRichMediaMode {
+                            RichMediaWorkspaceView(doc: doc)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
                             ZStack(alignment: .bottomLeading) {
                                 PDFViewWrapper(doc: doc)
@@ -631,7 +638,7 @@ struct DocumentHeaderBar: View {
                         .help("下一个匹配" + ShortcutCenter.shared.keyHint(for: .viewSearchNext))
                 }
             }
-            if !state.isSelectionMode && !state.isTextEditMode {
+            if !state.isSelectionMode && !state.isTextEditMode && !state.isRichMediaMode {
                 HStack(spacing: 4) {
                     Toggle(isOn: $state.isHandPanTool) {
                         Image(systemName: "hand.raised")
@@ -707,6 +714,14 @@ struct DocumentHeaderBar: View {
             .buttonStyle(.bordered)
             .tint(state.isTextEditMode ? .accentColor : nil)
             .help("编辑 PDF 已有文字并智能匹配字体" + ShortcutCenter.shared.keyHint(for: .editTextToggle))
+            Button {
+                ShortcutCenter.shared.perform(.richMediaToggle)
+            } label: {
+                Label("富媒体", systemImage: "film.stack")
+            }
+            .buttonStyle(.bordered)
+            .tint(state.isRichMediaMode ? .accentColor : nil)
+            .help("进入富媒体编辑通道：添加 3D、按钮、声音、视频并管理对象" + ShortcutCenter.shared.keyHint(for: .richMediaToggle))
             Button { ShortcutCenter.shared.perform(.moreAnnotation) } label: { Label("批注", systemImage: "highlighter") }
             Button { ShortcutCenter.shared.perform(.appMoreTools) } label: { Label("更多", systemImage: "ellipsis.circle") }
         }
@@ -1439,6 +1454,7 @@ struct PDFViewWrapper: NSViewRepresentable {
             view.go(to: page)
         }
         context.coordinator.lastSyncedPage = initialPage
+        context.coordinator.attachRichMediaOverlay(to: view, state: state)
         Task { @MainActor in
             state.currentZoomScale = view.scaleFactor
             state.flashPageSizeHUD()
@@ -1449,6 +1465,8 @@ struct PDFViewWrapper: NSViewRepresentable {
     func updateNSView(_ nsView: GerbeePDFView, context: Context) {
         nsView.documentState = state
         state.pdfView = nsView
+        context.coordinator.state = state
+        context.coordinator.attachRichMediaOverlay(to: nsView, state: state)
         context.coordinator.state = state
         nsView.isHandToolEnabled = state.isHandPanTool
         nsView.applyDisplayMode(env.pdfDisplayMode)
@@ -1498,11 +1516,55 @@ struct PDFViewWrapper: NSViewRepresentable {
 
     final class Coordinator: NSObject {
         weak var pdfView: GerbeePDFView?
+        var richMediaOverlay: RichMediaReaderOverlayView?
+        var frameObserver: NSObjectProtocol?
         var state: AppState
         /// 最近一次同步到 PDFView 的页码（用来捕捉「只改 state.currentPageIndex、未发 jump 通知」的翻页）。
         var lastSyncedPage: Int?
         var lastHitKey: String = ""
         init(state: AppState) { self.state = state }
+
+        deinit {
+            if let obs = frameObserver { NotificationCenter.default.removeObserver(obs) }
+        }
+
+        func attachRichMediaOverlay(to view: GerbeePDFView, state: AppState) {
+            self.state = state
+            self.pdfView = view
+            let applyFrame = { [weak view] (ov: RichMediaReaderOverlayView) in
+                guard let view, let parent = view.superview else { return }
+                let f = view.convert(view.bounds, to: parent)
+                if ov.frame != f { ov.frame = f }
+            }
+            if richMediaOverlay == nil || richMediaOverlay?.superview !== view.superview {
+                if let old = richMediaOverlay { old.removeFromSuperview() }
+                let ov = RichMediaReaderOverlayView(frame: .zero)
+                ov.pdfView = view
+                ov.state = state
+                if let parent = view.superview {
+                    parent.addSubview(ov, positioned: .above, relativeTo: view)
+                } else {
+                    DispatchQueue.main.async { [weak self, weak view, weak ov] in
+                        guard let self, let view, let ov, let parent = view.superview else { return }
+                        ov.frame = view.convert(view.bounds, to: parent)
+                        parent.addSubview(ov, positioned: .above, relativeTo: view)
+                    }
+                }
+                richMediaOverlay = ov
+            }
+            if let ov = richMediaOverlay {
+                applyFrame(ov)
+                if frameObserver == nil {
+                    view.postsFrameChangedNotifications = true
+                    frameObserver = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: view, queue: .main) { [weak ov, weak view] _ in
+                        guard let ov, let view, let parent = view.superview else { return }
+                        ov.frame = view.convert(view.bounds, to: parent)
+                        ov.refresh()
+                    }
+                }
+                ov.refresh()
+            }
+        }
 
         @objc func jump(_ note: Notification) {
             guard let idx = note.object as? Int, let page = pdfView?.document?.page(at: idx) else { return }
@@ -1815,6 +1877,7 @@ extension Notification.Name {
     static let gerbeeBookmarksChanged = Notification.Name("com.gerbee.GerbeePDF.bookmarksChanged")
     static let gerbeeDisplayModeChanged = Notification.Name("com.gerbee.GerbeePDF.displayModeChanged")
     static let gerbeeZoomCommand = Notification.Name("com.gerbee.GerbeePDF.zoomCommand")
+    static let gerbeeRichMediaRequestSave = Notification.Name("com.gerbee.GerbeePDF.richMediaRequestSave")
 }
 
 // MARK: - 从 Finder 扩展接收请求
