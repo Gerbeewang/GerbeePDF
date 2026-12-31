@@ -190,8 +190,124 @@
                            VerticalAlignment="Center" />
                     <TextBlock Text="GerbeePDF" FontSize="13" FontWeight="SemiBold" Foreground="#0F172A" VerticalAlignment="Center" />
                     <Border Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1" CornerRadius="9" Padding="7,1" Margin="8,0,0,0" VerticalAlignment="Center">
-                        <TextBlock x:Name="TitleBarVersionText" Text="v1.5.0" FontSize="10.5" FontWeight="SemiBold" Foreground="#1D4ED8" />
+                        <TextBlock x:Name="TitleBarVersionText" Text="v1.6.0" FontSize="10.5" FontWeight="SemiBold" Foreground="#1D4ED8" />
                     </Border>
+                    <!-- 顶栏绿色更新圆标：发现新版本且未跳过时常驻，悬停弹出更新日志浮层，点击打开更新窗 -->
+                    <Button x:Name="BtnTitleUpdateBadge"
+                            Width="24" Height="24"
+                            Margin="8,0,0,0"
+                            Visibility="Collapsed"
+                            Cursor="Hand"
+                            VerticalAlignment="Center"
+                            WindowChrome.IsHitTestVisibleInChrome="True"
+                            MouseEnter="OnUpdateBadgeMouseEnter"
+                            MouseLeave="OnUpdateBadgeMouseLeave"
+                            Click="OnTitleUpdateBadgeClick">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="BadgeCircle"
+                                        Width="24" Height="24"
+                                        CornerRadius="12"
+                                        Background="#22C55E">
+                                    <Viewbox Width="13" Height="13">
+                                        <Canvas Width="24" Height="24">
+                                            <Path Data="M12 4v11 M7 11l5 5 5-5 M5 19h14"
+                                                  Stroke="#0F172A"
+                                                  StrokeThickness="2.3"
+                                                  StrokeStartLineCap="Round"
+                                                  StrokeEndLineCap="Round"
+                                                  StrokeLineJoin="Round" />
+                                        </Canvas>
+                                    </Viewbox>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="BadgeCircle" Property="Background" Value="#16A34A" />
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                    <Popup x:Name="UpdateChangelogPopup"
+                           PlacementTarget="{Binding ElementName=BtnTitleUpdateBadge}"
+                           Placement="Bottom"
+                           VerticalOffset="6"
+                           HorizontalOffset="-8"
+                           AllowsTransparency="True"
+                           PopupAnimation="Fade"
+                           StaysOpen="True">
+                        <Grid Margin="10"
+                              MouseEnter="OnUpdatePopupMouseEnter"
+                              MouseLeave="OnUpdatePopupMouseLeave">
+                            <!-- 独立兄弟阴影层，避免模糊文字 -->
+                            <Border CornerRadius="12" Background="#FFFFFF">
+                                <Border.Effect>
+                                    <DropShadowEffect BlurRadius="18" ShadowDepth="4" Direction="270" Opacity="0.16" Color="#0F172A" />
+                                </Border.Effect>
+                            </Border>
+                            <Border Width="340"
+                                    CornerRadius="12"
+                                    Background="#FFFFFF"
+                                    BorderBrush="#E2E8F0"
+                                    BorderThickness="1"
+                                    Padding="16,14">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock x:Name="UpdatePopupTitleText"
+                                                   Text="v1.6.0 更新日志"
+                                                   FontSize="14.5"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="#0F172A" />
+                                        <Border x:Name="UpdatePopupSourceBadge"
+                                                Visibility="Collapsed"
+                                                Background="#DCFCE7"
+                                                CornerRadius="8"
+                                                Padding="6,1"
+                                                Margin="8,0,0,0"
+                                                VerticalAlignment="Center">
+                                            <TextBlock Text="国内镜像站" FontSize="10.5" FontWeight="SemiBold" Foreground="#15803D" />
+                                        </Border>
+                                    </StackPanel>
+                                    <TextBlock x:Name="UpdatePopupDateText"
+                                               Text=""
+                                               FontSize="11.5"
+                                               Foreground="#64748B"
+                                               Margin="0,3,0,0" />
+                                    <Border Height="1" Background="#E5EAF2" Margin="0,10,0,10" />
+                                    <TextBlock x:Name="UpdatePopupHeadingText"
+                                               Text="更新内容"
+                                               FontSize="12.5"
+                                               FontWeight="SemiBold"
+                                               Foreground="#1E293B"
+                                               Margin="0,0,0,6" />
+                                    <ScrollViewer MaxHeight="200" VerticalScrollBarVisibility="Auto">
+                                        <StackPanel x:Name="UpdatePopupItemsPanel" />
+                                    </ScrollViewer>
+                                    <Grid Margin="0,10,0,0">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="UpdatePopupCurrentText"
+                                                   Grid.Column="0"
+                                                   FontSize="11"
+                                                   Foreground="#94A3B8"
+                                                   VerticalAlignment="Center" />
+                                        <Button Grid.Column="1"
+                                                Content="下载更新…"
+                                                FontSize="11.5"
+                                                FontWeight="SemiBold"
+                                                Foreground="#2563EB"
+                                                Background="Transparent"
+                                                BorderThickness="0"
+                                                Cursor="Hand"
+                                                Padding="4,2"
+                                                Click="OnTitleUpdateBadgeClick" />
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+                    </Popup>
                     <TextBlock x:Name="TitleBarDocText"
                                Text=""
                                FontSize="12"

@@ -28,9 +28,51 @@ public sealed record UpdateCheckResult(
     bool IsPortableMode,
     IReadOnlyList<ReleaseAssetInfo>? AllAssets = null,
     UpdateReleaseSource Source = UpdateReleaseSource.GitHub,
-    string? TagName = null);
+    string? TagName = null,
+    DateTimeOffset? PublishedAt = null);
 
 public sealed record DownloadAssetResult(string FilePath, UpdateReleaseSource Source);
+
+public sealed record UpdatePreferences(
+    bool AutoCheckOnLaunch = true,
+    bool AutoDownloadAndInstall = false,
+    string? SkippedVersion = null);
+
+/// <summary>持久化 Windows 更新偏好（自动检查、自动下载安装、跳过版本号），存放于 %LOCALAPPDATA%\GerbeePDF\update-prefs.json。</summary>
+public static class UpdatePreferencesStore
+{
+    private static string DefaultPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "GerbeePDF",
+        "update-prefs.json");
+
+    public static UpdatePreferences Load(string? path = null)
+    {
+        var file = string.IsNullOrWhiteSpace(path) ? DefaultPath : path;
+        try
+        {
+            if (!File.Exists(file)) return new UpdatePreferences();
+            var json = File.ReadAllText(file, Encoding.UTF8);
+            var parsed = JsonSerializer.Deserialize<UpdatePreferences>(json);
+            return parsed ?? new UpdatePreferences();
+        }
+        catch
+        {
+            return new UpdatePreferences();
+        }
+    }
+
+    public static void Save(UpdatePreferences prefs, string? path = null)
+    {
+        var file = string.IsNullOrWhiteSpace(path) ? DefaultPath : path;
+        var dir = Path.GetDirectoryName(file);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        var tmp = file + $".tmp-{Guid.NewGuid():N}";
+        var json = JsonSerializer.Serialize(prefs, new JsonSerializerOptions { WriteIndented = true });
+        File.WriteAllText(tmp, json, new UTF8Encoding(false));
+        File.Move(tmp, file, overwrite: true);
+    }
+}
 
 /// <summary>
 /// GitHub Releases 更新检查、下载校验与自动覆盖更新器（Issue #27 + 白名单镜像自动回退）：
@@ -215,6 +257,12 @@ public static class UpdateCheckerService
         var root = json.RootElement;
         var tag = root.TryGetProperty("tag_name", out var t) ? t.GetString() ?? "" : "";
         var body = root.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
+        DateTimeOffset? publishedAt = null;
+        if (root.TryGetProperty("published_at", out var pubProp) && pubProp.ValueKind == JsonValueKind.String
+            && DateTimeOffset.TryParse(pubProp.GetString(), out var parsedDate))
+        {
+            publishedAt = parsedDate;
+        }
         var defaultPage = source == UpdateReleaseSource.Mirror ? GerbeeAppInfo.MirrorPageUrl : GerbeeAppInfo.ReleasesUrl;
         var rawHtmlUrl = root.TryGetProperty("html_url", out var h) ? h.GetString() : null;
         var htmlUrl = IsAllowedUpdateUrl(rawHtmlUrl, mirrorBaseUrl) ? rawHtmlUrl!.Trim() : defaultPage;
@@ -257,7 +305,90 @@ public static class UpdateCheckerService
         var isPortable = GerbeeAppInfo.IsPortableMode();
         var preferred = UpdateAssetSelector.SelectPreferredWindowsAsset(assets, isPortable);
 
-        return new UpdateCheckResult(hasUpdate, current, latest, body, htmlUrl, preferred, isPortable, assets, source, tag);
+        return new UpdateCheckResult(hasUpdate, current, latest, body, htmlUrl, preferred, isPortable, assets, source, tag, publishedAt);
+    }
+
+    /// <summary>判断是否需要弹出更新提醒（后台自动检查会尊重「跳过此版本」，手动检查始终弹出）。</summary>
+    public static bool ShouldAutoPrompt(UpdateCheckResult result, UpdatePreferences prefs, bool userInitiated)
+    {
+        if (!result.HasUpdate) return false;
+        if (userInitiated) return true;
+        var latestNorm = UpdateAssetSelector.NormalizeVersion(result.LatestVersion);
+        var skippedNorm = UpdateAssetSelector.NormalizeVersion(prefs.SkippedVersion ?? "");
+        return string.IsNullOrEmpty(skippedNorm) || !string.Equals(latestNorm, skippedNorm, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>将发布日期格式化为中文日期（如「2026年12月31日」）。</summary>
+    public static string? FormatReleaseDate(DateTimeOffset? publishedAt)
+    {
+        if (publishedAt is null) return null;
+        var local = publishedAt.Value.ToLocalTime();
+        return $"{local.Year}年{local.Month}月{local.Day}日";
+    }
+
+    /// <summary>从 Release Markdown 中提取面向中文用户的精简标题与要点列表。</summary>
+    public static (string Heading, IReadOnlyList<string> Items) ParseChangelogSummary(string? rawNotes)
+    {
+        var normalized = (rawNotes ?? "").Replace("\r\n", "\n").Trim();
+        if (normalized.Length == 0)
+        {
+            return ("更新内容", ["性能优化与问题修复"]);
+        }
+
+        var section = normalized;
+        var zhIdx = normalized.IndexOf("### 中文", StringComparison.Ordinal);
+        if (zhIdx >= 0)
+        {
+            var afterZh = normalized[zhIdx..];
+            var enIdx = afterZh.IndexOf("\n### English", StringComparison.Ordinal);
+            section = enIdx >= 0 ? afterZh[..enIdx] : afterZh;
+        }
+
+        var heading = "更新内容";
+        var items = new List<string>();
+        foreach (var rawLine in section.Split('\n'))
+        {
+            var trimmed = rawLine.Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith("## ", StringComparison.Ordinal)) continue;
+            if (trimmed.StartsWith("### ", StringComparison.Ordinal))
+            {
+                var title = trimmed[4..].Trim();
+                if (title.StartsWith("中文", StringComparison.Ordinal))
+                {
+                    var dot = title.IndexOf('·');
+                    if (dot >= 0 && dot + 1 < title.Length)
+                    {
+                        var sub = title[(dot + 1)..].Replace("）", "").Trim();
+                        if (sub.Length > 0) heading = sub;
+                    }
+                }
+                else if (title.Length > 0)
+                {
+                    heading = title;
+                }
+                continue;
+            }
+            if (trimmed.StartsWith("- ", StringComparison.Ordinal) || trimmed.StartsWith("* ", StringComparison.Ordinal))
+            {
+                var item = trimmed[2..].Trim().Replace("**", "").Replace("`", "");
+                if (item.Length > 0) items.Add(item);
+            }
+        }
+
+        if (items.Count == 0)
+        {
+            foreach (var rawLine in section.Split('\n'))
+            {
+                var plain = rawLine.Trim().Replace("**", "").Replace("`", "");
+                if (plain.Length > 0 && !plain.StartsWith('#'))
+                {
+                    items.Add(plain);
+                    if (items.Count >= 6) break;
+                }
+            }
+        }
+
+        return (heading, items.Count > 0 ? items : ["性能优化与问题修复"]);
     }
 
     public static string? ParseExpectedSha256(string sumsText, string assetName)

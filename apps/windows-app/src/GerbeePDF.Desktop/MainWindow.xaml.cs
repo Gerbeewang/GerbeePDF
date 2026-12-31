@@ -1190,6 +1190,8 @@ public partial class MainWindow : FluentWindow
         _displayedTab = null;
         Workspace.Tabs.Clear();
         Workspace.ActiveTab = null;
+        SharedAvailableUpdateChanged -= OnSharedAvailableUpdateChanged;
+        _updatePopupHideTimer?.Stop();
         WorkspaceWindowRegistry.Shared.Unregister(this);
     }
 
@@ -5845,11 +5847,187 @@ public partial class MainWindow : FluentWindow
         Top = wa.Top + Math.Max(0, (wa.Height - Height) / 2);
     }
 
+    // MARK: - 自动更新检查、顶栏绿标与悬停更新日志浮层（与 macOS 1:1 对齐）
+
+    private static UpdateCheckResult? _sharedAvailableUpdate;
+    private static event Action? SharedAvailableUpdateChanged;
+    private static bool _autoUpdateStarted;
+    private static DispatcherTimer? _periodicUpdateTimer;
+    private DispatcherTimer? _updatePopupHideTimer;
+    private bool _isHoveringUpdateBadge;
+    private bool _isHoveringUpdatePopup;
+
+    internal static void SetSharedAvailableUpdate(UpdateCheckResult? update)
+    {
+        _sharedAvailableUpdate = update;
+        SharedAvailableUpdateChanged?.Invoke();
+    }
+
+    private void OnSharedAvailableUpdateChanged()
+    {
+        Dispatcher.BeginInvoke(RefreshUpdateBadgeUi);
+    }
+
+    private void RefreshUpdateBadgeUi()
+    {
+        if (BtnTitleUpdateBadge is null) return;
+        var upd = _sharedAvailableUpdate;
+        if (upd is null || !upd.HasUpdate)
+        {
+            BtnTitleUpdateBadge.Visibility = Visibility.Collapsed;
+            UpdateChangelogPopup.IsOpen = false;
+            return;
+        }
+
+        BtnTitleUpdateBadge.Visibility = Visibility.Visible;
+        UpdatePopupTitleText.Text = $"v{upd.LatestVersion} 更新日志";
+        UpdatePopupSourceBadge.Visibility = upd.Source == UpdateReleaseSource.Mirror ? Visibility.Visible : Visibility.Collapsed;
+        var dateText = UpdateCheckerService.FormatReleaseDate(upd.PublishedAt);
+        UpdatePopupDateText.Text = dateText ?? "";
+        UpdatePopupDateText.Visibility = string.IsNullOrEmpty(dateText) ? Visibility.Collapsed : Visibility.Visible;
+        var (heading, items) = UpdateCheckerService.ParseChangelogSummary(upd.ReleaseNotes);
+        UpdatePopupHeadingText.Text = heading;
+        UpdatePopupItemsPanel.Children.Clear();
+        foreach (var line in items.Take(8))
+        {
+            var row = new Grid { Margin = new Thickness(0, 0, 0, 5) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.Children.Add(new TextBlock
+            {
+                Text = "• ",
+                FontSize = 12.5,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B))
+            });
+            var text = new TextBlock
+            {
+                Text = line,
+                FontSize = 12.5,
+                Foreground = new SolidColorBrush(Color.FromRgb(0x1E, 0x29, 0x3B)),
+                TextWrapping = TextWrapping.Wrap
+            };
+            Grid.SetColumn(text, 1);
+            row.Children.Add(text);
+            UpdatePopupItemsPanel.Children.Add(row);
+        }
+        UpdatePopupCurrentText.Text = $"当前版本 v{GerbeeAppInfo.Version}";
+    }
+
+    private void StartAutomaticUpdateChecksOnce()
+    {
+        if (_autoUpdateStarted) return;
+        _autoUpdateStarted = true;
+
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(2500);
+            await RunSilentAutoUpdateCheckAsync();
+        });
+
+        _periodicUpdateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(12) };
+        _periodicUpdateTimer.Tick += async (_, _) => await RunSilentAutoUpdateCheckAsync();
+        _periodicUpdateTimer.Start();
+    }
+
+    private static async Task RunSilentAutoUpdateCheckAsync()
+    {
+        try
+        {
+            var prefs = UpdatePreferencesStore.Load();
+            if (!prefs.AutoCheckOnLaunch) return;
+
+            var result = await UpdateCheckerService.CheckForUpdateAsync();
+            if (!UpdateCheckerService.ShouldAutoPrompt(result, prefs, userInitiated: false))
+            {
+                return;
+            }
+
+            var app = Application.Current;
+            if (app is null) return;
+            await app.Dispatcher.InvokeAsync(() =>
+            {
+                SetSharedAvailableUpdate(result);
+                var hostWindow = WorkspaceWindowRegistry.Shared.LastActive ?? app.MainWindow;
+                if (hostWindow is null || !hostWindow.IsLoaded) return;
+                var autoStart = prefs.AutoDownloadAndInstall && result.RecommendedAsset is not null;
+                SettingsAndAboutDialogs.ShowUpdateNotesDialog(
+                    hostWindow,
+                    result,
+                    autoStartDownload: autoStart,
+                    onSkipped: () => SetSharedAvailableUpdate(null));
+            });
+        }
+        catch
+        {
+            // 后台静默检测遇网络异常不打扰用户
+        }
+    }
+
+    private void EnsureUpdatePopupHideTimer()
+    {
+        if (_updatePopupHideTimer is not null) return;
+        _updatePopupHideTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
+        _updatePopupHideTimer.Tick += (_, _) =>
+        {
+            _updatePopupHideTimer.Stop();
+            if (!_isHoveringUpdateBadge && !_isHoveringUpdatePopup)
+            {
+                UpdateChangelogPopup.IsOpen = false;
+            }
+        };
+    }
+
+    private void OnUpdateBadgeMouseEnter(object sender, MouseEventArgs e)
+    {
+        if (_sharedAvailableUpdate is null) return;
+        _isHoveringUpdateBadge = true;
+        _updatePopupHideTimer?.Stop();
+        UpdateChangelogPopup.IsOpen = true;
+    }
+
+    private void OnUpdateBadgeMouseLeave(object sender, MouseEventArgs e)
+    {
+        _isHoveringUpdateBadge = false;
+        EnsureUpdatePopupHideTimer();
+        _updatePopupHideTimer?.Stop();
+        _updatePopupHideTimer?.Start();
+    }
+
+    private void OnUpdatePopupMouseEnter(object sender, MouseEventArgs e)
+    {
+        _isHoveringUpdatePopup = true;
+        _updatePopupHideTimer?.Stop();
+    }
+
+    private void OnUpdatePopupMouseLeave(object sender, MouseEventArgs e)
+    {
+        _isHoveringUpdatePopup = false;
+        EnsureUpdatePopupHideTimer();
+        _updatePopupHideTimer?.Stop();
+        _updatePopupHideTimer?.Start();
+    }
+
+    private void OnTitleUpdateBadgeClick(object sender, RoutedEventArgs e)
+    {
+        UpdateChangelogPopup.IsOpen = false;
+        var upd = _sharedAvailableUpdate;
+        if (upd is null) return;
+        SettingsAndAboutDialogs.ShowUpdateNotesDialog(
+            this,
+            upd,
+            autoStartDownload: false,
+            onSkipped: () => SetSharedAvailableUpdate(null));
+    }
+
     private void OnWindowLoaded(object sender, RoutedEventArgs e)
     {
         EnsureToolbarItemWidths(force: true);
         UpdateResponsiveLayout();
         UpdateModeSlider(animate: false);
+        SharedAvailableUpdateChanged -= OnSharedAvailableUpdateChanged;
+        SharedAvailableUpdateChanged += OnSharedAvailableUpdateChanged;
+        RefreshUpdateBadgeUi();
+        StartAutomaticUpdateChecksOnce();
     }
 
     private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e) => UpdateResponsiveLayout();

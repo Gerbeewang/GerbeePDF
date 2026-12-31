@@ -2,6 +2,30 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.6.0 — 2026-12-31
+
+### 中文（`[双端]` · 启动自动更新提醒弹窗、顶栏绿色更新圆标与悬停更新日志）
+- **老版本启动自动检测与弹窗提醒（macOS + Windows 双端齐平）**：
+  - 应用启动 2.5 秒后自动静默检查新版本（优先 GitHub Releases，10 秒超时或失败自动切官方国内镜像站），并每 12 小时在后台轻量化巡检；已是最新或离线时完全静默不打扰；
+  - 检测到更新正式版且未被跳过时，自动弹出全新卡片式「发现新版本 vX.Y.Z」弹窗，展示品牌图标、版本号、中文发布日期（如 `2026年12月31日`）、来源标记与精简可展开中文更新日志，底部提供 **「跳过此版本 / 稍后 / 下载更新」** 三态按钮。
+- **「以后自动下载并安装更新」一键省心开关（双端）**：
+  - 弹窗与「设置 → 更新」均提供「启动时自动检查新版本并弹窗提醒」与「以后自动下载并安装更新」开关（持久化保存）；勾选自动下载后，后续检测到新版将自动拉取安装包、强校验 SHA-256（macOS 同步验签名）并覆盖更新重启。
+- **顶栏绿色圆形更新提醒图标 + 悬停更新日志浮层（双端）**：
+  - 当有可用更新（含点击「稍后」暂缓后）时，窗口顶部左上角常驻**绿色圆形下载图标**（macOS 位于主工具栏左上角导航组，下载时带进度环；Windows 位于标题栏版本胶囊旁）；
+  - 鼠标悬停在绿色图标上自动弹出「vX.Y.Z 更新日志」浮层卡片展示中文核心要点，点击图标随时重新打开更新弹窗；选择「跳过此版本」后自动隐藏该版本的绿标与自动弹窗。
+- **版本同步**：统一版本号升至 `1.6.0`（Build 26）。
+
+### English (`[Dual-Platform]` · Automatic Update Popup, Green Toolbar Update Badge & Hover Changelog)
+- **Automatic update check & popup on launch (macOS & Windows parity)**:
+  - Silently checks for updates 2.5s after startup (GitHub Releases with automatic 10s fallback to the official domestic mirror) and every 12 hours while running; stays completely silent when up-to-date or offline;
+  - Automatically displays a modern card-style "New Version vX.Y.Z Available" dialog showing app icon, release date, source badge, concise expandable Chinese changelog, and **Skip This Version / Later / Download Update** actions.
+- **"Automatically download and install future updates" option (both platforms)**:
+  - Added persisted toggles in both the update dialog and Settings → Updates for startup auto-check and automatic download/install (with full SHA-256 and signature verification before replacing and restarting).
+- **Top-left green circular update badge + hover changelog popover (both platforms)**:
+  - Keeps a green circular download badge visible in the top-left bar whenever an update is available (including after clicking "Later");
+  - Hovering the green badge displays a compact changelog popover card, and clicking re-opens the update dialog; choosing "Skip This Version" hides both the badge and future auto-popups for that release.
+- **Version alignment**: bumped unified version to `1.6.0` (Build 26).
+
 ## v1.5.3 — 2026-12-31
 
 ### 中文（`[双端]` · 修复 Word / Excel 拖入转 PDF 中文乱码与豆腐块问题）

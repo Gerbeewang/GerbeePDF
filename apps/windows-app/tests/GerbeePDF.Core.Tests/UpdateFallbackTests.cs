@@ -252,4 +252,46 @@ public sealed class UpdateFallbackTests : IDisposable
         Assert.False(UpdateCheckerService.IsAllowedUpdateUrl("file:///C:/Windows/calc.exe"));
         Assert.False(UpdateCheckerService.IsAllowedUpdateUrl("ms-msdt:/id PCWDiagnostic"));
     }
+
+    [Fact]
+    public void UpdatePreferencesAndChangelogSummary_RespectSkipAndParseChineseNotes()
+    {
+        var prefPath = Path.Combine(_dir, "update-prefs.json");
+        var def = UpdatePreferencesStore.Load(prefPath);
+        Assert.True(def.AutoCheckOnLaunch);
+        Assert.False(def.AutoDownloadAndInstall);
+        Assert.Null(def.SkippedVersion);
+
+        var saved = new UpdatePreferences(AutoCheckOnLaunch: true, AutoDownloadAndInstall: true, SkippedVersion: "1.6.0");
+        UpdatePreferencesStore.Save(saved, prefPath);
+        var loaded = UpdatePreferencesStore.Load(prefPath);
+        Assert.True(loaded.AutoDownloadAndInstall);
+        Assert.Equal("1.6.0", loaded.SkippedVersion);
+
+        var check = new UpdateCheckResult(
+            HasUpdate: true,
+            CurrentVersion: "1.5.3",
+            LatestVersion: "1.6.0",
+            ReleaseNotes: "## v1.6.0 — 2026-12-31\n\n### 中文（`[双端]` · 自动更新提醒）\n- **启动自动弹窗**：检测新版本后自动提醒\n- **顶栏绿色圆标**：悬停展示更新日志\n\n### English\n- Auto update popup",
+            ReleasePageUrl: "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v1.6.0",
+            RecommendedAsset: null,
+            IsPortableMode: false,
+            PublishedAt: new DateTimeOffset(2026, 12, 31, 4, 0, 0, TimeSpan.Zero));
+
+        // 后台自动检查尊重「跳过此版本」，手动检查仍弹出
+        Assert.False(UpdateCheckerService.ShouldAutoPrompt(check, loaded, userInitiated: false));
+        Assert.True(UpdateCheckerService.ShouldAutoPrompt(check, loaded, userInitiated: true));
+        Assert.True(UpdateCheckerService.ShouldAutoPrompt(check, new UpdatePreferences(), userInitiated: false));
+
+        var dateStr = UpdateCheckerService.FormatReleaseDate(check.PublishedAt);
+        Assert.NotNull(dateStr);
+        Assert.Contains("2026年12月31日", dateStr);
+
+        var (heading, items) = UpdateCheckerService.ParseChangelogSummary(check.ReleaseNotes);
+        Assert.Equal("自动更新提醒", heading);
+        Assert.Equal(2, items.Count);
+        Assert.Contains("启动自动弹窗", items[0]);
+        Assert.DoesNotContain("**", items[0]);
+        Assert.DoesNotContain("Auto update popup", string.Join("\n", items));
+    }
 }

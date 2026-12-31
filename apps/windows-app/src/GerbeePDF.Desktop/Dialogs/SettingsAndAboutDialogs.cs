@@ -846,7 +846,8 @@ internal static class SettingsAndAboutDialogs
                     updStatus.Text = $"发现新版本 v{lastCheck.LatestVersion}{sourceTag}！（推荐资产：{assetText}）";
                     updNotes.Text = string.IsNullOrWhiteSpace(lastCheck.ReleaseNotes) ? "(无更新说明)" : lastCheck.ReleaseNotes;
                     downloadBtn.IsEnabled = true;
-                    ShowUpdateNotesDialog(win, lastCheck);
+                    MainWindow.SetSharedAvailableUpdate(lastCheck);
+                    ShowUpdateNotesDialog(win, lastCheck, onSkipped: () => MainWindow.SetSharedAvailableUpdate(null));
                 }
                 else
                 {
@@ -860,10 +861,50 @@ internal static class SettingsAndAboutDialogs
             }
         }, WinIcons.Refresh);
 
+        var autoCheckBox = new CheckBox
+        {
+            Content = "启动时自动检查新版本并弹窗提醒",
+            IsChecked = UpdatePreferencesStore.Load().AutoCheckOnLaunch,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            FontSize = 12.5,
+            Margin = new Thickness(0, 0, 0, 6)
+        };
+        autoCheckBox.Checked += (_, _) =>
+        {
+            var p = UpdatePreferencesStore.Load();
+            UpdatePreferencesStore.Save(p with { AutoCheckOnLaunch = true });
+        };
+        autoCheckBox.Unchecked += (_, _) =>
+        {
+            var p = UpdatePreferencesStore.Load();
+            UpdatePreferencesStore.Save(p with { AutoCheckOnLaunch = false });
+        };
+
+        var autoDownloadBox = new CheckBox
+        {
+            Content = "以后自动下载并安装更新",
+            IsChecked = UpdatePreferencesStore.Load().AutoDownloadAndInstall,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            FontSize = 12.5,
+            Margin = new Thickness(0, 0, 0, 12)
+        };
+        autoDownloadBox.Checked += (_, _) =>
+        {
+            var p = UpdatePreferencesStore.Load();
+            UpdatePreferencesStore.Save(p with { AutoDownloadAndInstall = true });
+        };
+        autoDownloadBox.Unchecked += (_, _) =>
+        {
+            var p = UpdatePreferencesStore.Load();
+            UpdatePreferencesStore.Save(p with { AutoDownloadAndInstall = false });
+        };
+
         var updBtnRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 14, 0, 0) };
         updBtnRow.Children.Add(checkBtn);
         updBtnRow.Children.Add(downloadBtn);
 
+        updStack.Children.Add(autoCheckBox);
+        updStack.Children.Add(autoDownloadBox);
         updStack.Children.Add(updStatus);
         updStack.Children.Add(updNotes);
         updStack.Children.Add(progress);
@@ -1369,41 +1410,253 @@ v1.3.2 — v0.1.0
         MoreAndEnhancementDialogs.ShowTextOutputDialog(owner, "更新日志", $"当前版本 v{GerbeeAppInfo.Version}", text);
     }
 
-    /// <summary>Issue #27：发现新版本时弹出更新说明窗，由用户决定是否立即下载并自动覆盖更新。</summary>
-    public static void ShowUpdateNotesDialog(Window owner, UpdateCheckResult check)
+    /// <summary>现代简洁卡片式更新提醒窗（对齐 macOS 体验）：展示版本号、发布日期、可展开更新日志、
+    /// 「以后自动下载并安装更新」勾选框，以及「跳过此版本 / 稍后 / 下载更新」三态按钮。</summary>
+    public static void ShowUpdateNotesDialog(
+        Window owner,
+        UpdateCheckResult check,
+        bool autoStartDownload = false,
+        Action? onSkipped = null)
     {
-        var win = DialogHelpers.CreateDialog(owner, $"发现新版本 v{check.LatestVersion}", 560, 440, resizable: true);
-        var assetText = check.RecommendedAsset is not null
-            ? $"{check.RecommendedAsset.Name}（{ByteSizeFormatter.Format(check.RecommendedAsset.Size)}）"
-            : "无匹配安装包，请前往 Releases 页面下载";
-        var status = new TextBlock
+        var win = DialogHelpers.CreateDialog(owner, $"发现新版本 v{check.LatestVersion}", 490, 410, resizable: false);
+        win.SizeToContent = SizeToContent.Height;
+        win.MinHeight = 320;
+        win.MaxHeight = 620;
+        win.Background = WinUiTokens.SurfaceBrush;
+
+        var prefs = UpdatePreferencesStore.Load();
+        var (summaryHeading, summaryItems) = UpdateCheckerService.ParseChangelogSummary(check.ReleaseNotes);
+        var dateText = UpdateCheckerService.FormatReleaseDate(check.PublishedAt);
+        var sizeText = check.RecommendedAsset is { Size: > 0 } a ? ByteSizeFormatter.Format(a.Size) : null;
+
+        var root = new StackPanel { Margin = new Thickness(24, 22, 24, 20) };
+
+        // 顶部：品牌图标 + 发现新版本 vX.Y.Z + 镜像标签 + 发布日期
+        var headerRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 16) };
+        var iconImg = new Image
         {
-            Text = $"当前版本 v{check.CurrentVersion} → 最新版本 v{check.LatestVersion} · {assetText}",
-            FontWeight = FontWeights.SemiBold,
-            Foreground = WinUiTokens.TextPrimaryBrush,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 8)
+            Source = AppBrandIcons.GetBrandPng(),
+            Width = 44,
+            Height = 44,
+            Margin = new Thickness(0, 0, 14, 0),
+            VerticalAlignment = VerticalAlignment.Center
         };
-        var notes = new TextBox
+        RenderOptions.SetBitmapScalingMode(iconImg, BitmapScalingMode.HighQuality);
+        headerRow.Children.Add(iconImg);
+
+        var titleCol = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        var titleLine = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        titleLine.Children.Add(new TextBlock
+        {
+            Text = $"发现新版本 v{check.LatestVersion}",
+            FontSize = 17,
+            FontWeight = FontWeights.Bold,
+            Foreground = WinUiTokens.TextPrimaryBrush
+        });
+        if (check.Source == UpdateReleaseSource.Mirror)
+        {
+            titleLine.Children.Add(new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(0xDC, 0xFC, 0xE7)),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(7, 1, 7, 1),
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new TextBlock
+                {
+                    Text = "国内镜像站",
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = new SolidColorBrush(Color.FromRgb(0x15, 0x80, 0x3D))
+                }
+            });
+        }
+        titleCol.Children.Add(titleLine);
+
+        var metaParts = new List<string>();
+        if (!string.IsNullOrEmpty(dateText)) metaParts.Add($"📅 {dateText}");
+        metaParts.Add($"当前 v{check.CurrentVersion}");
+        if (!string.IsNullOrEmpty(sizeText)) metaParts.Add(sizeText);
+        titleCol.Children.Add(new TextBlock
+        {
+            Text = string.Join("  ·  ", metaParts),
+            FontSize = 12,
+            Foreground = WinUiTokens.TextSecondaryBrush,
+            Margin = new Thickness(0, 4, 0, 0)
+        });
+        headerRow.Children.Add(titleCol);
+        root.Children.Add(headerRow);
+
+        // 精简可展开更新日志卡片
+        var showingFull = false;
+        var notesHeaderGrid = new Grid { Margin = new Thickness(0, 0, 0, 6) };
+        notesHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        notesHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        notesHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        notesHeaderGrid.Children.Add(new TextBlock
+        {
+            Text = summaryHeading,
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = WinUiTokens.TextSecondaryBrush,
+            VerticalAlignment = VerticalAlignment.Center
+        });
+
+        var toggleNotesBtn = new Button
+        {
+            Content = "查看详情",
+            FontSize = 11.5,
+            Foreground = WinUiTokens.BrandBlueBrush,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Cursor = Cursors.Hand,
+            Padding = new Thickness(4, 1, 4, 1)
+        };
+        Grid.SetColumn(toggleNotesBtn, 1);
+        notesHeaderGrid.Children.Add(toggleNotesBtn);
+
+        var openReleaseBtn = new Button
+        {
+            Content = "Release 页面",
+            FontSize = 11.5,
+            Foreground = WinUiTokens.TextSecondaryBrush,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Cursor = Cursors.Hand,
+            Padding = new Thickness(8, 1, 0, 1)
+        };
+        openReleaseBtn.Click += (_, _) =>
+            Process.Start(new ProcessStartInfo(check.ReleasePageUrl) { UseShellExecute = true });
+        Grid.SetColumn(openReleaseBtn, 2);
+        notesHeaderGrid.Children.Add(openReleaseBtn);
+
+        var bulletPanel = new StackPanel();
+        foreach (var item in summaryItems.Take(4))
+        {
+            var row = new Grid { Margin = new Thickness(0, 0, 0, 4) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var dot = new TextBlock { Text = "• ", Foreground = WinUiTokens.TextSecondaryBrush, FontSize = 12.5 };
+            var txt = new TextBlock
+            {
+                Text = item,
+                Foreground = WinUiTokens.TextPrimaryBrush,
+                FontSize = 12.5,
+                TextWrapping = TextWrapping.Wrap
+            };
+            Grid.SetColumn(txt, 1);
+            row.Children.Add(dot);
+            row.Children.Add(txt);
+            bulletPanel.Children.Add(row);
+        }
+
+        var fullNotesBox = new TextBox
         {
             IsReadOnly = true,
-            Height = 200,
+            Height = 160,
             TextWrapping = TextWrapping.Wrap,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             Background = WinUiTokens.SurfaceBrush,
-            Text = string.IsNullOrWhiteSpace(check.ReleaseNotes) ? "(无更新说明)" : check.ReleaseNotes
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            BorderBrush = WinUiTokens.BorderSubtleBrush,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(8, 6, 8, 6),
+            FontSize = 12,
+            Text = string.IsNullOrWhiteSpace(check.ReleaseNotes) ? "(无更新说明)" : check.ReleaseNotes,
+            Visibility = Visibility.Collapsed
         };
-        var progress = new ProgressBar { Height = 6, Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed };
-        var body = new StackPanel();
-        body.Children.Add(status);
-        body.Children.Add(notes);
-        body.Children.Add(progress);
 
-        var openPage = DialogHelpers.MakeSecondaryButton("查看 Release 页面", (_, _) =>
-            Process.Start(new ProcessStartInfo(check.ReleasePageUrl) { UseShellExecute = true }));
-        var later = DialogHelpers.MakeSecondaryButton("稍后再说", (_, _) => win.Close());
+        var bulletScroll = new ScrollViewer
+        {
+            MaxHeight = 110,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = bulletPanel
+        };
+
+        toggleNotesBtn.Click += (_, _) =>
+        {
+            showingFull = !showingFull;
+            toggleNotesBtn.Content = showingFull ? "收起详情" : "查看详情";
+            bulletScroll.Visibility = showingFull ? Visibility.Collapsed : Visibility.Visible;
+            fullNotesBox.Visibility = showingFull ? Visibility.Visible : Visibility.Collapsed;
+        };
+
+        var notesCardContent = new StackPanel();
+        notesCardContent.Children.Add(notesHeaderGrid);
+        notesCardContent.Children.Add(bulletScroll);
+        notesCardContent.Children.Add(fullNotesBox);
+
+        root.Children.Add(new Border
+        {
+            Background = WinUiTokens.SurfaceSubtleBrush,
+            BorderBrush = WinUiTokens.BorderDefaultBrush,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(12, 10, 12, 10),
+            Margin = new Thickness(0, 0, 0, 14),
+            Child = notesCardContent
+        });
+
+        // 勾选框：以后自动下载并安装更新
+        var autoDlCheck = new CheckBox
+        {
+            Content = "以后自动下载并安装更新",
+            IsChecked = prefs.AutoDownloadAndInstall,
+            FontSize = 12.5,
+            Foreground = WinUiTokens.TextPrimaryBrush,
+            Margin = new Thickness(0, 0, 0, 14)
+        };
+        autoDlCheck.Checked += (_, _) =>
+        {
+            var cur = UpdatePreferencesStore.Load();
+            UpdatePreferencesStore.Save(cur with { AutoDownloadAndInstall = true });
+        };
+        autoDlCheck.Unchecked += (_, _) =>
+        {
+            var cur = UpdatePreferencesStore.Load();
+            UpdatePreferencesStore.Save(cur with { AutoDownloadAndInstall = false });
+        };
+        root.Children.Add(autoDlCheck);
+
+        // 下载进度区域（点击下载更新后显示）
+        var status = new TextBlock
+        {
+            Text = "",
+            FontSize = 12,
+            Foreground = WinUiTokens.TextSecondaryBrush,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 6),
+            Visibility = Visibility.Collapsed
+        };
+        var progress = new ProgressBar
+        {
+            Height = 6,
+            Margin = new Thickness(0, 0, 0, 12),
+            Visibility = Visibility.Collapsed
+        };
+        root.Children.Add(status);
+        root.Children.Add(progress);
+
+        // 底部操作行：左「跳过此版本」，右「稍后」+「下载更新」
+        var btnBar = new Grid();
+        btnBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        btnBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        btnBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        btnBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var skipBtn = DialogHelpers.MakeSecondaryButton("跳过此版本", (_, _) =>
+        {
+            var cur = UpdatePreferencesStore.Load();
+            UpdatePreferencesStore.Save(cur with { SkippedVersion = UpdateAssetSelector.NormalizeVersion(check.LatestVersion) });
+            onSkipped?.Invoke();
+            win.Close();
+        });
+        var laterBtn = DialogHelpers.MakeSecondaryButton("稍后", (_, _) => win.Close());
+        laterBtn.Margin = new Thickness(0, 0, 8, 0);
+
         Button? updateBtn = null;
-        updateBtn = DialogHelpers.MakePrimaryButton("立即下载并自动更新", async (_, _) =>
+        async Task StartDownloadAsync()
         {
             if (check.RecommendedAsset is null)
             {
@@ -1411,21 +1664,34 @@ v1.3.2 — v0.1.0
                 return;
             }
             if (updateBtn is not null) updateBtn.IsEnabled = false;
-            later.IsEnabled = false;
+            skipBtn.IsEnabled = false;
+            laterBtn.IsEnabled = false;
+            status.Visibility = Visibility.Visible;
             var ok = await RunWindowsUpdateFlowAsync(win, check, progress, status);
             if (!ok)
             {
                 if (updateBtn is not null) updateBtn.IsEnabled = true;
-                later.IsEnabled = true;
+                skipBtn.IsEnabled = true;
+                laterBtn.IsEnabled = true;
             }
-        });
+        }
+
+        updateBtn = DialogHelpers.MakePrimaryButton("下载更新", async (_, _) => await StartDownloadAsync());
         updateBtn.IsEnabled = check.RecommendedAsset is not null;
 
-        win.Content = DialogHelpers.CreatePinnedDialogLayout(
-            $"发现新版本 v{check.LatestVersion}",
-            check.IsPortableMode ? "下载校验完成后将自动解压覆盖当前便携版并重启（保留 .portable 与配置）。" : "下载校验完成后将静默运行安装程序自动覆盖并重启。",
-            body,
-            [openPage, later, updateBtn]);
+        Grid.SetColumn(skipBtn, 0);
+        Grid.SetColumn(laterBtn, 2);
+        Grid.SetColumn(updateBtn, 3);
+        btnBar.Children.Add(skipBtn);
+        btnBar.Children.Add(laterBtn);
+        btnBar.Children.Add(updateBtn);
+        root.Children.Add(btnBar);
+
+        win.Content = root;
+        if (autoStartDownload && check.RecommendedAsset is not null)
+        {
+            win.Loaded += async (_, _) => await StartDownloadAsync();
+        }
         win.ShowDialog();
     }
 
