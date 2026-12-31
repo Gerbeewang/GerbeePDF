@@ -90,12 +90,84 @@ final class UpdateChecker: ObservableObject {
     @Published var state: State = .idle
     /// 发现新版本后自动弹出更新说明弹窗（由用户决定是否下载）
     @Published var showUpdateSheet = false
+    /// 启动时自动静默检查更新（默认开启）
+    @Published var autoCheckOnLaunch: Bool {
+        didSet { UserDefaults.standard.set(autoCheckOnLaunch, forKey: Self.autoCheckOnLaunchKey) }
+    }
+    /// 勾选「以后自动下载并安装更新」后，后台检测到新版自动拉包校验并更新
+    @Published var autoDownloadAndInstall: Bool {
+        didSet { UserDefaults.standard.set(autoDownloadAndInstall, forKey: Self.autoDownloadAndInstallKey) }
+    }
 
     private static let skippedVersionKey = "GerbeePDF.update.skippedVersion"
+    private static let autoCheckOnLaunchKey = "GerbeePDF.update.autoCheckOnLaunch"
+    private static let autoDownloadAndInstallKey = "GerbeePDF.update.autoDownloadAndInstall"
+    private static let automaticCheckIntervalSeconds: UInt64 = 12 * 3600
 
     private var downloadWorkTask: Task<Void, Never>?
     private var activeDownloadTask: URLSessionDownloadTask?
     private var activeSession: URLSession?
+    private var autoCheckTask: Task<Void, Never>?
+    private var hasStartedAutomaticChecks = false
+
+    private init() {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: Self.autoCheckOnLaunchKey) == nil {
+            self.autoCheckOnLaunch = true
+        } else {
+            self.autoCheckOnLaunch = defaults.bool(forKey: Self.autoCheckOnLaunchKey)
+        }
+        self.autoDownloadAndInstall = defaults.bool(forKey: Self.autoDownloadAndInstallKey)
+    }
+
+    /// 当前有可用或进行中的更新时返回对应信息，用于顶栏绿色更新圆标与悬停日志浮层。
+    var availableUpdate: UpdateInfo? {
+        switch state {
+        case .available(let info),
+             .downloading(let info, _, _),
+             .installing(let info, _),
+             .downloaded(let info, _, _):
+            return info
+        default:
+            return nil
+        }
+    }
+
+    /// 下载进度（用于顶栏绿色圆标外圈进度环）。
+    var activeDownloadProgress: Double? {
+        if case .downloading(_, let progress, _) = state { return progress }
+        return nil
+    }
+
+    /// 供主窗口首次出现时启动一次后台自动检查（启动 2.5 秒后首检，之后每 12 小时静默巡检）。
+    func startAutomaticChecksIfNeeded() {
+        guard !hasStartedAutomaticChecks else { return }
+        // 单元测试进程中不发起真实网络自动检测
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return }
+        hasStartedAutomaticChecks = true
+        autoCheckTask?.cancel()
+        autoCheckTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            while !Task.isCancelled {
+                guard let self else { return }
+                if self.autoCheckOnLaunch {
+                    self.check(userInitiated: false)
+                }
+                try? await Task.sleep(nanoseconds: Self.automaticCheckIntervalSeconds * 1_000_000_000)
+            }
+        }
+    }
+
+    /// 弹出更新窗口并绑定到当前活跃窗口，避免多窗口重复弹出。
+    func presentUpdateSheet() {
+        AppEnvironment.shared.modalWindowID = WorkspaceCoordinator.shared.keyWindowModel.id
+        showUpdateSheet = true
+    }
+
+    /// 点击「稍后」：关闭弹窗但保留 `state = .available`，让顶栏左上角绿色更新圆标继续常驻提醒。
+    func deferUpdate() {
+        showUpdateSheet = false
+    }
 
     private struct ReleaseDTO: Decodable {
         struct AssetDTO: Decodable {
@@ -343,21 +415,109 @@ final class UpdateChecker: ObservableObject {
     private func fetchLatest(userInitiated: Bool) async {
         do {
             let info = try await Self.fetchLatestRelease()
-            let current = Self.normalize(GerbeePDFInfo.version)
-            if Self.compareVersions(info.version, current) > 0 {
-                let skipped = UserDefaults.standard.string(forKey: Self.skippedVersionKey)
-                state = .available(info)
-                if userInitiated || skipped != info.version {
-                    showUpdateSheet = true
-                }
-            } else {
-                state = .upToDate(current: GerbeePDFInfo.version, latest: info.version)
-                if userInitiated { showUpdateSheet = true }
-            }
+            applyFetchedRelease(info, currentVersion: GerbeePDFInfo.version, userInitiated: userInitiated)
         } catch {
-            state = .failed(message: error.localizedDescription, manualURL: GerbeePDFInfo.mirrorPageURL)
-            if userInitiated { showUpdateSheet = true }
+            if userInitiated {
+                state = .failed(message: error.localizedDescription, manualURL: GerbeePDFInfo.mirrorPageURL)
+                presentUpdateSheet()
+            } else {
+                // 后台静默检查遇离线/网络错误不打扰用户，也不残留报错状态
+                state = .idle
+            }
         }
+    }
+
+    /// 根据拉取到的最新版本信息决定状态迁移、自动弹窗或自动下载（抽离为可单测方法）。
+    func applyFetchedRelease(
+        _ info: UpdateInfo,
+        currentVersion: String = GerbeePDFInfo.version,
+        userInitiated: Bool,
+        skippedVersionOverride: String? = nil,
+        allowAutoStartDownload: Bool = true
+    ) {
+        let current = Self.normalize(currentVersion)
+        if Self.compareVersions(info.version, current) > 0 {
+            let skipped = skippedVersionOverride ?? UserDefaults.standard.string(forKey: Self.skippedVersionKey)
+            if !userInitiated && skipped == info.version {
+                state = .idle
+                showUpdateSheet = false
+                return
+            }
+            state = .available(info)
+            if !userInitiated && autoDownloadAndInstall && allowAutoStartDownload && Self.preferredAsset(from: info) != nil {
+                presentUpdateSheet()
+                download(info)
+            } else {
+                presentUpdateSheet()
+            }
+        } else {
+            state = .upToDate(current: currentVersion, latest: info.version)
+            if userInitiated { presentUpdateSheet() }
+        }
+    }
+
+    /// 格式化发布日期为中文日期（如「2026年12月31日」）。
+    nonisolated static func formattedReleaseDate(_ date: Date?) -> String? {
+        guard let date else { return nil }
+        let cal = Calendar(identifier: .gregorian)
+        let comps = cal.dateComponents([.year, .month, .day], from: date)
+        guard let y = comps.year, let m = comps.month, let d = comps.day else { return nil }
+        return "\(y)年\(m)月\(d)日"
+    }
+
+    /// 从 Release Markdown 文本中提取面向中文用户的精简更新摘要（供悬停更新日志浮层与弹窗展示）。
+    nonisolated static func parseChangelogSummary(_ rawNotes: String) -> (heading: String, items: [String]) {
+        let normalized = rawNotes.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return ("更新内容", ["性能优化与问题修复"]) }
+
+        // 若为双语日志，优先截取「### 中文」到「### English」之间的中文段
+        var section = normalized
+        if let zhRange = normalized.range(of: "### 中文") {
+            let afterZh = normalized[zhRange.lowerBound...]
+            if let enRange = afterZh.range(of: "\n### English") {
+                section = String(afterZh[..<enRange.lowerBound])
+            } else {
+                section = String(afterZh)
+            }
+        }
+
+        var heading = "更新内容"
+        var items: [String] = []
+        for rawLine in section.components(separatedBy: "\n") {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { continue }
+            if trimmed.hasPrefix("## ") { continue }
+            if trimmed.hasPrefix("### ") {
+                let title = trimmed.dropFirst(4).trimmingCharacters(in: .whitespaces)
+                if title.hasPrefix("中文") {
+                    if let dot = title.range(of: "·") {
+                        let sub = title[dot.upperBound...].replacingOccurrences(of: "）", with: "").trimmingCharacters(in: .whitespaces)
+                        if !sub.isEmpty { heading = sub }
+                    }
+                } else if !title.isEmpty {
+                    heading = title
+                }
+                continue
+            }
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                var body = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                // 清理常见 Markdown 粗体与行内反引号标记
+                body = body.replacingOccurrences(of: "**", with: "")
+                body = body.replacingOccurrences(of: "`", with: "")
+                if !body.isEmpty {
+                    items.append(body)
+                }
+            }
+        }
+
+        if items.isEmpty {
+            let plainLines = section
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "**", with: "") }
+                .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+            items = Array(plainLines.prefix(6))
+        }
+        return (heading, items.isEmpty ? ["性能优化与问题修复"] : items)
     }
 
     nonisolated static func normalize(_ v: String) -> String {

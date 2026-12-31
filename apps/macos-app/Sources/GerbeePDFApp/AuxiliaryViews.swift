@@ -125,32 +125,273 @@ struct AboutView: View {
     }
 }
 
-/// 检查更新弹窗（Issue #27）：先展示更新说明让用户决定是否下载，下载后自动校验并覆盖更新重启。
+/// 顶栏绿色圆标更新提醒按钮：发现新版本且未跳过时常驻顶栏左上角，悬停弹出更新日志浮层，点击打开更新弹窗。
+struct UpdateToolbarBadgeButton: View {
+    @EnvironmentObject var updater: UpdateChecker
+    @State private var showHoverPopover = false
+    @State private var isHoveringButton = false
+    @State private var isHoveringPopover = false
+    @State private var dismissWorkItem: DispatchWorkItem?
+
+    var body: some View {
+        if let info = updater.availableUpdate {
+            Button {
+                showHoverPopover = false
+                updater.presentUpdateSheet()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(Color(red: 0.20, green: 0.78, blue: 0.45))
+                        .frame(width: 24, height: 24)
+                    if let progress = updater.activeDownloadProgress {
+                        Circle()
+                            .trim(from: 0, to: max(0.05, min(1.0, progress)))
+                            .stroke(Color.white.opacity(0.95), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                            .frame(width: 22, height: 22)
+                    }
+                    Image(systemName: "arrow.down.to.line")
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(Color.black.opacity(0.82))
+                }
+                .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("发现新版本 v\(info.version) — 点击查看并下载更新")
+            .onHover { hovering in
+                isHoveringButton = hovering
+                updatePopoverVisibility()
+            }
+            .popover(isPresented: $showHoverPopover, arrowEdge: .bottom) {
+                UpdateChangelogHoverCard(info: info) {
+                    showHoverPopover = false
+                    updater.presentUpdateSheet()
+                }
+                .onHover { hovering in
+                    isHoveringPopover = hovering
+                    updatePopoverVisibility()
+                }
+            }
+        }
+    }
+
+    private func updatePopoverVisibility() {
+        dismissWorkItem?.cancel()
+        if isHoveringButton || isHoveringPopover {
+            if !showHoverPopover { showHoverPopover = true }
+        } else {
+            let item = DispatchWorkItem {
+                if !isHoveringButton && !isHoveringPopover {
+                    showHoverPopover = false
+                }
+            }
+            dismissWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: item)
+        }
+    }
+}
+
+/// 悬停在顶栏绿色更新圆标上弹出的精简更新日志卡片。
+struct UpdateChangelogHoverCard: View {
+    let info: UpdateChecker.UpdateInfo
+    let onOpenModal: () -> Void
+
+    var body: some View {
+        let summary = UpdateChecker.parseChangelogSummary(info.notes)
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text("v\(info.version) 更新日志")
+                        .font(.system(size: 15, weight: .semibold))
+                    if info.source == .mirror {
+                        Text("国内镜像站")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.green.opacity(0.16), in: Capsule())
+                            .foregroundStyle(.green)
+                    }
+                }
+                if let dateText = UpdateChecker.formattedReleaseDate(info.publishedAt) {
+                    Text(dateText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(summary.heading)
+                        .font(.system(size: 13, weight: .semibold))
+                    ForEach(Array(summary.items.prefix(8).enumerated()), id: \.offset) { _, line in
+                        HStack(alignment: .top, spacing: 7) {
+                            Text("•")
+                                .foregroundStyle(.secondary)
+                            Text(line)
+                                .font(.callout)
+                                .foregroundStyle(.primary.opacity(0.9))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 210)
+
+            HStack {
+                Text("当前版本 v\(GerbeePDFInfo.version)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Button("下载更新…", action: onOpenModal)
+                    .buttonStyle(.link)
+                    .font(.caption.weight(.medium))
+            }
+        }
+        .padding(16)
+        .frame(width: 340)
+    }
+}
+
+/// 检查更新弹窗（现代简洁卡片式）：支持展示版本号与发布日期、展开更新日志、勾选「以后自动下载并安装更新」，
+/// 以及「跳过此版本 / 稍后 / 下载更新」三态操作；下载后自动校验并覆盖更新重启。
 struct UpdatePromptSheet: View {
     @EnvironmentObject var updater: UpdateChecker
     @Environment(\.dismiss) private var dismiss
+    @State private var showFullNotes = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                AppBrandIconView(size: 28)
-                Text("软件更新").font(.title3.bold())
-                Spacer()
-                Button("关闭") { dismiss() }
-                    .disabled(isInstalling)
+        VStack(alignment: .leading, spacing: 16) {
+            switch updater.state {
+            case .available(let info):
+                availableCard(info)
+            default:
+                HStack(spacing: 10) {
+                    AppBrandIconView(size: 28)
+                    Text("软件更新").font(.title3.bold())
+                    Spacer()
+                    Button("关闭") { dismiss() }
+                        .disabled(isInstalling)
+                }
+                UpdateStatusSectionView()
+                Text("当前版本：v\(GerbeePDFInfo.version)（Build \(GerbeePDFInfo.build)）")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            UpdateStatusSectionView()
-            Text("当前版本：v\(GerbeePDFInfo.version)（Build \(GerbeePDFInfo.build)）")
-                .font(.caption).foregroundStyle(.secondary)
         }
-        .padding(20)
-        .frame(width: 520)
+        .padding(22)
+        .frame(width: isAvailableState ? 460 : 520)
         .interactiveDismissDisabled(isInstalling)
+    }
+
+    private var isAvailableState: Bool {
+        if case .available = updater.state { return true }
+        return false
     }
 
     private var isInstalling: Bool {
         if case .installing = updater.state { return true }
         return false
+    }
+
+    @ViewBuilder
+    private func availableCard(_ info: UpdateChecker.UpdateInfo) -> some View {
+        let summary = UpdateChecker.parseChangelogSummary(info.notes)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .center, spacing: 14) {
+                AppBrandIconView(size: 46)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text("发现新版本 v\(info.version)")
+                            .font(.system(size: 17, weight: .bold))
+                        if info.source == .mirror {
+                            Text("国内镜像站")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Color.green.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    HStack(spacing: 10) {
+                        if let dateText = UpdateChecker.formattedReleaseDate(info.publishedAt) {
+                            Label(dateText, systemImage: "calendar")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let asset = UpdateChecker.preferredAsset(from: info), asset.size > 0 {
+                            Text(ByteCountFormatter.string(fromByteCount: asset.size, countStyle: .file))
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+                Spacer()
+            }
+
+            // 精简更新日志区（默认展示核心要点，可展开查看完整说明）
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(summary.heading)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button(showFullNotes ? "收起详情" : "查看详情") {
+                        withAnimation(.easeInOut(duration: 0.15)) { showFullNotes.toggle() }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                    Button("Release 页面") { updater.openManualURL(info.htmlURL) }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 5) {
+                        if showFullNotes {
+                            Text(info.notes.isEmpty ? "（无更新说明）" : info.notes)
+                                .font(.callout)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            ForEach(Array(summary.items.prefix(4).enumerated()), id: \.offset) { _, line in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Text("•").foregroundStyle(.secondary)
+                                    Text(line)
+                                        .font(.callout)
+                                        .lineLimit(2)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: showFullNotes ? 180 : 96)
+            }
+            .padding(10)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+
+            Toggle("以后自动下载并安装更新", isOn: $updater.autoDownloadAndInstall)
+                .toggleStyle(.checkbox)
+                .font(.callout)
+
+            HStack(spacing: 10) {
+                Button("跳过此版本") {
+                    updater.skipVersion(info.version)
+                }
+                .controlSize(.large)
+                Spacer()
+                Button("稍后") {
+                    updater.deferUpdate()
+                }
+                .controlSize(.large)
+                Button("下载更新") {
+                    updater.download(info)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+            }
+        }
     }
 }
 
@@ -566,8 +807,12 @@ struct SettingsView: View {
                 Spacer()
                 Button("检查更新") { updater.check() }.buttonStyle(.borderedProminent)
             }
-            Text("更新来源：GitHub Releases（\(GerbeePDFInfo.githubOwner)/\(GerbeePDFInfo.githubRepo)）。离线或网络异常时会给出提示与手动地址。")
+            Text("更新来源：GitHub Releases（\(GerbeePDFInfo.githubOwner)/\(GerbeePDFInfo.githubRepo)），10 秒超时自动切换国内镜像站。")
                 .font(.callout).foregroundStyle(.secondary)
+            Toggle("启动时自动检查新版本并弹窗提醒", isOn: $updater.autoCheckOnLaunch)
+                .toggleStyle(.checkbox)
+            Toggle("以后自动下载并安装更新", isOn: $updater.autoDownloadAndInstall)
+                .toggleStyle(.checkbox)
             UpdateStatusSectionView()
             Spacer()
         }.padding(8)

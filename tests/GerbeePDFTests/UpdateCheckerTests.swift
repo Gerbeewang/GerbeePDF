@@ -442,6 +442,83 @@ final class UpdateCheckerTests: XCTestCase {
         """
         XCTAssertNil(UpdateChecker.extractTeamIdentifier(fromCodesignOutput: adHocOutput))
     }
+
+    func testChangelogSummaryAndChineseDateFormatting() {
+        let notes = """
+        ## v1.5.3 — 2026-12-31
+
+        ### 中文（`[双端]` · 问题修复与字体优化）
+        - **修复 Word 转 PDF 乱码**：注入 `FONTCONFIG_FILE` 与中文字体别名
+        - **修复 PDF 导出 Word 失败**：补齐 `--infilter=writer_pdf_import`
+
+        ### English (`[Dual-Platform]` · Bug Fixes)
+        - Fixed Chinese tofu boxes when converting Word/Excel
+        """
+        let summary = UpdateChecker.parseChangelogSummary(notes)
+        XCTAssertEqual(summary.heading, "问题修复与字体优化")
+        XCTAssertEqual(summary.items.count, 2)
+        XCTAssertTrue(summary.items[0].contains("修复 Word 转 PDF 乱码"))
+        XCTAssertFalse(summary.items[0].contains("**"))
+        XCTAssertFalse(summary.items[0].contains("`"))
+        XCTAssertFalse(summary.items.joined().contains("Fixed Chinese"))
+
+        let date = ISO8601DateFormatter().date(from: "2026-12-31T03:04:00Z")
+        XCTAssertEqual(UpdateChecker.formattedReleaseDate(date), "2026年12月31日")
+    }
+
+    @MainActor
+    func testAutoPopupDeferAndSkipVersionTransitions() {
+        let updater = UpdateChecker.shared
+        let prevState = updater.state
+        let prevShow = updater.showUpdateSheet
+        let prevAutoDl = updater.autoDownloadAndInstall
+        let prevSkipped = UserDefaults.standard.string(forKey: "GerbeePDF.update.skippedVersion")
+        defer {
+            updater.state = prevState
+            updater.showUpdateSheet = prevShow
+            updater.autoDownloadAndInstall = prevAutoDl
+            if let prevSkipped {
+                UserDefaults.standard.set(prevSkipped, forKey: "GerbeePDF.update.skippedVersion")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "GerbeePDF.update.skippedVersion")
+            }
+        }
+
+        updater.autoDownloadAndInstall = false
+        UserDefaults.standard.removeObject(forKey: "GerbeePDF.update.skippedVersion")
+        let info = UpdateChecker.UpdateInfo(
+            version: "9.9.9",
+            name: "v9.9.9",
+            notes: "### 中文（问题修复）\n- 修复远程问题",
+            htmlURL: URL(string: "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v9.9.9")!,
+            publishedAt: Date(),
+            assets: [],
+            source: .github
+        )
+
+        // 1) 老版本后台静默检查发现新版 -> 自动弹窗 + 顶栏绿色圆标常驻
+        updater.applyFetchedRelease(info, currentVersion: "1.5.2", userInitiated: false, allowAutoStartDownload: false)
+        XCTAssertEqual(updater.availableUpdate?.version, "9.9.9")
+        XCTAssertTrue(updater.showUpdateSheet)
+
+        // 2) 点击「稍后」-> 关闭弹窗，但顶栏绿色圆标仍保持可见
+        updater.deferUpdate()
+        XCTAssertFalse(updater.showUpdateSheet)
+        XCTAssertEqual(updater.availableUpdate?.version, "9.9.9")
+
+        // 3) 点击「跳过此版本」-> 关闭弹窗并隐藏绿标；后续后台静默检查不再打扰
+        updater.skipVersion("9.9.9")
+        XCTAssertFalse(updater.showUpdateSheet)
+        XCTAssertNil(updater.availableUpdate)
+        updater.applyFetchedRelease(info, currentVersion: "1.5.2", userInitiated: false, allowAutoStartDownload: false)
+        XCTAssertFalse(updater.showUpdateSheet)
+        XCTAssertNil(updater.availableUpdate)
+
+        // 4) 用户手动点击「检查更新」仍会弹出
+        updater.applyFetchedRelease(info, currentVersion: "1.5.2", userInitiated: true, allowAutoStartDownload: false)
+        XCTAssertTrue(updater.showUpdateSheet)
+        XCTAssertEqual(updater.availableUpdate?.version, "9.9.9")
+    }
 }
 
 private final class LockedBox<Value>: @unchecked Sendable {

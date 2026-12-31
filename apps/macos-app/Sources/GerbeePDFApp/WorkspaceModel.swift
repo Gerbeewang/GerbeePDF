@@ -832,6 +832,7 @@ struct WorkspaceShellView: View {
             ShortcutCenter.shared.start()
             AppDelegate.refreshMenuShortcuts()
             NSWindow.allowsAutomaticWindowTabbing = false
+            updater.startAutomaticChecksIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: .gerbeeShortcutsChanged)) { _ in
             // 菜单为 SwiftUI 生成，绑定变化触发菜单重建后（下一个 RunLoop）再同步 AppKit keyEquivalent
@@ -918,6 +919,7 @@ struct WorkspaceShellView: View {
             Button { ShortcutCenter.shared.perform(.fileSave) } label: { Label("保存", systemImage: "square.and.arrow.down") }
                 .disabled(st?.document == nil || st?.needsPassword == true)
                 .help(((st?.hasUnsavedChanges ?? false) ? "保存未保存的修改" : "保存当前文档") + ShortcutCenter.shared.keyHint(for: .fileSave))
+            UpdateToolbarBadgeButton()
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Button { ShortcutCenter.shared.perform(.fileMerge) } label: { Label("合并", systemImage: "square.stack.3d.up") }
