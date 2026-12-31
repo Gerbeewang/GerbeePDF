@@ -797,25 +797,47 @@ struct WorkspaceShellView: View {
 
     var body: some View {
         let isGlass = glassState.isActive(for: env.appearance)
+        let isGlassReaderOverlay: Bool = {
+            guard isGlass, let tab = windowModel.activeTab, tab.state.document != nil else { return false }
+            return !tab.state.needsPassword && !tab.state.isSelectionMode && !tab.state.isTextEditMode && !tab.state.isRichMediaMode
+        }()
         ZStack {
             LiquidGlassWindowBackdrop()
-            VStack(spacing: 0) {
-                if !windowModel.tabs.isEmpty {
-                    DocumentTabBar(windowModel: windowModel)
-                    if !isGlass {
-                        Divider()
-                    }
-                }
-                if let tab = windowModel.activeTab {
+            if isGlassReaderOverlay, let tab = windowModel.activeTab {
+                // 液体玻璃阅读态：PDF 内容一路延伸到顶部原生 NSToolbar 胶囊和悬浮标签/控制胶囊正下方，
+                // 滚动页面时文字、表格线与图片在玻璃胶囊边缘产生真正的 Apple Liquid Glass 光学弯曲与镜面反射。
+                ZStack(alignment: .top) {
                     ContentView()
                         .environmentObject(tab.state)
                         .environmentObject(env)
                         .environmentObject(updater)
-                        .id(tab.id)   // 按标签重建视图子树，避免 Coordinator / PDFViewWrapper 持有旧 state
-                } else {
-                    ShellEmptyStateView()
-                        .environmentObject(env)
-                        .environmentObject(updater)
+                        .id(tab.id)
+                        .ignoresSafeArea(.container, edges: .top)
+
+                    if !windowModel.tabs.isEmpty {
+                        DocumentTabBar(windowModel: windowModel)
+                            .padding(.top, 4)
+                    }
+                }
+            } else {
+                VStack(spacing: 0) {
+                    if !windowModel.tabs.isEmpty {
+                        DocumentTabBar(windowModel: windowModel)
+                        if !isGlass {
+                            Divider()
+                        }
+                    }
+                    if let tab = windowModel.activeTab {
+                        ContentView()
+                            .environmentObject(tab.state)
+                            .environmentObject(env)
+                            .environmentObject(updater)
+                            .id(tab.id)   // 按标签重建视图子树，避免 Coordinator / PDFViewWrapper 持有旧 state
+                    } else {
+                        ShellEmptyStateView()
+                            .environmentObject(env)
+                            .environmentObject(updater)
+                    }
                 }
             }
             if let importMsg = windowModel.importProgressMessage {
@@ -992,41 +1014,88 @@ extension NSPasteboard.PasteboardType {
 struct DocumentTabBar: View {
     @ObservedObject var windowModel: WorkspaceWindowModel
     @EnvironmentObject var coordinator: WorkspaceCoordinator
+    @EnvironmentObject var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
 
     var body: some View {
-        HStack(spacing: 4) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 2) {
-                    ForEach(windowModel.tabs) { tab in
-                        DocumentTabItem(tab: tab, windowModel: windowModel)
+        let isGlass = glassState.isActive(for: env.appearance)
+        if isGlass {
+            // 液体玻璃模式下使用独立悬浮胶囊组，中间敞开让 PDF 内容直接流过顶栏与标签栏之间产生镜面折射
+            GerbeeGlassContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(windowModel.tabs) { tab in
+                                DocumentTabItem(tab: tab, windowModel: windowModel)
+                            }
+                        }
+                        .padding(.horizontal, 2)
+                        .padding(.vertical, 2)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 4) {
+                        Button {
+                            OpenPanel.openDocuments(for: windowModel)
+                        } label: {
+                            Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
+                                .frame(width: 28, height: 26)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("打开新文件为新标签（⌘T）")
+
+                        if let active = windowModel.activeTab {
+                            Button {
+                                coordinator.openInNewWindow(tab: active, from: windowModel)
+                            } label: {
+                                Image(systemName: "rectangle.on.rectangle").font(.system(size: 11, weight: .semibold))
+                                    .frame(width: 28, height: 26)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("将当前标签在新窗口中打开（也可直接把标签拖到窗口外）")
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .gerbeeLiquidGlassCapsule(interactive: true)
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 12)
+                .frame(height: 36)
             }
-            Button {
-                OpenPanel.openDocuments(for: windowModel)
-            } label: {
-                Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                    .frame(width: 28, height: 26)
-            }
-            .buttonStyle(.borderless)
-            .help("打开新文件为新标签（⌘T）")
-            Spacer(minLength: 8)
-            if let active = windowModel.activeTab {
+        } else {
+            HStack(spacing: 4) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(windowModel.tabs) { tab in
+                            DocumentTabItem(tab: tab, windowModel: windowModel)
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                }
                 Button {
-                    coordinator.openInNewWindow(tab: active, from: windowModel)
+                    OpenPanel.openDocuments(for: windowModel)
                 } label: {
-                    Image(systemName: "rectangle.on.rectangle").font(.system(size: 11, weight: .semibold))
+                    Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
                         .frame(width: 28, height: 26)
                 }
                 .buttonStyle(.borderless)
-                .help("将当前标签在新窗口中打开（也可直接把标签拖到窗口外）")
-                .padding(.trailing, 6)
+                .help("打开新文件为新标签（⌘T）")
+                Spacer(minLength: 8)
+                if let active = windowModel.activeTab {
+                    Button {
+                        coordinator.openInNewWindow(tab: active, from: windowModel)
+                    } label: {
+                        Image(systemName: "rectangle.on.rectangle").font(.system(size: 11, weight: .semibold))
+                            .frame(width: 28, height: 26)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("将当前标签在新窗口中打开（也可直接把标签拖到窗口外）")
+                    .padding(.trailing, 6)
+                }
             }
+            .frame(height: 40)
         }
-        .frame(height: 40)
-        .gerbeeLiquidGlassBarBackground()
     }
 }
 
@@ -1037,14 +1106,19 @@ private struct TabItemGlassBackgroundModifier: ViewModifier {
     let isActive: Bool
 
     func body(content: Content) -> some View {
-        if glassState.isActive(for: env.appearance), isActive {
+        if glassState.isActive(for: env.appearance) {
+            let op = AppAppearance.clampLiquidGlassOpacity(env.liquidGlassOpacity)
             #if compiler(>=6.2)
-            if #available(macOS 26.0, *) {
+            if #available(macOS 26.0, *), op < 0.99 {
                 content
-                    .glassEffect(.regular.interactive(), in: Capsule())
-                    .overlay(Capsule().stroke(Color.accentColor.opacity(0.35), lineWidth: 1).allowsHitTesting(false))
+                    .glassEffect(gerbeeAdaptiveNativeGlass(opacity: op, interactive: true), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(isActive ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    )
             } else {
-                content.background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
+                content.background(Capsule().fill(isActive ? Color(nsColor: .controlBackgroundColor) : Color(nsColor: .controlBackgroundColor).opacity(0.6)))
             }
             #else
             content.background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))

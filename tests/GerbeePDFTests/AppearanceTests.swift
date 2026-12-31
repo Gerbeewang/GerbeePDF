@@ -165,13 +165,20 @@ extension AppearanceTests {
         defer { win.orderOut(nil) }
 
         env.appearance = .liquidGlass
+        env.liquidGlassOpacity = AppAppearance.defaultLiquidGlassOpacity
         LiquidGlassWindowCoordinator.shared.register(win)
         if LiquidGlassEnvironmentState.shared.isActive(for: .liquidGlass) {
-            XCTAssertFalse(win.styleMask.contains(.fullSizeContentView), "不得强插 fullSizeContentView 侵占顶部 NSToolbar 拖拽吸附热区")
+            XCTAssertTrue(win.styleMask.contains(.fullSizeContentView), "液体玻璃正常阅读态应启用 fullSizeContentView 让 PDF 内容流过顶部工具栏下方产生镜面折射")
             XCTAssertEqual(win.titleVisibility, .hidden)
             XCTAssertTrue(win.titlebarAppearsTransparent)
             XCTAssertEqual(win.titlebarSeparatorStyle, .none)
             XCTAssertFalse(win.isOpaque)
+
+            // 工具栏定制期间临时关闭 fullSizeContentView 保证拖拽热区无遮挡
+            LiquidGlassWindowCoordinator.shared.setToolbarCustomizationActive(true, for: win)
+            XCTAssertFalse(win.styleMask.contains(.fullSizeContentView))
+            LiquidGlassWindowCoordinator.shared.setToolbarCustomizationActive(false, for: win)
+            XCTAssertTrue(win.styleMask.contains(.fullSizeContentView))
         }
 
         env.appearance = .system

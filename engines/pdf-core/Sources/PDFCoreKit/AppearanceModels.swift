@@ -38,8 +38,8 @@ public enum AppAppearance: String, CaseIterable {
 
     public static let defaultsKey = "GerbeePDFAppearance"
     public static let liquidGlassOpacityDefaultsKey = "GerbeePDFLiquidGlassOpacity"
-    /// 液体玻璃默认不透明度（0.0 全透明 ~ 1.0 完全不透明，默认 0.42 兼顾清晰可读与液态玻璃折射感）。
-    public static let defaultLiquidGlassOpacity: Double = 0.42
+    /// 液体玻璃默认不透明度（0.0 纯透镜面折射 ~ 1.0 完全不透明，默认 0.25 呈现原生 Apple 清透液态玻璃折射感）。
+    public static let defaultLiquidGlassOpacity: Double = 0.25
 
     public static func clampLiquidGlassOpacity(_ value: Double) -> Double {
         max(0.0, min(1.0, value))

@@ -910,7 +910,8 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
             window.makeKeyAndOrderFront(nil)
         }
         toolbar.isVisible = true
-        // 拍下打开前的布局与显示模式快照
+        // 拍下打开前的布局与显示模式快照；定制期间临时暂停 .fullSizeContentView 确保整个工具栏拖拽热区无遮挡
+        LiquidGlassWindowCoordinator.shared.setToolbarCustomizationActive(true, for: window)
         snapshotBeforeCustomization = items
         displayModeBeforeCustomization = toolbar.displayMode
         customizationCancelledByUser = false
@@ -996,6 +997,9 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
     private func finishCustomizationSession() {
         removeCustomizationEscapeMonitor()
         injectedCancelButton = nil
+        if let win = window {
+            LiquidGlassWindowCoordinator.shared.setToolbarCustomizationActive(false, for: win)
+        }
         guard let toolbar else { return }
         if customizationCancelledByUser {
             customizationCancelledByUser = false

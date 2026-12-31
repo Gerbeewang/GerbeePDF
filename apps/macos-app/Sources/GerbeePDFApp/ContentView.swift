@@ -523,6 +523,8 @@ struct MainWorkspace: View {
 
     var body: some View {
         let isGlass = glassState.isActive(for: env.appearance)
+        let isGlassReader = isGlass && state.document != nil && !state.needsPassword
+            && !state.isSelectionMode && !state.isTextEditMode && !state.isRichMediaMode
         HStack(spacing: 0) {
             if sidebarVisible {
                 VStack(spacing: 0) {
@@ -539,6 +541,8 @@ struct MainWorkspace: View {
                 }
                 .frame(width: 250)
                 .gerbeeLiquidGlassSidebarContainer()
+                // 液体玻璃阅读态中 ContentView 延伸至顶栏下方，侧栏让出顶部工具栏与标签胶囊高度
+                .padding(.top, isGlassReader ? 98 : 0)
                 if !isGlass {
                     Divider()
                 }
@@ -547,11 +551,12 @@ struct MainWorkspace: View {
                 if state.needsPassword {
                     PasswordPromptView()
                 } else if let doc = state.document {
-                    if isGlass && !state.isSelectionMode && !state.isTextEditMode && !state.isRichMediaMode {
-                        // 液体玻璃阅读态：文档头栏直接悬浮在 PDF 视图顶部，滚动页面时内容在玻璃下方产生真实折射
+                    if isGlassReader {
+                        // 液体玻璃阅读态：PDF 画布一路铺满至顶部原生 NSToolbar 胶囊与悬浮胶囊正下方，
+                        // 滚动页面时文字、表格线与彩色内容从玻璃胶囊边缘滑过，呈现真正的 Apple Liquid Glass 镜面折射！
                         ZStack(alignment: .top) {
                             ZStack(alignment: .bottomLeading) {
-                                PDFViewWrapper(doc: doc)
+                                PDFViewWrapper(doc: doc, liquidGlassTopInset: 152)
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 if state.shouldShowPageSizeHUD, let dim = state.currentPageDimension {
                                     PageDimensionHUDView(
@@ -569,7 +574,7 @@ struct MainWorkspace: View {
                             .animation(.easeOut(duration: 0.16), value: state.shouldShowPageSizeHUD)
 
                             DocumentHeaderBar()
-                                .padding(.top, 4)
+                                .padding(.top, 98)
                         }
                     } else {
                         VStack(spacing: 0) {
@@ -588,7 +593,7 @@ struct MainWorkspace: View {
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                             } else {
                                 ZStack(alignment: .bottomLeading) {
-                                    PDFViewWrapper(doc: doc)
+                                    PDFViewWrapper(doc: doc, liquidGlassTopInset: 0)
                                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                                     if state.shouldShowPageSizeHUD, let dim = state.currentPageDimension {
                                         PageDimensionHUDView(
@@ -718,120 +723,175 @@ private struct HeaderZoomGlassContainerModifier: ViewModifier {
 struct DocumentHeaderBar: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
+
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(state.displayFileName)
-                        .font(.headline).lineLimit(1)
-                        .truncationMode(.middle)
-                    if state.hasUnsavedChanges || state.hasUnappliedRichMediaEdits {
-                        Text("未保存")
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.16), in: Capsule())
-                            .foregroundStyle(.orange)
-                            .help("保存到原文件或撤销（快捷键可在 设置 → 快捷键 中自定义）")
-                        Button("保存") { state.saveDocument() }
-                            .controlSize(.mini)
-                            .buttonStyle(.borderedProminent)
-                            .help("保存当前修改" + ShortcutCenter.shared.keyHint(for: .fileSave))
-                    }
-                }
-                if let s = state.summary {
-                    let dimSuffix = state.currentPageDimension.map { " · \($0.mmText)（\($0.badgeText)）" } ?? ""
-                    Text("\(s.pageCount) 页 · \(PDFCompressor.formatBytes(s.fileSizeBytes))\(dimSuffix)" + (s.title.map { " · \($0)" } ?? ""))
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }
-            Spacer(minLength: 4)
-            if !state.searchHits.isEmpty || !state.searchQuery.isEmpty {
-                HStack(spacing: 4) {
-                    Text(searchPositionText).font(.caption).foregroundStyle(.secondary)
-                    Button { state.stepSearchHit(-1) } label: { Image(systemName: "chevron.up") }
-                        .buttonStyle(.borderless).disabled(state.searchHits.isEmpty)
-                        .help("上一个匹配" + ShortcutCenter.shared.keyHint(for: .viewSearchPrev))
-                    Button { state.stepSearchHit(1) } label: { Image(systemName: "chevron.down") }
-                        .buttonStyle(.borderless).disabled(state.searchHits.isEmpty)
-                        .help("下一个匹配" + ShortcutCenter.shared.keyHint(for: .viewSearchNext))
-                }
-            }
-            if !state.isSelectionMode && !state.isTextEditMode && !state.isRichMediaMode {
-                HStack(spacing: 4) {
-                    Toggle(isOn: $state.isHandPanTool) {
-                        Image(systemName: "hand.raised")
-                    }
-                    .toggleStyle(.button)
-                    .buttonStyle(.borderless)
-                    .help("抓手拖动（放大后可拖拽页面，阅读时按住空格键也可临时拖动）")
+        let isGlass = glassState.isActive(for: env.appearance)
+        if isGlass {
+            // 液体玻璃模式：拆分为独立悬浮高曲率玻璃胶囊（中间完全敞开，PDF 文字与线条在胶囊周围与下方产生 Apple 原生透镜弯曲折射）
+            GerbeeGlassContainer(spacing: 10) {
+                HStack(spacing: 10) {
+                    docInfoBlock
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .gerbeeLiquidGlassCapsule(interactive: false)
 
-                    Button { state.zoomOut() } label: {
-                        Image(systemName: "minus.magnifyingglass")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("缩小（支持 ⌘+滚轮）" + ShortcutCenter.shared.keyHint(for: .viewZoomOut))
+                    Spacer(minLength: 12)
 
-                    Menu {
-                        Button("适合页面" + ShortcutCenter.shared.keyHint(for: .viewZoomFitPage)) { ShortcutCenter.shared.perform(.viewZoomFitPage) }
-                        Button("适合宽度") { state.zoomFitWidth() }
-                        Button("实际大小 100%" + ShortcutCenter.shared.keyHint(for: .viewZoomActual)) { ShortcutCenter.shared.perform(.viewZoomActual) }
-                        Divider()
-                        ForEach([50, 75, 100, 125, 150, 200, 400, 800, 1600, 3200, 6400], id: \.self) { pct in
-                            Button("\(pct)%") { state.zoomToScale(CGFloat(pct) / 100.0) }
-                        }
-                    } label: {
-                        Text("\(Int(round(state.currentZoomScale * 100)))%")
-                            .font(.caption.monospacedDigit())
-                            .frame(minWidth: 46)
+                    if !state.searchHits.isEmpty || !state.searchQuery.isEmpty {
+                        searchNavigatorBlock
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .gerbeeLiquidGlassCapsule(interactive: true)
                     }
-                    .menuStyle(.borderlessButton)
-                    .help("选择缩放比例（最高支持 6400%）")
 
-                    Menu {
-                        ForEach(GerbeePDFDisplayMode.allCases, id: \.self) { mode in
-                            Button {
-                                env.pdfDisplayMode = mode
-                            } label: {
-                                HStack {
-                                    Text(mode.displayName)
-                                    if env.pdfDisplayMode == mode { Image(systemName: "checkmark") }
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: env.pdfDisplayMode == .original ? "eye" : "eye.trianglebadge.exclamationmark")
+                    if !state.isSelectionMode && !state.isTextEditMode && !state.isRichMediaMode {
+                        zoomControlsBlock
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .gerbeeLiquidGlassCapsule(interactive: true)
+                            .layoutPriority(1)
                     }
-                    .menuStyle(.borderlessButton)
-                    .help("页面显示模式（仅显示层，不影响文档颜色/打印/导出）")
 
-                    Button { state.zoomIn() } label: {
-                        Image(systemName: "plus.magnifyingglass")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("放大（支持 ⌘+滚轮，最高 6400%）" + ShortcutCenter.shared.keyHint(for: .viewZoomIn))
+                    viewModePickerBlock
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .gerbeeLiquidGlassCapsule(interactive: true)
+                        .layoutPriority(1)
                 }
-                .modifier(HeaderZoomGlassContainerModifier())
-                .layoutPriority(1)
+                .padding(.horizontal, 12)
             }
-            Picker("视图", selection: Binding(
-                get: { state.isSelectionMode },
-                set: { newVal in
-                    if newVal { ShortcutCenter.shared.perform(.pageOrganizerMode) }
-                    else { ShortcutCenter.shared.perform(.viewReaderMode) }
+        } else {
+            HStack(spacing: 12) {
+                docInfoBlock
+                Spacer(minLength: 4)
+                if !state.searchHits.isEmpty || !state.searchQuery.isEmpty {
+                    searchNavigatorBlock
                 }
-            )) {
-                Label("阅读", systemImage: "doc.text").tag(false)
-                Label("组织", systemImage: "square.grid.2x2").tag(true)
+                if !state.isSelectionMode && !state.isTextEditMode && !state.isRichMediaMode {
+                    zoomControlsBlock
+                        .modifier(HeaderZoomGlassContainerModifier())
+                        .layoutPriority(1)
+                }
+                viewModePickerBlock
+                    .layoutPriority(1)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 128)
-            .fixedSize()
-            .layoutPriority(1)
+            .padding(.horizontal, 14).padding(.vertical, 7)
         }
-        .padding(.horizontal, 14).padding(.vertical, 7)
-        .gerbeeLiquidGlassBarBackground()
+    }
+
+    private var docInfoBlock: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(state.displayFileName)
+                    .font(.headline).lineLimit(1)
+                    .truncationMode(.middle)
+                if state.hasUnsavedChanges || state.hasUnappliedRichMediaEdits {
+                    Text("未保存")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.16), in: Capsule())
+                        .foregroundStyle(.orange)
+                        .help("保存到原文件或撤销（快捷键可在 设置 → 快捷键 中自定义）")
+                    Button("保存") { state.saveDocument() }
+                        .controlSize(.mini)
+                        .buttonStyle(.borderedProminent)
+                        .help("保存当前修改" + ShortcutCenter.shared.keyHint(for: .fileSave))
+                }
+            }
+            if let s = state.summary {
+                let dimSuffix = state.currentPageDimension.map { " · \($0.mmText)（\($0.badgeText)）" } ?? ""
+                Text("\(s.pageCount) 页 · \(PDFCompressor.formatBytes(s.fileSizeBytes))\(dimSuffix)" + (s.title.map { " · \($0)" } ?? ""))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+        }
+    }
+
+    private var searchNavigatorBlock: some View {
+        HStack(spacing: 4) {
+            Text(searchPositionText).font(.caption).foregroundStyle(.secondary)
+            Button { state.stepSearchHit(-1) } label: { Image(systemName: "chevron.up") }
+                .buttonStyle(.borderless).disabled(state.searchHits.isEmpty)
+                .help("上一个匹配" + ShortcutCenter.shared.keyHint(for: .viewSearchPrev))
+            Button { state.stepSearchHit(1) } label: { Image(systemName: "chevron.down") }
+                .buttonStyle(.borderless).disabled(state.searchHits.isEmpty)
+                .help("下一个匹配" + ShortcutCenter.shared.keyHint(for: .viewSearchNext))
+        }
+    }
+
+    private var zoomControlsBlock: some View {
+        HStack(spacing: 4) {
+            Toggle(isOn: $state.isHandPanTool) {
+                Image(systemName: "hand.raised")
+            }
+            .toggleStyle(.button)
+            .buttonStyle(.borderless)
+            .help("抓手拖动（放大后可拖拽页面，阅读时按住空格键也可临时拖动）")
+
+            Button { state.zoomOut() } label: {
+                Image(systemName: "minus.magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .help("缩小（支持 ⌘+滚轮）" + ShortcutCenter.shared.keyHint(for: .viewZoomOut))
+
+            Menu {
+                Button("适合页面" + ShortcutCenter.shared.keyHint(for: .viewZoomFitPage)) { ShortcutCenter.shared.perform(.viewZoomFitPage) }
+                Button("适合宽度") { state.zoomFitWidth() }
+                Button("实际大小 100%" + ShortcutCenter.shared.keyHint(for: .viewZoomActual)) { ShortcutCenter.shared.perform(.viewZoomActual) }
+                Divider()
+                ForEach([50, 75, 100, 125, 150, 200, 400, 800, 1600, 3200, 6400], id: \.self) { pct in
+                    Button("\(pct)%") { state.zoomToScale(CGFloat(pct) / 100.0) }
+                }
+            } label: {
+                Text("\(Int(round(state.currentZoomScale * 100)))%")
+                    .font(.caption.monospacedDigit())
+                    .frame(minWidth: 46)
+            }
+            .menuStyle(.borderlessButton)
+            .help("选择缩放比例（最高支持 6400%）")
+
+            Menu {
+                ForEach(GerbeePDFDisplayMode.allCases, id: \.self) { mode in
+                    Button {
+                        env.pdfDisplayMode = mode
+                    } label: {
+                        HStack {
+                            Text(mode.displayName)
+                            if env.pdfDisplayMode == mode { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: env.pdfDisplayMode == .original ? "eye" : "eye.trianglebadge.exclamationmark")
+            }
+            .menuStyle(.borderlessButton)
+            .help("页面显示模式（仅显示层，不影响文档颜色/打印/导出）")
+
+            Button { state.zoomIn() } label: {
+                Image(systemName: "plus.magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .help("放大（支持 ⌘+滚轮，最高 6400%）" + ShortcutCenter.shared.keyHint(for: .viewZoomIn))
+        }
+    }
+
+    private var viewModePickerBlock: some View {
+        Picker("视图", selection: Binding(
+            get: { state.isSelectionMode },
+            set: { newVal in
+                if newVal { ShortcutCenter.shared.perform(.pageOrganizerMode) }
+                else { ShortcutCenter.shared.perform(.viewReaderMode) }
+            }
+        )) {
+            Label("阅读", systemImage: "doc.text").tag(false)
+            Label("组织", systemImage: "square.grid.2x2").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(width: 128)
+        .fixedSize()
     }
 
     private var searchPositionText: String {
@@ -1519,6 +1579,7 @@ final class GerbeePDFView: PDFView {
 
 struct PDFViewWrapper: NSViewRepresentable {
     let doc: PDFDocument
+    var liquidGlassTopInset: CGFloat = 0
     @EnvironmentObject var state: AppState
     @EnvironmentObject var env: AppEnvironment
 
@@ -1532,7 +1593,7 @@ struct PDFViewWrapper: NSViewRepresentable {
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         view.displaysPageBreaks = true
-        view.backgroundColor = NSColor.underPageBackgroundColor
+        applyGlassChrome(to: view)
         view.document = doc
         view.configureDropHandling()
         view.isHandToolEnabled = state.isHandPanTool
@@ -1576,6 +1637,7 @@ struct PDFViewWrapper: NSViewRepresentable {
         context.coordinator.state = state
         nsView.isHandToolEnabled = state.isHandPanTool
         nsView.applyDisplayMode(env.pdfDisplayMode)
+        applyGlassChrome(to: nsView)
         if nsView.document !== doc {
             nsView.document = doc
             nsView.configureDropHandling()
@@ -1609,6 +1671,31 @@ struct PDFViewWrapper: NSViewRepresentable {
                 }
             }
             context.coordinator.lastSyncedPage = state.currentPageIndex
+        }
+    }
+
+    private func applyGlassChrome(to view: GerbeePDFView) {
+        let isGlass = LiquidGlassEnvironmentState.shared.isActive(for: env.appearance) && liquidGlassTopInset > 0
+        let targetBg: NSColor = isGlass ? .clear : .underPageBackgroundColor
+        if view.backgroundColor != targetBg {
+            view.backgroundColor = targetBg
+        }
+        if let scroll = view.subviews.compactMap({ $0 as? NSScrollView }).first {
+            scroll.drawsBackground = !isGlass
+            if isGlass {
+                scroll.automaticallyAdjustsContentInsets = false
+                let desired = NSEdgeInsets(top: liquidGlassTopInset, left: 0, bottom: 20, right: 0)
+                if abs(scroll.contentInsets.top - desired.top) > 0.5 {
+                    scroll.contentInsets = desired
+                    scroll.scrollerInsets = NSEdgeInsets(top: liquidGlassTopInset, left: 0, bottom: 0, right: 0)
+                }
+            } else {
+                scroll.automaticallyAdjustsContentInsets = true
+                if scroll.contentInsets.top != 0 {
+                    scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+                    scroll.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+                }
+            }
         }
     }
 

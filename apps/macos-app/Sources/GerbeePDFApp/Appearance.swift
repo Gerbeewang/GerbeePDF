@@ -103,6 +103,7 @@ final class LiquidGlassEnvironmentState: ObservableObject {
 final class LiquidGlassWindowCoordinator {
     static let shared = LiquidGlassWindowCoordinator()
     private var windows: [ObjectIdentifier: WeakWindowBox] = [:]
+    private var customizingWindows: Set<ObjectIdentifier> = []
 
     private final class WeakWindowBox {
         weak var window: NSWindow?
@@ -127,6 +128,18 @@ final class LiquidGlassWindowCoordinator {
         apply(to: window)
     }
 
+    /// 打开原生工具栏定制面板期间临时暂停 `.fullSizeContentView`，保证顶部 NSToolbar 整个区域 100% 易于拖放吸附；
+    /// 面板关闭后立即恢复全尺寸延伸，让滚动 PDF 内容回到顶部工具栏胶囊背后产生原生镜面折射。
+    func setToolbarCustomizationActive(_ active: Bool, for window: NSWindow) {
+        let key = ObjectIdentifier(window)
+        if active {
+            customizingWindows.insert(key)
+        } else {
+            customizingWindows.remove(key)
+        }
+        apply(to: window)
+    }
+
     func applyToAllWindows() {
         windows = windows.filter { $0.value.window != nil }
         for box in windows.values {
@@ -137,23 +150,34 @@ final class LiquidGlassWindowCoordinator {
     }
 
     func apply(to window: NSWindow) {
+        let key = ObjectIdentifier(window)
         let glassActive = LiquidGlassEnvironmentState.shared.isActive(for: AppEnvironment.shared.appearance)
         let opacity = AppAppearance.clampLiquidGlassOpacity(AppEnvironment.shared.liquidGlassOpacity)
+        let isCustomizing = customizingWindows.contains(key)
         window.titleVisibility = .hidden
-        // 绝不强插 .fullSizeContentView，避免 SwiftUI contentView 侵占顶部 NSToolbar 的原生拖拽吸附热区
-        if window.styleMask.contains(.fullSizeContentView) {
-            window.styleMask.remove(.fullSizeContentView)
-        }
+
         if glassActive {
-            // 全区间 [0.0 全透明 ~ 1.0 完全不透明] 同步作用于窗口与顶部工具栏底色：
-            // 当 opacity == 0 时保留 0.02 极微 alpha 防止鼠标穿透点到背后应用；默认 0.42 时顶栏拥有柔和半透明底衬，不再刺眼镂空露出背后窗口。
             let isFullyOpaque = opacity >= 0.99
+            // 正常使用液体玻璃时开启 .fullSizeContentView，让 PDF 内容真正滚动穿过顶部 NSToolbar 胶囊下方产生苹果原生光学镜面折射；
+            // 工具栏定制期间临时关闭，避免干扰拖拽落点热区。
+            if !isCustomizing && !isFullyOpaque {
+                if !window.styleMask.contains(.fullSizeContentView) {
+                    window.styleMask.insert(.fullSizeContentView)
+                }
+            } else {
+                if window.styleMask.contains(.fullSizeContentView) {
+                    window.styleMask.remove(.fullSizeContentView)
+                }
+            }
             window.titlebarAppearsTransparent = !isFullyOpaque
             window.titlebarSeparatorStyle = opacity >= 0.85 ? .automatic : .none
             window.isOpaque = isFullyOpaque
             let winAlpha: CGFloat = isFullyOpaque ? 1.0 : CGFloat(max(0.02, opacity))
             window.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(winAlpha)
         } else {
+            if window.styleMask.contains(.fullSizeContentView) {
+                window.styleMask.remove(.fullSizeContentView)
+            }
             window.titlebarAppearsTransparent = false
             window.titlebarSeparatorStyle = .automatic
             window.isOpaque = true
@@ -291,23 +315,27 @@ private struct LiquidGlassGlossOverlay<S: Shape>: View {
     }
 }
 
-/// 根据用户设置的 `liquidGlassOpacity`（0.0 全透明 ~ 1.0 完全不透明）生成对应的 macOS 26 原生 `Glass` 材质。
+/// 根据用户设置的 `liquidGlassOpacity`（0.0 纯透镜面折射 ~ 1.0 完全不透明）生成纯净的 macOS 26 原生 `Glass` 材质。
+/// 绝不在原生 `.glassEffect(...)` 内部叠画伪背景渐变，让 Apple Metal 光学折射与动态边缘镜面反射 100% 原汁原味呈现。
 #if compiler(>=6.2)
 @available(macOS 26.0, *)
-private func adaptiveNativeGlass(opacity: Double, interactive: Bool) -> Glass {
+func gerbeeAdaptiveNativeGlass(opacity: Double, interactive: Bool) -> Glass {
     let clamped = AppAppearance.clampLiquidGlassOpacity(opacity)
-    if clamped < 0.55 {
-        let tintAlpha = max(0.0, clamped * 0.55)
+    if clamped < 0.48 {
+        // 0% ~ 28%：纯净 Apple Glass.clear（光学弯曲、透镜折射与镜面高光反射最强，完全对齐系统设置 Liquid Glass 演示效果）
+        // 28% ~ 48%：清透基础上叠加极淡柔和 tint 提升文字可读性
         var g = Glass.clear
-        if tintAlpha > 0.01 {
+        if clamped > 0.28 {
+            let tintAlpha = (clamped - 0.28) / 0.20 * 0.24
             g = g.tint(Color(nsColor: .windowBackgroundColor).opacity(tintAlpha))
         }
         return interactive ? g.interactive() : g
     } else {
-        let tintAlpha = max(0.0, (clamped - 0.55) / 0.45)
+        // 48% ~ 98%：Apple Glass.regular（磨砂质感逐步加强，对齐系统设置滑块右侧）
         var g = Glass.regular
-        if tintAlpha > 0.01 {
-            g = g.tint(Color(nsColor: .windowBackgroundColor).opacity(min(0.95, tintAlpha)))
+        if clamped > 0.65 {
+            let tintAlpha = min(0.88, (clamped - 0.65) / 0.35 * 0.88)
+            g = g.tint(Color(nsColor: .windowBackgroundColor).opacity(tintAlpha))
         }
         return interactive ? g.interactive() : g
     }
@@ -341,13 +369,10 @@ private struct LiquidGlassSurfaceModifier: ViewModifier {
                     content
                         .padding(.horizontal, paddingH)
                         .padding(.vertical, paddingV)
-                        .background(LiquidGlassGlossOverlay(shape: shape, opacity: op))
                         .glassEffect(
-                            adaptiveNativeGlass(opacity: op, interactive: interactive),
+                            gerbeeAdaptiveNativeGlass(opacity: op, interactive: interactive),
                             in: shape
                         )
-                        .overlay(LiquidGlassSpecularRim(shape: shape, opacity: op, increaseContrast: glassState.increaseContrast))
-                        .shadow(color: Color.black.opacity(0.14), radius: 14, y: 4)
                 } else {
                     content
                         .padding(.horizontal, paddingH)
@@ -399,9 +424,7 @@ private struct LiquidGlassCapsuleModifier: ViewModifier {
                 #if compiler(>=6.2)
                 if #available(macOS 26.0, *) {
                     content
-                        .background(LiquidGlassGlossOverlay(shape: Capsule(), opacity: op))
-                        .glassEffect(adaptiveNativeGlass(opacity: op, interactive: interactive), in: Capsule())
-                        .overlay(LiquidGlassSpecularRim(shape: Capsule(), opacity: op, increaseContrast: glassState.increaseContrast))
+                        .glassEffect(gerbeeAdaptiveNativeGlass(opacity: op, interactive: interactive), in: Capsule())
                 } else {
                     content.background(.regularMaterial, in: Capsule())
                 }
@@ -434,10 +457,7 @@ private struct LiquidGlassBarBackgroundModifier: ViewModifier {
                 #if compiler(>=6.2)
                 if #available(macOS 26.0, *) {
                     content
-                        .background(LiquidGlassGlossOverlay(shape: shape, opacity: op))
-                        .glassEffect(adaptiveNativeGlass(opacity: op, interactive: false), in: shape)
-                        .overlay(LiquidGlassSpecularRim(shape: shape, opacity: op, increaseContrast: glassState.increaseContrast))
-                        .shadow(color: Color.black.opacity(0.12), radius: 12, y: 3)
+                        .glassEffect(gerbeeAdaptiveNativeGlass(opacity: op, interactive: false), in: shape)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                 } else {
@@ -458,7 +478,7 @@ private struct LiquidGlassBarBackgroundModifier: ViewModifier {
     }
 }
 
-/// 液体玻璃模式下侧栏容器：转为 macOS 26 标志性的悬浮圆角液体玻璃侧栏卡片（列表底色透明以透出原生玻璃折射）。
+/// 液体玻璃模式下侧栏容器：转为 macOS 26 标志性的悬浮圆角液体玻璃侧栏卡片（纯原生玻璃折射）。
 private struct LiquidGlassSidebarContainerModifier: ViewModifier {
     @EnvironmentObject private var env: AppEnvironment
     @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
@@ -482,10 +502,7 @@ private struct LiquidGlassSidebarContainerModifier: ViewModifier {
                     content
                         .scrollContentBackground(.hidden)
                         .clipShape(shape)
-                        .background(LiquidGlassGlossOverlay(shape: shape, opacity: op))
-                        .glassEffect(adaptiveNativeGlass(opacity: op, interactive: false), in: shape)
-                        .overlay(LiquidGlassSpecularRim(shape: shape, opacity: op, increaseContrast: glassState.increaseContrast))
-                        .shadow(color: Color.black.opacity(0.14), radius: 14, y: 4)
+                        .glassEffect(gerbeeAdaptiveNativeGlass(opacity: op, interactive: false), in: shape)
                         .padding(.leading, 10)
                         .padding(.vertical, 8)
                 } else {
