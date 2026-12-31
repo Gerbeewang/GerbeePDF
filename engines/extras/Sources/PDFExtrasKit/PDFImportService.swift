@@ -612,12 +612,9 @@ public enum PDFImportService {
         let safeSerifAttr = xmlEscapeAttribute(serifTarget)
         var txt = xml
         if ext == "docx" {
-            // 1) 修复 w:eastAsia="en-US" / "en-GB" 导致 LibreOffice 按西文语言回退缺字
-            if let langRe = try? NSRegularExpression(pattern: #"w:eastAsia="en-[A-Za-z-]+""#) {
-                txt = langRe.stringByReplacingMatches(in: txt, range: NSRange(txt.startIndex..., in: txt),
-                                                      withTemplate: #"w:eastAsia="zh-CN""#)
-            }
-            // 2) 主题字体：补全空 <a:ea typeface=""/> 与 Hans 脚本字体
+            // 注意：不改写 <w:lang w:eastAsia="en-US"/>，否则 LibreOffice Writer 会启用东亚字符网格导致行高变大、原本 1 页的文档溢出到第 2 页；
+            // 仅修复主题字体与显式纯西文 w:rFonts 声明，配合 Fontconfig 别名与替换表即可兼顾原页数与清晰中文字形。
+            // 1) 主题字体：补全空 <a:ea typeface=""/> 与 Hans 脚本字体
             if relPath.contains("theme") {
                 txt = txt.replacingOccurrences(of: #"<a:ea typeface=""/>"#, with: #"<a:ea typeface="\#(safeSansAttr)"/>"#)
                 if let hansRe = try? NSRegularExpression(pattern: #"(<a:font\s+script="Hans"\s+typeface=")[^"]*(")"#) {

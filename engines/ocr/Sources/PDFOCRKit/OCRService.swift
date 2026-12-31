@@ -428,11 +428,55 @@ public enum WordExporter {
             }
         }
         progress?(0.2)
+        let profileDir = workDir.appendingPathComponent("lo-profile")
+        try fm.createDirectory(at: profileDir, withIntermediateDirectories: true)
+        let fcCacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("GerbeePDF/fontconfig", isDirectory: true)
+            ?? workDir.appendingPathComponent("fc-cache", isDirectory: true)
+        try? fm.createDirectory(at: fcCacheDir, withIntermediateDirectories: true)
+        let loFontsDir = lo.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/fonts")
+        let userFontsDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Fonts")
+        let fcDirs = [
+            "/System/Library/Fonts",
+            "/System/Library/Fonts/Supplemental",
+            "/Library/Fonts",
+            userFontsDir.path,
+            loFontsDir.path,
+        ].filter { fm.fileExists(atPath: $0) }
+         .map { "  <dir>\($0)</dir>" }
+         .joined(separator: "\n")
+        let fcFile = workDir.appendingPathComponent("fonts.conf")
+        let fcXml = """
+        <?xml version="1.0"?>
+        <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+        <fontconfig>
+        \(fcDirs)
+          <cachedir>\(fcCacheDir.path)</cachedir>
+        </fontconfig>
+        """
+        try? fcXml.write(to: fcFile, atomically: true, encoding: .utf8)
+
         let process = Process()
         process.executableURL = lo
-        process.arguments = ["--headless", "--convert-to", "docx", "--outdir", workDir.path, inputURL.path]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
+        var env = ProcessInfo.processInfo.environment
+        if (env["LANG"] ?? "").lowercased().contains("utf") == false { env["LANG"] = "zh_CN.UTF-8" }
+        if (env["LC_ALL"] ?? "").lowercased().contains("utf") == false { env["LC_ALL"] = "zh_CN.UTF-8" }
+        env["FONTCONFIG_FILE"] = fcFile.path
+        env["FONTCONFIG_PATH"] = workDir.path
+        process.environment = env
+        // PDF 默认由 LibreOffice Draw 打开，必须显式指定 writer_pdf_import 才能导出为 .docx
+        process.arguments = [
+            "-env:UserInstallation=\(profileDir.absoluteString)",
+            "--headless",
+            "--norestore",
+            "--infilter=writer_pdf_import",
+            "--convert-to", "docx",
+            "--outdir", workDir.path,
+            inputURL.path,
+        ]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         try process.run()
         process.waitUntilExit()
         progress?(0.8)

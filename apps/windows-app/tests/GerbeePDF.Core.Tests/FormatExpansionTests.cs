@@ -224,7 +224,7 @@ public sealed class FormatExpansionTests : IDisposable
         var normDocx = PdfExtrasService.NormalizeOoxmlXml(
             "<w:rPr><w:rFonts w:ascii=\"Cambria\" w:eastAsia=\"Cambria\"/><w:lang w:val=\"en-US\" w:eastAsia=\"en-US\"/></w:rPr>",
             ".docx", "word/styles.xml", "Microsoft YaHei", "SimSun");
-        Assert.Contains("w:eastAsia=\"zh-CN\"", normDocx);
+        Assert.Contains("w:lang w:val=\"en-US\" w:eastAsia=\"en-US\"", normDocx);
         Assert.Contains("w:eastAsia=\"Microsoft YaHei\"", normDocx);
         Assert.Contains("w:ascii=\"Cambria\"", normDocx);
 

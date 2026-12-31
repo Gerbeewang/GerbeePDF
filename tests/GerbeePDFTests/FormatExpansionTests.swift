@@ -256,14 +256,21 @@ final class FormatExpansionTests: XCTestCase {
         let text = try XCTUnwrap(PDFDocument(url: outPdf)?.string)
         XCTAssertTrue(text.contains("课程名称"), "提取文本异常：\(text)")
         XCTAssertTrue(text.contains("基础概念与工具"), "提取文本异常：\(text)")
+
+        // 同步验证 PDF → 保版面 Word（必须使用 writer_pdf_import，不再退出码 1）
+        let backDocx = tmpDir.appendingPathComponent("e2e-back.docx")
+        try WordExporter.export(url: outPdf, to: backDocx, strategy: .layoutPreserving)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backDocx.path))
+        let backAttrs = try FileManager.default.attributesOfItem(atPath: backDocx.path)
+        XCTAssertGreaterThan((backAttrs[.size] as? NSNumber)?.intValue ?? 0, 1000)
     }
 
     func testOoxmlNormalizationRepairsCjkDocxAndXlsxAndSkipsPureAscii() throws {
-        // 1) DOCX XML 规范化：修复 eastAsia="en-US"、西文 w:eastAsia、以及 theme <a:ea typeface=""/>
+        // 1) DOCX XML 规范化：保留原 w:lang 避免 Writer 东亚网格撑大行高，仅修复西文 w:eastAsia 与 theme <a:ea typeface=""/>
         let stylesXml = #"<w:rPr><w:rFonts w:ascii="Cambria" w:hAnsi="Cambria" w:eastAsia="Cambria"/><w:lang w:val="en-US" w:eastAsia="en-US"/></w:rPr>"#
         let normStyles = PDFImportService.normalizeOoxmlXml(stylesXml, ext: "docx", relPath: "word/styles.xml",
                                                             sansTarget: "冬青黑体简体中文", serifTarget: "宋体-简")
-        XCTAssertTrue(normStyles.contains(#"w:eastAsia="zh-CN""#))
+        XCTAssertTrue(normStyles.contains(#"w:lang w:val="en-US" w:eastAsia="en-US""#))
         XCTAssertTrue(normStyles.contains(#"w:eastAsia="冬青黑体简体中文""#))
         XCTAssertTrue(normStyles.contains(#"w:ascii="Cambria""#))
 

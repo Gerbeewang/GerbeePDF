@@ -1243,7 +1243,7 @@ public static class PdfExtrasService
         var txt = xml;
         if (ext == ".docx")
         {
-            txt = Regex.Replace(txt, @"w:eastAsia=""en-[A-Za-z-]+""", @"w:eastAsia=""zh-CN""");
+            // 不改写 <w:lang w:eastAsia="en-US"/>，避免触发 LibreOffice Writer 东亚字符网格扩大行高导致原 1 页文档溢页
             if (relPath.Contains("theme", StringComparison.OrdinalIgnoreCase))
             {
                 txt = txt.Replace(@"<a:ea typeface=""""/>", $@"<a:ea typeface=""{safeSans}""/>", StringComparison.Ordinal);
@@ -1383,10 +1383,13 @@ public static class PdfExtrasService
                 : inputPath;
 
             var profileUri = new Uri(profileDir + Path.DirectorySeparatorChar).AbsoluteUri;
+            var isPdfToWord = string.Equals(Path.GetExtension(effectiveInput), ".pdf", StringComparison.OrdinalIgnoreCase)
+                && targetExt.ToLowerInvariant() is "docx" or "doc" or "rtf" or "odt";
+            var inFilterArg = isPdfToWord ? " --infilter=writer_pdf_import" : "";
             var psi = new ProcessStartInfo
             {
                 FileName = sofficePath,
-                Arguments = $"-env:UserInstallation={profileUri} --headless --norestore --convert-to {targetExt} --outdir \"{tmpDir}\" \"{effectiveInput}\"",
+                Arguments = $"-env:UserInstallation={profileUri} --headless --norestore{inFilterArg} --convert-to {targetExt} --outdir \"{tmpDir}\" \"{effectiveInput}\"",
                 CreateNoWindow = true,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,

@@ -10,7 +10,8 @@
   - 修复方案：
     - 调用 LibreOffice 时自动生成并注入 `FONTCONFIG_FILE`（显式扫描 `/System/Library/Fonts`、`/System/Library/Fonts/Supplemental`、`/Library/Fonts`、`~/Library/Fonts` 与 LibreOffice 内置字体，启用持久化缓存 `~/Library/Caches/GerbeePDF/fontconfig`，并映射常见 Windows/Office 中文字体至 `Hiragino Sans GB` / `Heiti SC` / `Songti SC`）；
     - 在隔离 `lo-profile/user/registrymodifications.xcu` 中关闭 Skia（规避 macOS 15/26 `PingFang` `hvgl` 渲染缺陷）、开启 `CJKFont` 与 `DefaultLocale_CJK=zh-CN`，并按 CoreText 本地化族名注入中文字体替换表；同时为桌面端无 `LANG` 环境补齐 `zh_CN.UTF-8`；
-    - 对含 CJK 字符的 `.docx`/`.xlsx`/`.pptx` 在临时副本上进行无损 OOXML 字体与东亚语言规范化（不改动原文件），纯西文文档原样直通；
+    - 对含 CJK 字符的 `.docx`/`.xlsx`/`.pptx` 在临时副本上进行无损 OOXML 字体规范化（保留原 `w:lang` 以防 Writer 东亚字符网格撑大行高溢页，不改动原文件），纯西文文档原样直通；
+    - 同步修复双端「PDF 导出保版面 Word（LibreOffice）」未传 `--infilter=writer_pdf_import` 导致 `no export filter`（退出码 1）的缺陷，并补齐 macOS 侧独立 profile 与 `FONTCONFIG_FILE`；
     - 同步补齐 `WordExporter.findLibreOffice()` 对 Homebrew 路径的支持，并让「拖入合并」与「导入转 PDF」弹窗默认启用已检测到的 LibreOffice。
 - **修复 Windows 端 Word / Excel / CSV 转 PDF 中文缺字与排版问题**：
   - 修复内置排版引擎 `RenderBlocksToPdf` 在渲染含中文的 CSV 或 Markdown 代码块时误用纯西文等宽字体 `consola.ttf` 导致中文全变豆腐块的 Bug（含非 ASCII 字符自动切至 CJK 字体）；
@@ -24,7 +25,8 @@
   - Fix:
     - Inject a generated `FONTCONFIG_FILE` referencing `/System/Library/Fonts`, `/System/Library/Fonts/Supplemental`, `/Library/Fonts`, `~/Library/Fonts`, and LibreOffice's bundled fonts with a persistent cache under `~/Library/Caches/GerbeePDF/fontconfig` and CJK alias mappings (`Hiragino Sans GB` / `Heiti SC` / `Songti SC`);
     - Pre-seed `lo-profile/user/registrymodifications.xcu` with `UseSkia=false`, `CJKFont=true`, `DefaultLocale_CJK=zh-CN`, and CoreText-localized CJK font substitution pairs, and ensure `LANG`/`LC_ALL=zh_CN.UTF-8` when launched from GUI;
-    - Non-destructively normalize CJK OOXML (`.docx`/`.xlsx`/`.pptx`) on a temp copy (`w:eastAsia="en-*"` → `zh-CN`, empty `<a:ea>`, Western-only Excel/Word CJK fonts) while leaving pure-ASCII documents untouched;
+    - Non-destructively normalize CJK OOXML (`.docx`/`.xlsx`/`.pptx`) font declarations on a temp copy (preserving `w:lang` to avoid Writer East-Asian grid pagination drift) while leaving pure-ASCII documents untouched;
+    - Fixed layout-preserving PDF-to-Word export via LibreOffice on both platforms by passing `--infilter=writer_pdf_import` (plus isolated profile and `FONTCONFIG_FILE` on macOS) instead of failing with `no export filter` (exit code 1);
     - Added Homebrew `soffice` lookup paths and enabled LibreOffice by default in drag-to-merge and the Import-to-PDF sheet when installed.
 - **Fixed Windows Word / Excel / CSV to PDF CJK font & layout issues**:
   - Fixed `RenderBlocksToPdf` using Latin-only `consola.ttf` for Chinese CSV / Markdown code blocks (now automatically selects the CJK sans font whenever a block contains non-ASCII characters);
