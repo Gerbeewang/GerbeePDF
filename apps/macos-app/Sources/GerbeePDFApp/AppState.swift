@@ -24,6 +24,10 @@ final class AppState: ObservableObject {
     @Published var textEditSelectedBlockID: UUID?
     @Published var textEditEditorZoom: CGFloat = 1.25
     @Published var textEditRemoveUnderlyingText: Bool = false
+    /// 文字编辑草稿撤销/重做栈（修改未应用前的块属性/位置/内容快照）。
+    @Published private(set) var textEditDraftUndoStack: [[Int: [PDFConvertKit.EditableTextBlock]]] = []
+    @Published private(set) var textEditDraftRedoStack: [[Int: [PDFConvertKit.EditableTextBlock]]] = []
+    private var lastTextEditDraftSnapshotTime: Date = .distantPast
     /// 临时转换文档（图片/Word/Markdown/HTML）在标签上显示的原始文件名。
     var originalDisplayName: String?
 
@@ -249,8 +253,54 @@ final class AppState: ObservableObject {
         notifications.post(name: .gerbeeZoomCommand, object: ZoomCommand.setScale(scale))
     }
 
-    var canUndo: Bool { !undoStack.isEmpty }
-    var canRedo: Bool { !redoStack.isEmpty }
+    var canUndo: Bool { !undoStack.isEmpty || (isTextEditMode && !textEditDraftUndoStack.isEmpty) }
+    var canRedo: Bool { !redoStack.isEmpty || (isTextEditMode && !textEditDraftRedoStack.isEmpty) }
+
+    var textEditCanUndoDraft: Bool { !textEditDraftUndoStack.isEmpty }
+    var textEditCanRedoDraft: Bool { !textEditDraftRedoStack.isEmpty }
+
+    /// 记录一次文字编辑草稿快照（continuous 模式在 0.7s 内的连续打字合并为一步）。
+    func recordTextEditDraftSnapshot(coalesceTyping: Bool = false) {
+        let now = Date()
+        if coalesceTyping && now.timeIntervalSince(lastTextEditDraftSnapshotTime) < 0.7 && !textEditDraftUndoStack.isEmpty {
+            lastTextEditDraftSnapshotTime = now
+            return
+        }
+        lastTextEditDraftSnapshotTime = now
+        var stack = textEditDraftUndoStack
+        stack.append(textEditBlocksByPage)
+        if stack.count > 40 { stack.removeFirst(stack.count - 40) }
+        textEditDraftUndoStack = stack
+        textEditDraftRedoStack = []
+    }
+
+    func clearTextEditDraftHistory() {
+        textEditDraftUndoStack = []
+        textEditDraftRedoStack = []
+        lastTextEditDraftSnapshotTime = .distantPast
+    }
+
+    @discardableResult
+    func undoTextEditDraft() -> Bool {
+        guard !textEditDraftUndoStack.isEmpty else { return false }
+        var undo = textEditDraftUndoStack
+        let prev = undo.removeLast()
+        textEditDraftRedoStack.append(textEditBlocksByPage)
+        textEditDraftUndoStack = undo
+        textEditBlocksByPage = prev
+        return true
+    }
+
+    @discardableResult
+    func redoTextEditDraft() -> Bool {
+        guard !textEditDraftRedoStack.isEmpty else { return false }
+        var redo = textEditDraftRedoStack
+        let next = redo.removeLast()
+        textEditDraftUndoStack.append(textEditBlocksByPage)
+        textEditDraftRedoStack = redo
+        textEditBlocksByPage = next
+        return true
+    }
 
     var undoMenuTitle: String {
         if let last = undoStack.last { return "撤销「\(last.actionName)」" }
@@ -450,6 +500,8 @@ final class AppState: ObservableObject {
             um.undo()
             return
         }
+        // 文字编辑模式下优先撤销未应用的草稿修改（位置/字体/内容/删除），避免退出编辑丢草稿
+        if isTextEditMode, undoTextEditDraft() { return }
         undo()
     }
 
@@ -460,6 +512,7 @@ final class AppState: ObservableObject {
             um.redo()
             return
         }
+        if isTextEditMode, redoTextEditDraft() { return }
         redo()
     }
 

@@ -529,10 +529,10 @@ final class ShortcutCenter: ObservableObject {
 
 @MainActor
 enum SettingsPresenter {
-    /// 打开设置窗口（菜单 / 工具栏 / 快捷键统一入口）：定位到「快捷键」Tab 并弹出设置面板（M-14）。
-    static func open() {
-        AppEnvironment.shared.requestedSettingsTab = "shortcuts"
-        NotificationCenter.default.post(name: .gerbeeOpenSettings, object: "shortcuts")
+    /// 打开设置窗口（菜单 / 工具栏 / 快捷键统一入口）：默认定位到「快捷键」Tab 并弹出设置面板（M-14），也可指定 Tab（如 "appearance"）。
+    static func open(tab: String = "shortcuts") {
+        AppEnvironment.shared.requestedSettingsTab = tab
+        NotificationCenter.default.post(name: .gerbeeOpenSettings, object: tab)
         AppEnvironment.shared.present(\.showSettings)
     }
 }

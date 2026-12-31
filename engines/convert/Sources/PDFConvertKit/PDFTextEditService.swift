@@ -682,6 +682,27 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
     public var backgroundColorRGBA: [CGFloat]?
     public let isNewBlock: Bool
     public var isDeleted: Bool
+    /// 是否来自扫描页/图像区域 OCR 识别（Issue #36）。
+    public let isScannedBlock: Bool
+    /// OCR 识别置信度（0~1，非扫描块为 nil）。
+    public let ocrConfidence: Float?
+    /// 扫描字原基线 Y（显示坐标系左下原点）。
+    public var originalBaselineDisplayY: CGFloat
+    /// 扫描字原墨迹左边缘 X。
+    public var originalInkLeftDisplayX: CGFloat?
+    /// 字距（CoreText kern，单位 pt）。
+    public var characterSpacing: CGFloat
+    public var originalCharacterSpacing: CGFloat
+    /// 背景复杂度估计（印章/彩底，0~1）。
+    public let estimatedBackgroundComplexity: Float
+    /// 局部背景修复补丁矩形（显示坐标系）。
+    public var erasePatchRectDisplay: CGRect?
+
+    /// 是否需要提示用户复核（低置信度或复杂背景）。
+    public var needsManualReview: Bool {
+        if let c = ocrConfidence, c < 0.65 { return true }
+        return estimatedBackgroundComplexity > 0.35
+    }
 
     public var isModified: Bool {
         if isNewBlock { return !isDeleted && !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -692,6 +713,7 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
             || abs(editedBoundsDisplay.width - originalBoundsDisplay.width) > 0.5
             || selectedFontName != fontMatch.matchedFontName
             || abs(fontSize - originalFontSize) > 0.2
+            || abs(characterSpacing - originalCharacterSpacing) > 0.1
             || colorRGBA != originalColorRGBA
             || backgroundColorRGBA != originalBackgroundColorRGBA
     }
@@ -701,7 +723,11 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
                 originalPDFFontName: String, fontMatch: FontMatchResult, selectedFontName: String,
                 originalFontSize: CGFloat, fontSize: CGFloat,
                 originalColorRGBA: [CGFloat], colorRGBA: [CGFloat],
-                backgroundColorRGBA: [CGFloat]?, isNewBlock: Bool, isDeleted: Bool = false) {
+                backgroundColorRGBA: [CGFloat]?, isNewBlock: Bool, isDeleted: Bool = false,
+                isScannedBlock: Bool = false, ocrConfidence: Float? = nil,
+                originalBaselineDisplayY: CGFloat = 0, characterSpacing: CGFloat = 0,
+                originalCharacterSpacing: CGFloat = 0, estimatedBackgroundComplexity: Float = 0,
+                erasePatchRectDisplay: CGRect? = nil, originalInkLeftDisplayX: CGFloat? = nil) {
         self.id = id
         self.pageIndex = pageIndex
         self.originalText = originalText
@@ -719,14 +745,54 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
         self.backgroundColorRGBA = backgroundColorRGBA
         self.isNewBlock = isNewBlock
         self.isDeleted = isDeleted
+        self.isScannedBlock = isScannedBlock
+        self.ocrConfidence = ocrConfidence
+        self.originalBaselineDisplayY = originalBaselineDisplayY
+        self.originalInkLeftDisplayX = originalInkLeftDisplayX
+        self.characterSpacing = characterSpacing
+        self.originalCharacterSpacing = originalCharacterSpacing
+        self.estimatedBackgroundComplexity = estimatedBackgroundComplexity
+        self.erasePatchRectDisplay = erasePatchRectDisplay
     }
 }
 
 /// Adobe 风格「编辑 PDF 文字」服务：提取页内可编辑文本行 + 匹配字体 + 重写页面输出。
 public enum PDFTextEditService {
 
-    /// 提取指定页上的可编辑文本块（含原始 PDF 字体匹配结果与周围背景色采样）。
+    /// 提取指定页上的可编辑文本块（自动识别扫描页/混合页并运行本地 OCR；返回扫描识别附加信息）。
+    public static func extractEditableBlocksWithScanInfo(url: URL, pageIndex: Int, password: String? = nil) throws -> (blocks: [EditableTextBlock], scanInfo: ScannedPageEditInfo) {
+        let native = try extractNativeEditableBlocks(url: url, pageIndex: pageIndex, password: password)
+        guard let doc = PDFDocument(url: url), pageIndex >= 0, pageIndex < doc.pageCount, let page = doc.page(at: pageIndex) else {
+            return (native, .none)
+        }
+        let nativeChars = native.reduce(0) { $0 + $1.originalText.filter { !$0.isWhitespace }.count }
+        let coverage = ScannedTextEditSupport.imageCoverageRatio(page: page)
+        let isScannedPage = nativeChars < 8
+        let isMixedPage = !isScannedPage && coverage > 0.25
+        guard ScannedTextEditSupport.shouldRunOCR(page: page, nativeCharCount: nativeChars) else {
+            return (native, .none)
+        }
+        // 调用扫描 OCR 并去掉内部重复的原生提取（ScannedTextEditSupport.extractScannedBlocks 内部已按框去重）
+        let (scanned, scanInfoRaw) = try ScannedTextEditSupport.extractScannedBlocks(url: url, pageIndex: pageIndex, password: password, precomputedNativeBlocks: native)
+        let merged = native + scanned
+        let info = ScannedPageEditInfo(
+            isScannedPage: isScannedPage,
+            isMixedPage: isMixedPage,
+            ocrLineCount: scanned.count,
+            lowConfidenceCount: scanInfoRaw.lowConfidenceCount,
+            complexBackgroundCount: scanInfoRaw.complexBackgroundCount,
+            failureMessage: scanInfoRaw.failureMessage
+        )
+        return (merged, info)
+    }
+
+    /// 提取指定页上的可编辑文本块（含原始 PDF 字体匹配结果与周围背景色采样；扫描区域自动附带 OCR 块）。
     public static func extractEditableBlocks(url: URL, pageIndex: Int, password: String? = nil) throws -> [EditableTextBlock] {
+        try extractEditableBlocksWithScanInfo(url: url, pageIndex: pageIndex, password: password).blocks
+    }
+
+    /// 提取页面原生 PDF 文本层文本块（不执行 OCR）。
+    public static func extractNativeEditableBlocks(url: URL, pageIndex: Int, password: String? = nil) throws -> [EditableTextBlock] {
         let doc = try PDFDocumentService.open(url: url, password: password)
         guard pageIndex >= 0, pageIndex < doc.pageCount, let page = doc.page(at: pageIndex) else {
             throw PDFEngineError.invalidSelection("页码超出范围")
@@ -847,20 +913,50 @@ public enum PDFTextEditService {
         ctx.beginPDFPage([kCGPDFContextMediaBox as String: pageData,
                           kCGPDFContextCropBox as String: pageData] as CFDictionary)
 
-        if removeUnderlyingText {
-            // 清除旧字底稿模式：300 DPI 底图抹除被改/删的旧块区域，再把新文字以纯矢量 CoreText 写在上层
-            if let bgCG = Rasterizer.render(page: page, dpi: 300) {
+        let scannedModified = blocks.filter { $0.isScannedBlock && $0.isModified }
+        let nativeModified = blocks.filter { !$0.isScannedBlock && $0.isModified }
+        // 若混合页同时修改了原生矢量文本，且未显式开启「清除旧字底稿」，仍保留原矢量内容以避免 300 DPI 栅格化降清晰度；
+        // 被改的扫描块用局部背景修复补丁覆盖，被改的原生文本用采样背景色遮盖；纯扫描页或开启清除底稿时整页用 300 DPI 原图。
+        let useFullRaster = removeUnderlyingText
+
+        if useFullRaster {
+            if let bgCG = Rasterizer.render(page: page, dpi: 300, maxPixelDimension: 9000) {
                 ctx.draw(bgCG, in: mediaBox)
             } else if let cgPage = page.pageRef {
                 CGPDFPageRenderer.drawPage(cgPage, in: mediaBox, context: ctx)
             }
         } else if let cgPage = page.pageRef {
-            // 纯矢量保留模式：整页原样矢量绘制
+            // 纯矢量原页 + 局部扫描修复补丁（未编辑区域零重采样）
             CGPDFPageRenderer.drawPage(cgPage, in: mediaBox, context: ctx)
         }
 
-        // 1. 覆盖被修改或被删除的原文字块矩形
-        for block in blocks where !block.isNewBlock && block.isModified {
+        // 1. 扫描块背景修复补丁（无论 removeUnderlyingText 开关如何，被修改/删除的扫描块原字形都彻底擦除，避免残影与旧字重影）
+        if !scannedModified.isEmpty {
+            let patchDPI: CGFloat = 300
+            let scale = patchDPI / 72.0
+            if let canvas = ScannedTextEditSupport.renderCanvas(page: page, dpi: patchDPI) {
+                for block in scannedModified {
+                    let baseRect = block.erasePatchRectDisplay ?? ScannedTextEditSupport.erasePatchRect(for: block.originalBoundsDisplay, pageSize: dispSize)
+                    if let (patchImg, patchRect) = ScannedTextEditSupport.makeRepairedPatch(
+                        pageCanvas: canvas, patchDisplayRect: baseRect, pageDisplaySize: dispSize, scale: scale
+                    ) {
+                        ctx.saveGState()
+                        ctx.draw(patchImg, in: patchRect)
+                        ctx.restoreGState()
+                    } else {
+                        // 极端情况回退采样纸色（绝不使用刺眼的纯白默认色）
+                        let bg = block.backgroundColorRGBA ?? [0.95, 0.95, 0.95, 1]
+                        ctx.saveGState()
+                        ctx.setFillColor(red: bg[0], green: bg[1], blue: bg[2], alpha: bg.count >= 4 ? bg[3] : 1)
+                        ctx.fill(baseRect)
+                        ctx.restoreGState()
+                    }
+                }
+            }
+        }
+
+        // 2. 覆盖被修改或被删除的原生文字块矩形（原生文本型编辑沿用）
+        for block in nativeModified where !block.isNewBlock {
             let coverRect = block.originalBoundsDisplay.insetBy(dx: -1.5, dy: -1.5)
             let bg = block.backgroundColorRGBA ?? [1, 1, 1, 1]
             ctx.saveGState()
@@ -869,11 +965,14 @@ public enum PDFTextEditService {
             ctx.restoreGState()
         }
 
-        // 2. 用 CoreText 以纯矢量写出修改后 / 新增的文本
+        // 3. 用 CoreText 写出修改后 / 新增的矢量文字
         for block in blocks where block.isModified && !block.isDeleted {
-            let text = block.editedText
-            guard !text.isEmpty else { continue }
-            drawVectorTextBlock(block, in: dispSize, context: ctx)
+            guard !block.editedText.isEmpty else { continue }
+            if block.isScannedBlock {
+                ScannedTextEditSupport.drawScannedBlockText(block, context: ctx)
+            } else {
+                drawVectorTextBlock(block, in: dispSize, context: ctx)
+            }
         }
 
         ctx.endPDFPage()

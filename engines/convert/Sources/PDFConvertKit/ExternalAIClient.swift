@@ -61,7 +61,14 @@ public struct KeychainStore: Sendable {
     }
 
     public func exists() -> Bool {
-        string()?.isEmpty == false
+        // 只查钥匙串元数据判断条目是否存在（kSecReturnData=false），不解密密钥数据，
+        // 避免启动或打开设置页时触发 macOS 钥匙串 ACL 解密授权弹窗卡住主线程。
+        var query = baseQuery
+        query[kSecReturnData as String] = false
+        query[kSecReturnAttributes as String] = false
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        return status == errSecSuccess
     }
 }
 

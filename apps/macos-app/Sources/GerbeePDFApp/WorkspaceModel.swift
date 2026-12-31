@@ -525,8 +525,11 @@ final class WorkspaceCoordinator: ObservableObject {
         window.title = model.activeTab?.title ?? "GerbeePDF"
         window.tabbingMode = .disallowed
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 900, height: 620)
+        window.minSize = NSSize(width: 640, height: 520)
         window.configureForGerbeeMainWindow()
+        window.toolbarStyle = .unified
+        window.toolbar = NSToolbar(identifier: "com.gerbee.gerbeepdf.mainToolbar")
+        GerbeeToolbarAttachmentRegistry.attach(to: window)
 
         let hosting = NSHostingView(rootView: WorkspaceShellView(windowModel: model)
             .environmentObject(self)
@@ -656,9 +659,16 @@ final class WorkspaceCoordinator: ObservableObject {
 
     /// `applicationShouldHandleReopen`：只恢复主窗口，不把所有独立窗口一起弹到前台。
     func restoreMainWindowIfNeeded() {
-        if let main = mainWindow.nsWindow ?? NSApp.windows.first(where: { $0.canBecomeKey && $0.isVisible }) {
+        if let main = mainWindow.nsWindow, !main.isVisible, main.frame.width > 0 {
+            // 主窗口曾关闭且未释放：直接重新打开主窗口
+            main.orderFront(nil)
+        } else if mainWindow.nsWindow == nil {
+            _ = MainWindowController.shared.ensureMainWindow()
+        } else if let main = mainWindow.nsWindow {
             if main.isMiniaturized { main.deminiaturize(nil) }
             main.makeKeyAndOrderFront(nil)
+        } else if let other = NSApp.windows.first(where: { $0.canBecomeKey && $0.isVisible }) {
+            other.makeKeyAndOrderFront(nil)
         }
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -822,9 +832,8 @@ struct WorkspaceShellView: View {
                 .shadow(radius: 20)
             }
         }
-        .frame(minWidth: 900, minHeight: 620)
+        .frame(minWidth: 640, minHeight: 520)
         .modifier(EnableFullScreenModifier())
-        .toolbar { workspaceToolbar }
         .onAppear {
             fallbackState.windowModel = windowModel
             FinderRequestBridge.start()
@@ -832,7 +841,10 @@ struct WorkspaceShellView: View {
             ShortcutCenter.shared.start()
             AppDelegate.refreshMenuShortcuts()
             NSWindow.allowsAutomaticWindowTabbing = false
-            updater.startAutomaticChecksIfNeeded()
+            if ProcessInfo.processInfo.environment["GERBEE_SMOKE_SCENARIO"] == nil {
+                updater.startAutomaticChecksIfNeeded()
+            }
+            SmokeScenarioDriver.startIfRequested()
         }
         .onReceive(NotificationCenter.default.publisher(for: .gerbeeShortcutsChanged)) { _ in
             // 菜单为 SwiftUI 生成，绑定变化触发菜单重建后（下一个 RunLoop）再同步 AppKit keyEquivalent
@@ -894,6 +906,7 @@ struct WorkspaceShellView: View {
         }
         .background(WindowAccessor { window in
             window.configureForGerbeeMainWindow()
+            window.toolbarStyle = .unified
             if windowModel.isMain {
                 coordinator.register(mainWindow: window)
             } else if windowModel.nsWindow !== window {
@@ -902,45 +915,6 @@ struct WorkspaceShellView: View {
                 window.isReleasedWhenClosed = false
             }
         })
-    }
-
-    @ToolbarContentBuilder
-    private var workspaceToolbar: some ToolbarContent {
-        let st = windowModel.activeState
-        ToolbarItemGroup(placement: .navigation) {
-            Button { ShortcutCenter.shared.perform(.fileOpen) } label: { Label("打开", systemImage: "folder") }
-                .help("打开 PDF / 图片" + ShortcutCenter.shared.keyHint(for: .fileOpen))
-            Button { ShortcutCenter.shared.perform(.editUndo) } label: { Label("撤销", systemImage: "arrow.uturn.backward") }
-                .disabled(!(st?.canUndo ?? false))
-                .help((st?.undoMenuTitle ?? "撤销") + ShortcutCenter.shared.keyHint(for: .editUndo))
-            Button { ShortcutCenter.shared.perform(.editRedo) } label: { Label("重做", systemImage: "arrow.uturn.forward") }
-                .disabled(!(st?.canRedo ?? false))
-                .help((st?.redoMenuTitle ?? "重做") + ShortcutCenter.shared.keyHint(for: .editRedo))
-            Button { ShortcutCenter.shared.perform(.fileSave) } label: { Label("保存", systemImage: "square.and.arrow.down") }
-                .disabled(st?.document == nil || st?.needsPassword == true)
-                .help(((st?.hasUnsavedChanges ?? false) ? "保存未保存的修改" : "保存当前文档") + ShortcutCenter.shared.keyHint(for: .fileSave))
-            UpdateToolbarBadgeButton()
-        }
-        ToolbarItemGroup(placement: .primaryAction) {
-            Button { ShortcutCenter.shared.perform(.fileMerge) } label: { Label("合并", systemImage: "square.stack.3d.up") }
-                .help("合并多个 PDF/图片" + ShortcutCenter.shared.keyHint(for: .fileMerge))
-            Button { ShortcutCenter.shared.perform(.fileRename) } label: { Label("重命名", systemImage: "character.cursor.ibeam") }
-                .help("按 AI 或多行业预设批量重命名 PDF" + ShortcutCenter.shared.keyHint(for: .fileRename))
-            Button { ShortcutCenter.shared.perform(.fileSplit) } label: { Label("拆分", systemImage: "scissors") }
-                .disabled(st?.document == nil).help("拆分 PDF" + ShortcutCenter.shared.keyHint(for: .fileSplit))
-            Button { ShortcutCenter.shared.perform(.fileExportImages) } label: { Label("导出图片", systemImage: "photo.on.rectangle") }
-                .disabled(st?.document == nil).help("导出页面为 PNG/JPG" + ShortcutCenter.shared.keyHint(for: .fileExportImages))
-            Button { ShortcutCenter.shared.perform(.fileCompress) } label: { Label("压缩", systemImage: "arrow.down.right.and.arrow.up.left") }
-                .disabled(st?.document == nil).help("压缩 PDF 体积" + ShortcutCenter.shared.keyHint(for: .fileCompress))
-            Button { ShortcutCenter.shared.perform(.filePrint) } label: { Label("打印", systemImage: "printer") }
-                .disabled(st?.document == nil).help("打印当前 PDF" + ShortcutCenter.shared.keyHint(for: .filePrint))
-            Button { ShortcutCenter.shared.perform(.fileBatchPrint) } label: { Label("批量打印", systemImage: "printer.filled.and.paper") }
-                .help("批量打印多个 PDF / 图片（不占当前文档）" + ShortcutCenter.shared.keyHint(for: .fileBatchPrint))
-            Button { ShortcutCenter.shared.perform(.appFinderMenu) } label: { Label("右键菜单", systemImage: "contextualmenu.and.cursorarrow") }
-                .help("Finder 右键菜单与系统扩展" + ShortcutCenter.shared.keyHint(for: .appFinderMenu))
-            Spacer()
-            Button { ShortcutCenter.shared.perform(.appAbout) } label: { Label("关于", systemImage: "info.circle") }
-        }
     }
 }
 
@@ -1021,7 +995,39 @@ struct DocumentTabBar: View {
             }
         }
         .frame(height: 40)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .gerbeeLiquidGlassBarBackground()
+    }
+}
+
+
+private struct TabItemGlassBackgroundModifier: ViewModifier {
+    @EnvironmentObject private var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        if glassState.isActive(for: env.appearance), isActive {
+            if #available(macOS 26.0, *) {
+                content
+                    .background {
+                        Capsule().fill(Color.clear)
+                            .glassEffect(.regular, in: Capsule())
+                    }
+                    .overlay(Capsule().stroke(Color.accentColor.opacity(0.35), lineWidth: 1))
+            } else {
+                content.background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
+            }
+        } else {
+            content
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(isActive ? Color(nsColor: .controlBackgroundColor) : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isActive ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1)
+                )
+        }
     }
 }
 
@@ -1078,14 +1084,7 @@ struct DocumentTabItem: View {
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(isActive ? Color(nsColor: .controlBackgroundColor) : Color.clear)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .stroke(isActive ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1)
-        )
+        .modifier(TabItemGlassBackgroundModifier(isActive: isActive))
         .onDisappear {
             dragPreview?.close()
             dragPreview = nil

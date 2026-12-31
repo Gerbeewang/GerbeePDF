@@ -65,3 +65,245 @@ extension GerbeePDFView {
         needsDisplay = true
     }
 }
+
+// MARK: - #35 液体玻璃（Liquid Glass）外观表面组件
+
+/// 轻量全局观察器：在液体玻璃模式下监听系统「减少透明度」开关变化，让玻璃表面即时切换/回退。
+@MainActor
+final class LiquidGlassEnvironmentState: ObservableObject {
+    static let shared = LiquidGlassEnvironmentState()
+    @Published private(set) var reduceTransparency: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+
+    private init() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSNotification.Name("NSWorkspaceAccessibilityDisplayShouldReduceTransparencyDidChangeNotification"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                LiquidGlassEnvironmentState.shared.reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            }
+        }
+    }
+
+    func isActive(for appearance: AppAppearance) -> Bool {
+        appearance == .liquidGlass && AppAppearance.isLiquidGlassSupported(reduceTransparency: reduceTransparency)
+    }
+}
+
+/// AppKit `NSGlassEffectView` 原生玻璃背景包装（macOS 26+；低版本或开启减少透明度时回退系统毛玻璃材质）。
+struct NativeGlassBackground: NSViewRepresentable {
+    var cornerRadius: CGFloat = 12
+    var reduceTransparencyFallback: Bool = false
+
+    func makeNSView(context: Context) -> NSView {
+        makeView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        nsView.needsDisplay = true
+    }
+
+    func makeView() -> NSView {
+        if !reduceTransparencyFallback, #available(macOS 26.0, *) {
+            let v = NSGlassEffectView()
+            v.cornerRadius = cornerRadius
+            v.style = .regular
+            return v
+        }
+        let v = NSVisualEffectView()
+        v.material = .popover
+        v.blendingMode = .withinWindow
+        v.state = .active
+        v.wantsLayer = true
+        v.layer?.cornerRadius = cornerRadius
+        v.layer?.masksToBounds = true
+        return v
+    }
+}
+
+private struct LiquidGlassSurfaceModifier: ViewModifier {
+    @EnvironmentObject private var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
+
+    var cornerRadius: CGFloat
+    var paddingH: CGFloat
+    var paddingV: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let active = glassState.isActive(for: env.appearance)
+        if active {
+            content
+                .padding(.horizontal, paddingH)
+                .padding(.vertical, paddingV)
+                .background {
+                    if #available(macOS 26.0, *) {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(Color.clear)
+                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                    } else {
+                        NativeGlassBackground(cornerRadius: cornerRadius)
+                    }
+                }
+        } else if env.appearance == .liquidGlass {
+            // 系统不支持或开启「减少透明度」时的安全回退：使用半透明语义色与低透明度细边框，保证可读性
+            content
+                .background(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(Color(nsColor: .windowBackgroundColor).opacity(0.96))
+                )
+        } else {
+            // 跟随系统 / 浅色 / 深色：完全保持原有视图与背景不变
+            content
+        }
+    }
+}
+
+extension View {
+    /// #35 液体玻璃浮动/分组表面：仅在液体玻璃模式且系统支持时启用原生玻璃，否则回退标准外观。
+    func gerbeeLiquidGlassSurface(cornerRadius: CGFloat = 12, paddingH: CGFloat = 10, paddingV: CGFloat = 6) -> some View {
+        modifier(LiquidGlassSurfaceModifier(cornerRadius: cornerRadius, paddingH: paddingH, paddingV: paddingV))
+    }
+}
+
+private struct LiquidGlassBarBackgroundModifier: ViewModifier {
+    @EnvironmentObject private var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
+
+    func body(content: Content) -> some View {
+        if glassState.isActive(for: env.appearance) {
+            if #available(macOS 26.0, *) {
+                content.background(
+                    Rectangle()
+                        .fill(Color.clear)
+                        .glassEffect(.regular.interactive(false), in: Rectangle())
+                        .allowsHitTesting(false)
+                )
+            } else {
+                content.background(NativeGlassBackground(cornerRadius: 0))
+            }
+        } else {
+            // 非液体玻璃模式保持系统标准窗口背景
+            content
+        }
+    }
+}
+
+/// 液体玻璃模式下侧栏容器背景透明化：让原生玻璃材质直接透出而非被默认侧栏实色遮挡。
+private struct LiquidGlassSidebarContainerModifier: ViewModifier {
+    @EnvironmentObject private var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
+
+    func body(content: Content) -> some View {
+        if glassState.isActive(for: env.appearance) {
+            content
+                .scrollContentBackground(.hidden)
+                .background {
+                    if #available(macOS 26.0, *) {
+                        Rectangle()
+                            .fill(Color.clear)
+                            .glassEffect(.clear, in: Rectangle())
+                            .allowsHitTesting(false)
+                    } else {
+                        NativeGlassBackground(cornerRadius: 0)
+                    }
+                }
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// #35 整条栏（标签栏 / 文档头栏）玻璃背景：非液体玻璃模式下保持原样。
+    func gerbeeLiquidGlassBarBackground() -> some View {
+        modifier(LiquidGlassBarBackgroundModifier())
+    }
+
+    /// #35 侧栏容器玻璃背景（隐藏默认列表实色背景，透出原生玻璃材质）。
+    func gerbeeLiquidGlassSidebarContainer() -> some View {
+        modifier(LiquidGlassSidebarContainerModifier())
+    }
+}
+
+/// #37 按窗口生命周期把定制控制器挂到 SwiftUI 原生 `window.toolbar` 上（绝不替换 toolbar 指针身份，
+/// 防止 SwiftUI BarAppearanceBridge 在销毁旧 bridge 时对 displayMode 执行 removeObserver 崩溃）。
+@MainActor
+enum GerbeeToolbarAttachmentRegistry {
+    private static var controllers: [ObjectIdentifier: GerbeeToolbarAttachment] = [:]
+    private static var windowKeys: [ObjectIdentifier: NSWindow] = [:]
+
+    static func attach(to window: NSWindow) {
+        let key = ObjectIdentifier(window)
+        windowKeys[key] = window
+        if window.styleMask.contains(.titled) {
+            window.toolbarStyle = .unified
+        }
+        if let existing = controllers[key] {
+            if let winTb = window.toolbar, existing.toolbar !== winTb {
+                existing.detach()
+                let ctrl = GerbeeToolbarAttachment(window: window, toolbar: winTb)
+                controllers[key] = ctrl
+            } else if window.toolbar == nil {
+                scheduleRetry(window: window, attempts: 20)
+            }
+            return
+        }
+        if let tb = window.toolbar {
+            controllers[key] = GerbeeToolbarAttachment(window: window, toolbar: tb)
+            registerCloseObserver(key: key, window: window)
+        } else {
+            scheduleRetry(window: window, attempts: 20)
+        }
+    }
+
+    static func reattachIfNeeded(to window: NSWindow) {
+        let key = ObjectIdentifier(window)
+        guard let tb = window.toolbar else { return }
+        if let existing = controllers[key], existing.toolbar === tb {
+            existing.items = ToolbarLayoutStore.shared.load()
+            return
+        }
+        controllers[key]?.detach()
+        controllers[key] = GerbeeToolbarAttachment(window: window, toolbar: tb)
+    }
+
+    private static func scheduleRetry(window: NSWindow, attempts: Int) {
+        guard attempts > 0 else { return }
+        let key = ObjectIdentifier(window)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            Task { @MainActor in
+                guard windowKeys[key] != nil else { return }
+                if let tb = window.toolbar {
+                    if let existing = controllers[key] {
+                        existing.detach()
+                    }
+                    controllers[key] = GerbeeToolbarAttachment(window: window, toolbar: tb)
+                    registerCloseObserver(key: key, window: window)
+                } else {
+                    scheduleRetry(window: window, attempts: attempts - 1)
+                }
+            }
+        }
+    }
+
+    private static func registerCloseObserver(key: ObjectIdentifier, window: NSWindow) {
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                controllers[key]?.detach()
+                controllers[key] = nil
+                windowKeys[key] = nil
+            }
+        }
+    }
+
+    /// 查找指定窗口当前挂接的工具栏控制器。
+    static func controller(for window: NSWindow) -> GerbeeToolbarAttachment? {
+        controllers[ObjectIdentifier(window)]
+    }
+}

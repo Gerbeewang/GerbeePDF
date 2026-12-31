@@ -4,21 +4,26 @@ import XCTest
 import AppKit
 @testable import PDFCoreKit
 @testable import PDFConvertKit
+@testable import GerbeePDFApp
 
 /// #14 暗黑模式：三档外观持久化/映射、页面显示模式枚举、文档内容色不随外观变化（水印颜色写入独立）。
 final class AppearanceTests: XCTestCase {
     func testAppearanceCasesAndMapping() {
-        XCTAssertEqual(AppAppearance.allCases.count, 3)
+        XCTAssertEqual(AppAppearance.allCases.count, 4)
         // NSAppearance 映射通过 rawValue 验证（AppKit 枚举）
         XCTAssertEqual(AppAppearance.dark.rawValue, "dark")
         XCTAssertEqual(AppAppearance.light.rawValue, "light")
         XCTAssertEqual(AppAppearance.system.rawValue, "system")
+        XCTAssertEqual(AppAppearance.liquidGlass.rawValue, "liquidGlass")
+        XCTAssertEqual(AppAppearance.liquidGlass.displayName, "液体玻璃")
         XCTAssertNil(AppAppearance.system.nsAppearance)
+        XCTAssertNil(AppAppearance.liquidGlass.nsAppearance)
         XCTAssertEqual(AppAppearance.dark.nsAppearance?.name, .darkAqua)
         XCTAssertEqual(AppAppearance.light.nsAppearance?.name, .aqua)
         XCTAssertEqual(AppAppearance.dark.colorScheme, .dark)
         XCTAssertEqual(AppAppearance.light.colorScheme, .light)
         XCTAssertNil(AppAppearance.system.colorScheme)
+        XCTAssertNil(AppAppearance.liquidGlass.colorScheme)
     }
 
     func testDisplayModePersistenceRoundTrip() {
@@ -55,6 +60,9 @@ extension AppearanceTests {
         XCTAssertEqual(AppAppearance.parse("AUTO"), .system)
         XCTAssertEqual(AppAppearance.parse(" light "), .light)
         XCTAssertEqual(AppAppearance.parse("dark"), .dark)
+        XCTAssertEqual(AppAppearance.parse("liquidglass"), .liquidGlass)
+        XCTAssertEqual(AppAppearance.parse(" Liquid-Glass "), .liquidGlass)
+        XCTAssertEqual(AppAppearance.parse("液体玻璃"), .liquidGlass)
         XCTAssertNil(AppAppearance.parse("sepia"))
 
         XCTAssertEqual(GerbeePDFDisplayMode.parse("original"), .original)
@@ -77,6 +85,8 @@ extension AppearanceTests {
         XCTAssertEqual(AppAppearance.load(), .light)
         AppAppearance.system.save()
         XCTAssertEqual(AppAppearance.load(), .system)
+        AppAppearance.liquidGlass.save()
+        XCTAssertEqual(AppAppearance.load(), .liquidGlass)
     }
 }
 
@@ -105,5 +115,36 @@ extension AppearanceTests {
         docView.layerUsesCoreImageFilters = true
         docView.layer?.filters = [CIFilter(name: "CIColorInvert")!]
         XCTAssertNotNil(docView.layer?.filters)
+    }
+}
+
+extension AppearanceTests {
+    /// #35 液体玻璃回退策略与外观持久化（不触碰文档内容与滤镜）
+    func testLiquidGlassSupportFallbackMatrix() {
+        XCTAssertFalse(AppAppearance.isLiquidGlassSupported(reduceTransparency: false, majorVersion: 14))
+        XCTAssertFalse(AppAppearance.isLiquidGlassSupported(reduceTransparency: false, majorVersion: 25))
+        XCTAssertTrue(AppAppearance.isLiquidGlassSupported(reduceTransparency: false, majorVersion: 26))
+        XCTAssertTrue(AppAppearance.isLiquidGlassSupported(reduceTransparency: false, majorVersion: 27))
+        XCTAssertFalse(AppAppearance.isLiquidGlassSupported(reduceTransparency: true, majorVersion: 27))
+    }
+
+    @MainActor
+    func testLiquidGlassSelectionPersistsAndSurfacesRespectReduceTransparency() {
+        let key = AppAppearance.defaultsKey
+        let prev = UserDefaults.standard.string(forKey: key)
+        defer {
+            if let prev { UserDefaults.standard.set(prev, forKey: key) } else { UserDefaults.standard.removeObject(forKey: key) }
+        }
+        let env = AppEnvironment.shared
+        let old = env.appearance
+        defer { env.appearance = old }
+
+        env.appearance = .liquidGlass
+        XCTAssertEqual(AppAppearance.load(), .liquidGlass)
+        // 开启「减少透明度」时回退为非玻璃表面
+        XCTAssertFalse(AppAppearance.isLiquidGlassSupported(reduceTransparency: true))
+        // 文档内容色不受外观切换影响
+        XCTAssertEqual(WatermarkOptions(text: "机密").color, NSColor.systemRed)
+        XCTAssertEqual(HeaderFooterOptions().color, NSColor.darkGray)
     }
 }

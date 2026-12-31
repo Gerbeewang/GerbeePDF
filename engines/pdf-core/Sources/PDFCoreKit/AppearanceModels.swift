@@ -4,23 +4,25 @@ import Foundation
 import SwiftUI
 import AppKit
 
-/// #14 暗黑模式外观管理：三档（跟随系统 / 浅色 / 深色），存 UserDefaults。
+/// #14 暗黑模式外观管理：跟随系统 / 浅色 / 深色 / 液体玻璃（Issue #35，macOS 专属），存 UserDefaults。
 public enum AppAppearance: String, CaseIterable {
     case system
     case light
     case dark
+    case liquidGlass
 
     public var displayName: String {
         switch self {
         case .system: return "跟随系统"
         case .light: return "浅色"
         case .dark: return "深色"
+        case .liquidGlass: return "液体玻璃"
         }
     }
 
     public var nsAppearance: NSAppearance? {
         switch self {
-        case .system: return nil
+        case .system, .liquidGlass: return nil
         case .light: return NSAppearance(named: .aqua)
         case .dark: return NSAppearance(named: .darkAqua)
         }
@@ -28,7 +30,7 @@ public enum AppAppearance: String, CaseIterable {
 
     public var colorScheme: ColorScheme? {
         switch self {
-        case .system: return nil
+        case .system, .liquidGlass: return nil
         case .light: return .light
         case .dark: return .dark
         }
@@ -36,12 +38,27 @@ public enum AppAppearance: String, CaseIterable {
 
     public static let defaultsKey = "GerbeePDFAppearance"
 
-    /// CLI 解析：system|light|dark（大小写不敏感，支持 auto=system）。
+    /// 系统是否满足原生 Liquid Glass 条件：macOS 26+ 且未开启「减少透明度」辅助功能。
+    /// 低版本系统或「减少透明度」开启时安全回退为标准系统外观（自动跟随系统深浅色），不影响应用运行与文档内容。
+    public static func isLiquidGlassSupported(
+        reduceTransparency: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+        majorVersion: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+    ) -> Bool {
+        majorVersion >= 26 && !reduceTransparency
+    }
+
+    /// 当前外观下玻璃表面是否应启用原生/毛玻璃效果。
+    public var usesLiquidGlassSurfaces: Bool {
+        self == .liquidGlass && Self.isLiquidGlassSupported()
+    }
+
+    /// CLI 解析：system|light|dark|glass（大小写不敏感，支持 auto=system、liquidglass/liquid-glass=liquidGlass）。
     public static func parse(_ text: String) -> AppAppearance? {
         switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "system", "auto", "follow": return .system
         case "light", "aqua", "浅色": return .light
         case "dark", "暗色", "深色": return .dark
+        case "glass", "liquidglass", "liquid-glass", "liquid_glass", "液体玻璃": return .liquidGlass
         default: return nil
         }
     }
@@ -54,7 +71,15 @@ public enum AppAppearance: String, CaseIterable {
     public func save() { UserDefaults.standard.set(rawValue, forKey: Self.defaultsKey) }
 
     @MainActor
-    public func apply() { NSApp.appearance = nsAppearance }
+    public func apply() {
+        // liquidGlass 的 nsAppearance 为 nil，自动跟随系统深浅色；PDF 文档内容色/打印/导出/缩略图完全不受影响
+        NSApp.appearance = nsAppearance
+        NotificationCenter.default.post(name: .gerbeeAppearanceChanged, object: self)
+    }
+}
+
+public extension Notification.Name {
+    static let gerbeeAppearanceChanged = Notification.Name("com.gerbee.gerbeepdf.appearanceChanged")
 }
 
 /// PDF 页面显示模式（仅显示层，非破坏性，不影响文档内容、缩略图、导出、打印）。

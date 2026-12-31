@@ -18,11 +18,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingOpenURLs: [URL] = []
     private var openCoalesceWork: DispatchWorkItem?
 
+    private var menuStateTimer: Timer?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 确保开发态（swift run）与正式 .app 均展示统一透明底新图标
         if let icon = AppBrandIconLoader.loadNSImage() {
             NSApp.applicationIconImage = icon
         }
+        MainActor.assumeIsolated {
+            ShortcutCenter.shared.start()
+            GerbeeMainMenuBuilder.installMainMenu()
+            AppEnvironment.shared.appearance.apply()
+            MainWindowController.shared.ensureMainWindow()
+            // 定时同步菜单快捷键显示与勾选状态
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
+                Task { @MainActor in
+                    GerbeeMainMenuBuilder.syncDynamicMenuState()
+                }
+            }
+            self.menuStateTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+        SmokeScenarioDriver.startIfRequested()
+    }
+
+    /// 打开文件 / Finder 打开方式 / 外部拖入时：先确保主窗口可见再打开标签。
+    func applicationOpenUntitledFile(_ sender: NSApplication) -> Bool {
+        MainActor.assumeIsolated {
+            _ = MainWindowController.shared.ensureMainWindow()
+        }
+        return false
     }
 
     /// Finder “打开方式”、拖到 Dock、`open -a GerbeePDF file` 都会走这里。
@@ -98,129 +123,97 @@ struct EnableFullScreenModifier: ViewModifier {
     }
 }
 
-@main
-struct GerbeePDFApp: App {
-    @StateObject private var coordinator = WorkspaceCoordinator.shared
-    @StateObject private var env = AppEnvironment.shared
-    @StateObject private var updater = UpdateChecker.shared
-    @StateObject private var shortcutCenter = ShortcutCenter.shared
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+/// 主窗口由纯 AppKit NSWindow 承载（不使用 SwiftUI Window 场景），从根源避免 SwiftUI BarAppearanceBridge
+/// 与自定义 NSToolbar 的 displayMode KVO 冲突，同时获得原生 NSToolbar 拖动重排、Cmd+拖出移除与窄窗口 » 收纳。
+@MainActor
+final class MainWindowController {
+    static let shared = MainWindowController()
+    private var mainWindow: NSWindow?
+    private var closeObserver: NSObjectProtocol?
 
-    var body: some Scene {
-        // 单窗口应用：必须用 Window 而不是 WindowGroup。WindowGroup 会把每次「打开方式 / open -a 文件」
-        // 当成新的窗口请求，导致每打开一个文件就多出一个窗口（多选文件时窗口成倍增加）；
-        // 文件打开统一走 AppDelegate.application(_:open:) 这一个入口，同时显式启用原生全屏。
-        // #30：窗口内自建多标签（WorkspaceShellView），支持标签切换与拖出独立 NSWindow。
-        Window("GerbeePDF", id: "main") {
-            WorkspaceShellView(windowModel: coordinator.mainWindow)
-                .environmentObject(coordinator)
-                .environmentObject(env)
-                .environmentObject(updater)
-                .preferredColorScheme(env.appearance.colorScheme)
-                .frame(minWidth: 900, minHeight: 620)
-                .modifier(EnableFullScreenModifier())
-                .background(WindowAccessor { window in
-                    window.configureForGerbeeMainWindow()
-                })
+    func ensureMainWindow() -> NSWindow {
+        let coordinator = WorkspaceCoordinator.shared
+        if let existing = mainWindow, !(existing as AnyObject).isKind(of: NSNull.self) {
+            if existing.isVisible || existing.isMiniaturized {
+                if !existing.isMiniaturized {
+                    existing.makeKeyAndOrderFront(nil)
+                }
+                return existing
+            }
+            // 主窗口曾被红叉关闭（例如存在独立窗口时）则重新展示
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return existing
         }
-        .commands {
-            CommandGroup(replacing: .newItem) {
-                Button("打开…") { ShortcutCenter.shared.perform(.fileOpen) }
-                Button("新建标签页") { OpenPanel.openDocuments(for: coordinator.keyWindowModel) }
-                    .keyboardShortcut("t", modifiers: .command)
-                Divider()
-                Button("关闭标签页") { if let tab = coordinator.activeTab { _ = coordinator.closeTab(tab) } }
-                    .keyboardShortcut("w", modifiers: .command)
-                    .disabled(coordinator.activeTab == nil)
-                Button("下一个标签页") { coordinator.selectNextTab() }
-                    .keyboardShortcut(.tab, modifiers: .control)
-                    .disabled((coordinator.keyWindowModel.tabs.count) < 2)
-                Button("上一个标签页") { coordinator.selectPreviousTab() }
-                    .keyboardShortcut(.tab, modifiers: [.control, .shift])
-                    .disabled((coordinator.keyWindowModel.tabs.count) < 2)
-                Divider()
-                Button("合并…") { ShortcutCenter.shared.perform(.fileMerge) }
-                Button("拆分…") { ShortcutCenter.shared.perform(.fileSplit) }
-                    .disabled(coordinator.activeState?.document == nil)
-            }
-            CommandGroup(replacing: .saveItem) {
-                Button("保存") { ShortcutCenter.shared.perform(.fileSave) }
-                    .disabled(coordinator.activeState?.document == nil || coordinator.activeState?.needsPassword == true)
-                Button("另存为…") { ShortcutCenter.shared.perform(.fileSaveAs) }
-                    .disabled(coordinator.activeState?.document == nil || coordinator.activeState?.needsPassword == true)
-            }
-            CommandGroup(replacing: .undoRedo) {
-                Button(coordinator.activeState?.undoMenuTitle ?? "撤销") { ShortcutCenter.shared.perform(.editUndo) }
-                    .disabled(coordinator.activeState == nil)
-                Button(coordinator.activeState?.redoMenuTitle ?? "重做") { ShortcutCenter.shared.perform(.editRedo) }
-                    .disabled(coordinator.activeState == nil)
-            }
-            CommandGroup(after: .appInfo) {
-                Button("检查更新…") { ShortcutCenter.shared.perform(.appCheckUpdate) }
-                Button("设置…") { ShortcutCenter.shared.perform(.appSettings) }
-            }
-            CommandGroup(replacing: .printItem) {
-                Button("打印…") { ShortcutCenter.shared.perform(.filePrint) }
-                    .disabled(coordinator.activeState?.document == nil)
-                Button("打印排版 / 另存为 PDF…") { coordinator.activeState?.showPrintSheet = true }
-                    .disabled(coordinator.activeState?.document == nil)
-                Button("批量打印…") { ShortcutCenter.shared.perform(.fileBatchPrint) }
-            }
-            CommandGroup(after: .pasteboard) {
-                Divider()
-                Button("导入文档并转为 PDF…") { ShortcutCenter.shared.perform(.fileImportDocument) }
-                Button("AI 助手…") { ShortcutCenter.shared.perform(.appAiAssistant) }
-                    .disabled(coordinator.activeState?.document == nil)
-                Button("批量工作流…") { ShortcutCenter.shared.perform(.appBatchWorkflow) }
-                Button("对比两个 PDF…") { ShortcutCenter.shared.perform(.appCompare) }
-                    .disabled(coordinator.activeState?.document == nil)
-                Button("修复 PDF…") { ShortcutCenter.shared.perform(.fileRepair) }
-                // 全文搜索：与标题栏「上/下一个匹配」按钮同一动作。本组排在系统「查找」子菜单之前，
-                // 同一快捷键以菜单顺序靠前者为准，因此由这里接管（不再落到 PDFKit 自带查找）。
-                Button("下一个匹配") { ShortcutCenter.shared.perform(.viewSearchNext) }
-                    .disabled(coordinator.activeState?.searchHits.isEmpty ?? true)
-                Button("上一个匹配") { ShortcutCenter.shared.perform(.viewSearchPrev) }
-                    .disabled(coordinator.activeState?.searchHits.isEmpty ?? true)
-                Divider()
-                Button("批注…") { ShortcutCenter.shared.perform(.moreAnnotation) }
-                    .disabled(coordinator.activeState?.document == nil)
-                Button("更多工具…") { ShortcutCenter.shared.perform(.appMoreTools) }
-                    .disabled(coordinator.activeState?.document == nil)
-            }
-            CommandGroup(after: .toolbar) {
-                Button("放大") { ShortcutCenter.shared.perform(.viewZoomIn) }
-                    .disabled(coordinator.activeState?.document == nil)
-                Button("缩小") { ShortcutCenter.shared.perform(.viewZoomOut) }
-                    .disabled(coordinator.activeState?.document == nil)
-                Button("实际大小（100%）") { ShortcutCenter.shared.perform(.viewZoomActual) }
-                    .disabled(coordinator.activeState?.document == nil)
-                Button("适合窗口") { ShortcutCenter.shared.perform(.viewZoomFitPage) }
-                    .disabled(coordinator.activeState?.document == nil)
-                Button("适合宽度") { ShortcutCenter.shared.perform(.viewZoomFitWidth) }
-                    .disabled(coordinator.activeState?.document == nil)
-                Divider()
-                Button("上一页") { ShortcutCenter.shared.perform(.pagePrev) }
-                    .disabled(coordinator.activeState?.document == nil)
-                Button("下一页") { ShortcutCenter.shared.perform(.pageNext) }
-                    .disabled(coordinator.activeState?.document == nil)
-                Button("组织页面") { ShortcutCenter.shared.perform(.pageOrganizerMode) }
-                    .disabled(coordinator.activeState?.document == nil)
-                Divider()
-                Button((coordinator.activeState?.isTextEditMode ?? false) ? "退出文字编辑" : "编辑 PDF 文字") {
-                    ShortcutCenter.shared.perform(.editTextToggle)
-                }
-                .disabled(coordinator.activeState?.document == nil)
-                Button((coordinator.activeState?.isRichMediaMode ?? false) ? "退出富媒体" : "富媒体（视频 / 声音 / 3D / 按钮）") {
-                    ShortcutCenter.shared.perform(.richMediaToggle)
-                }
-                .disabled(coordinator.activeState?.document == nil)
+
+        let model = coordinator.mainWindow
+        let content = WorkspaceShellView(windowModel: model)
+            .environmentObject(coordinator)
+            .environmentObject(AppEnvironment.shared)
+            .environmentObject(UpdateChecker.shared)
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 840),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "GerbeePDF"
+        win.tabbingMode = .disallowed
+        win.isReleasedWhenClosed = false
+        win.minSize = NSSize(width: 640, height: 520)
+        win.toolbarStyle = .unified
+        win.contentViewController = NSHostingController(rootView: content)
+        win.configureForGerbeeMainWindow()
+
+        let tb = NSToolbar(identifier: "com.gerbee.gerbeepdf.mainToolbar")
+        win.toolbar = tb
+
+        coordinator.register(mainWindow: win)
+        GerbeeToolbarAttachmentRegistry.attach(to: win)
+
+        closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: win, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard self?.mainWindow === win else { return }
+                // 保留 window 引用供再次打开；这里不做额外处理（isReleasedWhenClosed = false）
             }
         }
-        Settings {
-            SettingsView()
-                .environmentObject(env)
-                .environmentObject(updater)
-                .frame(width: 700, height: 620)
+
+        mainWindow = win
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        return win
+    }
+
+}
+
+/// 纯 AppKit 应用入口：主窗口、菜单栏（全中文）与原生工具栏全部由 AppKit 管理，避免 SwiftUI Window/Settings
+/// 场景创建幽灵窗口、英文默认菜单或接管 NSToolbar 导致按钮闪烁与点击失效。
+@MainActor
+enum GerbeeAppBootstrap {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        // 强引用 delegate 直到进程退出
+        objc_setAssociatedObject(app, "GerbeeAppDelegateRetainer", delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        app.run()
+    }
+}
+
+// 原 SwiftUI Scene 入口已替换为纯 AppKit 启动；menu 快捷键与启停状态由 GerbeeMainMenu 与 ShortcutCenter 统一驱动。
+extension Notification.Name {
+    static let gerbeeRequestCloseActiveTab = Notification.Name("com.gerbee.GerbeePDF.requestCloseActiveTab")
+}
+
+@main
+enum GerbeePDFMainEntry {
+    static func main() {
+        MainActor.assumeIsolated {
+            GerbeeAppBootstrap.main()
         }
     }
 }
@@ -440,11 +433,23 @@ struct EmptyStateView: View {
 
 struct ToastView: View {
     let text: String
+    @EnvironmentObject private var env: AppEnvironment
+
     var body: some View {
-        Text(text)
-            .padding(.horizontal, 16).padding(.vertical, 10)
-            .background(.regularMaterial, in: Capsule())
-            .shadow(radius: 8)
+        let active = env.appearance.usesLiquidGlassSurfaces && LiquidGlassEnvironmentState.shared.reduceTransparency == false
+        return Group {
+            if active, #available(macOS 26.0, *) {
+                Text(text)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .glassEffect(.regular, in: Capsule())
+                    .shadow(radius: 8)
+            } else {
+                Text(text)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(radius: 8)
+            }
+        }
     }
 }
 
@@ -470,6 +475,7 @@ enum OpenPanel {
         panel.allowedContentTypes = types
         panel.allowsMultipleSelection = true
         panel.message = "选择 PDF、图片或 Office 文档（可多选，每份文件各开一个标签）"
+        panel.prompt = "打开"
         if panel.runModal() == .OK, !panel.urls.isEmpty {
             WorkspaceCoordinator.shared.openDocuments(panel.urls, in: window)
         }
@@ -481,23 +487,27 @@ enum OpenPanel {
 struct MainWorkspace: View {
     @EnvironmentObject var state: AppState
     @State private var sidebarTab = 0
+    @AppStorage("GerbeePDFSidebarVisible") private var sidebarVisible: Bool = true
 
     var body: some View {
-        NavigationSplitView {
-            VStack(spacing: 0) {
-                Picker("侧栏", selection: $sidebarTab) {
-                    Label("页面", systemImage: "square.grid.2x2").tag(0)
-                    Label("书签", systemImage: "bookmark").tag(1)
-                }.pickerStyle(.segmented).padding(.horizontal, 8).padding(.vertical, 6)
-                Divider()
-                if sidebarTab == 0 {
-                    SidebarView()
-                } else {
-                    BookmarkTreeView()
+        HStack(spacing: 0) {
+            if sidebarVisible {
+                VStack(spacing: 0) {
+                    Picker("侧栏", selection: $sidebarTab) {
+                        Label("页面", systemImage: "square.grid.2x2").tag(0)
+                        Label("书签", systemImage: "bookmark").tag(1)
+                    }.pickerStyle(.segmented).padding(.horizontal, 8).padding(.vertical, 6)
+                    Divider()
+                    if sidebarTab == 0 {
+                        SidebarView()
+                    } else {
+                        BookmarkTreeView()
+                    }
                 }
+                .frame(width: 250)
+                .gerbeeLiquidGlassSidebarContainer()
+                Divider()
             }
-            .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
-        } detail: {
             VStack(spacing: 0) {
                 if state.needsPassword {
                     PasswordPromptView()
@@ -536,11 +546,14 @@ struct MainWorkspace: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onDrop(of: [UTType.fileURL], delegate: MainWorkspaceExternalDropDelegate(state: state))
         }
-        .searchable(text: $state.searchQuery, placement: .toolbar, prompt: "搜索文档内容")
-        .onSubmit(of: .search) { state.performSearch() }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: state.searchQuery) { _, _ in state.performSearch() }
+        .onReceive(NotificationCenter.default.publisher(for: .gerbeeToggleSidebarPanel)) { _ in
+            sidebarVisible.toggle()
+        }
     }
 }
 
@@ -604,6 +617,30 @@ struct PasswordPromptView: View {
     }
 }
 
+private struct HeaderZoomGlassContainerModifier: ViewModifier {
+    @EnvironmentObject private var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
+
+    func body(content: Content) -> some View {
+        let active = glassState.isActive(for: env.appearance)
+        return Group {
+            if active {
+                content
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .gerbeeLiquidGlassSurface(cornerRadius: 12, paddingH: 0, paddingV: 0)
+            } else {
+                content
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+            }
+        }
+    }
+}
+
 struct DocumentHeaderBar: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var env: AppEnvironment
@@ -613,6 +650,7 @@ struct DocumentHeaderBar: View {
                 HStack(spacing: 6) {
                     Text(state.displayFileName)
                         .font(.headline).lineLimit(1)
+                        .truncationMode(.middle)
                     if state.hasUnsavedChanges || state.hasUnappliedRichMediaEdits {
                         Text("未保存")
                             .font(.caption2.weight(.medium))
@@ -633,7 +671,7 @@ struct DocumentHeaderBar: View {
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
-            Spacer()
+            Spacer(minLength: 4)
             if !state.searchHits.isEmpty || !state.searchQuery.isEmpty {
                 HStack(spacing: 4) {
                     Text(searchPositionText).font(.caption).foregroundStyle(.secondary)
@@ -699,9 +737,8 @@ struct DocumentHeaderBar: View {
                     .buttonStyle(.borderless)
                     .help("放大（支持 ⌘+滚轮，最高 6400%）" + ShortcutCenter.shared.keyHint(for: .viewZoomIn))
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                .modifier(HeaderZoomGlassContainerModifier())
+                .layoutPriority(1)
             }
             Picker("视图", selection: Binding(
                 get: { state.isSelectionMode },
@@ -712,11 +749,12 @@ struct DocumentHeaderBar: View {
             )) {
                 Label("阅读", systemImage: "doc.text").tag(false)
                 Label("组织", systemImage: "square.grid.2x2").tag(true)
-            }.pickerStyle(.segmented).frame(width: 160)
+            }.pickerStyle(.segmented).frame(width: 160).fixedSize().layoutPriority(1)
             Button {
                 ShortcutCenter.shared.perform(.editTextToggle)
             } label: {
                 Label("编辑文字", systemImage: "character.textbox")
+                    .fixedSize()
             }
             .buttonStyle(.bordered)
             .tint(state.isTextEditMode ? .accentColor : nil)
@@ -725,6 +763,7 @@ struct DocumentHeaderBar: View {
                 ShortcutCenter.shared.perform(.richMediaToggle)
             } label: {
                 Label("富媒体", systemImage: "film.stack")
+                    .fixedSize()
             }
             .buttonStyle(.bordered)
             .tint(state.isRichMediaMode ? .accentColor : nil)
@@ -733,6 +772,7 @@ struct DocumentHeaderBar: View {
             Button { ShortcutCenter.shared.perform(.appMoreTools) } label: { Label("更多", systemImage: "ellipsis.circle") }
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
+        .gerbeeLiquidGlassBarBackground()
     }
 
     private var searchPositionText: String {

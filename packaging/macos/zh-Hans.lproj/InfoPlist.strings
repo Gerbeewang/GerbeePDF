@@ -1,0 +1,6 @@
+/* Localized strings for Info.plist */
+"CFBundleDisplayName" = "GerbeePDF";
+"CFBundleName" = "GerbeePDF";
+"PDF Document" = "PDF 文档";
+"PNG Image" = "PNG 图片";
+"JPEG Image" = "JPEG 图片";

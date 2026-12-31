@@ -134,7 +134,10 @@ struct UpdateToolbarBadgeButton: View {
     @State private var dismissWorkItem: DispatchWorkItem?
 
     var body: some View {
-        if let info = updater.availableUpdate {
+        if updater.availableUpdate == nil {
+            // 保持非空占位使 SwiftUI 从启动起稳定创建并持有 NSToolbar（避免空 body 导致不建 toolbar）
+            Color.clear.frame(width: 0, height: 0)
+        } else if let info = updater.availableUpdate {
             Button {
                 showHoverPopover = false
                 updater.presentUpdateSheet()
@@ -717,13 +720,19 @@ struct SettingsView: View {
             applyRequestedTabIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: .gerbeeOpenSettings)) { note in
-            if let tab = note.object as? String, tab == "shortcuts" { selectedTab = .shortcuts }
+            if let tab = note.object as? String {
+                if tab == "shortcuts" { selectedTab = .shortcuts }
+                if tab == "appearance" { selectedTab = .appearance }
+            }
         }
     }
 
     private func applyRequestedTabIfNeeded() {
         if env.requestedSettingsTab == "shortcuts" {
             selectedTab = .shortcuts
+            env.requestedSettingsTab = nil
+        } else if env.requestedSettingsTab == "appearance" {
+            selectedTab = .appearance
             env.requestedSettingsTab = nil
         }
     }
@@ -752,9 +761,26 @@ struct SettingsView: View {
             Text("外观模式").font(.headline)
             Picker("", selection: Binding(get: { env.appearance }, set: { env.appearance = $0 })) {
                 ForEach(AppAppearance.allCases, id: \.self) { Text($0.displayName).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden().frame(width: 300)
+            }.pickerStyle(.segmented).labelsHidden().frame(width: 380)
             Text("界面控件/侧边栏/工具栏使用系统语义色，随外观自动适配；文档内容色（水印、页眉页脚、签章等）不随外观变化。")
                 .font(.caption).foregroundStyle(.secondary)
+            if env.appearance == .liquidGlass {
+                if AppAppearance.isLiquidGlassSupported() {
+                    Label("已启用 Apple 原生液体玻璃效果：工具栏、侧边栏、标签栏与浮动控件采用玻璃材质，深浅色随系统自动适配。", systemImage: "drop.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    let reduceOn = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+                    Label(
+                        reduceOn
+                            ? "系统已开启「减少透明度」，液体玻璃已安全回退为标准外观（关闭该辅助功能后自动恢复玻璃效果）。"
+                            : "当前 macOS 版本低于 26.0，不支持原生液体玻璃材质，已安全回退为标准系统外观，可正常使用全部功能。",
+                        systemImage: "info.circle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                }
+            }
             Divider()
             Text("PDF 页面显示").font(.headline)
             Picker("", selection: Binding(get: { env.pdfDisplayMode }, set: { env.pdfDisplayMode = $0 })) {

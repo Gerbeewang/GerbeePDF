@@ -2,6 +2,45 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.7.0 — 2026-12-31
+
+### 中文（`[双端 + macOS 专属]` · 扫描件文字编辑与近原字体还原、macOS 液体玻璃外观、macOS 自定义工具栏）
+
+> **平台说明**：Issue #36「扫描件文字编辑」为 **macOS + Windows 双端齐平**；Issue #35「液体玻璃外观」与 Issue #37「自定义工具栏」为 **macOS 专属**（按 issue 约定 Windows 外观与工具栏保持现状，Windows 用户本次升级可获得扫描件文字编辑能力）。
+> 关联 Issue：#35、#36、#37。
+
+- **扫描件文字编辑与近原字体还原（#36 · 双端）**：
+  - 在「编辑文字」中自动识别扫描页（无文本层或原生文本极少且含大面积图像）与混合页，按需运行本地离线 OCR（macOS 使用 Vision、Windows 使用 `Windows.Media.Ocr`，双端均采用英文 + 中文语言包双通道识别合并择优（中文优先中文识别结果、纯西文优先英文识别结果，避免英文标点误识为全角符号）），全程本地处理不上传；混合页自动与原生文本层按框重叠去重，避免重复识别；原生文本型 PDF 不触发 OCR、保持原有矢量编辑流程。
+  - 基于字形像素与候选字体模板匹配估计字体类别（无衬线 / 衬线 / 中文黑体等）、字重（Regular / Bold）、字号、字距（`kern` / `Tc`）、墨色（最深像素均值抗背景灰度干扰）与原基线，并优先匹配系统已安装近原字体；属性栏支持手动切换字体家族、粗斜体、字号与颜色。
+  - 原字区域背景修复：不再简单盖纯白块，而是对修改/删除的扫描行生成 300 DPI 局部背景修复补丁（保护长横线与贯通表格竖线、滤除印章彩色背景采样、纯背景逆距离加权插值擦净字形与抗锯齿灰晕），再以纯矢量写出可搜索、可复制的替换文字；未编辑区域、表格线与右下角印章原样矢量保留。
+  - 编辑体验与撤销重做：macOS 画布实时呈现背景修复后的擦除预览；双端编辑器新增草稿级撤销/重做与「重置本页」，支持改字、拖动移动、调整字号/颜色/字体、删除后的逐步撤销与重做，取消编辑可完整放弃草稿；应用修改后进入文档级历史栈（⌘Z / Ctrl+Z 撤销、⌘S / Ctrl+S 保存）；低置信度或复杂背景（印章、彩色底纹）以及 OCR 失败均给出明确提示与手动修正引导。
+- **macOS 外观新增「液体玻璃（Liquid Glass）」模式（#35 · 仅 macOS）**：
+  - 「设置 → 外观 → 外观模式」新增第四档「液体玻璃」（同时也可在菜单栏「显示 → 外观」快速切换；CLI 支持 `gerbeepdf appearance set glass` 或 `liquidglass`），选择即时生效并写入 `UserDefaults` 持久化。
+  - 在 macOS 26+ 且系统未开启「减少透明度」时，采用 Apple 原生玻璃材质（SwiftUI `glassEffect` / `NSGlassEffectView` / Liquid Glass 原生工具栏），应用于工具栏、标签栏、侧边栏工具栏、缩放控件组与浮动 Toast 等界面表面，同时自动跟随系统深浅色。
+  - 低版本系统或开启「减少透明度」辅助功能时安全回退为标准系统外观，设置页给出明确状态说明；PDF 页面内容、打印、导出、缩略图与文档颜色完全不受影响。
+- **macOS 原生风格自定义工具栏（#37 · 仅 macOS）**：
+  - 主窗口工具栏升级为真正的原生 `NSToolbar`（自研侧栏折叠开关、原生窄窗口 `»` 溢出收纳、全中文右键菜单「图标与文字 / 仅图标 / 仅文字 / 自定义工具栏…」），内置可自由移动位置的原生搜索框，工具栏上的「打开」访达面板与主菜单栏也已全中文化。
+  - 从「显示 → 自定义工具栏…」或工具栏右键菜单打开自研分类定制面板：按「文件与编辑 / 视图与导航 / 文档工具 / AI 与应用」分类展示 40+ 已有工具（打开、保存、另存、打印、编辑文字、批注、OCR、压缩、富媒体、AI 助手等），支持拖入添加、拖出移除、点 × 移除、拖动排序，支持插入固定间距与弹性间距。
+  - 完整实现「完成 / 取消 / 恢复默认」三态事务语义（草稿独立，取消不写入配置；完成后立即生效并持久化，重启保留）；文档相关命令按文档是否打开、是否加密锁定以及撤销/重做栈状态实时启用或禁用。
+
+### English (`[Dual-Platform + macOS-only]` · Editable Scanned Text with Font Matching, macOS Liquid Glass & Custom Toolbar)
+
+> **Platform scope**: Issue #36 (scanned text editing) ships on **both macOS and Windows**; Issue #35 (Liquid Glass appearance) and Issue #37 (customizable toolbar) are **macOS-only** per the issue specs (Windows appearance and toolbar remain unchanged).
+> Closes #35, closes #36, closes #37.
+
+- **Editable scanned text with close font matching (#36 · macOS & Windows)**:
+  - Edit Text automatically detects scanned pages and mixed pages and runs local offline OCR on demand (Vision on macOS, `Windows.Media.Ocr` dual-language merge on Windows). Mixed pages deduplicate OCR boxes against existing PDF text so native text is never double-counted; native text PDFs skip OCR and keep their vector editing flow.
+  - Estimates font family, weight (Regular/Bold), point size, tracking/kern, ink color, and baseline from page pixels and font template matching, preferring installed close-match fonts with manual controls for family, bold/italic, size, and color.
+  - Replaced regions are restored using 300 DPI local background inpainting (protecting table rules and colored stamps, sampling clean background pixels via IDW interpolation) instead of white boxes, and new vector text is written as selectable, searchable text. Unedited areas, table lines, and stamps are preserved verbatim.
+  - Adds draft-level Undo/Redo and page Reset in both editors, live inpainting preview, document-level undo after applying edits, and explicit prompts for low-confidence OCR, complex backgrounds, or recognition failure.
+- **Liquid Glass appearance on macOS (#35 · macOS only)**:
+  - New "Liquid Glass" option under Settings → Appearance and View → Appearance (also `appearance set glass` in CLI), persisted across launches.
+  - Uses Apple native glass materials (`glassEffect` / `NSGlassEffectView` / Liquid Glass native toolbar) on toolbars, tab bar, floating controls, and toasts on macOS 26+ while following system light/dark mode; safely falls back to standard appearance on unsupported OS versions or when Reduce Transparency is enabled, without affecting PDF content, printing, exports, or thumbnails.
+- **Native customizable toolbar on macOS (#37 · macOS only)**:
+  - Upgraded the top toolbar to a real native `NSToolbar` (collapsible sidebar toggle, native narrow-window `»` overflow, fully localized Chinese right-click context menu, and a movable native search field; Finder open panel and main menus are also localized to Chinese).
+  - Added a categorized customization palette (View → Customize Toolbar… or toolbar right-click menu) supporting drag-to-add/remove/reorder, fixed and flexible spaces, Restore Defaults, Cancel, and Done with immediate persistence and accurate document-dependent enable/disable states.
+  - Unified version bumped to `1.7.0` (Build 27).
+
 ## v1.6.0 — 2026-12-31
 
 ### 中文（`[双端]` · 启动自动更新提醒弹窗、顶栏绿色更新圆标与悬停更新日志）

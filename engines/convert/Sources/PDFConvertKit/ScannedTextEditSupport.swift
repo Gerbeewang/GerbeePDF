@@ -1,0 +1,1142 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+import Foundation
+import PDFKit
+import CoreGraphics
+import CoreText
+import Vision
+import AppKit
+import ImageIO
+import UniformTypeIdentifiers
+import PDFCoreKit
+
+// MARK: - Issue #36 扫描件文字编辑：本地 OCR、字体/排版估计与保线背景修复
+
+/// 扫描页 OCR 提取附加信息（用于 UI 显示扫描模式提示、低置信度/复杂背景提醒与识别失败提示）。
+public struct ScannedPageEditInfo: Sendable, Equatable {
+    public let isScannedPage: Bool
+    public let isMixedPage: Bool
+    public let ocrLineCount: Int
+    public let lowConfidenceCount: Int
+    public let complexBackgroundCount: Int
+    public let failureMessage: String?
+
+    public init(isScannedPage: Bool, isMixedPage: Bool, ocrLineCount: Int,
+                lowConfidenceCount: Int, complexBackgroundCount: Int, failureMessage: String?) {
+        self.isScannedPage = isScannedPage
+        self.isMixedPage = isMixedPage
+        self.ocrLineCount = ocrLineCount
+        self.lowConfidenceCount = lowConfidenceCount
+        self.complexBackgroundCount = complexBackgroundCount
+        self.failureMessage = failureMessage
+    }
+
+    public static let none = ScannedPageEditInfo(
+        isScannedPage: false, isMixedPage: false, ocrLineCount: 0,
+        lowConfidenceCount: 0, complexBackgroundCount: 0, failureMessage: nil
+    )
+}
+
+/// 图像墨迹区域样式估计结果。
+struct ScannedGlyphStyle {
+    var fontSize: CGFloat
+    var characterSpacing: CGFloat
+    var fontPostScriptName: String
+    var colorRGBA: [CGFloat]
+    /// 基线在页面显示坐标系（左下角原点）中的 Y 坐标。
+    var baselineDisplayY: CGFloat
+    /// 原墨迹左边缘在页面显示坐标系中的 X 坐标。
+    var inkLeftDisplayX: CGFloat
+    /// 原墨迹紧凑高度（pt）。
+    var inkCapHeightPt: CGFloat
+    /// 背景复杂度 0...1（印章/彩色底纹/复杂纹理较高）。
+    var backgroundComplexity: Float
+    /// 风格匹配置信度 0...1。
+    var styleMatchScore: Float
+}
+
+enum ScannedTextEditSupport {
+
+    static let analysisDPI: CGFloat = 300
+    static let patchDPI: CGFloat = 300
+
+    // MARK: - 页面类型判断
+
+    /// 提取原生 PDF 文本层非空白字符数。
+    static func nativeEffectiveCharCount(page: PDFPage) -> Int {
+        let crop = page.bounds(for: .cropBox)
+        guard let sel = page.selection(for: crop), let str = sel.string else { return 0 }
+        return str.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count
+    }
+
+    /// 检查页面图像 XObject 覆盖面积占比（判断是否含大面积扫描图，用于混合页决定是否补 OCR）。
+    static func imageCoverageRatio(page: PDFPage) -> CGFloat {
+        guard let cgPage = page.pageRef, let dict = cgPage.dictionary else { return 0 }
+        var res: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(dict, "Resources", &res), let r = res else { return 0 }
+        var xo: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(r, "XObject", &xo), let x = xo else { return 0 }
+        var count = 0
+        CGPDFDictionaryApplyFunction(x, { _, obj, info in
+            guard let info else { return }
+            var stream: CGPDFStreamRef?
+            if CGPDFObjectGetValue(obj, .stream, &stream), let s = stream,
+               let sd = CGPDFStreamGetDictionary(s) {
+                var subtype: UnsafePointer<Int8>?
+                if CGPDFDictionaryGetName(sd, "Subtype", &subtype), let sub = subtype,
+                   String(cString: sub) == "Image" {
+                    info.assumingMemoryBound(to: Int.self).pointee += 1
+                }
+            }
+        }, &count)
+        if count > 0 { return 1.0 }
+        return 0
+    }
+
+    static func shouldRunOCR(page: PDFPage, nativeCharCount: Int) -> Bool {
+        if nativeCharCount < 8 { return true }
+        return imageCoverageRatio(page: page) > 0.25
+    }
+
+    // MARK: - 渲染与像素读取
+
+    final class BitmapCanvas {
+        let width: Int
+        let height: Int
+        let bytesPerRow: Int
+        let storage: UnsafeMutablePointer<UInt8>
+
+        init(width: Int, height: Int) {
+            self.width = width
+            self.height = height
+            self.bytesPerRow = width * 4
+            self.storage = UnsafeMutablePointer<UInt8>.allocate(capacity: width * height * 4)
+            self.storage.initialize(repeating: 255, count: width * height * 4)
+        }
+
+        func makeImage() -> CGImage? {
+            let data = Data(bytes: storage, count: width * height * 4) as CFData
+            guard let provider = CGDataProvider(data: data) else { return nil }
+            return CGImage(
+                width: width, height: height,
+                bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent
+            )
+        }
+
+        deinit { storage.deallocate() }
+    }
+
+    static func renderCanvas(page: PDFPage, dpi: CGFloat) -> BitmapCanvas? {
+        let size = page.gerbeeDisplaySize
+        let scale = dpi / 72.0
+        let w = max(1, Int((size.width * scale).rounded()))
+        let h = max(1, Int((size.height * scale).rounded()))
+        let canvas = BitmapCanvas(width: w, height: h)
+        guard let ctx = CGContext(
+            data: canvas.storage, width: w, height: h, bitsPerComponent: 8,
+            bytesPerRow: canvas.bytesPerRow, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.interpolationQuality = .high
+        ctx.scaleBy(x: scale, y: scale)
+        page.draw(with: .mediaBox, to: ctx)
+        return canvas
+    }
+
+    private static func lum(_ storage: UnsafePointer<UInt8>, _ bytesPerRow: Int, _ x: Int, _ y: Int) -> Int {
+        let o = y * bytesPerRow + x * 4
+        return (Int(storage[o]) * 299 + Int(storage[o+1]) * 587 + Int(storage[o+2]) * 114) / 1000
+    }
+
+    // MARK: - 从 PDFKit 行块重叠去重
+
+    static func isOverlappingNative(_ rectDisplay: CGRect, nativeBlocks: [EditableTextBlock]) -> Bool {
+        for b in nativeBlocks {
+            let nb = b.originalBoundsDisplay
+            let inter = rectDisplay.intersection(nb)
+            if inter.isNull || inter.isEmpty { continue }
+            let interArea = inter.width * inter.height
+            let smaller = min(rectDisplay.width * rectDisplay.height, nb.width * nb.height)
+            if smaller > 0 && interArea / smaller > 0.2 { return true }
+            // 中心点落在原生块内（防部分重叠漏滤）
+            let cx = rectDisplay.midX, cy = rectDisplay.midY
+            if nb.insetBy(dx: -3, dy: -3).contains(CGPoint(x: cx, y: cy)) { return true }
+        }
+        return false
+    }
+
+    // MARK: - OCR 与扫描块构建
+
+    /// 对页面运行本地 Vision OCR 并生成可编辑扫描文字块（与已有原生文字块自动去重）。
+    static func extractScannedBlocks(url: URL, pageIndex: Int, password: String? = nil, precomputedNativeBlocks: [EditableTextBlock]? = nil) throws -> ([EditableTextBlock], ScannedPageEditInfo) {
+        let doc = try PDFDocumentService.open(url: url, password: password)
+        guard pageIndex >= 0, pageIndex < doc.pageCount, let page = doc.page(at: pageIndex) else {
+            throw PDFEngineError.invalidSelection("页码超出范围")
+        }
+        let nativeBlocks = precomputedNativeBlocks ?? ((try? extractNativeOnlyBlocks(page: page, pageIndex: pageIndex)) ?? [])
+        let nativeChars = nativeBlocks.reduce(0) { $0 + $1.originalText.filter { !$0.isWhitespace }.count }
+        let coverage = imageCoverageRatio(page: page)
+        let isScannedPage = nativeChars < 8
+        let isMixedPage = !isScannedPage && coverage > 0.25
+        guard shouldRunOCR(page: page, nativeCharCount: nativeChars) else {
+            return ([], .none)
+        }
+
+        let lines = try runVisionOCR(page: page, pageIndex: pageIndex)
+        guard let canvas = renderCanvas(page: page, dpi: analysisDPI) else {
+            return ([], ScannedPageEditInfo(
+                isScannedPage: isScannedPage, isMixedPage: isMixedPage, ocrLineCount: 0,
+                lowConfidenceCount: 0, complexBackgroundCount: 0,
+                failureMessage: "无法渲染页面图像用于文字识别"
+            ))
+        }
+        let pageSize = page.gerbeeDisplaySize
+        let scale = analysisDPI / 72.0
+
+        var blocks: [EditableTextBlock] = []
+        var lowConfCount = 0
+        var complexBgCount = 0
+
+        for line in lines {
+            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let b = line.boundingBox
+            let dispRect = CGRect(
+                x: b.minX * pageSize.width,
+                y: b.minY * pageSize.height,
+                width: b.width * pageSize.width,
+                height: b.height * pageSize.height
+            )
+            guard dispRect.width >= 3, dispRect.height >= 3 else { continue }
+            if isOverlappingNative(dispRect, nativeBlocks: nativeBlocks) { continue }
+
+            let (style, bgRGBA, patchDisplayRect) = estimateStyle(
+                text: text, rectDisplay: dispRect, canvas: canvas, scale: scale, pageSize: pageSize
+            )
+            let match = PDFFontMatcher.match(
+                pdfFontName: style.fontPostScriptName,
+                sampleText: text,
+                size: style.fontSize
+            )
+            // match 可能把 PostScript 名映射成近似名称；为保证 OCR 模板估计的字体精准落地，只要系统能按该 PS 名实例化就用它
+            let exactFont = NSFont(name: style.fontPostScriptName, size: style.fontSize)
+            let selectedPS = exactFont?.fontName ?? match.matchedFontName
+
+            if line.confidence < 0.65 { lowConfCount += 1 }
+            if style.backgroundComplexity > 0.35 { complexBgCount += 1 }
+
+            blocks.append(EditableTextBlock(
+                pageIndex: pageIndex,
+                originalText: text,
+                editedText: text,
+                originalBoundsDisplay: dispRect,
+                editedBoundsDisplay: dispRect,
+                originalPDFFontName: selectedPS,
+                fontMatch: match,
+                selectedFontName: selectedPS,
+                originalFontSize: style.fontSize,
+                fontSize: style.fontSize,
+                originalColorRGBA: style.colorRGBA,
+                colorRGBA: style.colorRGBA,
+                backgroundColorRGBA: bgRGBA,
+                isNewBlock: false,
+                isDeleted: false,
+                isScannedBlock: true,
+                ocrConfidence: line.confidence,
+                originalBaselineDisplayY: style.baselineDisplayY,
+                characterSpacing: style.characterSpacing,
+                originalCharacterSpacing: style.characterSpacing,
+                estimatedBackgroundComplexity: style.backgroundComplexity,
+                erasePatchRectDisplay: patchDisplayRect,
+                originalInkLeftDisplayX: style.inkLeftDisplayX
+            ))
+        }
+
+        // 按视觉从上到下、从左到右排序，阅读顺序自然
+        blocks.sort { a, b in
+            let ay = pageSize.height - a.originalBoundsDisplay.maxY
+            let by = pageSize.height - b.originalBoundsDisplay.maxY
+            if abs(ay - by) > max(8, a.fontSize * 0.6) { return ay < by }
+            return a.originalBoundsDisplay.minX < b.originalBoundsDisplay.minX
+        }
+
+        let info = ScannedPageEditInfo(
+            isScannedPage: isScannedPage,
+            isMixedPage: isMixedPage,
+            ocrLineCount: blocks.count,
+            lowConfidenceCount: lowConfCount,
+            complexBackgroundCount: complexBgCount,
+            failureMessage: blocks.isEmpty ? "未在当前页识别到可编辑文字（可能为纯图形/空白页，或扫描分辨率过低导致 OCR 识别失败）。可尝试「添加文字」手动插入。" : nil
+        )
+        return (blocks, info)
+    }
+
+    /// 仅提取原生 PDF 文本块（与 PDFTextEditService 共享的内部入口，避免重复走 OCR）。
+    static func extractNativeOnlyBlocks(page: PDFPage, pageIndex: Int) throws -> [EditableTextBlock] {
+        let crop = page.bounds(for: .cropBox)
+        let pageTransform = page.transform(for: .mediaBox)
+        guard let fullSel = page.selection(for: crop) else { return [] }
+        let lineSelections = fullSel.selectionsByLine()
+        var blocks: [EditableTextBlock] = []
+        for sel in lineSelections {
+            let rawStr = (sel.string ?? "").precomposedStringWithCanonicalMapping
+            let trimmed = rawStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            var dispBounds = sel.bounds(for: page).applying(pageTransform).standardized
+            dispBounds.origin.x = max(0, dispBounds.origin.x)
+            dispBounds.origin.y = max(0, dispBounds.origin.y)
+            guard dispBounds.width >= 2, dispBounds.height >= 2 else { continue }
+            let fontSize = max(6, dispBounds.height * 0.78)
+            let match = PDFFontMatcher.match(pdfFontName: "Helvetica", sampleText: trimmed, size: fontSize)
+            blocks.append(EditableTextBlock(
+                pageIndex: pageIndex,
+                originalText: trimmed, editedText: trimmed,
+                originalBoundsDisplay: dispBounds, editedBoundsDisplay: dispBounds,
+                originalPDFFontName: match.cleanPDFFontName, fontMatch: match,
+                selectedFontName: match.matchedFontName,
+                originalFontSize: fontSize, fontSize: fontSize,
+                originalColorRGBA: [0, 0, 0, 1], colorRGBA: [0, 0, 0, 1],
+                backgroundColorRGBA: nil, isNewBlock: false, isDeleted: false
+            ))
+        }
+        return blocks
+    }
+
+    // MARK: - Vision OCR
+
+    struct OCRLine {
+        let text: String
+        let confidence: Float
+        let boundingBox: CGRect // 归一化，左下原点
+    }
+
+    struct OCRRawLine {
+        let text: String
+        let confidence: Float
+        let boundingBox: CGRect
+    }
+
+    /// 评分：奖励清晰西文/数字与合理汉字，惩罚把西文逗号/句号误识成全角符号（如 ， ： ．）的候选。
+    static func scoreOCRLine(_ s: String) -> Double {
+        var cjk = 0, asciiAlnum = 0, badSym = 0, fullPunct = 0, asciiPunct = 0
+        for ch in s {
+            if ch.isASCII && (ch.isLetter || ch.isNumber) { asciiAlnum += 1 }
+            else if ch >= "\u{4E00}" && ch <= "\u{9FFF}" { cjk += 1 }
+            else if "：，（）．＠〔〕".contains(ch) { fullPunct += 1 }
+            else if ",:()".contains(ch) { asciiPunct += 1 }
+            else if "×℃〕".contains(ch) { badSym += 1 }
+        }
+        _ = asciiPunct
+        var score = 100.0 - Double(badSym) * 25.0 - Double(fullPunct) * 10.0
+        if cjk >= 2 {
+            score += Double(cjk) * 4.0 - Double(asciiAlnum) * 1.5
+        } else {
+            score += Double(asciiAlnum) * 0.4
+        }
+        return score
+    }
+
+    static func mergeDualOCR(enLines: [OCRRawLine], zhLines: [OCRRawLine], pageSize: CGSize) -> [OCRLine] {
+        func toDisplayRect(_ b: CGRect) -> CGRect {
+            CGRect(x: b.minX * pageSize.width, y: b.minY * pageSize.height, width: b.width * pageSize.width, height: b.height * pageSize.height)
+        }
+        struct Cand {
+            let line: OCRRawLine
+            let rect: CGRect
+            let score: Double
+        }
+        let allCands: [Cand] = (enLines + zhLines).compactMap { l in
+            let t = l.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty else { return nil }
+            return Cand(line: l, rect: toDisplayRect(l.boundingBox), score: scoreOCRLine(t))
+        }
+        let sorted = allCands.sorted { $0.score > $1.score }
+        var chosen: [Cand] = []
+        for cand in sorted {
+            var matchedIdx: Int? = nil
+            for (i, c) in chosen.enumerated() {
+                let ix = max(0, min(cand.rect.maxX, c.rect.maxX) - max(cand.rect.minX, c.rect.minX))
+                let iy = max(0, min(cand.rect.maxY, c.rect.maxY) - max(cand.rect.minY, c.rect.minY))
+                let minH = min(cand.rect.height, c.rect.height)
+                let overlapRatioY = minH > 0 ? iy / minH : 0
+                let ixRatio = min(cand.rect.width, c.rect.width) > 0 ? ix / min(cand.rect.width, c.rect.width) : 0
+                // 同行判定：垂直重叠 >= 55% 且水平重叠 >= 30%
+                if overlapRatioY >= 0.55 && ixRatio >= 0.3 {
+                    matchedIdx = i
+                    break
+                }
+            }
+            if let idx = matchedIdx {
+                let cur = chosen[idx]
+                // 选取分数高的文字，但框取两者并集防止丢字；若分数接近且一个明显更宽，取更宽者文字
+                let winnerIsCand: Bool
+                if cur.score >= cand.score + 3 { winnerIsCand = false }
+                else if cand.score >= cur.score + 3 { winnerIsCand = true }
+                else { winnerIsCand = cand.line.text.count >= cur.line.text.count }
+                let winnerText = winnerIsCand ? cand.line.text : cur.line.text
+                // 框采用「文字胜出候选」的原生行框（避免取并集把相邻行框/上方细线合并进来放大框高），
+                // 但仅当两个框宽度差异悬殊（短词被并入长句）且分数相当时保留覆盖更全的原生框。
+                let winnerBox = winnerIsCand ? cand.rect : cur.rect
+                let norm = CGRect(x: winnerBox.minX / pageSize.width, y: winnerBox.minY / pageSize.height,
+                                  width: winnerBox.width / pageSize.width, height: winnerBox.height / pageSize.height)
+                chosen[idx] = Cand(line: OCRRawLine(text: winnerText, confidence: max(cur.line.confidence, cand.line.confidence), boundingBox: norm), rect: winnerBox, score: max(cur.score, cand.score))
+            } else {
+                chosen.append(cand)
+            }
+        }
+        return chosen.map { OCRLine(text: $0.line.text.trimmingCharacters(in: .whitespacesAndNewlines), confidence: $0.line.confidence, boundingBox: $0.line.boundingBox) }
+    }
+
+    static func runSingleOCR(cg: CGImage, languages: [String]) -> [OCRRawLine] {
+        let req = VNRecognizeTextRequest()
+        req.recognitionLevel = .accurate
+        req.usesLanguageCorrection = false
+        req.recognitionLanguages = languages
+        let handler = VNImageRequestHandler(cgImage: cg, options: [:])
+        try? handler.perform([req])
+        return (req.results ?? []).compactMap { obs in
+            guard let cand = obs.topCandidates(1).first else { return nil }
+            return OCRRawLine(text: cand.string, confidence: cand.confidence, boundingBox: obs.boundingBox)
+        }
+    }
+
+    static func runVisionOCR(page: PDFPage, pageIndex: Int, dpi: CGFloat = 240) throws -> [OCRLine] {
+        guard let cg = Rasterizer.render(page: page, dpi: dpi, maxPixelDimension: 7000, transparent: false, grayscale: false) else {
+            throw PDFEngineError.writeFailed("第 \(pageIndex + 1) 页渲染失败，无法执行 OCR")
+        }
+        let available = (try? VNRecognizeTextRequest().supportedRecognitionLanguages()) ?? []
+        func has(_ lang: String) -> Bool { available.contains { $0.caseInsensitiveCompare(lang) == .orderedSame } }
+        let enLangs = has("en-US") ? ["en-US"] : (has("en-GB") ? ["en-GB"] : [])
+        let zhLangs = (has("zh-Hans") ? ["zh-Hans"] : []) + (has("en-US") ? ["en-US"] : [])
+        guard !enLangs.isEmpty || !zhLangs.isEmpty else { return [] }
+
+        let enLines = enLangs.isEmpty ? [] : runSingleOCR(cg: cg, languages: enLangs)
+        let zhLines = zhLangs.isEmpty ? enLines : runSingleOCR(cg: cg, languages: zhLangs)
+        if zhLangs.isEmpty { return enLines.map { OCRLine(text: $0.text, confidence: $0.confidence, boundingBox: $0.boundingBox) } }
+
+        return mergeDualOCR(enLines: enLines, zhLines: zhLines, pageSize: page.gerbeeDisplaySize)
+    }
+
+    // MARK: - 墨迹测量与字体匹配
+
+    private static let latinCandidateNames = [
+        "HelveticaNeue", "HelveticaNeue-Medium", "HelveticaNeue-Bold",
+        "Helvetica", "Helvetica-Bold", "ArialMT", "Arial-BoldMT",
+        "TimesNewRomanPSMT", "TimesNewRomanPS-BoldMT", "Georgia", "Georgia-Bold",
+    ]
+    private static let cjkCandidateNames = [
+        "PingFangSC-Regular", "PingFangSC-Medium", "PingFangSC-Semibold",
+        "STHeitiSC-Light", "STSongti-SC-Regular", "Heiti SC",
+        "HelveticaNeue", "HelveticaNeue-Bold", "ArialMT",
+    ]
+
+    private struct TemplateMask {
+        let w: Int, h: Int, v: [Float]
+    }
+
+    /// 渲染「基线对齐字身带」模板：画布左下角为基线起点，截取 y ∈ [0, capHeight] 高度范围（对应原墨迹的基线以上 capPx 带，不受 descender 干扰）。
+    private static func renderTemplate(text: String, font: NSFont) -> TemplateMask? {
+        let attr = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.white])
+        let line = CTLineCreateWithAttributedString(attr)
+        let capH = max(10, font.capHeight)
+        let pad: CGFloat = 16
+        let natW = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let w = Int(ceil(natW)) + Int(pad * 2) + 40
+        let h = Int(ceil(capH)) + Int(pad * 2) + 30
+        guard w > 2, h > 2, w * h < 16_000_000 else { return nil }
+        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: w * h * 4)
+        buf.initialize(repeating: 0, count: w * h * 4)
+        guard let c = CGContext(data: buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            buf.deallocate(); return nil
+        }
+        let baselineYPx = pad + 10 // 基线位置
+        c.textPosition = CGPoint(x: pad, y: baselineYPx)
+        CTLineDraw(line, c)
+
+        // CGContext 原始位图行 0 在图像顶部，而 CTM 基线 y 自下而上递增；字身带在 buf 中的行区间需做上下翻转映射
+        let yCTMTop = min(h - 1, Int(baselineYPx + capH.rounded(.up)))
+        let yCTMBottom = max(0, Int(baselineYPx))
+        let rowTop = max(0, h - 1 - yCTMTop)
+        let rowBottom = min(h - 1, h - 1 - yCTMBottom)
+        var minX = w, maxX = -1
+        for y in rowTop...rowBottom {
+            let row = y * w * 4
+            for x in 0..<w where buf[row + x * 4 + 3] > 50 {
+                if x < minX { minX = x }; if x > maxX { maxX = x }
+            }
+        }
+        guard maxX >= minX, rowBottom >= rowTop else { buf.deallocate(); return nil }
+        let tw = maxX - minX + 1, th = rowBottom - rowTop + 1
+        var out = [Float](repeating: 0, count: tw * th)
+        for y in 0..<th {
+            let srcRow = (rowTop + y) * w * 4
+            for x in 0..<tw { out[y * tw + x] = Float(buf[srcRow + (x + minX) * 4 + 3]) / 255.0 }
+        }
+        buf.deallocate()
+        return TemplateMask(w: tw, h: th, v: out)
+    }
+
+    private static func resizeMask(_ v: [Float], _ w: Int, _ h: Int, _ tw: Int, _ th: Int) -> [Float] {
+        var out = [Float](repeating: 0, count: tw * th)
+        v.withUnsafeBufferPointer { srcB in
+            out.withUnsafeMutableBufferPointer { dstB in
+                guard let src = srcB.baseAddress, let dst = dstB.baseAddress else { return }
+                let ratioY = Float(h) / Float(th), ratioX = Float(w) / Float(tw)
+                for y in 0..<th {
+                    let fy = (Float(y) + 0.5) * ratioY - 0.5
+                    let y0 = max(0, min(h - 1, Int(floor(fy)))), y1 = min(h - 1, y0 + 1)
+                    let dy = max(0, min(1, fy - Float(y0)))
+                    let r0 = src.advanced(by: y0 * w), r1 = src.advanced(by: y1 * w)
+                    let orow = dst.advanced(by: y * tw)
+                    for x in 0..<tw {
+                        let fx = (Float(x) + 0.5) * ratioX - 0.5
+                        let x0 = max(0, min(w - 1, Int(floor(fx)))), x1 = min(w - 1, x0 + 1)
+                        let dx = max(0, min(1, fx - Float(x0)))
+                        orow[x] = (r0[x0] * (1 - dx) + r0[x1] * dx) * (1 - dy) + (r1[x0] * (1 - dx) + r1[x1] * dx) * dy
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    nonisolated(unsafe) private static var templateCache: [String: TemplateMask?] = [:]
+    private static let templateCacheLock = NSLock()
+
+    private static func cachedTemplate(text: String, font: NSFont) -> TemplateMask? {
+        let key = "\(font.fontName)|\(text)"
+        templateCacheLock.lock()
+        if let cached = templateCache[key] {
+            templateCacheLock.unlock()
+            return cached
+        }
+        templateCacheLock.unlock()
+        let made = renderTemplate(text: text, font: font)
+        templateCacheLock.lock()
+        if templateCache.count > 1500 { templateCache.removeAll() }
+        templateCache[key] = made
+        templateCacheLock.unlock()
+        return made
+    }
+
+    private static func compareMasks(target: [Float], tw: Int, th: Int, tpl: TemplateMask) -> (iou: Float, thicknessDiff: Float) {
+        let scaleF = Float(th) / Float(tpl.h)
+        let sw = max(4, min(1200, Int((Float(tpl.w) * scaleF).rounded())))
+        let scaled = resizeMask(tpl.v, tpl.w, tpl.h, sw, th)
+        let cw = max(tw, sw) + 16
+        let tOff = (cw - tw) / 2, sOff = (cw - sw) / 2
+        var inter: Float = 0, union: Float = 0
+        var tArea: Float = 0, sArea: Float = 0, sharedN: Float = 0
+        target.withUnsafeBufferPointer { tBuf in
+            scaled.withUnsafeBufferPointer { sBuf in
+                guard let tP = tBuf.baseAddress, let sP = sBuf.baseAddress else { return }
+                for y in 0..<th {
+                    let rowT = tP.advanced(by: y * tw)
+                    let rowS = sP.advanced(by: y * sw)
+                    for x in 0..<cw {
+                        let tx = x - tOff, sx = x - sOff
+                        let av = (tx >= 0 && tx < tw) ? rowT[tx] : 0
+                        let bv = (sx >= 0 && sx < sw) ? rowS[sx] : 0
+                        let a = av > 0.45, b = bv > 0.45
+                        if a { tArea += 1 }
+                        if b { sArea += 1 }
+                        if a || b { union += 1 }
+                        if a && b { inter += 1 }
+                        if x >= tOff && x < tOff + tw {
+                            if a && b { sharedN += 1 } else if a || b { sharedN += 1 }
+                        }
+                    }
+                }
+            }
+        }
+        _ = sharedN
+        let iou = union > 0 ? inter / union : 0
+        // 笔画粗细密度差 = (模板墨迹面积 - 原墨迹面积) / 画布面积；正数表示候选比原字粗
+        let thicknessDiff = sArea > 0 && tArea > 0 ? (sArea - tArea) / Float(max(1, cw * th)) : 0
+        return (iou, thicknessDiff)
+    }
+
+    static func estimateStyle(text: String, rectDisplay: CGRect, canvas: BitmapCanvas, scale: CGFloat, pageSize: CGSize)
+        -> (style: ScannedGlyphStyle, bgRGBA: [CGFloat], patchDisplayRect: CGRect) {
+        // 上下外扩仅 4pt 足够容纳字形 ascender，同时避免 OCR 行框外 6~10pt 处的表格横线被连通进字身带把 capPx 拉高
+        // 上下外扩仅 2.2pt（约 9px）防止把紧贴行框下方的表格底线纳入窗口
+        let padXPx = Int((3.0 * scale).rounded()), padYPx = Int((2.2 * scale).rounded())
+        let pxX0 = max(0, Int((rectDisplay.minX * scale).rounded()) - padXPx)
+        let pxY0 = max(0, Int(((pageSize.height - rectDisplay.maxY) * scale).rounded()) - padYPx)
+        let pxW = max(2, min(canvas.width - pxX0, Int((rectDisplay.width * scale).rounded()) + padXPx * 2))
+        let pxH = max(2, min(canvas.height - pxY0, Int((rectDisplay.height * scale).rounded()) + padYPx * 2))
+
+        var lums = [Int](repeating: 255, count: pxW * pxH)
+        for y in 0..<pxH {
+            for x in 0..<pxW {
+                lums[y * pxW + x] = lum(canvas.storage, canvas.bytesPerRow, pxX0 + x, pxY0 + y)
+            }
+        }
+        let sorted = lums.sorted()
+        let bgL = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.8))]
+        let inkTh = max(35, bgL - 55)
+        var m = [Float](repeating: 0, count: pxW * pxH)
+        for i in 0..<(pxW * pxH) where lums[i] < inkTh { m[i] = 1 }
+
+        // 去除横向规则线（连续长度 >= 38% 框宽）
+        var cleaned = m
+        for y in 0..<pxH {
+            var x = 0
+            while x < pxW {
+                if m[y * pxW + x] > 0.5 {
+                    var e = x; while e < pxW && m[y * pxW + e] > 0.5 { e += 1 }
+                    if e - x >= max(40, pxW * 38 / 100) {
+                        for xx in x..<e { cleaned[y * pxW + xx] = 0 }
+                    }
+                    x = e
+                } else { x += 1 }
+            }
+        }
+
+        // 连通域去孤立噪点与贴边线条
+        var compId = [Int](repeating: 0, count: pxW * pxH)
+        var comps: [(pixels: [Int], touchesBorder: Bool)] = []
+        var nextId = 1
+        for start in 0..<(pxW * pxH) where cleaned[start] > 0.5 && compId[start] == 0 {
+            var stack = [start]
+            compId[start] = nextId
+            var pix: [Int] = []
+            var touch = false
+            while let cur = stack.popLast() {
+                pix.append(cur)
+                let cx = cur % pxW, cy = cur / pxW
+                _ = cx; _ = cy
+                let nbs = [(cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)]
+                for (nx, ny) in nbs where nx >= 0 && nx < pxW && ny >= 0 && ny < pxH {
+                    let ni = ny * pxW + nx
+                    if cleaned[ni] > 0.5 && compId[ni] == 0 {
+                        compId[ni] = nextId
+                        stack.append(ni)
+                    }
+                }
+            }
+            comps.append((pix, touch))
+            nextId += 1
+        }
+        var filtered = [Float](repeating: 0, count: pxW * pxH)
+        let maxArea = comps.map { $0.pixels.count }.max() ?? 10
+        // 过滤极小噪点；若某连通域跨越几乎整行高度（如竖表格线），予以剔除
+        for c in comps {
+            guard c.pixels.count >= max(3, maxArea / 150) else { continue }
+            var tY = pxH, bY = -1
+            for p in c.pixels {
+                let y = p / pxW
+                if y < tY { tY = y }
+                if y > bY { bY = y }
+            }
+            let isFullHeightBar = (bY - tY) >= Int(Double(pxH) * 0.88) && (tY <= 2 || bY >= pxH - 3)
+            if isFullHeightBar { continue }
+            for p in c.pixels { filtered[p] = 1 }
+        }
+        if !filtered.contains(1) { filtered = cleaned }
+
+        var minX = pxW, minY = pxH, maxX = -1, maxY = -1
+        for y in 0..<pxH {
+            for x in 0..<pxW where filtered[y * pxW + x] > 0.5 {
+                if x < minX { minX = x }; if x > maxX { maxX = x }
+                if y < minY { minY = y }; if y > maxY { maxY = y }
+            }
+        }
+        guard maxX >= minX else {
+            let fallbackSize = max(8, rectDisplay.height * 0.72)
+            let bg = medianBackground(canvas: canvas, around: rectDisplay, pageSize: pageSize, scale: scale)
+            let st = ScannedGlyphStyle(
+                fontSize: fallbackSize, characterSpacing: 0, fontPostScriptName: "Helvetica",
+                colorRGBA: [0.15, 0.15, 0.15, 1], baselineDisplayY: rectDisplay.minY + rectDisplay.height * 0.2,
+                inkLeftDisplayX: rectDisplay.minX, inkCapHeightPt: fallbackSize * 0.7,
+                backgroundComplexity: 0.2, styleMatchScore: 0
+            )
+            return (st, bg, erasePatchRect(for: rectDisplay, pageSize: pageSize))
+        }
+
+        // 行投影裁剪上下孤立噪点
+        var rowCounts = [Int](repeating: 0, count: maxY - minY + 1)
+        for y in 0..<rowCounts.count { for x in minX...maxX where filtered[(minY + y) * pxW + x] > 0.5 { rowCounts[y] += 1 } }
+        let rowTh = max(2, Int(Double(rowCounts.max() ?? 1) * 0.1))
+        var r0 = 0, r1 = rowCounts.count - 1
+        while r0 < r1 && rowCounts[r0] < rowTh { r0 += 1 }
+        while r1 > r0 && rowCounts[r1] < rowTh { r1 -= 1 }
+
+        // 基线与字身高度：按「每列自上而下第一段连续墨迹段」（容许 <= 2px 抗锯齿断点）测量，
+        // 彻底避免下方表格底线或下伸部残影把基线拉到表格线上。
+        var bottoms: [Int] = []
+        var firstRunHeights: [Int] = []
+        let maxBridgeGap = 2
+        for x in minX...maxX {
+            var y = minY
+            // 找第一段非空连续墨迹起点（起点落在 OCR 文字主体区内，排除顶部孤立细噪点）
+            while y <= r1 {
+                if filtered[y * pxW + x] > 0.5 { break }
+                y += 1
+            }
+            guard y <= r1 else { continue }
+            let startY = y
+            var lastInkY = y
+            var gap = 0
+            y += 1
+            while y <= r1 {
+                if filtered[y * pxW + x] > 0.5 {
+                    lastInkY = y
+                    gap = 0
+                } else {
+                    gap += 1
+                    if gap > maxBridgeGap { break }
+                }
+                y += 1
+            }
+            bottoms.append(lastInkY)
+            if lastInkY - startY >= 2 { firstRunHeights.append(lastInkY - startY + 1) }
+        }
+        bottoms.sort()
+        firstRunHeights.sort()
+        let baselinePx = bottoms.isEmpty ? (minY + r1) : bottoms[min(bottoms.count - 1, Int(Double(bottoms.count) * 0.72))]
+        _ = firstRunHeights
+        // 字身带顶：从基线向上扫描行投影，连续 4 行墨迹数低于峰值 12% 处即为字身带上沿（抗锯齿断点不敏感，不受框上沿表格线干扰）
+        var rowInk: [Int] = []
+        for y in minY...baselinePx {
+            var c = 0
+            for x in minX...maxX where filtered[y * pxW + x] > 0.5 { c += 1 }
+            rowInk.append(c)
+        }
+        let peakRow = rowInk.max() ?? 1
+        let inkCut = max(2, Int(Double(peakRow) * 0.12))
+        var topOffset = 0
+        var gapRows = 0
+        for idx in stride(from: rowInk.count - 1, through: 0, by: -1) {
+            if rowInk[idx] < inkCut {
+                gapRows += 1
+                if gapRows >= 4 { break }
+            } else {
+                gapRows = 0
+                topOffset = (rowInk.count - 1) - idx
+            }
+        }
+        let effFirstRowY = max(minY, baselinePx - max(2, topOffset))
+        let capPx = max(2, baselinePx - effFirstRowY + 1)
+
+        // 左右最左最右真实墨迹边界（连通域去噪已完成，直接取边界避免吃掉细笔画外沿）
+        let cMinX = minX, cMaxX = maxX
+        let tw = max(1, cMaxX - cMinX + 1), th = max(1, baselinePx - effFirstRowY + 1)
+        var sub = [Float](repeating: 0, count: tw * th)
+        var inkCount = 0
+        for y in 0..<th {
+            for x in 0..<tw where filtered[(effFirstRowY + y) * pxW + cMinX + x] > 0.5 {
+                sub[y * tw + x] = 1
+                inkCount += 1
+            }
+        }
+        let density = Double(inkCount) / Double(max(1, tw * capPx))
+
+        // 墨迹颜色：取过滤区中最暗 25% 的平均 RGB（避免抗锯齿浅灰边缘稀释墨色）
+        var darkPix: [(Int, Int, Int, Int)] = []
+        for y in effFirstRowY...min(maxY, baselinePx) {
+            for x in cMinX...cMaxX where filtered[y * pxW + x] > 0.5 {
+                let o = (pxY0 + y) * canvas.bytesPerRow + (pxX0 + x) * 4
+                let l = (Int(canvas.storage[o]) * 299 + Int(canvas.storage[o + 1]) * 587 + Int(canvas.storage[o + 2]) * 114) / 1000
+                darkPix.append((l, Int(canvas.storage[o]), Int(canvas.storage[o + 1]), Int(canvas.storage[o + 2])))
+            }
+        }
+        darkPix.sort { $0.0 < $1.0 }
+        let sampleN = max(1, darkPix.count / 4)
+        var sr = 0, sg = 0, sb = 0
+        for i in 0..<sampleN { sr += darkPix[i].1; sg += darkPix[i].2; sb += darkPix[i].3 }
+        let colorRGBA: [CGFloat] = [
+            CGFloat(sr) / CGFloat(sampleN) / 255.0,
+            CGFloat(sg) / CGFloat(sampleN) / 255.0,
+            CGFloat(sb) / CGFloat(sampleN) / 255.0,
+            1,
+        ]
+
+        // 背景复杂度：彩色像素占比（印章蓝色或彩色底纹）+ 非均匀背景波动
+        var chromaticCount = 0, totalSampled = 0
+        for i in stride(from: 0, to: pxW * pxH, by: 3) {
+            let x = i % pxW, y = i / pxW
+            if filtered[y * pxW + x] > 0.5 || lums[i] > bgL - 25 { continue }
+            let o = (pxY0 + y) * canvas.bytesPerRow + (pxX0 + x) * 4
+            let r = Int(canvas.storage[o]), g = Int(canvas.storage[o + 1]), b = Int(canvas.storage[o + 2])
+            let mx = max(r, g, b), mn = min(r, g, b)
+            if mx - mn > 22 && mx > 60 { chromaticCount += 1 }
+            totalSampled += 1
+        }
+        let colorRatio = totalSampled > 20 ? Float(chromaticCount) / Float(totalSampled) : 0
+        // 墨迹周围局部方差估计
+        var localVar = 0.0
+        let bgSample = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.85))]
+        let lowDiff = sorted.filter { abs($0 - bgSample) > 18 && $0 >= inkTh }.count
+        localVar = Double(lowDiff) / Double(max(1, sorted.count))
+        let complexity = min(1.0, Float(max(0, Double(colorRatio) * 1.5 + localVar * 1.2)))
+
+        // 模板匹配字体候选
+        let hasCJK = text.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+        let names = hasCJK ? cjkCandidateNames : latinCandidateNames
+        var fontPool: [NSFont] = []
+        for name in names where NSFont(name: name, size: 100) != nil {
+            if let f = NSFont(name: name, size: 100) { fontPool.append(f) }
+        }
+        if fontPool.isEmpty { fontPool = [NSFont.systemFont(ofSize: 100)] }
+
+        let HN = 28
+        let tWn = max(4, min(1000, Int((Double(tw) * Double(HN) / Double(th)).rounded())))
+        let tNorm = resizeMask(sub, tw, th, tWn, HN)
+
+        var bestScore: Float = -10
+        var bestPS = "Helvetica"
+        var bestSize: CGFloat = CGFloat(capPx) / scale
+
+        for font in fontPool {
+            let isBold = NSFontManager.shared.traits(of: font).contains(.boldFontMask)
+                || font.fontName.lowercased().contains("semibold")
+            guard let tpl = cachedTemplate(text: text, font: font) else { continue }
+            // capPx 与模板字身带高度 tpl.h 严格同构（均为 capHeight），直接按比例换算字号
+            let capAt100 = font.capHeight
+            let fsH = CGFloat(capPx) / scale * (100.0 / max(8, CGFloat(tpl.h))) * 0.97
+            // OCR 行框高度约束：扫描行框含上下少量留白，字高通常约为框高的 0.50~0.78 倍，防止外扩区邻线把 capPx 推高
+            let fs = max(5, min(min(180, fsH), rectDisplay.height * 0.78))
+
+            // 将模板缩放到 th=capPx 像素高度（保持原始字宽比例），与目标掩膜直接比 IoU（按左边缘对齐 + 居中微调）
+            let tplScalePx = CGFloat(capPx) / CGFloat(max(1, tpl.h))
+            let tplExpectedPxW = CGFloat(tpl.w) * tplScalePx
+            let actualW = CGFloat(tw)
+            let widthRatio = Double(actualW / max(1, tplExpectedPxW))
+            let cmp = compareMasks(target: tNorm, tw: tWn, th: HN, tpl: tpl)
+            let iou = cmp.iou
+            let widthDev = abs(log(max(0.2, widthRatio)))
+            let widthPenalty = Float(min(1.2, widthDev)) * 0.42
+            // 笔画厚度非对称惩罚：扫描抗锯齿使原字看起来略粗约 3~5%，候选明显偏粗重罚、略细轻罚
+            let td = cmp.thicknessDiff
+            let thicknessPenalty: Float = td > 0.012 ? td * 6.5 : (-td) * 2.2
+            let lown = font.fontName.lowercased()
+            // 商务扫描件先验：非衬线无衬线体最常见，Georgia/Times 若无显著形状优势（IoU 高出 0.15+）不优先；Serif 真实稿仍靠高 IoU 胜出
+            let sansPrior: Float = lown.contains("times") || lown.contains("georgia") ? -0.16 : ((lown.contains("helvetica") || lown.contains("arial")) ? 0.03 : 0)
+            let score = iou - widthPenalty - thicknessPenalty + sansPrior
+            _ = density; _ = isBold
+            if score > bestScore {
+                bestScore = score
+                bestPS = font.fontName
+                bestSize = fs
+            }
+        }
+
+        let chosenFont = NSFont(name: bestPS, size: bestSize) ?? NSFont.systemFont(ofSize: bestSize)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: chosenFont]))
+        let natW = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let inkWpt = CGFloat(cMaxX - cMinX + 1) / scale
+        let kern = max(-bestSize * 0.025, min(bestSize * 0.06, (inkWpt - natW) / CGFloat(max(1, text.count))))
+
+        // 基线换算（注意像素底部边界 +0.5px 修正）
+        let baselineFromTopPt = CGFloat(pxY0 + baselinePx + 1) / scale
+        let baselineY = pageSize.height - baselineFromTopPt
+        let inkLeftX = CGFloat(pxX0 + cMinX) / scale
+
+        let style = ScannedGlyphStyle(
+            fontSize: bestSize,
+            characterSpacing: kern,
+            fontPostScriptName: bestPS,
+            colorRGBA: colorRGBA,
+            baselineDisplayY: baselineY,
+            inkLeftDisplayX: inkLeftX,
+            inkCapHeightPt: CGFloat(capPx) / scale,
+            backgroundComplexity: complexity,
+            styleMatchScore: max(0, min(1, bestScore))
+        )
+        let bg = medianBackground(canvas: canvas, around: rectDisplay, pageSize: pageSize, scale: scale)
+        return (style, bg, erasePatchRect(for: rectDisplay, pageSize: pageSize))
+    }
+
+    static func erasePatchRect(for rect: CGRect, pageSize: CGSize) -> CGRect {
+        let padX: CGFloat = 2.5, padTop: CGFloat = 2.5, padBottom: CGFloat = 2.5
+        let minX = max(0, rect.minX - padX)
+        let maxX = min(pageSize.width, rect.maxX + padX)
+        let minY = max(0, rect.minY - padBottom)
+        let maxY = min(pageSize.height, rect.maxY + padTop)
+        return CGRect(x: minX, y: minY, width: max(1, maxX - minX), height: max(1, maxY - minY))
+    }
+
+    private static func medianBackground(canvas: BitmapCanvas, around dispRect: CGRect, pageSize: CGSize, scale: CGFloat) -> [CGFloat] {
+        // 在行框外侧上下 2~5pt 处采样（避开左右表格竖线），取高亮度像素中位数作为纸色
+        let leftPt = dispRect.minX + min(12, dispRect.width * 0.1)
+        let rightPt = dispRect.maxX - min(12, dispRect.width * 0.1)
+        let xs = stride(from: leftPt, through: max(leftPt, rightPt), by: max(2, (rightPt - leftPt) / 20)).map { $0 }
+        let sampleRowsTop = [dispRect.maxY + 2.5, dispRect.maxY + 4.5]
+        let sampleRowsBottom = [dispRect.minY - 2.5, dispRect.minY - 4.5]
+        var rs: [Int] = [], gs: [Int] = [], bs: [Int] = []
+        for yPt in sampleRowsTop + sampleRowsBottom where yPt >= 0 && yPt < pageSize.height {
+            for xPt in xs {
+                let px = Int(xPt * scale), py = Int((pageSize.height - yPt) * scale)
+                guard px >= 0, px < canvas.width, py >= 0, py < canvas.height else { continue }
+                if lum(canvas.storage, canvas.bytesPerRow, px, py) < 205 { continue }
+                let o = py * canvas.bytesPerRow + px * 4
+                rs.append(Int(canvas.storage[o]))
+                gs.append(Int(canvas.storage[o + 1]))
+                bs.append(Int(canvas.storage[o + 2]))
+            }
+        }
+        if rs.isEmpty { return [0.96, 0.96, 0.96, 1] }
+        rs.sort(); gs.sort(); bs.sort()
+        let m = rs.count / 2
+        return [CGFloat(rs[m]) / 255, CGFloat(gs[m]) / 255, CGFloat(bs[m]) / 255, 1]
+    }
+
+    // MARK: - 局部背景修复擦除（保护表格线，绝不盖纯白块）
+
+    /// 在给定 300 DPI 整页位图上，就地修复指定显示坐标区域的被替换字形，返回修复后的小块 CGImage 与对应页面框。
+    static func makeRepairedPatch(pageCanvas: BitmapCanvas, patchDisplayRect: CGRect, pageDisplaySize: CGSize, scale: CGFloat)
+        -> (image: CGImage, rect: CGRect)? {
+        let pxX0 = max(0, Int((patchDisplayRect.minX * scale).rounded(.down)))
+        let pxY0 = max(0, Int(((pageDisplaySize.height - patchDisplayRect.maxY) * scale).rounded(.down)))
+        let pxX1 = min(pageCanvas.width, Int((patchDisplayRect.maxX * scale).rounded(.up)))
+        let pxY1 = min(pageCanvas.height, Int(((pageDisplaySize.height - patchDisplayRect.minY) * scale).rounded(.up)))
+        let w = pxX1 - pxX0, h = pxY1 - pxY0
+        guard w >= 4, h >= 4 else { return nil }
+
+        let canvas = BitmapCanvas(width: w, height: h)
+        for y in 0..<h {
+            memcpy(canvas.storage.advanced(by: y * w * 4),
+                   pageCanvas.storage.advanced(by: (pxY0 + y) * pageCanvas.bytesPerRow + pxX0 * 4), w * 4)
+        }
+
+        eraseGlyphsInBuffer(buf: canvas.storage, w: w, h: h, globalStorage: pageCanvas.storage,
+                            globalWidth: pageCanvas.width, globalHeight: pageCanvas.height,
+                            globalRowStride: pageCanvas.bytesPerRow, globalOriginX: pxX0, globalOriginY: pxY0)
+
+        // 2) 转换为 RGB JPEG 位图（体积小且 CoreGraphics 以 DCTDecode 嵌入）
+        guard let cg = canvas.makeImage(), let jpegData = Rasterizer.encode(cg, format: .jpeg, jpegQuality: 0.94),
+              let src = CGImageSourceCreateWithData(jpegData as CFData, nil),
+              let jimg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return nil
+        }
+        // 精确回算实际像素对应显示框，保证 1:1 对齐原底图
+        let actualRect = CGRect(
+            x: CGFloat(pxX0) / scale,
+            y: pageDisplaySize.height - CGFloat(pxY1) / scale,
+            width: CGFloat(w) / scale,
+            height: CGFloat(h) / scale
+        )
+        return (jimg, actualRect)
+    }
+
+    static func eraseGlyphsInBuffer(buf: UnsafeMutablePointer<UInt8>, w: Int, h: Int,
+                                            globalStorage: UnsafePointer<UInt8>, globalWidth: Int, globalHeight: Int,
+                                            globalRowStride: Int, globalOriginX: Int, globalOriginY: Int) {
+        let pitch = w * 4
+        func lumLocal(_ x: Int, _ y: Int) -> Int {
+            let o = y * pitch + x * 4
+            return (Int(buf[o]) * 299 + Int(buf[o + 1]) * 587 + Int(buf[o + 2]) * 114) / 1000
+        }
+        func lumGlobal(_ gx: Int, _ gy: Int) -> Int {
+            guard gx >= 0, gy >= 0, gx < globalWidth, gy < globalHeight else { return 255 }
+            let o = gy * globalRowStride + gx * 4
+            return (Int(globalStorage[o]) * 299 + Int(globalStorage[o + 1]) * 587 + Int(globalStorage[o + 2]) * 114) / 1000
+        }
+
+        var ring: [Int] = []
+        for x in 0..<w { ring.append(lumLocal(x, 0)); ring.append(lumLocal(x, h - 1)) }
+        for y in 0..<h { ring.append(lumLocal(0, y)); ring.append(lumLocal(w - 1, y)) }
+        ring.sort()
+        let bgL = ring[ring.count * 3 / 4]
+        let hardTh = max(30, bgL - 45)
+        let lineTh = max(35, bgL - 20)
+
+        var ink = [Bool](repeating: false, count: w * h)
+        var lineCand = [Bool](repeating: false, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let l = lumLocal(x, y)
+                if l < hardTh { ink[y * w + x] = true }
+                if l < lineTh { lineCand[y * w + x] = true }
+            }
+        }
+        var protect = [Bool](repeating: false, count: w * h)
+
+        // 横向规则线：水平连续长度 >= 55% patch 宽度（普通字母横划不可能达 300px）
+        for y in 0..<h {
+            var x = 0
+            while x < w {
+                if lineCand[y * w + x] {
+                    var e = x; while e < w && lineCand[y * w + e] { e += 1 }
+                    if e - x >= max(45, Int(Double(w) * 0.55)) {
+                        for xx in x..<e {
+                            protect[y * w + xx] = true
+                            if y > 0 && lineCand[(y - 1) * w + xx] { protect[(y - 1) * w + xx] = true }
+                            if y < h - 1 && lineCand[(y + 1) * w + xx] { protect[(y + 1) * w + xx] = true }
+                        }
+                    }
+                    x = e
+                } else { x += 1 }
+            }
+        }
+
+        // 纵向规则线：必须在 patch 上边界上方与下边界下方 30px 内同时存在连通暗像素（跨出字行才是真表格线）
+        let ext = 30
+        for x in 0..<w {
+            var above = false, below = false
+            for gy in max(0, globalOriginY - ext)..<globalOriginY where lumGlobal(globalOriginX + x, gy) < 205 {
+                above = true; break
+            }
+            for gy in (globalOriginY + h)..<min(globalHeight, globalOriginY + h + ext) where lumGlobal(globalOriginX + x, gy) < 205 {
+                below = true; break
+            }
+            if above && below {
+                for y in 0..<h where lineCand[y * w + x] {
+                    protect[y * w + x] = true
+                    if x > 0 { protect[y * w + x - 1] = true }
+                    if x < w - 1 { protect[y * w + x + 1] = true }
+                }
+            }
+        }
+
+        var mask = [Bool](repeating: false, count: w * h)
+        for i in 0..<(w * h) where ink[i] && !protect[i] { mask[i] = true }
+        // 清理墨迹周围 4px 半径内的抗锯齿灰晕
+        let rad = 4
+        var fringe = mask
+        for y in 0..<h {
+            for x in 0..<w where mask[y * w + x] {
+                for dy in -rad...rad {
+                    for dx in -rad...rad where dx * dx + dy * dy <= rad * rad + 2 {
+                        let nx = x + dx, ny = y + dy
+                        if nx >= 0 && nx < w && ny >= 0 && ny < h && !protect[ny * w + nx] && lumLocal(nx, ny) < bgL - 4 {
+                            fringe[ny * w + nx] = true
+                        }
+                    }
+                }
+            }
+        }
+        let dil = fringe
+
+        // 纯净背景源像素：非待擦除区、非保护线、亮度 >= bgL - 10
+        var src = [Bool](repeating: false, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                src[i] = !dil[i] && !protect[i] && lumLocal(x, y) >= bgL - 10
+            }
+        }
+
+        let inf: Float = 1e9
+        var lX = [Float](repeating: -1, count: w * h), rX = [Float](repeating: -1, count: w * h)
+        var uY = [Float](repeating: -1, count: w * h), dY = [Float](repeating: -1, count: w * h)
+        for y in 0..<h {
+            var last = -1
+            for x in 0..<w {
+                if src[y * w + x] { last = x }
+                lX[y * w + x] = last >= 0 ? Float(x - last) : inf
+            }
+            last = -1
+            for x in stride(from: w - 1, through: 0, by: -1) {
+                if src[y * w + x] { last = x }
+                rX[y * w + x] = last >= 0 ? Float(last - x) : inf
+            }
+        }
+        for x in 0..<w {
+            var last = -1
+            for y in 0..<h {
+                if src[y * w + x] { last = y }
+                uY[y * w + x] = last >= 0 ? Float(y - last) : inf
+            }
+            last = -1
+            for y in stride(from: h - 1, through: 0, by: -1) {
+                if src[y * w + x] { last = y }
+                dY[y * w + x] = last >= 0 ? Float(last - y) : inf
+            }
+        }
+
+        var sumR: Float = 0, sumG: Float = 0, sumB: Float = 0, srcN: Float = 0
+        for i in 0..<(w * h) where src[i] {
+            sumR += Float(buf[i * 4]); sumG += Float(buf[i * 4 + 1]); sumB += Float(buf[i * 4 + 2]); srcN += 1
+        }
+        let meanR = srcN > 0 ? sumR / srcN : 248, meanG = srcN > 0 ? sumG / srcN : 248, meanB = srcN > 0 ? sumB / srcN : 248
+
+        for y in 0..<h {
+            for x in 0..<w where dil[y * w + x] {
+                let i = y * w + x
+                let dL = lX[i], dR = rX[i], dU = uY[i], dD = dY[i]
+                var wr: Float = 0, wg: Float = 0, wb: Float = 0, wsum: Float = 0
+                let offsets: [(Float, Int, Int)] = [
+                    (dL, -Int(dL < inf ? dL : 0), 0),
+                    (dR, Int(dR < inf ? dR : 0), 0),
+                    (dU, 0, -Int(dU < inf ? dU : 0)),
+                    (dD, 0, Int(dD < inf ? dD : 0)),
+                ]
+                for (d, ox, oy) in offsets where d < inf {
+                    let wgt: Float = 1.0 / (d * d + 1.0)
+                    let o = ((y + oy) * w + (x + ox)) * 4
+                    wr += Float(buf[o]) * wgt; wg += Float(buf[o + 1]) * wgt; wb += Float(buf[o + 2]) * wgt; wsum += wgt
+                }
+                let o = i * 4
+                buf[o] = wsum > 0 ? UInt8(max(0, min(255, (wr / wsum).rounded()))) : UInt8(meanR)
+                buf[o + 1] = wsum > 0 ? UInt8(max(0, min(255, (wg / wsum).rounded()))) : UInt8(meanG)
+                buf[o + 2] = wsum > 0 ? UInt8(max(0, min(255, (wb / wsum).rounded()))) : UInt8(meanB)
+                buf[o + 3] = 255
+            }
+        }
+    }
+
+    // MARK: - 扫描块矢量文字绘制（精确基线锚定 + 字距 + 无白块）
+
+    /// 绘制扫描 OCR 块的修改后文字：锚定原基线与左墨迹边缘；用户移动块时按 editedBoundsDisplay 的位移平移；字号/字距/颜色随用户调整生效。
+    static func drawScannedBlockText(_ block: EditableTextBlock, context ctx: CGContext) {
+        let text = block.editedText
+        guard !text.isEmpty else { return }
+        let size = max(4, block.fontSize)
+        let font = NSFont(name: block.selectedFontName, size: size) ?? NSFont.systemFont(ofSize: size)
+        let rgba = block.colorRGBA
+        let color = NSColor(srgbRed: rgba[0], green: rgba[1], blue: rgba[2], alpha: rgba.count >= 4 ? rgba[3] : 1)
+
+        var kern = block.characterSpacing
+        let oldLen = block.originalText.count
+        let newLen = text.count
+        if abs(newLen - oldLen) > 2 {
+            kern = 0
+        } else if newLen > 1 {
+            let probe = NSAttributedString(string: text, attributes: [.font: font])
+            let natW = CGFloat(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(probe), nil, nil, nil))
+            let targetInkW = block.originalBoundsDisplay.width - 4
+            kern = max(-size * 0.06, min(size * 0.08, (targetInkW - natW) / CGFloat(newLen - 1)))
+        }
+
+        let attr = NSAttributedString(string: text, attributes: [
+            .font: font, .foregroundColor: color, .kern: kern,
+        ])
+        let line = CTLineCreateWithAttributedString(attr)
+        let glyphBounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+        let movedDX = block.editedBoundsDisplay.minX - block.originalBoundsDisplay.minX
+        let baseInkLeft = block.originalInkLeftDisplayX ?? block.originalBoundsDisplay.minX
+        let targetInkLeftX = baseInkLeft + movedDX
+
+        let movedDY = block.editedBoundsDisplay.minY - block.originalBoundsDisplay.minY
+        let baselineY = block.originalBaselineDisplayY + movedDY
+
+        ctx.saveGState()
+        ctx.textMatrix = .identity
+        ctx.textPosition = CGPoint(x: targetInkLeftX - glyphBounds.minX, y: baselineY)
+        CTLineDraw(line, ctx)
+        ctx.restoreGState()
+    }
+}
+
+
+/// 供 UI 实时预览复用的局部字形背景修复入口（与 PDF 写回完全同一套算法）。
+public enum ScannedGlyphInpainter {
+    public static func repairRGBABuffer(_ buf: UnsafeMutablePointer<UInt8>, width: Int, height: Int,
+                                        globalRGBA: UnsafePointer<UInt8>, globalWidth: Int, globalHeight: Int,
+                                        originX: Int, originY: Int) {
+        ScannedTextEditSupport.eraseGlyphsInBuffer(
+            buf: buf, w: width, h: height, globalStorage: globalRGBA,
+            globalWidth: globalWidth, globalHeight: globalHeight,
+            globalRowStride: globalWidth * 4, globalOriginX: originX, globalOriginY: originY
+        )
+    }
+}

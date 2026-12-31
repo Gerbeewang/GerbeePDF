@@ -85,6 +85,21 @@ public sealed class EditableTextBlock
     public bool IsNewBlock { get; init; }
     public bool IsDeleted { get; set; }
 
+    /// <summary>是否来自扫描页 / 扫描区域 OCR 识别（Issue #36）。</summary>
+    public bool IsScannedBlock { get; init; }
+    public double? OcrConfidence { get; init; }
+    /// <summary>原基线距页面顶部距离（显示坐标 pt，左上角原点）。</summary>
+    public double OriginalBaselineYFromTop { get; set; }
+    /// <summary>原墨迹左边缘 X（显示坐标 pt）。</summary>
+    public double OriginalInkLeftX { get; set; }
+    public double CharacterSpacing { get; set; }
+    public double OriginalCharacterSpacing { get; set; }
+    public double BackgroundComplexity { get; init; }
+    public PdfRectPt? ErasePatchRect { get; set; }
+
+    public bool NeedsManualReview =>
+        (OcrConfidence.HasValue && OcrConfidence.Value < 0.65) || BackgroundComplexity > 0.35;
+
     public bool IsModified
     {
         get
@@ -100,6 +115,11 @@ public sealed class EditableTextBlock
             }
 
             if (!string.Equals(EditedText, OriginalText, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            if (Math.Abs(CharacterSpacing - OriginalCharacterSpacing) > 0.1)
             {
                 return true;
             }
@@ -143,7 +163,43 @@ public sealed class EditableTextBlock
         FontSize = OriginalFontSize;
         ColorRgba = [.. OriginalColorRgba];
         BackgroundColorRgba = [.. OriginalBackgroundColorRgba];
+        CharacterSpacing = OriginalCharacterSpacing;
         IsDeleted = false;
+    }
+
+    /// <summary>深拷贝草稿块（保留 Id 以便撤销后选中态与修复贴片缓存仍匹配）。</summary>
+    public EditableTextBlock CloneForDraft()
+    {
+        return new EditableTextBlock
+        {
+            Id = Id,
+            PageIndex = PageIndex,
+            OriginalText = OriginalText,
+            EditedText = EditedText,
+            OriginalBoundsDisplay = OriginalBoundsDisplay,
+            EditedBoundsDisplay = EditedBoundsDisplay,
+            OriginalPdfFontName = OriginalPdfFontName,
+            FontMatch = FontMatch,
+            SelectedFamilyName = SelectedFamilyName,
+            IsBold = IsBold,
+            IsItalic = IsItalic,
+            OriginalFontSize = OriginalFontSize,
+            FontSize = FontSize,
+            OriginalColorRgba = [.. OriginalColorRgba],
+            ColorRgba = [.. ColorRgba],
+            OriginalBackgroundColorRgba = [.. OriginalBackgroundColorRgba],
+            BackgroundColorRgba = BackgroundColorRgba is null ? null : [.. BackgroundColorRgba],
+            IsNewBlock = IsNewBlock,
+            IsDeleted = IsDeleted,
+            IsScannedBlock = IsScannedBlock,
+            OcrConfidence = OcrConfidence,
+            OriginalBaselineYFromTop = OriginalBaselineYFromTop,
+            OriginalInkLeftX = OriginalInkLeftX,
+            CharacterSpacing = CharacterSpacing,
+            OriginalCharacterSpacing = OriginalCharacterSpacing,
+            BackgroundComplexity = BackgroundComplexity,
+            ErasePatchRect = ErasePatchRect
+        };
     }
 
     private static bool ColorsClose(double[]? a, double[]? b)
@@ -542,7 +598,39 @@ public static class WindowsFontMatcher
 /// </summary>
 public static class PdfTextEditService
 {
+    /// <summary>提取页面可编辑文字块：自动检测纯扫描页与混合页并本地 OCR（Issue #36）。</summary>
     public static List<EditableTextBlock> ExtractEditableBlocks(
+        string filePath, int pageIndex, string? password = null)
+    {
+        return ExtractEditableBlocksWithScanInfo(filePath, pageIndex, password).Blocks;
+    }
+
+    public static (List<EditableTextBlock> Blocks, ScannedPageEditInfo ScanInfo) ExtractEditableBlocksWithScanInfo(
+        string filePath, int pageIndex, string? password = null)
+    {
+        var native = ExtractNativeEditableBlocks(filePath, pageIndex, password);
+        var nativeChars = native.Sum(b => b.OriginalText.Count(c => !char.IsWhiteSpace(c)));
+        if (nativeChars >= 8 && !ScannedTextEditSupport.PageContainsRasterImages(filePath, pageIndex, password))
+        {
+            return (native, ScannedPageEditInfo.None);
+        }
+        if (!ScannedTextEditSupport.IsOcrAvailable)
+        {
+            var info = nativeChars < 8
+                ? new ScannedPageEditInfo(true, false, 0, 0, 0,
+                    "当前页未检测到文本层，且系统未安装可用的离线 OCR 语言包（Windows 设置 → 时间和语言 → 语言和区域 → 添加语言包）。仍可点击「添加文字」手动插入。")
+                : ScannedPageEditInfo.None;
+            return (native, info);
+        }
+
+        var scanned = ScannedTextEditSupport.ExtractScannedBlocks(filePath, pageIndex, native, out var scanInfo, password);
+        var merged = new List<EditableTextBlock>();
+        merged.AddRange(native);
+        merged.AddRange(scanned);
+        return (merged, scanInfo with { IsScannedPage = nativeChars < 8, IsMixedPage = nativeChars >= 8 && scanned.Count > 0 });
+    }
+
+    public static List<EditableTextBlock> ExtractNativeEditableBlocks(
         string filePath,
         int pageIndex,
         string? password = null)
@@ -696,6 +784,7 @@ public static class PdfTextEditService
             {
                 if (modifiedPages.TryGetValue(i, out var pageBlocks))
                 {
+                    bool hasScannedEdits = pageBlocks.Any(b => b.IsScannedBlock && b.IsModified);
                     if (removeUnderlyingText)
                     {
                         RewritePageRasterClean(pdfBytes, i, pageBlocks, outDoc, tempStreams, password);
@@ -703,7 +792,7 @@ public static class PdfTextEditService
                     else
                     {
                         var addedPage = outDoc.AddPage(src.Pages[i]);
-                        OverlayVectorEdits(addedPage, pageBlocks);
+                        OverlayVectorEdits(pdfBytes, i, addedPage, pageBlocks, tempStreams, password, hasScannedEdits);
                     }
                 }
                 else
@@ -735,7 +824,15 @@ public static class PdfTextEditService
     {
         var dim = PdfRenderService.GetPageDimensions(pdfBytes, pageIndex, password);
         var bg = PdfRenderService.RenderPageToBgra(pdfBytes, pageIndex, dpi: 300, false, false, null, password);
-        var png = PdfRenderService.EncodeImageBytes(bg, ExportImageFormat.Png);
+        // 若用户开启了清除底稿且本页有原生修改块，在内存底图上先按墨迹 IDW 修复原生改字区域，避免任何遮盖色块矩形
+        var bgraCopy = (byte[])bg.BgraPixels.Clone();
+        foreach (var b in blocks.Where(x => x.IsModified && !x.IsDeleted))
+        {
+            if (b.IsScannedBlock) continue;
+            ScannedGlyphErasureHelper.EraseRegionForNativeOnRaster(bgraCopy, bg.Width, bg.Height, bg.Stride, dim.WidthPt, dim.HeightPt, b.OriginalBoundsDisplay);
+        }
+        var patchedBg = bg with { BgraPixels = bgraCopy };
+        var png = PdfRenderService.EncodeImageBytes(patchedBg, ExportImageFormat.Png);
         var ms = new MemoryStream(png);
         streams.Add(ms);
 
@@ -748,11 +845,12 @@ public static class PdfTextEditService
         using var ximg = XImage.FromStream(ms);
         gfx.DrawImage(ximg, 0, 0, page.Width.Point, page.Height.Point);
 
-        DrawMasksAndTextBlocks(gfx, blocks, dim.WidthPt, dim.HeightPt);
+        DrawScannedPatchesAndAllText(gfx, blocks: blocks, pdfBytes: pdfBytes, pageIndex: pageIndex, dimW: dim.WidthPt, dimH: dim.HeightPt, streams: streams, password: password, nativeAlreadyErasedOnBg: true);
     }
 
-    private static void OverlayVectorEdits(PdfPage page, IReadOnlyList<EditableTextBlock> blocks)
+    private static void OverlayVectorEdits(byte[] pdfBytes, int pageIndex, PdfPage page, IReadOnlyList<EditableTextBlock> blocks, List<MemoryStream> streams, string? password, bool hasScannedEdits)
     {
+        _ = hasScannedEdits;
         var rot = ((page.Rotate % 360) + 360) % 360;
         var mediaW = page.Width.Point;
         var mediaH = page.Height.Point;
@@ -779,77 +877,129 @@ public static class PdfTextEditService
                 break;
         }
 
-        DrawMasksAndTextBlocks(gfx, blocks, dispW, dispH);
+        DrawScannedPatchesAndAllText(gfx, blocks, pdfBytes, pageIndex, dispW, dispH, streams, password, nativeAlreadyErasedOnBg: false);
         gfx.Restore(state);
     }
 
-    private static void DrawMasksAndTextBlocks(XGraphics gfx, IReadOnlyList<EditableTextBlock> blocks, double dispW, double dispH)
+    private static void DrawScannedPatchesAndAllText(
+        XGraphics gfx, IReadOnlyList<EditableTextBlock> blocks, byte[] pdfBytes, int pageIndex,
+        double dimW, double dimH, List<MemoryStream> streams, string? password, bool nativeAlreadyErasedOnBg)
     {
-        var fontOpt = new XPdfFontOptions(PdfFontEncoding.Unicode);
-
-            // 1. 遮盖被修改或被删除的原文字块矩形（若设为透明则不遮盖）
-        foreach (var block in blocks)
+        // 1. 扫描块局部背景修复补丁：先采集本页 300 DPI 位图（一次），逐个修复修改过的扫描块区域
+        var scannedModified = blocks.Where(b => b.IsScannedBlock && b.IsModified).ToList();
+        if (scannedModified.Count > 0)
         {
-            if (block.IsNewBlock || !block.IsModified) continue;
-            if (block.BackgroundColorRgba is not { Length: >= 3 } bg) continue;
-            if (bg.Length >= 4 && bg[3] <= 0.01) continue;
-
-            var ob = block.OriginalBoundsDisplay;
-            var rx = Math.Max(0, ob.X - 1.5);
-            var ry = Math.Max(0, ob.Y - 1.5);
-            var rw = Math.Min(dispW - rx, ob.Width + 3.0);
-            var rh = Math.Min(dispH - ry, ob.Height + 3.0);
-            if (rw <= 0 || rh <= 0) continue;
-
-            var fill = XColor.FromArgb(
-                (byte)Math.Clamp((int)Math.Round((bg.Length >= 4 ? bg[3] : 1.0) * 255), 0, 255),
-                (byte)Math.Clamp((int)Math.Round(bg[0] * 255), 0, 255),
-                (byte)Math.Clamp((int)Math.Round(bg[1] * 255), 0, 255),
-                (byte)Math.Clamp((int)Math.Round(bg[2] * 255), 0, 255));
-            gfx.DrawRectangle(new XSolidBrush(fill), rx, ry, rw, rh);
+            var canvas = PdfRenderService.RenderPageToBgra(pdfBytes, pageIndex, dpi: ScannedTextEditSupport.PatchDpi, false, false, 12000, password);
+            foreach (var block in scannedModified)
+            {
+                var pr = block.ErasePatchRect ?? new PdfRectPt(
+                    Math.Max(0, block.OriginalBoundsDisplay.X - 2.5),
+                    Math.Max(0, block.OriginalBoundsDisplay.Y - 2.5),
+                    Math.Min(dimW - block.OriginalBoundsDisplay.X + 2.5, block.OriginalBoundsDisplay.Width + 5),
+                    block.OriginalBoundsDisplay.Height + 5);
+                var patch = ScannedTextEditSupport.MakeRepairedPatch(canvas, pr, dimW, dimH);
+                if (patch is { } p)
+                {
+                    var ms = new MemoryStream(p.JpegBytes);
+                    streams.Add(ms);
+                    using var ximg = XImage.FromStream(ms);
+                    gfx.DrawImage(ximg, p.DisplayRect.X, p.DisplayRect.Y, p.DisplayRect.Width, p.DisplayRect.Height);
+                }
+            }
         }
 
-        // 2. 用选定系统字体以纯矢量写出修改后或新增的文字块
+        // 2. 原生矢量文本块遮盖（扫描块不画白块，原生块在纯矢量模式下用采样纸色；清除底稿模式已在位图上抹除）
+        if (!nativeAlreadyErasedOnBg)
+        {
+            foreach (var block in blocks)
+            {
+                if (block.IsScannedBlock || block.IsNewBlock || !block.IsModified) continue;
+                if (block.BackgroundColorRgba is not { Length: >= 3 } bg) continue;
+                if (bg.Length >= 4 && bg[3] <= 0.01) continue;
+
+                var ob = block.OriginalBoundsDisplay;
+                var rx = Math.Max(0, ob.X - 1.5);
+                var ry = Math.Max(0, ob.Y - 1.5);
+                var rw = Math.Min(dimW - rx, ob.Width + 3.0);
+                var rh = Math.Min(dimH - ry, ob.Height + 3.0);
+                if (rw <= 0 || rh <= 0) continue;
+
+                var fill = XColor.FromArgb(
+                    (byte)Math.Clamp((int)Math.Round((bg.Length >= 4 ? bg[3] : 1.0) * 255), 0, 255),
+                    (byte)Math.Clamp((int)Math.Round(bg[0] * 255), 0, 255),
+                    (byte)Math.Clamp((int)Math.Round(bg[1] * 255), 0, 255),
+                    (byte)Math.Clamp((int)Math.Round(bg[2] * 255), 0, 255));
+                gfx.DrawRectangle(new XSolidBrush(fill), rx, ry, rw, rh);
+            }
+        }
+
+        // 3. 用纯矢量写出修改后 / 新增的文字
         foreach (var block in blocks)
         {
-            if (!block.IsModified || block.IsDeleted || string.IsNullOrEmpty(block.EditedText))
+            if (!block.IsModified || block.IsDeleted || string.IsNullOrEmpty(block.EditedText)) continue;
+            if (block.IsScannedBlock)
             {
-                continue;
+                ScannedTextEditSupport.DrawScannedBlockText(gfx, block);
             }
-
-            var style = (block.IsBold, block.IsItalic) switch
+            else
             {
-                (true, true) => XFontStyleEx.BoldItalic,
-                (true, false) => XFontStyleEx.Bold,
-                (false, true) => XFontStyleEx.Italic,
-                _ => XFontStyleEx.Regular
-            };
-
-            var sizePt = Math.Clamp(block.FontSize, 4.0, 240.0);
-            var family = string.IsNullOrWhiteSpace(block.SelectedFamilyName)
-                ? WindowsCjkFontResolver.SansFamily
-                : block.SelectedFamilyName;
-            var font = new XFont(family, sizePt, style, fontOpt);
-
-            var rgba = block.ColorRgba;
-            var color = XColor.FromArgb(
-                (byte)Math.Clamp((int)Math.Round((rgba.Length >= 4 ? rgba[3] : 1.0) * 255), 0, 255),
-                (byte)Math.Clamp((int)Math.Round(rgba[0] * 255), 0, 255),
-                (byte)Math.Clamp((int)Math.Round(rgba[1] * 255), 0, 255),
-                (byte)Math.Clamp((int)Math.Round(rgba[2] * 255), 0, 255));
-            var brush = new XSolidBrush(color);
-
-            var targetW = Math.Max(24.0, block.EditedBoundsDisplay.Width + 6.0);
-            var wrappedLines = WrapParagraphsForGraphics(gfx, block.EditedText, font, targetW);
-            var lineH = Math.Max(sizePt * 1.18, font.GetHeight());
-            var curY = Math.Max(0, block.EditedBoundsDisplay.Y - sizePt * 0.12);
-            var x = Math.Max(0, block.EditedBoundsDisplay.X);
-
-            foreach (var line in wrappedLines)
-            {
-                gfx.DrawString(line, font, brush, new XRect(x, curY, targetW + 40, lineH + 4), XStringFormats.TopLeft);
-                curY += lineH;
+                DrawSingleNativeVectorBlock(gfx, block);
             }
+        }
+    }
+
+    private static void DrawSingleNativeVectorBlock(XGraphics gfx, EditableTextBlock block)
+    {
+        var fontOpt = new XPdfFontOptions(PdfFontEncoding.Unicode);
+        var style = (block.IsBold, block.IsItalic) switch
+        {
+            (true, true) => XFontStyleEx.BoldItalic,
+            (true, false) => XFontStyleEx.Bold,
+            (false, true) => XFontStyleEx.Italic,
+            _ => XFontStyleEx.Regular
+        };
+        var sizePt = Math.Clamp(block.FontSize, 4.0, 240.0);
+        var family = string.IsNullOrWhiteSpace(block.SelectedFamilyName)
+            ? WindowsCjkFontResolver.SansFamily
+            : block.SelectedFamilyName;
+        var font = new XFont(family, sizePt, style, fontOpt);
+        var rgba = block.ColorRgba;
+        var color = XColor.FromArgb(
+            (byte)Math.Clamp((int)Math.Round((rgba.Length >= 4 ? rgba[3] : 1.0) * 255), 0, 255),
+            (byte)Math.Clamp((int)Math.Round(rgba[0] * 255), 0, 255),
+            (byte)Math.Clamp((int)Math.Round(rgba[1] * 255), 0, 255),
+            (byte)Math.Clamp((int)Math.Round(rgba[2] * 255), 0, 255));
+        var brush = new XSolidBrush(color);
+
+        var targetW = Math.Max(24.0, block.EditedBoundsDisplay.Width + 6.0);
+        var wrappedLines = WrapParagraphsForGraphics(gfx, block.EditedText, font, targetW);
+        var lineH = Math.Max(sizePt * 1.18, font.GetHeight());
+        var curY = Math.Max(0, block.EditedBoundsDisplay.Y - sizePt * 0.12);
+        var x = Math.Max(0, block.EditedBoundsDisplay.X);
+        foreach (var line in wrappedLines)
+        {
+            gfx.DrawString(line, font, brush, new XRect(x, curY, targetW + 40, lineH + 4), XStringFormats.TopLeft);
+            curY += lineH;
+        }
+    }
+
+    /// <summary>清除底稿模式下，对原生文本修改区域先做纯背景 IDW 擦除，避免白块与旧字残留。</summary>
+    internal static class ScannedGlyphErasureHelper
+    {
+        public static void EraseRegionForNativeOnRaster(byte[] bgra, int w, int h, int stride, double dimW, double dimH, PdfRectPt rectPt)
+        {
+            double sx = (double)w / Math.Max(1, dimW), sy = (double)h / Math.Max(1, dimH);
+            var small = new byte[
+                Math.Max(4, Math.Min(w, (int)Math.Ceiling((rectPt.Width + 5) * sx))) *
+                Math.Max(4, Math.Min(h, (int)Math.Ceiling((rectPt.Height + 5) * sy))) * 4];
+            int sw = Math.Max(4, Math.Min(w, (int)Math.Ceiling((rectPt.Width + 5) * sx)));
+            int sh = Math.Max(4, Math.Min(h, (int)Math.Ceiling((rectPt.Height + 5) * sy)));
+            int ox = Math.Max(0, Math.Min(w - sw, (int)Math.Floor((rectPt.X - 2.5) * sx)));
+            int oy = Math.Max(0, Math.Min(h - sh, (int)Math.Floor((rectPt.Y - 2.5) * sy)));
+            Array.Resize(ref small, sw * sh * 4);
+            for (int y = 0; y < sh; y++) Buffer.BlockCopy(bgra, (oy + y) * stride + ox * 4, small, y * sw * 4, sw * 4);
+            ScannedTextEditSupport.RepairBgraInPlace(small, sw, sh, bgra, w, h, stride, ox, oy);
+            for (int y = 0; y < sh; y++) Buffer.BlockCopy(small, y * sw * 4, bgra, (oy + y) * stride + ox * 4, sw * 4);
         }
     }
 

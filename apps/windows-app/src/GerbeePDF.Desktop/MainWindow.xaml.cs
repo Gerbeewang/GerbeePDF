@@ -1468,6 +1468,10 @@ public partial class MainWindow : FluentWindow
 
     private void OnUndoClick(object sender, RoutedEventArgs e)
     {
+        if (_isTextEditMode)
+        {
+            if (TextEditorControl.TryUndoDraft()) return;
+        }
         if (!_session.CanUndo) return;
         if (_isTextEditMode)
         {
@@ -1513,6 +1517,10 @@ public partial class MainWindow : FluentWindow
 
     private void OnRedoClick(object sender, RoutedEventArgs e)
     {
+        if (_isTextEditMode)
+        {
+            if (TextEditorControl.TryRedoDraft()) return;
+        }
         if (!_session.CanRedo) return;
         if (_isTextEditMode)
         {

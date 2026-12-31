@@ -31,6 +31,7 @@ struct PDFTextEditorWorkspaceView: View {
         nonmutating set { state.textEditRemoveUnderlyingText = newValue }
     }
     @State private var isLoadingPage: Bool = false
+    @State private var scanInfoByPage: [Int: ScannedPageEditInfo] = [:]
     @State private var dragStartOrigin: CGPoint?
     @State private var resizeStartWidth: CGFloat?
     @State private var showDiscardAlert: Bool = false
@@ -59,6 +60,13 @@ struct PDFTextEditorWorkspaceView: View {
             set: { newVal in
                 guard var list = blocksByPage[pageIdx],
                       let idx = list.firstIndex(where: { $0.id == selID }) else { return }
+                let isTypingOnly = list[idx].editedText != newVal.editedText
+                    && list[idx].editedBoundsDisplay == newVal.editedBoundsDisplay
+                    && list[idx].selectedFontName == newVal.selectedFontName
+                    && list[idx].fontSize == newVal.fontSize
+                    && list[idx].colorRGBA == newVal.colorRGBA
+                    && list[idx].isDeleted == newVal.isDeleted
+                state.recordTextEditDraftSnapshot(coalesceTyping: isTypingOnly)
                 list[idx] = newVal
                 blocksByPage[pageIdx] = list
             }
@@ -74,6 +82,10 @@ struct PDFTextEditorWorkspaceView: View {
     var body: some View {
         VStack(spacing: 0) {
             topActionBar
+            if let banner = scanBannerContent {
+                Divider()
+                scanBannerView(banner)
+            }
             Divider()
             formattingInspectorBar
             Divider()
@@ -100,6 +112,8 @@ struct PDFTextEditorWorkspaceView: View {
             Button("继续编辑", role: .cancel) {}
             Button("放弃修改并退出", role: .destructive) {
                 blocksByPage.removeAll()
+                scanInfoByPage.removeAll()
+                state.clearTextEditDraftHistory()
                 selectedBlockID = nil
                 state.isTextEditMode = false
             }
@@ -112,6 +126,35 @@ struct PDFTextEditorWorkspaceView: View {
 
     private var topActionBar: some View {
         HStack(spacing: 10) {
+            Button {
+                state.undoTextEditDraft()
+            } label: {
+                Image(systemName: "arrow.uturn.backward")
+            }
+            .disabled(!state.textEditCanUndoDraft)
+            .help("撤销上一步编辑（移动/字号/颜色/文字/删除，⌘Z）")
+
+            Button {
+                state.redoTextEditDraft()
+            } label: {
+                Image(systemName: "arrow.uturn.forward")
+            }
+            .disabled(!state.textEditCanRedoDraft)
+            .help("重做下一步编辑（⇧⌘Z）")
+
+            Button {
+                state.recordTextEditDraftSnapshot()
+                blocksByPage[currentPageIndex] = nil
+                scanInfoByPage[currentPageIndex] = nil
+                selectedBlockID = nil
+                Task { await loadBlocksIfNeeded(pageIndex: currentPageIndex, forceReload: true) }
+            } label: {
+                Image(systemName: "arrow.counterclockwise")
+            }
+            .help("重置本页未应用的修改（重新读取原始文字与位置）")
+
+            Divider().frame(height: 16)
+
             Button {
                 addNewTextBlock()
             } label: {
@@ -170,7 +213,7 @@ struct PDFTextEditorWorkspaceView: View {
             Toggle("清除旧字底稿", isOn: Binding(get: { state.textEditRemoveUnderlyingText }, set: { state.textEditRemoveUnderlyingText = $0 }))
                 .toggleStyle(.checkbox)
                 .font(.caption)
-                .help("开启后将本页底稿转为 300 DPI 图像并抹除被修改处原文字，防止搜索命中旧文字；关闭则保留整页矢量清晰度。")
+                .help("扫描件修改默认已通过局部背景修复擦除原字，无需开启此项；仅在混合页同时修改了原生矢量文字并希望旧字不可被搜索时开启（会将本页底稿转为 300 DPI 图像）。")
 
             Button("退出") {
                 if totalModifiedCount > 0 {
@@ -460,8 +503,20 @@ struct PDFTextEditorWorkspaceView: View {
 
                     ForEach(currentBlocks) { block in
                         if !block.isDeleted {
+                            // 扫描块：用局部背景修复预览图覆盖原字（不盖死白块、无旧字残影，所见即所得）
+                            if block.isScannedBlock, !block.isNewBlock,
+                               (block.editedText != block.originalText || block.isDeleted
+                                || abs(block.editedBoundsDisplay.minX - block.originalBoundsDisplay.minX) > 0.5
+                                || abs(block.editedBoundsDisplay.minY - block.originalBoundsDisplay.minY) > 0.5) {
+                                let z = editorZoom
+                                let pr = block.erasePatchRectDisplay ?? block.originalBoundsDisplay.insetBy(dx: -2, dy: -2)
+                                ScannedPatchPreviewView(page: page, displayRect: pr, scale: z)
+                                    .frame(width: max(4, pr.width * z), height: max(4, pr.height * z))
+                                    .offset(x: max(0, pr.minX * z), y: max(0, (dispSize.height - pr.maxY) * z))
+                                    .allowsHitTesting(false)
+                            }
                             // 仅在被选中/已修改原文字块的「原始位置」覆盖精确尺寸的背景色块，绝不铺满整页
-                            if !block.isNewBlock && (selectedBlockID == block.id || block.isModified),
+                            if !block.isScannedBlock, !block.isNewBlock && (selectedBlockID == block.id || block.isModified),
                                let bg = block.backgroundColorRGBA {
                                 let z = editorZoom
                                 let origX = max(0, block.originalBoundsDisplay.minX * z - 2)
@@ -583,9 +638,9 @@ struct PDFTextEditorWorkspaceView: View {
                     .font(Font(scaledNSFont))
                     .foregroundStyle(Color(nsColor: fgNSColor))
                     .lineSpacing(1)
-                    .frame(width: boxW + 6, alignment: .topLeading)
+                    .frame(width: block.isScannedBlock ? boxW + 30 : boxW + 6, alignment: .topLeading)
                     .fixedSize(horizontal: false, vertical: true)
-                    .background(block.backgroundColorRGBA == nil ? Color.clear : bgColor)
+                    .background(block.backgroundColorRGBA == nil || block.isScannedBlock ? Color.clear : bgColor)
                     .overlay(
                         RoundedRectangle(cornerRadius: 2)
                             .stroke(Color.green.opacity(0.75), style: StrokeStyle(lineWidth: 1, dash: [4, 2]))
@@ -617,19 +672,77 @@ struct PDFTextEditorWorkspaceView: View {
 
     // MARK: - 业务动作
 
-    private func loadBlocksIfNeeded(pageIndex: Int) async {
-        guard blocksByPage[pageIndex] == nil, let url = state.documentURL else { return }
+    private func loadBlocksIfNeeded(pageIndex: Int, forceReload: Bool = false) async {
+        guard forceReload || blocksByPage[pageIndex] == nil, let url = state.documentURL else { return }
         let password = state.currentPassword
         await MainActor.run { isLoadingPage = true }
-        let loaded = await Task.detached(priority: .userInitiated) {
-            (try? PDFTextEditService.extractEditableBlocks(url: url, pageIndex: pageIndex, password: password)) ?? []
+        let result = await Task.detached(priority: .userInitiated) {
+            try? PDFTextEditService.extractEditableBlocksWithScanInfo(url: url, pageIndex: pageIndex, password: password)
         }.value
         await MainActor.run {
-            if blocksByPage[pageIndex] == nil {
-                blocksByPage[pageIndex] = loaded
+            if forceReload || blocksByPage[pageIndex] == nil {
+                blocksByPage[pageIndex] = result?.blocks ?? []
+                scanInfoByPage[pageIndex] = result?.scanInfo
             }
             isLoadingPage = false
         }
+    }
+
+    private struct ScanBannerInfo {
+        let icon: String
+        let color: Color
+        let title: String
+        let detail: String?
+    }
+
+    private var scanBannerContent: ScanBannerInfo? {
+        guard let info = scanInfoByPage[currentPageIndex], info.isScannedPage || info.isMixedPage || info.ocrLineCount > 0 else {
+            return nil
+        }
+        var detailParts: [String] = []
+        if info.lowConfidenceCount > 0 {
+            detailParts.append("\(info.lowConfidenceCount) 处置信度较低，请核对识别文字")
+        }
+        if info.complexBackgroundCount > 0 {
+            detailParts.append("\(info.complexBackgroundCount) 处背景较复杂（如印章/彩色底纹），修改时请检查背景与字色")
+        }
+        if info.isScannedPage {
+            if let fail = info.failureMessage {
+                return ScanBannerInfo(icon: "exclamationmark.triangle.fill", color: .orange,
+                                      title: "扫描页：OCR 未识别到可编辑文字", detail: fail)
+            }
+            return ScanBannerInfo(
+                icon: detailParts.isEmpty ? "viewfinder" : "exclamationmark.triangle.fill",
+                color: detailParts.isEmpty ? .blue : .orange,
+                title: "扫描件智能编辑：已本地识别 \(info.ocrLineCount) 行文字（自动匹配近原字体、字号、字距与墨色）",
+                detail: detailParts.isEmpty ? "直接点击文字修改或拖动移动；应用修改时会自动按纸张底纹修复原字区域、保留表格线与印章。" : detailParts.joined(separator: "；")
+            )
+        }
+        return ScanBannerInfo(
+            icon: "square.2.layers.3d",
+            color: .blue,
+            title: "混合页编辑：已合并 \(info.ocrLineCount) 行扫描区域 OCR 文字与原有文本层",
+            detail: detailParts.isEmpty ? "已自动去重，避免扫描区域与文本层重复识别。" : detailParts.joined(separator: "；")
+        )
+    }
+
+    private func scanBannerView(_ info: ScanBannerInfo) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Image(systemName: info.icon).foregroundStyle(info.color).font(.caption)
+                Text(info.title).font(.caption.weight(.medium)).foregroundStyle(info.color)
+                if isLoadingPage {
+                    ProgressView().controlSize(.mini)
+                }
+            }
+            if let d = info.detail {
+                Text(d).font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(info.color.opacity(0.08))
     }
 
     private func stepPage(_ delta: Int) {
@@ -640,6 +753,7 @@ struct PDFTextEditorWorkspaceView: View {
     }
 
     private func addNewTextBlock() {
+        state.recordTextEditDraftSnapshot()
         guard let page = doc.page(at: currentPageIndex) else { return }
         let dispSize = page.gerbeeDisplaySize
         let defaultW: CGFloat = min(220, max(120, dispSize.width * 0.4))
@@ -674,6 +788,7 @@ struct PDFTextEditorWorkspaceView: View {
     }
 
     private func deleteBlock(_ id: UUID) {
+        state.recordTextEditDraftSnapshot()
         guard var list = blocksByPage[currentPageIndex],
               let idx = list.firstIndex(where: { $0.id == id }) else { return }
         if list[idx].isNewBlock {
@@ -745,6 +860,8 @@ struct PDFTextEditorWorkspaceView: View {
         state.runTask("正在应用 \(count) 处文字编辑…", onSuccess: { _ in
             Task { @MainActor in
                 blocksByPage.removeAll()
+                scanInfoByPage.removeAll()
+                state.clearTextEditDraftHistory()
                 selectedBlockID = nil
                 state.isTextEditMode = false
                 state.openEditedResult(
@@ -976,5 +1093,102 @@ private struct InlineColorSwatchButton: View {
             .padding(12)
             .frame(width: 210)
         }
+    }
+}
+
+
+// MARK: - 扫描文字局部背景修复预览（编辑态实时呈现擦除原字后的纸张纹理）
+
+private struct ScannedPatchPreviewView: View {
+    let page: PDFPage
+    let displayRect: CGRect
+    let scale: CGFloat
+
+    var body: some View {
+        ScannedPatchBitmapView(page: page, displayRect: displayRect)
+    }
+}
+
+private struct ScannedPatchBitmapView: NSViewRepresentable {
+    let page: PDFPage
+    let displayRect: CGRect
+
+    func makeNSView(context: Context) -> NSView {
+        let v = PatchCanvasView()
+        v.image = ScannedPatchCache.shared.image(page: page, displayRect: displayRect)
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        let v = nsView as! PatchCanvasView
+        v.image = ScannedPatchCache.shared.image(page: page, displayRect: displayRect)
+        v.needsDisplay = true
+    }
+
+    final class PatchCanvasView: NSView {
+        var image: CGImage?
+        override var isOpaque: Bool { false }
+        override func draw(_ dirtyRect: NSRect) {
+            guard let ctx = NSGraphicsContext.current?.cgContext, let image else { return }
+            ctx.draw(image, in: bounds)
+        }
+    }
+}
+
+private final class ScannedPatchCache: @unchecked Sendable {
+    static let shared = ScannedPatchCache()
+    private let lock = NSLock()
+    private var cache: [String: CGImage] = [:]
+
+    func image(page: PDFPage, displayRect: CGRect) -> CGImage? {
+        let key = "\(ObjectIdentifier(page))-\(Int(displayRect.minX.rounded()))-\(Int(displayRect.minY.rounded()))-\(Int(displayRect.width.rounded()))-\(Int(displayRect.height.rounded()))"
+        lock.lock()
+        if let img = cache[key] { lock.unlock(); return img }
+        lock.unlock()
+
+        let pageSize = page.gerbeeDisplaySize
+        let dpi: CGFloat = 200
+        let s = dpi / 72.0
+        let w = max(4, Int((displayRect.width * s).rounded(.up)))
+        let h = max(4, Int((displayRect.height * s).rounded(.up)))
+        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: w * h * 4)
+        defer { buf.deallocate() }
+        buf.initialize(repeating: 255, count: w * h * 4)
+
+        // 直接渲染全页到小缓冲（200 DPI 下 A4 ~1654x2339 仅 15MB，单次局部修复毫秒级）以保证全局线条判断准确
+        let fullW = Int((pageSize.width * s).rounded())
+        let fullH = Int((pageSize.height * s).rounded())
+        let fullBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: fullW * fullH * 4)
+        defer { fullBuf.deallocate() }
+        guard let gc = CGContext(data: fullBuf, width: fullW, height: fullH, bitsPerComponent: 8, bytesPerRow: fullW * 4,
+                                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        gc.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        gc.fill(CGRect(x: 0, y: 0, width: fullW, height: fullH))
+        gc.interpolationQuality = .medium
+        gc.scaleBy(x: s, y: s)
+        page.draw(with: .mediaBox, to: gc)
+
+        let fx0 = max(0, min(fullW - w, Int((displayRect.minX * s).rounded(.down))))
+        let fy0 = max(0, min(fullH - h, Int(((pageSize.height - displayRect.maxY) * s).rounded(.down))))
+        for y in 0..<h {
+            memcpy(buf.advanced(by: y * w * 4), fullBuf.advanced(by: (fy0 + y) * fullW * 4 + fx0 * 4), w * 4)
+        }
+
+        ScannedGlyphInpainter.repairRGBABuffer(
+            buf, width: w, height: h,
+            globalRGBA: fullBuf, globalWidth: fullW, globalHeight: fullH,
+            originX: fx0, originY: fy0
+        )
+
+        guard let data = CGDataProvider(data: Data(bytes: buf, count: w * h * 4) as CFData) else { return nil }
+        let outCG = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                            space: CGColorSpaceCreateDeviceRGB(),
+                            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                            provider: data, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        lock.lock()
+        if cache.count > 60 { cache.removeAll() }
+        if let outCG { cache[key] = outCG }
+        lock.unlock()
+        return outCG
     }
 }

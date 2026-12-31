@@ -126,6 +126,9 @@ if [ ! -f "$ROOT/packaging/macos/AppIcon.icns" ]; then
     echo "ERROR: 缺少应用图标 $ROOT/packaging/macos/AppIcon.icns" >&2; exit 1
 fi
 cp "$ROOT/packaging/macos/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+# 注入中文本地化资源包，确保访达打开/保存面板与系统组件按中文显示
+cp -R "$ROOT/packaging/macos/zh_CN.lproj" "$APP/Contents/Resources/zh_CN.lproj"
+cp -R "$ROOT/packaging/macos/zh-Hans.lproj" "$APP/Contents/Resources/zh-Hans.lproj"
 mkdir -p "$APP/Contents/Resources/assets/app-icon"
 if [ ! -f "$ROOT/assets/app-icon/gerbeepdf_icon_1024.png" ]; then
     echo "ERROR: 缺少透明底应用图标 $ROOT/assets/app-icon/gerbeepdf_icon_1024.png" >&2; exit 1

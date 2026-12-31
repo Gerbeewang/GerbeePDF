@@ -67,6 +67,10 @@
                     <Border Background="#E8F2FC" BorderBrush="#BBD8F6" BorderThickness="1" CornerRadius="4" Padding="8,3" Margin="0,0,8,0">
                         <TextBlock Text="编辑 PDF 文字（矢量输出）" Foreground="#0058A3" FontWeight="SemiBold" FontSize="12" />
                     </Border>
+                    <Button x:Name="BtnUndoDraft" Style="{StaticResource EdBtn}" Content="↶" ToolTip="撤销上一步编辑（文字、移动、字号、颜色、删除）" Click="OnUndoDraftClick" />
+                    <Button x:Name="BtnRedoDraft" Style="{StaticResource EdBtn}" Content="↷" ToolTip="重做下一步编辑" Click="OnRedoDraftClick" />
+                    <Button Style="{StaticResource EdBtn}" Content="重置本页" ToolTip="放弃本页未应用的修改并重新读取文字" Click="OnResetPageClick" />
+                    <Border Width="1" Height="16" Background="#DCE1E9" Margin="8,0" />
                     <Button x:Name="BtnPrevPage" Style="{StaticResource EdBtn}" Content="◀" ToolTip="编辑上一页" Click="OnPrevPageClick" />
                     <TextBlock x:Name="PageStatusText" Text="第 1 / 1 页" VerticalAlignment="Center" Margin="6,0" FontSize="12" Foreground="#3E4756" />
                     <Button x:Name="BtnNextPage" Style="{StaticResource EdBtn}" Content="▶" ToolTip="编辑下一页" Click="OnNextPageClick" />
@@ -168,9 +172,25 @@
             </Grid>
         </Border>
 
-        <!-- 第 3 层：交互式页面画布 -->
+        <!-- 扫描件 / 混合页 OCR 状态与低置信度复核横幅（放在主画布上方悬浮非遮挡提示条） -->
+        <Border x:Name="ScanBannerBorder"
+                Grid.Row="2"
+                HorizontalAlignment="Stretch"
+                Margin="0"
+                Padding="12,6"
+                Background="#EFF6FF"
+                BorderBrush="#DBEAFE"
+                BorderThickness="0,0,0,1"
+                Visibility="Collapsed">
+            <StackPanel>
+                <TextBlock x:Name="ScanBannerTitleText" Text="" FontSize="12" FontWeight="SemiBold" Foreground="#1D4ED8" TextWrapping="Wrap" />
+                <TextBlock x:Name="ScanBannerDetailText" Text="" FontSize="11.5" Foreground="#475569" TextWrapping="Wrap" Margin="0,2,0,0" />
+            </StackPanel>
+        </Border>
+
+        <!-- 第 4 层：交互式页面画布 -->
         <ScrollViewer x:Name="EditorScrollViewer"
-                      Grid.Row="2"
+                      Grid.Row="3"
                       VerticalScrollBarVisibility="Auto"
                       HorizontalScrollBarVisibility="Auto"
                       PreviewMouseWheel="OnEditorPreviewMouseWheel"
