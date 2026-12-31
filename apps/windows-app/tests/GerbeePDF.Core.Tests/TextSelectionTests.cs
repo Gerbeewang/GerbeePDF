@@ -811,11 +811,18 @@ public sealed class TextSelectionTests : IDisposable
             PdfEngineFacade.CreateBlankPdf(tempPdf, 1, "BlankScan");
             var bytes = File.ReadAllBytes(tempPdf);
             var readyCount = 0;
+            var firstReady = new TaskCompletionSource<PageTextLayout>(TaskCreationOptions.RunContinuationsAsynchronously);
             using var mgr = new PageTextLayerManager();
-            mgr.LayoutReady += (_, _) => Interlocked.Increment(ref readyCount);
+            mgr.LayoutReady += (p, l) =>
+            {
+                Interlocked.Increment(ref readyCount);
+                if (p == 0) firstReady.TrySetResult(l);
+            };
             mgr.ResetDocument(bytes, null, 1, 0, autoOcr: false);
 
-            var layout = await WaitForLayoutAsync(mgr, 0, timeoutMs: 5000);
+            var done = await Task.WhenAny(firstReady.Task, Task.Delay(5000));
+            Assert.Equal(firstReady.Task, done);
+            var layout = await firstReady.Task;
             Assert.NotNull(layout);
             var countAfterInitial = Volatile.Read(ref readyCount);
             Assert.Equal(1, countAfterInitial);
