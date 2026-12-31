@@ -2012,7 +2012,7 @@ struct ImportSheet: View {
     @State private var scale: Double = 1.0
     @State private var showPageNumbers = true
     @State private var htmlEngine: PDFImportService.Options.HTMLEngine = .webkit
-    @State private var useLibreOffice = false
+    @State private var useLibreOffice = WordExporter.findLibreOffice() != nil
     @State private var imageFit: PDFImportService.Options.ImageFit = .contain
     @State private var previewImage: NSImage?
     @State private var resultLines: [String] = []
@@ -2097,7 +2097,7 @@ struct ImportSheet: View {
                         Text("WebKit 全程离线：外链资源被拦截").font(.caption).foregroundStyle(.orange)
                     }
                 }
-                if kind == .word {
+                if kind == .word || kind == .presentation || kind == .spreadsheet {
                     HStack {
                         Toggle("使用 LibreOffice 高保真（需已安装可选扩展）", isOn: $useLibreOffice)
                         Text(WordExporter.findLibreOffice() == nil ? "未检测到 LibreOffice，将使用基础排版" : "已检测到 LibreOffice")

@@ -175,4 +175,144 @@ final class FormatExpansionTests: XCTestCase {
         XCTAssertTrue(text.contains("名称"), "extracted text: \(text)")
         XCTAssertTrue(text.contains("苹果"), "extracted text: \(text)")
     }
+
+    func testLibreOfficeMacOSCjkTargetsAndRegistryXcuAreValid() throws {
+        let targets = PDFImportService.resolveMacOSCJKFontTargets()
+        XCTAssertFalse(targets.sans.isEmpty)
+        XCTAssertFalse(targets.serif.isEmpty)
+        // 绝不指向可能触发 macOS 15/26 hvgl 豆腐块的 PingFang 或日文字体 Hiragino Sans
+        XCTAssertNotEqual(targets.sans, "PingFang SC")
+        XCTAssertNotEqual(targets.sans, "苹方-简")
+        XCTAssertNotEqual(targets.sans, "Hiragino Sans")
+
+        let xcu = PDFImportService.buildLibreOfficeRegistryXcu(sansTarget: targets.sans, serifTarget: targets.serif)
+        XCTAssertTrue(xcu.contains(#"<prop oor:name="UseSkia" oor:op="fuse"><value>false</value></prop>"#))
+        XCTAssertTrue(xcu.contains(#"<prop oor:name="CJKFont" oor:op="fuse"><value>true</value></prop>"#))
+        XCTAssertTrue(xcu.contains(#"<prop oor:name="DefaultLocale_CJK" oor:op="fuse"><value>zh-CN</value></prop>"#))
+        XCTAssertTrue(xcu.contains(#"<prop oor:name="ReplaceFont" oor:op="fuse"><value>Microsoft YaHei</value></prop>"#))
+        XCTAssertTrue(xcu.contains(#"<prop oor:name="ReplaceFont" oor:op="fuse"><value>宋体</value></prop>"#))
+        XCTAssertTrue(xcu.contains(#"<prop oor:name="ReplaceFont" oor:op="fuse"><value>等线</value></prop>"#))
+        // 严禁包含会导致 LibreOffice 整份配置失效的无效 schema 路径
+        XCTAssertFalse(xcu.contains("/org.openoffice.VCL/DefaultFonts"))
+        // 确认是合法 XML
+        let parsed = try XMLDocument(xmlString: xcu)
+        XCTAssertNotNil(parsed.rootElement())
+
+        // 校验 Fontconfig 配置包含 macOS 系统字体目录与中文字体别名
+        let fcXml = PDFImportService.buildMacOSFontconfigXml(
+            libreOffice: URL(fileURLWithPath: "/Applications/LibreOffice.app/Contents/MacOS/soffice"),
+            cacheDir: tmpDir
+        )
+        XCTAssertTrue(fcXml.contains("/System/Library/Fonts"))
+        XCTAssertTrue(fcXml.contains("Hiragino Sans GB"))
+        XCTAssertTrue(fcXml.contains("Microsoft YaHei"))
+        XCTAssertTrue(fcXml.contains("宋体"))
+        let fcParsed = try XMLDocument(xmlString: fcXml)
+        XCTAssertNotNil(fcParsed.rootElement())
+    }
+
+    func testLibreOfficeEndToEndWordAndExcelEmbedCjkFonts() throws {
+        guard WordExporter.findLibreOffice() != nil else { return }
+
+        // 构造一个含中文与西文字体声明的 .xlsx 并走真实 LibreOffice 转换
+        let xlsxSrcDir = tmpDir.appendingPathComponent("e2e-xlsx")
+        try FileManager.default.createDirectory(at: xlsxSrcDir.appendingPathComponent("_rels"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: xlsxSrcDir.appendingPathComponent("xl/_rels"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: xlsxSrcDir.appendingPathComponent("xl/worksheets"), withIntermediateDirectories: true)
+        try #"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>"#.write(
+            to: xlsxSrcDir.appendingPathComponent("[Content_Types].xml"), atomically: true, encoding: .utf8)
+        try #"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.write(
+            to: xlsxSrcDir.appendingPathComponent("_rels/.rels"), atomically: true, encoding: .utf8)
+        try #"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>"#.write(
+            to: xlsxSrcDir.appendingPathComponent("xl/_rels/workbook.xml.rels"), atomically: true, encoding: .utf8)
+        try #"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="课程表" sheetId="1" r:id="rId1"/></sheets></workbook>"#.write(
+            to: xlsxSrcDir.appendingPathComponent("xl/workbook.xml"), atomically: true, encoding: .utf8)
+        try #"<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="12"/><name val="宋体"/></font></fonts><fills count="1"><fill><patternFill patternType="none"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>"#.write(
+            to: xlsxSrcDir.appendingPathComponent("xl/styles.xml"), atomically: true, encoding: .utf8)
+        try #"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr" s="1"><is><t>课程名称</t></is></c><c r="B1" t="inlineStr" s="0"><is><t>基础概念与工具</t></is></c></row></sheetData></worksheet>"#.write(
+            to: xlsxSrcDir.appendingPathComponent("xl/worksheets/sheet1.xml"), atomically: true, encoding: .utf8)
+
+        let xlsxURL = tmpDir.appendingPathComponent("e2e-zh.xlsx")
+        let zip = Process()
+        zip.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zip.currentDirectoryURL = xlsxSrcDir
+        zip.arguments = ["-qq", "-r", xlsxURL.path, "."]
+        try zip.run(); zip.waitUntilExit()
+
+        let outPdf = tmpDir.appendingPathComponent("e2e-zh.pdf")
+        let pages = try PDFImportService.importToPDF(
+            inputURL: xlsxURL,
+            outputURL: outPdf,
+            options: PDFImportService.Options(useLibreOffice: true)
+        )
+        XCTAssertGreaterThanOrEqual(pages, 1)
+        let pdfBytes = try Data(contentsOf: outPdf)
+        let latin = String(data: pdfBytes, encoding: .isoLatin1) ?? ""
+        // 必须嵌入真实的系统 CJK 字体（绝不能退化为只有 OpenSymbol/LinuxLibertineG 豆腐块）
+        let hasCjkFont = ["HiraginoSansGB", "STSongti", "STHeiti", "ArialUnicodeMS", "SourceHan", "PingFang"].contains {
+            latin.contains($0)
+        }
+        XCTAssertTrue(hasCjkFont, "转换后的 Excel PDF 未嵌入任何中文字体，可能出现豆腐块")
+        let text = try XCTUnwrap(PDFDocument(url: outPdf)?.string)
+        XCTAssertTrue(text.contains("课程名称"), "提取文本异常：\(text)")
+        XCTAssertTrue(text.contains("基础概念与工具"), "提取文本异常：\(text)")
+    }
+
+    func testOoxmlNormalizationRepairsCjkDocxAndXlsxAndSkipsPureAscii() throws {
+        // 1) DOCX XML 规范化：修复 eastAsia="en-US"、西文 w:eastAsia、以及 theme <a:ea typeface=""/>
+        let stylesXml = #"<w:rPr><w:rFonts w:ascii="Cambria" w:hAnsi="Cambria" w:eastAsia="Cambria"/><w:lang w:val="en-US" w:eastAsia="en-US"/></w:rPr>"#
+        let normStyles = PDFImportService.normalizeOoxmlXml(stylesXml, ext: "docx", relPath: "word/styles.xml",
+                                                            sansTarget: "冬青黑体简体中文", serifTarget: "宋体-简")
+        XCTAssertTrue(normStyles.contains(#"w:eastAsia="zh-CN""#))
+        XCTAssertTrue(normStyles.contains(#"w:eastAsia="冬青黑体简体中文""#))
+        XCTAssertTrue(normStyles.contains(#"w:ascii="Cambria""#))
+
+        let themeXml = #"<a:minorFont><a:latin typeface="Cambria"/><a:ea typeface=""/><a:font script="Hans" typeface="宋体"/></a:minorFont>"#
+        let normTheme = PDFImportService.normalizeOoxmlXml(themeXml, ext: "docx", relPath: "word/theme/theme1.xml",
+                                                           sansTarget: "冬青黑体简体中文", serifTarget: "宋体-简")
+        XCTAssertTrue(normTheme.contains(#"<a:ea typeface="冬青黑体简体中文"/>"#))
+        XCTAssertTrue(normTheme.contains(#"script="Hans" typeface="宋体-简""#))
+
+        // 2) XLSX XML 规范化：将含中文工作簿里的 Calibri/Arial 字体替换为安全 CJK 字体，但保留已有中文字体交给替换表
+        let xlStyles = #"<fonts><font><name val="Calibri"/></font><font><name val="宋体"/></font></fonts>"#
+        let normXl = PDFImportService.normalizeOoxmlXml(xlStyles, ext: "xlsx", relPath: "xl/styles.xml",
+                                                        sansTarget: "冬青黑体简体中文", serifTarget: "宋体-简")
+        XCTAssertTrue(normXl.contains(#"<name val="冬青黑体简体中文"/>"#))
+        XCTAssertTrue(normXl.contains(#"<name val="宋体"/>"#))
+
+        // 3) 真实 zip 归档：纯英文 .xlsx 应原样返回原路径不做修改
+        let asciiDir = tmpDir.appendingPathComponent("ascii-xlsx-src")
+        try FileManager.default.createDirectory(at: asciiDir.appendingPathComponent("xl"), withIntermediateDirectories: true)
+        try #"<styles><font><name val="Calibri"/></font></styles>"#.write(
+            to: asciiDir.appendingPathComponent("xl/styles.xml"), atomically: true, encoding: .utf8)
+        let asciiXlsx = tmpDir.appendingPathComponent("ascii.xlsx")
+        let zip1 = Process()
+        zip1.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zip1.currentDirectoryURL = asciiDir
+        zip1.arguments = ["-qq", "-r", asciiXlsx.path, "."]
+        try zip1.run(); zip1.waitUntilExit()
+        let outAscii = PDFImportService.prepareOoxmlForLibreOffice(inputURL: asciiXlsx, workDir: tmpDir,
+                                                                   sansTarget: "冬青黑体简体中文", serifTarget: "宋体-简")
+        XCTAssertEqual(outAscii.path, asciiXlsx.path)
+
+        // 4) 含中文的 .xlsx 应生成规范化副本而不改动原文件
+        let zhDir = tmpDir.appendingPathComponent("zh-xlsx-src")
+        try FileManager.default.createDirectory(at: zhDir.appendingPathComponent("xl"), withIntermediateDirectories: true)
+        try #"<styles><font><name val="Calibri"/></font></styles>"#.write(
+            to: zhDir.appendingPathComponent("xl/styles.xml"), atomically: true, encoding: .utf8)
+        try #"<worksheet><t>中文课程表</t></worksheet>"#.write(
+            to: zhDir.appendingPathComponent("xl/sheet1.xml"), atomically: true, encoding: .utf8)
+        let zhXlsx = tmpDir.appendingPathComponent("zh.xlsx")
+        let zip2 = Process()
+        zip2.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        zip2.currentDirectoryURL = zhDir
+        zip2.arguments = ["-qq", "-r", zhXlsx.path, "."]
+        try zip2.run(); zip2.waitUntilExit()
+        let originalData = try Data(contentsOf: zhXlsx)
+        let outZh = PDFImportService.prepareOoxmlForLibreOffice(inputURL: zhXlsx, workDir: tmpDir,
+                                                                sansTarget: "冬青黑体简体中文", serifTarget: "宋体-简")
+        XCTAssertNotEqual(outZh.path, zhXlsx.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outZh.path))
+        XCTAssertEqual(try Data(contentsOf: zhXlsx), originalData, "原文件不应被修改")
+    }
 }

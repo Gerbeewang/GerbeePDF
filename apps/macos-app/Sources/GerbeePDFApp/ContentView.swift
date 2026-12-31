@@ -2136,7 +2136,11 @@ enum MergeInputPreparation {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 let out = dir.appendingPathComponent(src.deletingPathExtension().lastPathComponent + ".pdf")
                 do {
-                    _ = try PDFImportService.importToPDF(inputURL: src, outputURL: out)
+                    _ = try PDFImportService.importToPDF(
+                        inputURL: src,
+                        outputURL: out,
+                        options: PDFImportService.Options(useLibreOffice: true)
+                    )
                     box.record(src: src, out: out)
                 } catch {
                     box.recordFailure(src.lastPathComponent)

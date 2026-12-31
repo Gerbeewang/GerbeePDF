@@ -851,12 +851,54 @@ public static class PdfExtrasService
         using var stream = entry.Open();
         var xdoc = XDocument.Load(stream);
         XNamespace w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-        foreach (var p in xdoc.Descendants(w + "p"))
+        var body = xdoc.Root?.Element(w + "body");
+        if (body is null) return list;
+
+        static string ExtractParagraphText(XElement p, XNamespace wNs)
         {
-            var text = string.Concat(p.Descendants(w + "t").Select(t => t.Value));
-            var styleVal = p.Element(w + "pPr")?.Element(w + "pStyle")?.Attribute(w + "val")?.Value ?? "";
-            var isHeading = styleVal.StartsWith("Heading", StringComparison.OrdinalIgnoreCase) || styleVal.Contains("标题");
-            list.Add(new TextBlock(text, isHeading ? 1.45 : 1.0, isHeading, false, false, 0, isHeading ? 8 : 5));
+            var sb = new StringBuilder();
+            foreach (var node in p.Descendants())
+            {
+                if (node.Name == wNs + "t") sb.Append(node.Value);
+                else if (node.Name == wNs + "tab") sb.Append("    ");
+                else if (node.Name == wNs + "br" || node.Name == wNs + "cr") sb.Append('\n');
+            }
+            return sb.ToString();
+        }
+
+        foreach (var child in body.Elements())
+        {
+            if (child.Name == w + "p")
+            {
+                var raw = ExtractParagraphText(child, w);
+                var styleVal = child.Element(w + "pPr")?.Element(w + "pStyle")?.Attribute(w + "val")?.Value ?? "";
+                var isHeading = styleVal.StartsWith("Heading", StringComparison.OrdinalIgnoreCase)
+                    || styleVal.Contains("标题", StringComparison.Ordinal);
+                foreach (var subLine in raw.Split('\n'))
+                {
+                    list.Add(new TextBlock(subLine, isHeading ? 1.45 : 1.0, isHeading, false, false, 0, isHeading ? 8 : 5));
+                }
+            }
+            else if (child.Name == w + "tbl")
+            {
+                var rowIdx = 0;
+                foreach (var tr in child.Elements(w + "tr"))
+                {
+                    var cells = new List<string>();
+                    foreach (var tc in tr.Elements(w + "tc"))
+                    {
+                        var cellText = string.Join(" ", tc.Elements(w + "p")
+                            .Select(p => ExtractParagraphText(p, w).Replace('\n', ' ').Trim())
+                            .Where(s => s.Length > 0));
+                        cells.Add(cellText);
+                    }
+                    if (cells.Count > 0)
+                    {
+                        list.Add(new TextBlock(string.Join("  |  ", cells), 0.94, rowIdx == 0, false, false, 0, 4));
+                        rowIdx++;
+                    }
+                }
+            }
         }
         return list;
     }
@@ -922,7 +964,9 @@ public static class PdfExtrasService
                 var block = blocks[bi];
                 var fontSize = Math.Max(6.0, options.FontSize * block.FontScale);
                 var style = block.Bold ? XFontStyleEx.Bold : (block.Italic ? XFontStyleEx.Italic : XFontStyleEx.Regular);
-                var family = block.IsCode ? WindowsCjkFontResolver.MonoFamily : WindowsCjkFontResolver.SansFamily;
+                // Consolas 等纯西文等宽字体不含中文字形：只要代码块或 CSV 行包含非 ASCII 字符，就切到全字集 CJK 字体避免豆腐块
+                var useMono = block.IsCode && !ContainsNonAscii(block.Text);
+                var family = useMono ? WindowsCjkFontResolver.MonoFamily : WindowsCjkFontResolver.SansFamily;
                 var font = new XFont(family, fontSize, style, fontOpt);
                 var lineH = fontSize * 1.4;
                 var availW = Math.Max(24, maxContentW - block.LeftIndent);
@@ -1086,18 +1130,263 @@ public static class PdfExtrasService
         return null;
     }
 
+    private static bool ContainsNonAscii(string s)
+    {
+        foreach (var ch in s)
+        {
+            if (ch > 0x7F) return true;
+        }
+        return false;
+    }
+
+    private static bool ContainsCjk(string s)
+    {
+        foreach (var ch in s)
+        {
+            if ((ch >= 0x3000 && ch <= 0x9FFF) || (ch >= 0xF900 && ch <= 0xFAFF) || (ch >= 0xFF00 && ch <= 0xFFEF))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static readonly HashSet<string> WesternOnlyFontNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Times New Roman", "Times", "Cambria", "Calibri", "Calibri Light",
+        "Arial", "Helvetica", "Helvetica Neue", "Georgia", "Verdana",
+        "Tahoma", "Segoe UI", "Aptos", "Aptos Display", "Courier New",
+        "Courier", "Consolas", "Liberation Serif", "Liberation Sans",
+        "DejaVu Serif", "DejaVu Sans", "Carlito", "Caladea"
+    };
+
+    private static string XmlEscape(string s) =>
+        s.Replace("&", "&amp;", StringComparison.Ordinal)
+         .Replace("<", "&lt;", StringComparison.Ordinal)
+         .Replace(">", "&gt;", StringComparison.Ordinal)
+         .Replace("\"", "&quot;", StringComparison.Ordinal)
+         .Replace("'", "&apos;", StringComparison.Ordinal);
+
+    public static (string Sans, string Serif) ResolveWindowsCjkFontTargets()
+    {
+        var fontsDir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
+        if (string.IsNullOrWhiteSpace(fontsDir) || !Directory.Exists(fontsDir))
+        {
+            fontsDir = @"C:\Windows\Fonts";
+        }
+        string sans = File.Exists(Path.Combine(fontsDir, "msyh.ttc")) ? "Microsoft YaHei"
+            : File.Exists(Path.Combine(fontsDir, "Deng.ttf")) ? "DengXian"
+            : File.Exists(Path.Combine(fontsDir, "simhei.ttf")) ? "SimHei"
+            : File.Exists(Path.Combine(fontsDir, "simsun.ttc")) ? "SimSun"
+            : "Microsoft YaHei";
+        string serif = File.Exists(Path.Combine(fontsDir, "simsun.ttc")) ? "SimSun" : sans;
+        return (sans, serif);
+    }
+
+    /// <summary>生成 Windows 端 LibreOffice 隔离 profile 的 CJK 字体替换与语言配置。</summary>
+    public static string BuildLibreOfficeRegistryXcu(string sansTarget, string serifTarget)
+    {
+        var sans = XmlEscape(sansTarget);
+        var serif = XmlEscape(serifTarget);
+        (string Src, string Dst)[] substPairs =
+        [
+            ("PingFang SC", sans), ("苹方-简", sans), ("PingFang TC", sans), ("苹方-繁", sans),
+            ("Hiragino Sans GB", sans), ("冬青黑体简体中文", sans), ("Heiti SC", sans), ("黑体-简", sans),
+            ("Heiti TC", sans), ("STHeiti", sans), ("Microsoft YaHei", sans), ("微软雅黑", sans),
+            ("Microsoft YaHei UI", sans), ("DengXian", sans), ("等线", sans), ("SimHei", sans), ("黑体", sans),
+            ("Noto Sans CJK SC", sans), ("Noto Sans SC", sans), ("Source Han Sans SC", sans), ("思源黑体", sans),
+            ("Songti SC", serif), ("宋体-简", serif), ("Songti TC", serif), ("STSong", serif),
+            ("SimSun", serif), ("宋体", serif), ("NSimSun", serif), ("新宋体", serif),
+            ("FangSong", serif), ("仿宋", serif), ("STFangsong", serif), ("KaiTi", serif), ("楷体", serif), ("STKaiti", serif),
+            ("Noto Serif CJK SC", serif), ("Noto Serif SC", serif), ("Source Han Serif SC", serif), ("思源宋体", serif)
+        ];
+
+        var pairs = new StringBuilder();
+        for (var i = 0; i < substPairs.Length; i++)
+        {
+            var (sf, df) = substPairs[i];
+            if (string.Equals(sf, df, StringComparison.OrdinalIgnoreCase)) continue;
+            pairs.Append($"""
+              <item oor:path="/org.openoffice.Office.Common/Font/Substitution/FontPairs">
+                <node oor:name="GerbeeSub{i}" oor:op="replace">
+                  <prop oor:name="Always" oor:op="fuse"><value>true</value></prop>
+                  <prop oor:name="OnScreenOnly" oor:op="fuse"><value>false</value></prop>
+                  <prop oor:name="ReplaceFont" oor:op="fuse"><value>{XmlEscape(sf)}</value></prop>
+                  <prop oor:name="SubstituteFont" oor:op="fuse"><value>{df}</value></prop>
+                </node>
+              </item>
+
+            """);
+        }
+
+        return $"""
+        <?xml version="1.0" encoding="UTF-8"?>
+        <oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <item oor:path="/org.openoffice.Office.Common/VCL"><prop oor:name="UseSkia" oor:op="fuse"><value>false</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Common/I18N/CJK"><prop oor:name="CJKFont" oor:op="fuse"><value>true</value></prop></item>
+          <item oor:path="/org.openoffice.Setup/L10N"><prop oor:name="ooSetupSystemLocale" oor:op="fuse"><value>zh-CN</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Linguistic/General"><prop oor:name="DefaultLocale_CJK" oor:op="fuse"><value>zh-CN</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Common/Font/Substitution"><prop oor:name="Replacement" oor:op="fuse"><value>true</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Writer/DefaultFontCJK"><prop oor:name="Standard" oor:op="fuse"><value>{sans}</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Writer/DefaultFontCJK"><prop oor:name="Heading" oor:op="fuse"><value>{sans}</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Writer/DefaultFontCJK"><prop oor:name="List" oor:op="fuse"><value>{sans}</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Writer/DefaultFontCJK"><prop oor:name="Caption" oor:op="fuse"><value>{sans}</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Writer/DefaultFontCJK"><prop oor:name="Index" oor:op="fuse"><value>{sans}</value></prop></item>
+        {pairs}</oor:items>
+        """;
+    }
+
+    public static string NormalizeOoxmlXml(string xml, string ext, string relPath, string sansTarget, string serifTarget)
+    {
+        var safeSans = XmlEscape(sansTarget);
+        var safeSerif = XmlEscape(serifTarget);
+        var txt = xml;
+        if (ext == ".docx")
+        {
+            txt = Regex.Replace(txt, @"w:eastAsia=""en-[A-Za-z-]+""", @"w:eastAsia=""zh-CN""");
+            if (relPath.Contains("theme", StringComparison.OrdinalIgnoreCase))
+            {
+                txt = txt.Replace(@"<a:ea typeface=""""/>", $@"<a:ea typeface=""{safeSans}""/>", StringComparison.Ordinal);
+                txt = Regex.Replace(txt, @"(<a:font\s+script=""Hans""\s+typeface="")[^""]*("")", m => $"{m.Groups[1].Value}{safeSerif}{m.Groups[2].Value}");
+            }
+            txt = Regex.Replace(txt, @"<w:rFonts\b[^>]*/?>", m =>
+            {
+                var tag = m.Value;
+                var ea = Regex.Match(tag, @"w:eastAsia=""([^""]*)""");
+                if (ea.Success)
+                {
+                    var val = ea.Groups[1].Value.Trim();
+                    if (val.Length == 0 || WesternOnlyFontNames.Contains(val))
+                    {
+                        return tag[..ea.Index] + $@"w:eastAsia=""{safeSans}""" + tag[(ea.Index + ea.Length)..];
+                    }
+                    return tag;
+                }
+                if (!tag.Contains("w:eastAsiaTheme=", StringComparison.Ordinal))
+                {
+                    if (tag.EndsWith("/>", StringComparison.Ordinal))
+                        return tag[..^2] + $@" w:eastAsia=""{safeSans}""/>";
+                    if (tag.EndsWith(">", StringComparison.Ordinal))
+                        return tag[..^1] + $@" w:eastAsia=""{safeSans}"">";
+                }
+                return tag;
+            });
+        }
+        else if (ext == ".xlsx")
+        {
+            if (string.Equals(relPath, "xl/styles.xml", StringComparison.OrdinalIgnoreCase))
+            {
+                txt = Regex.Replace(txt, @"(<name\s+val="")([^""]+)("")", m =>
+                    WesternOnlyFontNames.Contains(m.Groups[2].Value.Trim())
+                        ? $"{m.Groups[1].Value}{safeSans}{m.Groups[3].Value}"
+                        : m.Value);
+            }
+            else if (string.Equals(relPath, "xl/sharedStrings.xml", StringComparison.OrdinalIgnoreCase))
+            {
+                txt = Regex.Replace(txt, @"(<rFont\s+val="")([^""]+)("")", m =>
+                    WesternOnlyFontNames.Contains(m.Groups[2].Value.Trim())
+                        ? $"{m.Groups[1].Value}{safeSans}{m.Groups[3].Value}"
+                        : m.Value);
+            }
+            else if (relPath.Contains("theme", StringComparison.OrdinalIgnoreCase))
+            {
+                txt = txt.Replace(@"<a:ea typeface=""""/>", $@"<a:ea typeface=""{safeSans}""/>", StringComparison.Ordinal);
+                txt = Regex.Replace(txt, @"(<a:font\s+script=""Hans""\s+typeface="")[^""]*("")", m => $"{m.Groups[1].Value}{safeSerif}{m.Groups[2].Value}");
+            }
+        }
+        else if (ext == ".pptx")
+        {
+            txt = txt.Replace(@"<a:ea typeface=""""/>", $@"<a:ea typeface=""{safeSans}""/>", StringComparison.Ordinal);
+            txt = Regex.Replace(txt, @"(<a:ea\s+typeface="")([^""]+)("")", m =>
+                WesternOnlyFontNames.Contains(m.Groups[2].Value.Trim())
+                    ? $"{m.Groups[1].Value}{safeSans}{m.Groups[3].Value}"
+                    : m.Value);
+            if (relPath.Contains("theme", StringComparison.OrdinalIgnoreCase))
+            {
+                txt = Regex.Replace(txt, @"(<a:font\s+script=""Hans""\s+typeface="")[^""]*("")", m => $"{m.Groups[1].Value}{safeSerif}{m.Groups[2].Value}");
+            }
+        }
+        return txt;
+    }
+
+    public static string PrepareOoxmlForLibreOffice(string inputPath, string workDir, string sansTarget, string serifTarget)
+    {
+        var ext = Path.GetExtension(inputPath).ToLowerInvariant();
+        if (ext is not (".docx" or ".xlsx" or ".pptx")) return inputPath;
+
+        var rootPrefix = ext switch { ".docx" => "word/", ".xlsx" => "xl/", _ => "ppt/" };
+        try
+        {
+            using var srcZip = ZipFile.OpenRead(inputPath);
+            var hasAnyCjk = false;
+            foreach (var entry in srcZip.Entries)
+            {
+                if (!entry.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)
+                    || !entry.FullName.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                using var reader = new StreamReader(entry.Open(), Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                if (ContainsCjk(reader.ReadToEnd()))
+                {
+                    hasAnyCjk = true;
+                    break;
+                }
+            }
+            if (!hasAnyCjk) return inputPath;
+
+            var normalizedPath = Path.Combine(workDir, "normalized-" + Path.GetFileName(inputPath));
+            var modified = false;
+            using (var outZip = ZipFile.Open(normalizedPath, ZipArchiveMode.Create))
+            {
+                foreach (var entry in srcZip.Entries)
+                {
+                    var outEntry = outZip.CreateEntry(entry.FullName, CompressionLevel.Optimal);
+                    using var inStream = entry.Open();
+                    using var outStream = outEntry.Open();
+                    if (entry.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase)
+                        && entry.FullName.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        using var reader = new StreamReader(inStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+                        var original = reader.ReadToEnd();
+                        var updated = NormalizeOoxmlXml(original, ext, entry.FullName, sansTarget, serifTarget);
+                        if (!string.Equals(updated, original, StringComparison.Ordinal)) modified = true;
+                        var bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(updated);
+                        outStream.Write(bytes, 0, bytes.Length);
+                    }
+                    else
+                    {
+                        inStream.CopyTo(outStream);
+                    }
+                }
+            }
+            return modified && File.Exists(normalizedPath) ? normalizedPath : inputPath;
+        }
+        catch
+        {
+            return inputPath;
+        }
+    }
+
     private static bool TryConvertWithLibreOffice(string sofficePath, string inputPath, string outputPath, string targetExt)
     {
         var tmpDir = Path.Combine(Path.GetTempPath(), $"gerbee-lo-{Guid.NewGuid():N}");
         var profileDir = Path.Combine(tmpDir, "lo-profile");
-        Directory.CreateDirectory(profileDir);
+        var profileUserDir = Path.Combine(profileDir, "user");
+        Directory.CreateDirectory(profileUserDir);
         try
         {
+            var (sansTarget, serifTarget) = ResolveWindowsCjkFontTargets();
+            var xcu = BuildLibreOfficeRegistryXcu(sansTarget, serifTarget);
+            File.WriteAllText(Path.Combine(profileUserDir, "registrymodifications.xcu"), xcu, new UTF8Encoding(false));
+
+            var effectiveInput = string.Equals(targetExt, "pdf", StringComparison.OrdinalIgnoreCase)
+                ? PrepareOoxmlForLibreOffice(inputPath, tmpDir, sansTarget, serifTarget)
+                : inputPath;
+
             var profileUri = new Uri(profileDir + Path.DirectorySeparatorChar).AbsoluteUri;
             var psi = new ProcessStartInfo
             {
                 FileName = sofficePath,
-                Arguments = $"-env:UserInstallation={profileUri} --headless --norestore --convert-to {targetExt} --outdir \"{tmpDir}\" \"{inputPath}\"",
+                Arguments = $"-env:UserInstallation={profileUri} --headless --norestore --convert-to {targetExt} --outdir \"{tmpDir}\" \"{effectiveInput}\"",
                 CreateNoWindow = true,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,

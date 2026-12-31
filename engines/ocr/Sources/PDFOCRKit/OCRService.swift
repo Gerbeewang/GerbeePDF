@@ -462,6 +462,8 @@ public enum WordExporter {
             "/Applications/LibreOffice.app/Contents/MacOS/soffice",
             "/Applications/LibreOffice.app/Contents/MacOS/soffice.bin",
             NSHomeDirectory() + "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+            "/opt/homebrew/bin/soffice",
+            "/usr/local/bin/soffice",
         ]
         for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
             return URL(fileURLWithPath: c)

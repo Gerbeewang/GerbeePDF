@@ -154,4 +154,84 @@ public sealed class FormatExpansionTests : IDisposable
         Assert.NotNull(reason);
         Assert.Contains("Ctrl+K", reason);
     }
+
+    [Fact]
+    public void ChineseCsv_ImportsWithCjkFontAndReadableText()
+    {
+        if (!WindowsCjkFontResolver.HasCjkFontInstalled()) return;
+        var csvPath = Path.Combine(_tmpDir, "zh.csv");
+        File.WriteAllText(csvPath, "名称,数量,备注\n苹果,10,\"红色,新鲜\"\n香蕉,5,进口\n", System.Text.Encoding.UTF8);
+        var outPdf = Path.Combine(_tmpDir, "zh-csv.pdf");
+        var pages = PdfExtrasService.ImportToPdf(csvPath, outPdf);
+        Assert.Equal(1, pages);
+        var extracted = string.Join("\n", PdfRenderService.ExtractText(outPdf).Select(p => p.Text));
+        Assert.Contains("苹果", extracted);
+        Assert.Contains("红色,新鲜", extracted);
+    }
+
+    [Fact]
+    public void DocxFallback_PreservesTabsAndTables()
+    {
+        if (PdfExtrasService.FindLibreOfficeExecutable() is not null) return;
+        if (!WindowsCjkFontResolver.HasCjkFontInstalled()) return;
+        var docxPath = Path.Combine(_tmpDir, "table.docx");
+        using (var zip = System.IO.Compression.ZipFile.Open(docxPath, System.IO.Compression.ZipArchiveMode.Create))
+        {
+            var entry = zip.CreateEntry("word/document.xml");
+            using var writer = new StreamWriter(entry.Open(), System.Text.Encoding.UTF8);
+            writer.Write("""
+                <?xml version="1.0" encoding="UTF-8"?>
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body>
+                    <w:p><w:r><w:t>一、认识不同</w:t><w:tab/><w:t>30分钟</w:t></w:r></w:p>
+                    <w:tbl>
+                      <w:tr>
+                        <w:tc><w:p><w:r><w:t>工具</w:t></w:r></w:p></w:tc>
+                        <w:tc><w:p><w:r><w:t>说明</w:t></w:r></w:p></w:tc>
+                      </w:tr>
+                      <w:tr>
+                        <w:tc><w:p><w:r><w:t>GerbeePDF</w:t></w:r></w:p></w:tc>
+                        <w:tc><w:p><w:r><w:t>离线处理</w:t></w:r></w:p></w:tc>
+                      </w:tr>
+                    </w:tbl>
+                  </w:body>
+                </w:document>
+                """);
+        }
+        var outPdf = Path.Combine(_tmpDir, "table.pdf");
+        var pages = PdfExtrasService.ImportToPdf(docxPath, outPdf);
+        Assert.Equal(1, pages);
+        var extracted = string.Join("\n", PdfRenderService.ExtractText(outPdf).Select(p => p.Text));
+        Assert.Contains("一、认识不同", extracted);
+        Assert.Contains("GerbeePDF", extracted);
+        Assert.Contains("离线处理", extracted);
+    }
+
+    [Fact]
+    public void LibreOfficeRegistryAndOoxmlNormalization_AreValidXmlAndFixCjk()
+    {
+        var (sans, serif) = PdfExtrasService.ResolveWindowsCjkFontTargets();
+        Assert.False(string.IsNullOrWhiteSpace(sans));
+        Assert.False(string.IsNullOrWhiteSpace(serif));
+
+        var xcu = PdfExtrasService.BuildLibreOfficeRegistryXcu(sans, serif);
+        Assert.Contains("UseSkia", xcu);
+        Assert.Contains("DefaultLocale_CJK", xcu);
+        Assert.Contains("PingFang SC", xcu);
+        Assert.DoesNotContain("/org.openoffice.VCL/DefaultFonts", xcu);
+        _ = System.Xml.Linq.XDocument.Parse(xcu);
+
+        var normDocx = PdfExtrasService.NormalizeOoxmlXml(
+            "<w:rPr><w:rFonts w:ascii=\"Cambria\" w:eastAsia=\"Cambria\"/><w:lang w:val=\"en-US\" w:eastAsia=\"en-US\"/></w:rPr>",
+            ".docx", "word/styles.xml", "Microsoft YaHei", "SimSun");
+        Assert.Contains("w:eastAsia=\"zh-CN\"", normDocx);
+        Assert.Contains("w:eastAsia=\"Microsoft YaHei\"", normDocx);
+        Assert.Contains("w:ascii=\"Cambria\"", normDocx);
+
+        var normXlsx = PdfExtrasService.NormalizeOoxmlXml(
+            "<fonts><font><name val=\"Calibri\"/></font><font><name val=\"宋体\"/></font></fonts>",
+            ".xlsx", "xl/styles.xml", "Microsoft YaHei", "SimSun");
+        Assert.Contains("<name val=\"Microsoft YaHei\"/>", normXlsx);
+        Assert.Contains("<name val=\"宋体\"/>", normXlsx);
+    }
 }

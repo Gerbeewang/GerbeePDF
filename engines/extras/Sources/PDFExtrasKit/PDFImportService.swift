@@ -267,22 +267,60 @@ public enum PDFImportService {
     }
 
     /// LibreOffice 高保真 Office → PDF（使用独立 UserInstallation 配置目录，避免与已打开的 LibreOffice 冲突，且不阻塞管道）。
+    /// 注入中文字体替换表、禁用 Skia（规避 macOS 15/26 下 PingFang hvgl / tdf#163000 豆腐块缺陷）、设置 UTF-8 中文环境，
+    /// 并对含 CJK 字符的 OOXML（.docx/.xlsx/.pptx）在临时副本上补齐东亚语言与字体声明，不改动原文件。
     private static func convertWithLibreOffice(inputURL: URL, outputURL: URL, libreOffice: URL,
                                                progress: ProgressHandler?) throws {
         let fm = FileManager.default
         let workDir = fm.temporaryDirectory.appendingPathComponent("gerbee-import-lo-\(UUID().uuidString)")
         let profileDir = workDir.appendingPathComponent("lo-profile")
-        try fm.createDirectory(at: profileDir, withIntermediateDirectories: true)
+        let profileUserDir = profileDir.appendingPathComponent("user")
+        try fm.createDirectory(at: profileUserDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: workDir) }
+
+        let targets = resolveMacOSCJKFontTargets()
+        let xcu = buildLibreOfficeRegistryXcu(sansTarget: targets.sans, serifTarget: targets.serif)
+        let xcuURL = profileUserDir.appendingPathComponent("registrymodifications.xcu")
+        try? xcu.write(to: xcuURL, atomically: true, encoding: .utf8)
+
+        // 为使用 Fontconfig 的 macOS LibreOffice（如 26.x 无头模式）注入系统字体目录与中文字体别名，
+        // 避免其默认配置丢失 /System/Library/Fonts 导致仅加载内置西文字体、全部中文变豆腐块（□/⊠）。
+        let fcCacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("GerbeePDF/fontconfig", isDirectory: true)
+            ?? workDir.appendingPathComponent("fc-cache", isDirectory: true)
+        try? fm.createDirectory(at: fcCacheDir, withIntermediateDirectories: true)
+        let fcFileURL = workDir.appendingPathComponent("fonts.conf")
+        let fcXml = buildMacOSFontconfigXml(libreOffice: libreOffice, cacheDir: fcCacheDir)
+        try? fcXml.write(to: fcFileURL, atomically: true, encoding: .utf8)
+
+        let effectiveInput = prepareOoxmlForLibreOffice(
+            inputURL: inputURL,
+            workDir: workDir,
+            sansTarget: targets.sans,
+            serifTarget: targets.serif
+        )
+
         let process = Process()
         process.executableURL = libreOffice
+        var env = ProcessInfo.processInfo.environment
+        let currentLang = env["LANG"] ?? ""
+        if currentLang.isEmpty || !currentLang.lowercased().contains("utf") {
+            env["LANG"] = "zh_CN.UTF-8"
+        }
+        let currentLCAll = env["LC_ALL"] ?? ""
+        if currentLCAll.isEmpty || !currentLCAll.lowercased().contains("utf") {
+            env["LC_ALL"] = "zh_CN.UTF-8"
+        }
+        env["FONTCONFIG_FILE"] = fcFileURL.path
+        env["FONTCONFIG_PATH"] = workDir.path
+        process.environment = env
         process.arguments = [
             "-env:UserInstallation=\(profileDir.absoluteString)",
             "--headless",
             "--norestore",
             "--convert-to", "pdf",
             "--outdir", workDir.path,
-            inputURL.path
+            effectiveInput.path
         ]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
@@ -290,7 +328,7 @@ public enum PDFImportService {
         try process.run()
         process.waitUntilExit()
         progress?(0.8)
-        let expected = workDir.appendingPathComponent(inputURL.deletingPathExtension().lastPathComponent + ".pdf")
+        let expected = workDir.appendingPathComponent(effectiveInput.deletingPathExtension().lastPathComponent + ".pdf")
         let produced: URL?
         if fm.fileExists(atPath: expected.path) {
             produced = expected
@@ -303,6 +341,360 @@ public enum PDFImportService {
         }
         if fm.fileExists(atPath: outputURL.path) { try? fm.removeItem(at: outputURL) }
         try fm.moveItem(at: pdfURL, to: outputURL)
+    }
+
+    /// 解析当前 macOS 环境下 CoreText / LibreOffice 可精确识别的本地化中文字体族名（避开 PingFang hvgl 与日文 Hiragino Sans）。
+    static func resolveMacOSCJKFontTargets() -> (sans: String, serif: String) {
+        let sansCandidates: [(path: String, canonicalFamily: String)] = [
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", "Hiragino Sans GB"),
+            ("/System/Library/Fonts/STHeiti Light.ttc", "Heiti SC"),
+            ("/System/Library/Fonts/STHeiti Medium.ttc", "Heiti SC"),
+            ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", "Arial Unicode MS"),
+            ("/System/Library/Fonts/Supplemental/Songti.ttc", "Songti SC"),
+        ]
+        let serifCandidates: [(path: String, canonicalFamily: String)] = [
+            ("/System/Library/Fonts/Supplemental/Songti.ttc", "Songti SC"),
+            ("/System/Library/Fonts/Supplemental/Songti.ttc", "STSong"),
+        ]
+        let sans = sansCandidates.compactMap { localizedFontFamilyName(atPath: $0.path, matchingCanonicalFamily: $0.canonicalFamily) }.first
+            ?? "Hiragino Sans GB"
+        let serif = serifCandidates.compactMap { localizedFontFamilyName(atPath: $0.path, matchingCanonicalFamily: $0.canonicalFamily) }.first
+            ?? sans
+        return (sans, serif)
+    }
+
+    private static func localizedFontFamilyName(atPath path: String, matchingCanonicalFamily canonical: String) -> String? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        let url = URL(fileURLWithPath: path)
+        guard let descs = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor] else {
+            return nil
+        }
+        for desc in descs {
+            guard let fam = CTFontDescriptorCopyAttribute(desc, kCTFontFamilyNameAttribute) as? String,
+                  fam == canonical else {
+                continue
+            }
+            let font = CTFontCreateWithFontDescriptor(desc, 12, nil)
+            if let localized = CTFontCopyLocalizedName(font, kCTFontFamilyNameKey, nil) as String?,
+               !localized.isEmpty {
+                return localized
+            }
+            return fam
+        }
+        return nil
+    }
+
+    /// 生成 macOS Fontconfig 配置：显式扫描系统字体目录、用户字体目录与 LibreOffice 内置字体目录，
+    /// 并将常见 Windows/Office/本地化中文字体别名映射到系统稳定 CJK 字体（Hiragino Sans GB / Heiti SC / Songti SC）。
+    static func buildMacOSFontconfigXml(libreOffice: URL, cacheDir: URL) -> String {
+        let loFontsDir = libreOffice
+            .deletingLastPathComponent() // MacOS
+            .deletingLastPathComponent() // Contents
+            .appendingPathComponent("Resources/fonts")
+        let userFontsDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Fonts")
+        var dirTags = ""
+        for dirPath in [
+            "/System/Library/Fonts",
+            "/System/Library/Fonts/Supplemental",
+            "/Library/Fonts",
+            userFontsDir.path,
+            loFontsDir.path,
+        ] where FileManager.default.fileExists(atPath: dirPath) {
+            dirTags += "  <dir>\(xmlEscapeAttribute(dirPath))</dir>\n"
+        }
+
+        let sansPref = "<family>Hiragino Sans GB</family><family>Heiti SC</family><family>Arial Unicode MS</family><family>Songti SC</family>"
+        let serifPref = "<family>Songti SC</family><family>STSong</family><family>Hiragino Sans GB</family><family>Arial Unicode MS</family>"
+        let sansAliases = [
+            "Microsoft YaHei", "微软雅黑", "Microsoft YaHei UI",
+            "DengXian", "等线", "DengXian Light", "等线 Light",
+            "SimHei", "黑体", "STHeiti", "Heiti SC", "黑体-简", "Heiti TC",
+            "冬青黑体简体中文", "PingFang SC", "苹方-简", "PingFang TC", "苹方-繁",
+            "Microsoft JhengHei", "微軟正黑體", "YouYuan", "幼圆", "LiSu", "隶书",
+            "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "思源黑体",
+            "MS Gothic", "ＭＳ ゴシック", "Yu Gothic", "Meiryo", "Malgun Gothic",
+            "sans-serif",
+        ]
+        let serifAliases = [
+            "SimSun", "宋体", "NSimSun", "新宋体", "SimSun-ExtB",
+            "Songti SC", "宋体-简", "Songti TC", "STSong", "华文宋体",
+            "FangSong", "仿宋", "FangSong_GB2312", "STFangsong",
+            "KaiTi", "楷体", "KaiTi_GB2312", "STKaiti",
+            "PMingLiU", "MingLiU", "新細明體", "細明體",
+            "Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", "思源宋体",
+            "MS Mincho", "ＭＳ 明朝", "Yu Mincho",
+            "serif",
+        ]
+
+        var aliasTags = ""
+        for name in sansAliases {
+            aliasTags += "  <alias><family>\(xmlEscapeAttribute(name))</family><prefer>\(sansPref)</prefer></alias>\n"
+        }
+        for name in serifAliases {
+            aliasTags += "  <alias><family>\(xmlEscapeAttribute(name))</family><prefer>\(serifPref)</prefer></alias>\n"
+        }
+
+        return """
+        <?xml version="1.0"?>
+        <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+        <fontconfig>
+        \(dirTags)  <cachedir>\(xmlEscapeAttribute(cacheDir.path))</cachedir>
+        \(aliasTags)</fontconfig>
+        """
+    }
+
+    /// 构造隔离 profile 所需的 LibreOffice registrymodifications.xcu（严格仅使用经过验证的 schema 路径，避免整份配置被静默丢弃）。
+    static func buildLibreOfficeRegistryXcu(sansTarget: String, serifTarget: String) -> String {
+        func xmlEscape(_ s: String) -> String {
+            s.replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+                .replacingOccurrences(of: "\"", with: "&quot;")
+                .replacingOccurrences(of: "'", with: "&apos;")
+        }
+        let sans = xmlEscape(sansTarget)
+        let serif = xmlEscape(serifTarget)
+        let substPairs: [(String, String)] = [
+            ("Microsoft YaHei", sans), ("微软雅黑", sans), ("Microsoft YaHei UI", sans),
+            ("DengXian", sans), ("等线", sans), ("DengXian Light", sans), ("等线 Light", sans),
+            ("SimHei", sans), ("黑体", sans), ("STHeiti", sans), ("Heiti SC", sans), ("Heiti TC", sans),
+            ("PingFang SC", sans), ("苹方-简", sans), ("PingFang TC", sans), ("苹方-繁", sans),
+            ("Microsoft JhengHei", sans), ("微軟正黑體", sans), ("Microsoft JhengHei UI", sans),
+            ("YouYuan", sans), ("幼圆", sans), ("LiSu", sans), ("隶书", sans),
+            ("Noto Sans CJK SC", sans), ("Noto Sans SC", sans), ("Source Han Sans SC", sans), ("思源黑体", sans),
+            ("MS Gothic", sans), ("ＭＳ ゴシック", sans), ("MS PGothic", sans), ("Yu Gothic", sans), ("Meiryo", sans), ("Malgun Gothic", sans),
+            ("SimSun", serif), ("宋体", serif), ("NSimSun", serif), ("新宋体", serif), ("SimSun-ExtB", serif),
+            ("FangSong", serif), ("仿宋", serif), ("FangSong_GB2312", serif), ("STFangsong", serif),
+            ("KaiTi", serif), ("楷体", serif), ("KaiTi_GB2312", serif), ("STKaiti", serif),
+            ("STSong", serif), ("Songti SC", serif), ("Songti TC", serif),
+            ("PMingLiU", serif), ("MingLiU", serif), ("新細明體", serif), ("細明體", serif),
+            ("Noto Serif CJK SC", serif), ("Noto Serif SC", serif), ("Source Han Serif SC", serif), ("思源宋体", serif),
+            ("MS Mincho", serif), ("ＭＳ 明朝", serif), ("MS PMincho", serif), ("Yu Mincho", serif),
+        ]
+        var pairItems = ""
+        for (idx, pair) in substPairs.enumerated() {
+            // 跳过自映射
+            if pair.0 == pair.1 { continue }
+            pairItems += """
+              <item oor:path="/org.openoffice.Office.Common/Font/Substitution/FontPairs">
+                <node oor:name="GerbeeSub\(idx)" oor:op="replace">
+                  <prop oor:name="Always" oor:op="fuse"><value>true</value></prop>
+                  <prop oor:name="OnScreenOnly" oor:op="fuse"><value>false</value></prop>
+                  <prop oor:name="ReplaceFont" oor:op="fuse"><value>\(xmlEscape(pair.0))</value></prop>
+                  <prop oor:name="SubstituteFont" oor:op="fuse"><value>\(pair.1)</value></prop>
+                </node>
+              </item>\n
+            """
+        }
+        return """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <item oor:path="/org.openoffice.Office.Common/VCL"><prop oor:name="UseSkia" oor:op="fuse"><value>false</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Common/I18N/CJK"><prop oor:name="CJKFont" oor:op="fuse"><value>true</value></prop></item>
+          <item oor:path="/org.openoffice.Setup/L10N"><prop oor:name="ooSetupSystemLocale" oor:op="fuse"><value>zh-CN</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Linguistic/General"><prop oor:name="DefaultLocale_CJK" oor:op="fuse"><value>zh-CN</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Common/Font/Substitution"><prop oor:name="Replacement" oor:op="fuse"><value>true</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Writer/DefaultFontCJK"><prop oor:name="Standard" oor:op="fuse"><value>\(sans)</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Writer/DefaultFontCJK"><prop oor:name="Heading" oor:op="fuse"><value>\(sans)</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Writer/DefaultFontCJK"><prop oor:name="List" oor:op="fuse"><value>\(sans)</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Writer/DefaultFontCJK"><prop oor:name="Caption" oor:op="fuse"><value>\(sans)</value></prop></item>
+          <item oor:path="/org.openoffice.Office.Writer/DefaultFontCJK"><prop oor:name="Index" oor:op="fuse"><value>\(sans)</value></prop></item>
+        \(pairItems)</oor:items>
+        """
+    }
+
+    private static let westernOnlyFontNames: Set<String> = [
+        "times new roman", "times", "cambria", "calibri", "calibri light",
+        "arial", "helvetica", "helvetica neue", "georgia", "verdana",
+        "tahoma", "segoe ui", "aptos", "aptos display", "courier new",
+        "courier", "consolas", "liberation serif", "liberation sans",
+        "dejavu serif", "dejavu sans", "carlito", "caladea",
+    ]
+
+    private static func containsCJK(_ s: String) -> Bool {
+        for scalar in s.unicodeScalars {
+            let v = scalar.value
+            if (0x3000...0x9FFF).contains(v) || (0xF900...0xFAFF).contains(v)
+                || (0xFF00...0xFFEF).contains(v) || (0x20000...0x2FA1F).contains(v) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 对含 CJK 字符的 OOXML（.docx/.xlsx/.pptx）在临时目录生成规范化副本（修复 eastAsia="en-US"、空 <a:ea> 与纯西文字体），
+    /// 不修改原文件；纯西文或加密/异常包原样返回 inputURL。
+    static func prepareOoxmlForLibreOffice(inputURL: URL, workDir: URL,
+                                           sansTarget: String, serifTarget: String) -> URL {
+        let ext = inputURL.pathExtension.lowercased()
+        guard ext == "docx" || ext == "xlsx" || ext == "pptx" else { return inputURL }
+        let fm = FileManager.default
+        let unzipExe = URL(fileURLWithPath: "/usr/bin/unzip")
+        let zipExe = URL(fileURLWithPath: "/usr/bin/zip")
+        guard fm.isExecutableFile(atPath: unzipExe.path), fm.isExecutableFile(atPath: zipExe.path) else {
+            return inputURL
+        }
+
+        let unpackDir = workDir.appendingPathComponent("ooxml-unpack-\(UUID().uuidString)")
+        do {
+            try fm.createDirectory(at: unpackDir, withIntermediateDirectories: true)
+            let unzip = Process()
+            unzip.executableURL = unzipExe
+            unzip.arguments = ["-qq", "-o", inputURL.path, "-d", unpackDir.path]
+            unzip.standardInput = FileHandle.nullDevice
+            unzip.standardOutput = FileHandle.nullDevice
+            unzip.standardError = FileHandle.nullDevice
+            try unzip.run()
+            unzip.waitUntilExit()
+            guard unzip.terminationStatus == 0 else { return inputURL }
+
+            let rootPrefix: String = ext == "docx" ? "word/" : (ext == "xlsx" ? "xl/" : "ppt/")
+            guard let enumerator = fm.enumerator(at: unpackDir, includingPropertiesForKeys: [.isRegularFileKey]) else {
+                return inputURL
+            }
+            var xmlFiles: [(url: URL, relPath: String)] = []
+            var hasAnyCJK = false
+            let basePath = unpackDir.standardizedFileURL.path + "/"
+            for case let fileURL as URL in enumerator {
+                guard fileURL.pathExtension.lowercased() == "xml" else { continue }
+                let full = fileURL.standardizedFileURL.path
+                let rel = full.hasPrefix(basePath) ? String(full.dropFirst(basePath.count)) : fileURL.lastPathComponent
+                guard rel.hasPrefix(rootPrefix) else { continue }
+                xmlFiles.append((fileURL, rel))
+                if !hasAnyCJK, let txt = try? String(contentsOf: fileURL, encoding: .utf8), containsCJK(txt) {
+                    hasAnyCJK = true
+                }
+            }
+            guard hasAnyCJK else { return inputURL }
+
+            var modified = false
+            for entry in xmlFiles {
+                guard let original = try? String(contentsOf: entry.url, encoding: .utf8) else { continue }
+                let updated = normalizeOoxmlXml(original, ext: ext, relPath: entry.relPath,
+                                                sansTarget: sansTarget, serifTarget: serifTarget)
+                if updated != original {
+                    try updated.write(to: entry.url, atomically: true, encoding: .utf8)
+                    modified = true
+                }
+            }
+            guard modified else { return inputURL }
+
+            let normalizedURL = workDir.appendingPathComponent("normalized-\(inputURL.lastPathComponent)")
+            let zip = Process()
+            zip.executableURL = zipExe
+            zip.currentDirectoryURL = unpackDir
+            zip.arguments = ["-qq", "-r", normalizedURL.path, "."]
+            zip.standardInput = FileHandle.nullDevice
+            zip.standardOutput = FileHandle.nullDevice
+            zip.standardError = FileHandle.nullDevice
+            try zip.run()
+            zip.waitUntilExit()
+            if zip.terminationStatus == 0 && fm.fileExists(atPath: normalizedURL.path) {
+                return normalizedURL
+            }
+        } catch {
+            // 任何解压/回写异常直接回退到原文件
+        }
+        return inputURL
+    }
+
+    private static func xmlEscapeAttribute(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&apos;")
+    }
+
+    static func normalizeOoxmlXml(_ xml: String, ext: String, relPath: String,
+                                  sansTarget: String, serifTarget: String) -> String {
+        let safeSansAttr = xmlEscapeAttribute(sansTarget)
+        let safeSerifAttr = xmlEscapeAttribute(serifTarget)
+        var txt = xml
+        if ext == "docx" {
+            // 1) 修复 w:eastAsia="en-US" / "en-GB" 导致 LibreOffice 按西文语言回退缺字
+            if let langRe = try? NSRegularExpression(pattern: #"w:eastAsia="en-[A-Za-z-]+""#) {
+                txt = langRe.stringByReplacingMatches(in: txt, range: NSRange(txt.startIndex..., in: txt),
+                                                      withTemplate: #"w:eastAsia="zh-CN""#)
+            }
+            // 2) 主题字体：补全空 <a:ea typeface=""/> 与 Hans 脚本字体
+            if relPath.contains("theme") {
+                txt = txt.replacingOccurrences(of: #"<a:ea typeface=""/>"#, with: #"<a:ea typeface="\#(safeSansAttr)"/>"#)
+                if let hansRe = try? NSRegularExpression(pattern: #"(<a:font\s+script="Hans"\s+typeface=")[^"]*(")"#) {
+                    let safeSerif = NSRegularExpression.escapedTemplate(for: safeSerifAttr)
+                    txt = hansRe.stringByReplacingMatches(in: txt, range: NSRange(txt.startIndex..., in: txt),
+                                                          withTemplate: "$1\(safeSerif)$2")
+                }
+            }
+            // 3) 修复 <w:rFonts> 中把 w:eastAsia 指向纯西文字体或完全缺失东亚字体的情况（保留 w:ascii/w:hAnsi）
+            if let rFontsRe = try? NSRegularExpression(pattern: #"<w:rFonts\b[^>]*/?>"#),
+               let eaAttrRe = try? NSRegularExpression(pattern: #"w:eastAsia="([^"]*)""#) {
+                let ns = txt as NSString
+                let matches = rFontsRe.matches(in: txt, range: NSRange(location: 0, length: ns.length))
+                if !matches.isEmpty {
+                    let mutable = NSMutableString(string: txt)
+                    for m in matches.reversed() {
+                        var tag = ns.substring(with: m.range)
+                        let tagNS = tag as NSString
+                        if let eaMatch = eaAttrRe.firstMatch(in: tag, range: NSRange(location: 0, length: tagNS.length)) {
+                            let val = tagNS.substring(with: eaMatch.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                            if val.isEmpty || westernOnlyFontNames.contains(val) {
+                                tag = tagNS.replacingCharacters(in: eaMatch.range, with: #"w:eastAsia="\#(safeSansAttr)""#)
+                                mutable.replaceCharacters(in: m.range, with: tag)
+                            }
+                        } else if !tag.contains("w:eastAsiaTheme=") {
+                            if tag.hasSuffix("/>") {
+                                tag = String(tag.dropLast(2)) + #" w:eastAsia="\#(safeSansAttr)"/>"#
+                            } else if tag.hasSuffix(">") {
+                                tag = String(tag.dropLast(1)) + #" w:eastAsia="\#(safeSansAttr)">"#
+                            }
+                            mutable.replaceCharacters(in: m.range, with: tag)
+                        }
+                    }
+                    txt = mutable as String
+                }
+            }
+        } else if ext == "xlsx" {
+            if relPath == "xl/styles.xml" {
+                txt = replaceWesternFontAttribute(in: txt, pattern: #"(<name\s+val=")([^"]+)(")"#, replacement: safeSansAttr)
+            } else if relPath == "xl/sharedStrings.xml" {
+                txt = replaceWesternFontAttribute(in: txt, pattern: #"(<rFont\s+val=")([^"]+)(")"#, replacement: safeSansAttr)
+            } else if relPath.contains("theme") {
+                txt = txt.replacingOccurrences(of: #"<a:ea typeface=""/>"#, with: #"<a:ea typeface="\#(safeSansAttr)"/>"#)
+                if let hansRe = try? NSRegularExpression(pattern: #"(<a:font\s+script="Hans"\s+typeface=")[^"]*(")"#) {
+                    let safeSerif = NSRegularExpression.escapedTemplate(for: safeSerifAttr)
+                    txt = hansRe.stringByReplacingMatches(in: txt, range: NSRange(txt.startIndex..., in: txt),
+                                                          withTemplate: "$1\(safeSerif)$2")
+                }
+            }
+        } else if ext == "pptx" {
+            txt = txt.replacingOccurrences(of: #"<a:ea typeface=""/>"#, with: #"<a:ea typeface="\#(safeSansAttr)"/>"#)
+            txt = replaceWesternFontAttribute(in: txt, pattern: #"(<a:ea\s+typeface=")([^"]+)(")"#, replacement: safeSansAttr)
+            if relPath.contains("theme"),
+               let hansRe = try? NSRegularExpression(pattern: #"(<a:font\s+script="Hans"\s+typeface=")[^"]*(")"#) {
+                let safeSerif = NSRegularExpression.escapedTemplate(for: safeSerifAttr)
+                txt = hansRe.stringByReplacingMatches(in: txt, range: NSRange(txt.startIndex..., in: txt),
+                                                      withTemplate: "$1\(safeSerif)$2")
+            }
+        }
+        return txt
+    }
+
+    private static func replaceWesternFontAttribute(in xml: String, pattern: String, replacement: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return xml }
+        let ns = xml as NSString
+        let matches = re.matches(in: xml, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return xml }
+        let mutable = NSMutableString(string: xml)
+        for m in matches.reversed() {
+            let fontName = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if westernOnlyFontNames.contains(fontName) {
+                let prefix = ns.substring(with: m.range(at: 1))
+                let suffix = ns.substring(with: m.range(at: 3))
+                mutable.replaceCharacters(in: m.range, with: "\(prefix)\(replacement)\(suffix)")
+            }
+        }
+        return mutable as String
     }
 
     // MARK: - 读取文档

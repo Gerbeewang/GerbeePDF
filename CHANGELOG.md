@@ -2,6 +2,36 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.5.3 — 2026-12-31
+
+### 中文（`[双端]` · 修复 Word / Excel 拖入转 PDF 中文乱码与豆腐块问题）
+- **修复 macOS 拖入 Word / Excel 转 PDF 大量中文变成豆腐块（`□`/`⊠`）或符号错乱的 Bug**：
+  - 根因定位：macOS 端 LibreOffice（特别是 26.x 无头 Fontconfig 构建）默认配置缺失 `/System/Library/Fonts` 等系统字体目录与缓存目录，导致只加载其内置纯西文/符号字体（`LinuxLibertineG`/`OpenSymbol`），所有中文全部退化为 `.notdef` 豆腐块、`+` 被错映为 `✦`；同时空白隔离 `lo-profile` 未启用 CJK 配置与中文字体替换表，且部分 `python-docx` / Office 文档声明 `w:eastAsia="en-US"` 或纯西文字体（`Cambria`/`Calibri`/`Times New Roman`）。
+  - 修复方案：
+    - 调用 LibreOffice 时自动生成并注入 `FONTCONFIG_FILE`（显式扫描 `/System/Library/Fonts`、`/System/Library/Fonts/Supplemental`、`/Library/Fonts`、`~/Library/Fonts` 与 LibreOffice 内置字体，启用持久化缓存 `~/Library/Caches/GerbeePDF/fontconfig`，并映射常见 Windows/Office 中文字体至 `Hiragino Sans GB` / `Heiti SC` / `Songti SC`）；
+    - 在隔离 `lo-profile/user/registrymodifications.xcu` 中关闭 Skia（规避 macOS 15/26 `PingFang` `hvgl` 渲染缺陷）、开启 `CJKFont` 与 `DefaultLocale_CJK=zh-CN`，并按 CoreText 本地化族名注入中文字体替换表；同时为桌面端无 `LANG` 环境补齐 `zh_CN.UTF-8`；
+    - 对含 CJK 字符的 `.docx`/`.xlsx`/`.pptx` 在临时副本上进行无损 OOXML 字体与东亚语言规范化（不改动原文件），纯西文文档原样直通；
+    - 同步补齐 `WordExporter.findLibreOffice()` 对 Homebrew 路径的支持，并让「拖入合并」与「导入转 PDF」弹窗默认启用已检测到的 LibreOffice。
+- **修复 Windows 端 Word / Excel / CSV 转 PDF 中文缺字与排版问题**：
+  - 修复内置排版引擎 `RenderBlocksToPdf` 在渲染含中文的 CSV 或 Markdown 代码块时误用纯西文等宽字体 `consola.ttf` 导致中文全变豆腐块的 Bug（含非 ASCII 字符自动切至 CJK 字体）；
+  - 同步为 Windows 端 `TryConvertWithLibreOffice` 补齐隔离 profile 的 CJK `registrymodifications.xcu`（支持 macOS 字体如 `PingFang SC`/`Hiragino Sans GB`/`Songti SC` 自动映射至 Windows `Microsoft YaHei`/`SimSun`）与 OOXML 临时副本字体/语言规范化；
+  - 改进未装 LibreOffice 时的 `.docx` 内置回退解析，保留 `w:tab` 制表符、`w:br` 换行与表格行结构（`w:tbl`）。
+- **版本同步**：统一版本号升至 `1.5.3`（Build 25）。
+
+### English (`[Dual-Platform]` · Fixed Garbled/Tofu Chinese Text When Dragging Word & Excel to PDF)
+- **Fixed Chinese characters turning into tofu boxes (`□`/`⊠`) and broken symbols on macOS when converting Word / Excel to PDF**:
+  - Root cause: headless macOS LibreOffice (notably 26.x Fontconfig builds) shipped without macOS system font directories in its Fontconfig setup, falling back exclusively to bundled Western/symbol fonts (`LinuxLibertineG`/`OpenSymbol`); in addition, blank isolated `lo-profile` directories lacked CJK settings and font substitution rules, and many `python-docx`/Office files declare `w:eastAsia="en-US"` or Western-only fonts (`Cambria`/`Calibri`/`Times New Roman`).
+  - Fix:
+    - Inject a generated `FONTCONFIG_FILE` referencing `/System/Library/Fonts`, `/System/Library/Fonts/Supplemental`, `/Library/Fonts`, `~/Library/Fonts`, and LibreOffice's bundled fonts with a persistent cache under `~/Library/Caches/GerbeePDF/fontconfig` and CJK alias mappings (`Hiragino Sans GB` / `Heiti SC` / `Songti SC`);
+    - Pre-seed `lo-profile/user/registrymodifications.xcu` with `UseSkia=false`, `CJKFont=true`, `DefaultLocale_CJK=zh-CN`, and CoreText-localized CJK font substitution pairs, and ensure `LANG`/`LC_ALL=zh_CN.UTF-8` when launched from GUI;
+    - Non-destructively normalize CJK OOXML (`.docx`/`.xlsx`/`.pptx`) on a temp copy (`w:eastAsia="en-*"` → `zh-CN`, empty `<a:ea>`, Western-only Excel/Word CJK fonts) while leaving pure-ASCII documents untouched;
+    - Added Homebrew `soffice` lookup paths and enabled LibreOffice by default in drag-to-merge and the Import-to-PDF sheet when installed.
+- **Fixed Windows Word / Excel / CSV to PDF CJK font & layout issues**:
+  - Fixed `RenderBlocksToPdf` using Latin-only `consola.ttf` for Chinese CSV / Markdown code blocks (now automatically selects the CJK sans font whenever a block contains non-ASCII characters);
+  - Added CJK `registrymodifications.xcu` (mapping macOS/Linux CJK fonts to `Microsoft YaHei`/`SimSun`) and temp-copy OOXML normalization to `TryConvertWithLibreOffice`;
+  - Improved the built-in `.docx` fallback parser to preserve `w:tab`, `w:br`, and table rows (`w:tbl`).
+- **Version alignment**: bumped unified version to `1.5.3` (Build 25).
+
 ## v1.5.2 — 2026-12-30
 
 ### 中文（`[双端]` · 富媒体播放体验与 Windows 播放器缺陷修复）
