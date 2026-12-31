@@ -147,4 +147,36 @@ extension AppearanceTests {
         XCTAssertEqual(WatermarkOptions(text: "机密").color, NSColor.systemRed)
         XCTAssertEqual(HeaderFooterOptions().color, NSColor.darkGray)
     }
+
+    @MainActor
+    func testLiquidGlassWindowCoordinatorAppliesAndRevertsWindowStyle() {
+        _ = NSApplication.shared
+        let env = AppEnvironment.shared
+        let old = env.appearance
+        defer { env.appearance = old }
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        defer { win.orderOut(nil) }
+
+        env.appearance = .liquidGlass
+        LiquidGlassWindowCoordinator.shared.register(win)
+        if LiquidGlassEnvironmentState.shared.isActive(for: .liquidGlass) {
+            XCTAssertTrue(win.styleMask.contains(.fullSizeContentView))
+            XCTAssertTrue(win.titlebarAppearsTransparent)
+            XCTAssertEqual(win.titlebarSeparatorStyle, .none)
+            XCTAssertFalse(win.isOpaque)
+        }
+
+        env.appearance = .system
+        LiquidGlassWindowCoordinator.shared.apply(to: win)
+        XCTAssertFalse(win.styleMask.contains(.fullSizeContentView))
+        XCTAssertFalse(win.titlebarAppearsTransparent)
+        XCTAssertTrue(win.isOpaque)
+    }
 }

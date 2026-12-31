@@ -22,13 +22,17 @@ rm -rf "$SCRATCH" "$APP" "$DMG" "$DIST/SHA256SUMS.txt"
 mkdir -p "$SCRATCH" "$DIST"
 
 # ---- 1. 双架构编译（SPM 一次构建 arm64 + x86_64） ----
-echo "==> swift build (universal)"
+# 显式传递当前 Xcode SDK 版本给链接器（minos 保持 14.0 兼容旧系统，sdk 写入真实 SDK 版本如 26.x/27.x），
+# 防止 SwiftPM 默认把 LC_BUILD_VERSION.sdk 写成 14.0 导致 macOS 26+ 关闭原生 Liquid Glass 渲染管线。
+SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || echo "14.0")"
+echo "==> swift build (universal, minos=14.0, sdk=$SDK_VER)"
+LINKER_PLATFORM_FLAGS=(-Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VER")
 swift build -c release --arch arm64 --arch x86_64 --scratch-path "$SCRATCH" \
-    --product GerbeePDFApp
+    "${LINKER_PLATFORM_FLAGS[@]}" --product GerbeePDFApp
 swift build -c release --arch arm64 --arch x86_64 --scratch-path "$SCRATCH" \
-    --product GerbeePDFFinderSync
+    "${LINKER_PLATFORM_FLAGS[@]}" --product GerbeePDFFinderSync
 swift build -c release --arch arm64 --arch x86_64 --scratch-path "$SCRATCH" \
-    --product gerbeepdf
+    "${LINKER_PLATFORM_FLAGS[@]}" --product gerbeepdf
 
 # 产物目录由 swift build 自己解析：本地 swiftpm 输出到 <scratch>/out/Products/Release，
 # 而 CI（Xcode 16 / Swift 6.0）走 xcodebuild 后端会输出到 <scratch>/apple/...，不能写死路径。
@@ -282,3 +286,4 @@ cat "$DIST/SHA256SUMS.txt"
 echo "==> 完成: $DMG"
 lipo -info "$APP/Contents/MacOS/$APP_NAME" 2>/dev/null || true
 lipo -info "$APP/Contents/PlugIns/$APP_NAME-finder.appex/Contents/MacOS/GerbeePDFFinderSync" 2>/dev/null || true
+vtool -show-build "$APP/Contents/MacOS/$APP_NAME" 2>/dev/null | grep -E "architecture|minos|sdk" || true

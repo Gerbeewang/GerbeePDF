@@ -502,33 +502,32 @@ struct PDFTextEditorWorkspaceView: View {
                         }
 
                     ForEach(currentBlocks) { block in
+                        // 扫描块：无论修改、选中编辑还是删除，均用局部背景修复补丁覆盖原字（不盖死白块、删除后无旧字残影）
+                        if block.isScannedBlock, !block.isNewBlock,
+                           (block.isDeleted || block.isModified || selectedBlockID == block.id) {
+                            let z = editorZoom
+                            let pr = block.erasePatchRectDisplay ?? block.originalBoundsDisplay.insetBy(dx: -2, dy: -2)
+                            ScannedPatchPreviewView(page: page, displayRect: pr, scale: z)
+                                .frame(width: max(4, pr.width * z), height: max(4, pr.height * z))
+                                .offset(x: max(0, pr.minX * z), y: max(0, (dispSize.height - pr.maxY) * z))
+                                .allowsHitTesting(false)
+                        }
+                        // 原生文字块：被选中、修改或删除时在原始位置覆盖精确采样背景色块
+                        if !block.isScannedBlock, !block.isNewBlock,
+                           (block.isDeleted || selectedBlockID == block.id || block.isModified),
+                           let bg = block.backgroundColorRGBA {
+                            let z = editorZoom
+                            let origX = max(0, block.originalBoundsDisplay.minX * z - 2)
+                            let origTopY = max(0, (dispSize.height - block.originalBoundsDisplay.maxY) * z - 1.5)
+                            let origW = max(24, block.originalBoundsDisplay.width * z + 4)
+                            let origH = max(14, block.originalBoundsDisplay.height * z + 3)
+                            Rectangle()
+                                .fill(Color(red: bg[0], green: bg[1], blue: bg[2], opacity: bg.count >= 4 ? bg[3] : 1))
+                                .frame(width: origW, height: origH)
+                                .offset(x: origX, y: origTopY)
+                                .allowsHitTesting(false)
+                        }
                         if !block.isDeleted {
-                            // 扫描块：用局部背景修复预览图覆盖原字（不盖死白块、无旧字残影，所见即所得）
-                            if block.isScannedBlock, !block.isNewBlock,
-                               (block.editedText != block.originalText || block.isDeleted
-                                || abs(block.editedBoundsDisplay.minX - block.originalBoundsDisplay.minX) > 0.5
-                                || abs(block.editedBoundsDisplay.minY - block.originalBoundsDisplay.minY) > 0.5) {
-                                let z = editorZoom
-                                let pr = block.erasePatchRectDisplay ?? block.originalBoundsDisplay.insetBy(dx: -2, dy: -2)
-                                ScannedPatchPreviewView(page: page, displayRect: pr, scale: z)
-                                    .frame(width: max(4, pr.width * z), height: max(4, pr.height * z))
-                                    .offset(x: max(0, pr.minX * z), y: max(0, (dispSize.height - pr.maxY) * z))
-                                    .allowsHitTesting(false)
-                            }
-                            // 仅在被选中/已修改原文字块的「原始位置」覆盖精确尺寸的背景色块，绝不铺满整页
-                            if !block.isScannedBlock, !block.isNewBlock && (selectedBlockID == block.id || block.isModified),
-                               let bg = block.backgroundColorRGBA {
-                                let z = editorZoom
-                                let origX = max(0, block.originalBoundsDisplay.minX * z - 2)
-                                let origTopY = max(0, (dispSize.height - block.originalBoundsDisplay.maxY) * z - 1.5)
-                                let origW = max(24, block.originalBoundsDisplay.width * z + 4)
-                                let origH = max(14, block.originalBoundsDisplay.height * z + 3)
-                                Rectangle()
-                                    .fill(Color(red: bg[0], green: bg[1], blue: bg[2], opacity: bg.count >= 4 ? bg[3] : 1))
-                                    .frame(width: origW, height: origH)
-                                    .offset(x: origX, y: origTopY)
-                                    .allowsHitTesting(false)
-                            }
                             blockOverlay(block: block, pageSize: dispSize)
                         }
                     }
@@ -1139,11 +1138,19 @@ private final class ScannedPatchCache: @unchecked Sendable {
     static let shared = ScannedPatchCache()
     private let lock = NSLock()
     private var cache: [String: CGImage] = [:]
+    private var cachedPageID: ObjectIdentifier?
+    private var cachedFullBuf: Data?
+    private var cachedFullW: Int = 0
+    private var cachedFullH: Int = 0
 
     func image(page: PDFPage, displayRect: CGRect) -> CGImage? {
-        let key = "\(ObjectIdentifier(page))-\(Int(displayRect.minX.rounded()))-\(Int(displayRect.minY.rounded()))-\(Int(displayRect.width.rounded()))-\(Int(displayRect.height.rounded()))"
+        let pageID = ObjectIdentifier(page)
+        let key = "\(pageID)-\(Int(displayRect.minX.rounded()))-\(Int(displayRect.minY.rounded()))-\(Int(displayRect.width.rounded()))-\(Int(displayRect.height.rounded()))"
         lock.lock()
         if let img = cache[key] { lock.unlock(); return img }
+        let existingFull: (Data, Int, Int)? = (cachedPageID == pageID && cachedFullBuf != nil)
+            ? (cachedFullBuf!, cachedFullW, cachedFullH)
+            : nil
         lock.unlock()
 
         let pageSize = page.gerbeeDisplaySize
@@ -1151,34 +1158,59 @@ private final class ScannedPatchCache: @unchecked Sendable {
         let s = dpi / 72.0
         let w = max(4, Int((displayRect.width * s).rounded(.up)))
         let h = max(4, Int((displayRect.height * s).rounded(.up)))
+
+        let fullData: Data
+        let fullW: Int
+        let fullH: Int
+        if let existingFull {
+            fullData = existingFull.0
+            fullW = existingFull.1
+            fullH = existingFull.2
+        } else {
+            fullW = max(4, Int((pageSize.width * s).rounded()))
+            fullH = max(4, Int((pageSize.height * s).rounded()))
+            var data = Data(count: fullW * fullH * 4)
+            let ok = data.withUnsafeMutableBytes { raw -> Bool in
+                guard let ptr = raw.baseAddress else { return false }
+                guard let gc = CGContext(data: ptr, width: fullW, height: fullH, bitsPerComponent: 8, bytesPerRow: fullW * 4,
+                                         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+                gc.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+                gc.fill(CGRect(x: 0, y: 0, width: fullW, height: fullH))
+                gc.interpolationQuality = .medium
+                gc.scaleBy(x: s, y: s)
+                page.draw(with: .mediaBox, to: gc)
+                return true
+            }
+            guard ok else { return nil }
+            fullData = data
+            lock.lock()
+            cachedPageID = pageID
+            cachedFullBuf = fullData
+            cachedFullW = fullW
+            cachedFullH = fullH
+            lock.unlock()
+        }
+
         let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: w * h * 4)
         defer { buf.deallocate() }
         buf.initialize(repeating: 255, count: w * h * 4)
 
-        // 直接渲染全页到小缓冲（200 DPI 下 A4 ~1654x2339 仅 15MB，单次局部修复毫秒级）以保证全局线条判断准确
-        let fullW = Int((pageSize.width * s).rounded())
-        let fullH = Int((pageSize.height * s).rounded())
-        let fullBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: fullW * fullH * 4)
-        defer { fullBuf.deallocate() }
-        guard let gc = CGContext(data: fullBuf, width: fullW, height: fullH, bitsPerComponent: 8, bytesPerRow: fullW * 4,
-                                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-        gc.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        gc.fill(CGRect(x: 0, y: 0, width: fullW, height: fullH))
-        gc.interpolationQuality = .medium
-        gc.scaleBy(x: s, y: s)
-        page.draw(with: .mediaBox, to: gc)
-
         let fx0 = max(0, min(fullW - w, Int((displayRect.minX * s).rounded(.down))))
         let fy0 = max(0, min(fullH - h, Int(((pageSize.height - displayRect.maxY) * s).rounded(.down))))
-        for y in 0..<h {
-            memcpy(buf.advanced(by: y * w * 4), fullBuf.advanced(by: (fy0 + y) * fullW * 4 + fx0 * 4), w * 4)
-        }
 
-        ScannedGlyphInpainter.repairRGBABuffer(
-            buf, width: w, height: h,
-            globalRGBA: fullBuf, globalWidth: fullW, globalHeight: fullH,
-            originX: fx0, originY: fy0
-        )
+        fullData.withUnsafeBytes { raw in
+            guard let fullPtr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            let copyW = min(w, max(0, fullW - fx0))
+            let copyH = min(h, max(0, fullH - fy0))
+            for y in 0..<copyH {
+                memcpy(buf.advanced(by: y * w * 4), fullPtr.advanced(by: (fy0 + y) * fullW * 4 + fx0 * 4), copyW * 4)
+            }
+            ScannedGlyphInpainter.repairRGBABuffer(
+                buf, width: w, height: h,
+                globalRGBA: fullPtr, globalWidth: fullW, globalHeight: fullH,
+                originX: fx0, originY: fy0
+            )
+        }
 
         guard let data = CGDataProvider(data: Data(bytes: buf, count: w * h * 4) as CFData) else { return nil }
         let outCG = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,

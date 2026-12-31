@@ -29,7 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ShortcutCenter.shared.start()
             GerbeeMainMenuBuilder.installMainMenu()
             AppEnvironment.shared.appearance.apply()
-            MainWindowController.shared.ensureMainWindow()
+            _ = MainWindowController.shared.ensureMainWindow()
             // 定时同步菜单快捷键显示与勾选状态
             let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in
                 Task { @MainActor in
@@ -162,13 +162,17 @@ final class MainWindowController {
         win.isReleasedWhenClosed = false
         win.minSize = NSSize(width: 640, height: 520)
         win.toolbarStyle = .unified
-        win.contentViewController = NSHostingController(rootView: content)
+        let hc = NSHostingController(rootView: content)
+        hc.sizingOptions = [.minSize]
+        win.contentViewController = hc
+        win.setContentSize(NSSize(width: 1280, height: 840))
         win.configureForGerbeeMainWindow()
 
         let tb = NSToolbar(identifier: "com.gerbee.gerbeepdf.mainToolbar")
         win.toolbar = tb
 
         coordinator.register(mainWindow: win)
+        LiquidGlassWindowCoordinator.shared.register(win)
         GerbeeToolbarAttachmentRegistry.attach(to: win)
 
         closeObserver = NotificationCenter.default.addObserver(
@@ -182,6 +186,7 @@ final class MainWindowController {
 
         mainWindow = win
         win.center()
+        win.centerIfOffscreen()
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         return win
@@ -327,7 +332,13 @@ struct ContentView: View {
                     Button("取消当前操作") { state.cancelActiveTask() }.controlSize(.small)
                 }
                 .padding(24)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                .gerbeeLiquidGlassSurface(cornerRadius: 18, paddingH: 0, paddingV: 0)
+                .background(
+                    LiquidGlassEnvironmentState.shared.isActive(for: env.appearance)
+                        ? AnyShapeStyle(.clear)
+                        : AnyShapeStyle(.regularMaterial),
+                    in: RoundedRectangle(cornerRadius: 18)
+                )
                 .shadow(radius: 20)
             }
         }
@@ -396,19 +407,27 @@ struct ContentView: View {
 
 struct EmptyStateView: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
 
     var body: some View {
+        let isGlass = glassState.isActive(for: env.appearance)
         VStack(spacing: 22) {
             AppBrandIconView(size: 84)
             Text("GerbeePDF").font(.largeTitle.bold())
             Text("本地离线 PDF 工作台 · 查看 / 组织 / 压缩 / 导出")
                 .foregroundStyle(.secondary)
-            HStack(spacing: 12) {
-                Button("打开 PDF 或图片…") { OpenPanel.openDocuments(for: state.windowModel) }
-                    .buttonStyle(.borderedProminent)
-                Button("合并多个文件…") { state.showMergeSheet = true }
-                Button("批量重命名…") { state.showRenameSheet = true }
-                Button("批量打印…") { state.showBatchPrintSheet = true }
+            GerbeeGlassContainer(spacing: 10) {
+                HStack(spacing: 12) {
+                    Button("打开 PDF 或图片…") { OpenPanel.openDocuments(for: state.windowModel) }
+                        .gerbeeAdaptiveGlassButton(prominent: true)
+                    Button("合并多个文件…") { state.showMergeSheet = true }
+                        .gerbeeAdaptiveGlassButton()
+                    Button("批量重命名…") { state.showRenameSheet = true }
+                        .gerbeeAdaptiveGlassButton()
+                    Button("批量打印…") { state.showBatchPrintSheet = true }
+                        .gerbeeAdaptiveGlassButton()
+                }
             }
             Text("支持 PDF、图片（JPG/PNG/HEIC/WebP/TIFF/BMP/GIF/ICO/AVIF/SVG）及 Office / CSV / Markdown / HTML 拖入自动转 PDF")
                 .font(.footnote).foregroundStyle(.tertiary).multilineTextAlignment(.center)
@@ -416,7 +435,9 @@ struct EmptyStateView: View {
                 Text(err).foregroundStyle(.red).font(.callout)
             }
         }
-        .padding(40)
+        .padding(isGlass ? 38 : 40)
+        .frame(maxWidth: isGlass ? 660 : .infinity)
+        .gerbeeLiquidGlassSurface(cornerRadius: 24, paddingH: 0, paddingV: 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
             handleDrop(providers)
@@ -434,10 +455,12 @@ struct EmptyStateView: View {
 struct ToastView: View {
     let text: String
     @EnvironmentObject private var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
 
     var body: some View {
-        let active = env.appearance.usesLiquidGlassSurfaces && LiquidGlassEnvironmentState.shared.reduceTransparency == false
+        let active = glassState.isActive(for: env.appearance)
         return Group {
+            #if compiler(>=6.2)
             if active, #available(macOS 26.0, *) {
                 Text(text)
                     .padding(.horizontal, 16).padding(.vertical, 10)
@@ -449,6 +472,12 @@ struct ToastView: View {
                     .background(.regularMaterial, in: Capsule())
                     .shadow(radius: 8)
             }
+            #else
+            Text(text)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(.regularMaterial, in: Capsule())
+                .shadow(radius: 8)
+            #endif
         }
     }
 }
@@ -486,10 +515,13 @@ enum OpenPanel {
 
 struct MainWorkspace: View {
     @EnvironmentObject var state: AppState
+    @EnvironmentObject var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
     @State private var sidebarTab = 0
     @AppStorage("GerbeePDFSidebarVisible") private var sidebarVisible: Bool = true
 
     var body: some View {
+        let isGlass = glassState.isActive(for: env.appearance)
         HStack(spacing: 0) {
             if sidebarVisible {
                 VStack(spacing: 0) {
@@ -506,25 +538,17 @@ struct MainWorkspace: View {
                 }
                 .frame(width: 250)
                 .gerbeeLiquidGlassSidebarContainer()
-                Divider()
+                if !isGlass {
+                    Divider()
+                }
             }
             VStack(spacing: 0) {
                 if state.needsPassword {
                     PasswordPromptView()
                 } else if let doc = state.document {
-                    VStack(spacing: 0) {
-                        DocumentHeaderBar()
-                        Divider()
-                        if state.isSelectionMode {
-                            PageOrganizerGridView(doc: doc)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else if state.isTextEditMode {
-                            PDFTextEditorWorkspaceView(doc: doc)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else if state.isRichMediaMode {
-                            RichMediaWorkspaceView(doc: doc)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else {
+                    if isGlass && !state.isSelectionMode && !state.isTextEditMode && !state.isRichMediaMode {
+                        // 液体玻璃阅读态：文档头栏直接悬浮在 PDF 视图顶部，滚动页面时内容在玻璃下方产生真实折射
+                        ZStack(alignment: .top) {
                             ZStack(alignment: .bottomLeading) {
                                 PDFViewWrapper(doc: doc)
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -542,6 +566,44 @@ struct MainWorkspace: View {
                                 }
                             }
                             .animation(.easeOut(duration: 0.16), value: state.shouldShowPageSizeHUD)
+
+                            DocumentHeaderBar()
+                                .padding(.top, 4)
+                        }
+                    } else {
+                        VStack(spacing: 0) {
+                            DocumentHeaderBar()
+                            if !isGlass {
+                                Divider()
+                            }
+                            if state.isSelectionMode {
+                                PageOrganizerGridView(doc: doc)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else if state.isTextEditMode {
+                                PDFTextEditorWorkspaceView(doc: doc)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else if state.isRichMediaMode {
+                                RichMediaWorkspaceView(doc: doc)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            } else {
+                                ZStack(alignment: .bottomLeading) {
+                                    PDFViewWrapper(doc: doc)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    if state.shouldShowPageSizeHUD, let dim = state.currentPageDimension {
+                                        PageDimensionHUDView(
+                                            dimension: dim,
+                                            pageIndex: state.currentPageIndex,
+                                            pageCount: doc.pageCount,
+                                            zoomScale: state.currentZoomScale
+                                        )
+                                        .padding(.leading, 14)
+                                        .padding(.bottom, 14)
+                                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                                        .allowsHitTesting(false)
+                                    }
+                                }
+                                .animation(.easeOut(duration: 0.16), value: state.shouldShowPageSizeHUD)
+                            }
                         }
                     }
                 }
@@ -563,16 +625,19 @@ struct PageDimensionHUDView: View {
     let pageIndex: Int
     let pageCount: Int
     let zoomScale: CGFloat
+    @EnvironmentObject private var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        let isGlass = glassState.isActive(for: env.appearance)
+        let content = VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 Image(systemName: "ruler")
                     .font(.caption)
-                    .foregroundStyle(Color.white.opacity(0.8))
+                    .foregroundStyle(isGlass ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.white.opacity(0.8)))
                 Text(dimension.mmText)
                     .font(.system(.callout, design: .rounded).weight(.semibold))
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(isGlass ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.white))
                     .monospacedDigit()
                 Text(dimension.badgeText)
                     .font(.caption2.weight(.semibold))
@@ -584,16 +649,24 @@ struct PageDimensionHUDView: View {
             Text("\(dimension.ptText) · \(dimension.inchText) · 第 \(pageIndex + 1) / \(pageCount) 页 · \(Int(round(zoomScale * 100)))%")
                 .font(.caption2)
                 .monospacedDigit()
-                .foregroundStyle(Color.white.opacity(0.84))
+                .foregroundStyle(isGlass ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.white.opacity(0.84)))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.white.opacity(0.18), lineWidth: 0.75)
-        )
-        .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+
+        if isGlass {
+            content
+                .gerbeeLiquidGlassSurface(cornerRadius: 14, paddingH: 0, paddingV: 0)
+                .shadow(color: Color.black.opacity(0.18), radius: 10, y: 4)
+        } else {
+            content
+                .background(Color.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 0.75)
+                )
+                .shadow(color: Color.black.opacity(0.28), radius: 10, y: 4)
+        }
     }
 }
 
@@ -627,9 +700,9 @@ private struct HeaderZoomGlassContainerModifier: ViewModifier {
             if active {
                 content
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .gerbeeLiquidGlassSurface(cornerRadius: 12, paddingH: 0, paddingV: 0)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .gerbeeLiquidGlassCapsule(interactive: true)
             } else {
                 content
                     .fixedSize(horizontal: true, vertical: false)
@@ -750,26 +823,32 @@ struct DocumentHeaderBar: View {
                 Label("阅读", systemImage: "doc.text").tag(false)
                 Label("组织", systemImage: "square.grid.2x2").tag(true)
             }.pickerStyle(.segmented).frame(width: 160).fixedSize().layoutPriority(1)
-            Button {
-                ShortcutCenter.shared.perform(.editTextToggle)
-            } label: {
-                Label("编辑文字", systemImage: "character.textbox")
-                    .fixedSize()
+            GerbeeGlassContainer(spacing: 6) {
+                HStack(spacing: 6) {
+                    Button {
+                        ShortcutCenter.shared.perform(.editTextToggle)
+                    } label: {
+                        Label("编辑文字", systemImage: "character.textbox")
+                            .fixedSize()
+                    }
+                    .gerbeeAdaptiveGlassButton(prominent: state.isTextEditMode)
+                    .tint(state.isTextEditMode ? .accentColor : nil)
+                    .help("编辑 PDF 已有文字并智能匹配字体" + ShortcutCenter.shared.keyHint(for: .editTextToggle))
+                    Button {
+                        ShortcutCenter.shared.perform(.richMediaToggle)
+                    } label: {
+                        Label("富媒体", systemImage: "film.stack")
+                            .fixedSize()
+                    }
+                    .gerbeeAdaptiveGlassButton(prominent: state.isRichMediaMode)
+                    .tint(state.isRichMediaMode ? .accentColor : nil)
+                    .help("进入富媒体编辑通道：添加 3D、按钮、声音、视频并管理对象" + ShortcutCenter.shared.keyHint(for: .richMediaToggle))
+                    Button { ShortcutCenter.shared.perform(.moreAnnotation) } label: { Label("批注", systemImage: "highlighter") }
+                        .gerbeeAdaptiveGlassButton()
+                    Button { ShortcutCenter.shared.perform(.appMoreTools) } label: { Label("更多", systemImage: "ellipsis.circle") }
+                        .gerbeeAdaptiveGlassButton()
+                }
             }
-            .buttonStyle(.bordered)
-            .tint(state.isTextEditMode ? .accentColor : nil)
-            .help("编辑 PDF 已有文字并智能匹配字体" + ShortcutCenter.shared.keyHint(for: .editTextToggle))
-            Button {
-                ShortcutCenter.shared.perform(.richMediaToggle)
-            } label: {
-                Label("富媒体", systemImage: "film.stack")
-                    .fixedSize()
-            }
-            .buttonStyle(.bordered)
-            .tint(state.isRichMediaMode ? .accentColor : nil)
-            .help("进入富媒体编辑通道：添加 3D、按钮、声音、视频并管理对象" + ShortcutCenter.shared.keyHint(for: .richMediaToggle))
-            Button { ShortcutCenter.shared.perform(.moreAnnotation) } label: { Label("批注", systemImage: "highlighter") }
-            Button { ShortcutCenter.shared.perform(.appMoreTools) } label: { Label("更多", systemImage: "ellipsis.circle") }
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
         .gerbeeLiquidGlassBarBackground()

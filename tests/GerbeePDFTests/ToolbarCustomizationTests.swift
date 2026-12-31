@@ -40,7 +40,7 @@ final class ToolbarCustomizationTests: XCTestCase {
 
     func testNormalizeRemovesDuplicatesAndUnknownCommandsButKeepsSpaces() {
         let input: [ToolbarSlotItem] = [
-            .space, .flexibleSpace, // 首尾空白间距会被去掉
+            .flexibleSpace, // 首位弹性间距（居中/靠右排布）也应保留
             .command(.fileOpen), .command(.fileOpen), .command(.fileOpen),
             .search, .search,
             .space, .space, .flexibleSpace, .space,
@@ -51,10 +51,10 @@ final class ToolbarCustomizationTests: XCTestCase {
         XCTAssertEqual(norm.filter { $0 == .search }.count, 1)
         XCTAssertNil(ToolbarSlotItem.decode(from: ["kind": "command", "value": "nonexistent.unknown"]))
         XCTAssertNil(ToolbarSlotItem.decode(from: ["kind": "weirdKind"]))
-        // 内部 4 个间距保留
-        XCTAssertEqual(norm.filter { $0.isSpace }.count, 4)
-        XCTAssertEqual(norm.first, .command(.fileOpen))
-        XCTAssertEqual(norm.last, .command(.fileSave))
+        // 全部 6 个固定/弹性间距完整保留（含首尾）
+        XCTAssertEqual(norm.filter { $0.isSpace }.count, 6)
+        XCTAssertEqual(norm.first, .flexibleSpace)
+        XCTAssertEqual(norm.last, .flexibleSpace)
     }
 
     func testInsertMoveAndRemoveRules() {
@@ -155,23 +155,26 @@ final class ToolbarCustomizationTests: XCTestCase {
         let ctrl = GerbeeToolbarAttachment(window: win, toolbar: originalTB)
         defer { ctrl.detach() }
 
-        // 1. 永不替换 window.toolbar 实例（KVO 安全铁律）
-        XCTAssertTrue(win.toolbar === originalTB, "必须复用 SwiftUI 原有 toolbar 实例，不得替换指针")
+        // 1. 复用现有 toolbar 实例，开启原生定制且不私改 KVC identifier
+        XCTAssertTrue(win.toolbar === originalTB, "必须复用原有 toolbar 实例，不得替换指针")
         XCTAssertTrue(originalTB.allowsUserCustomization)
-        XCTAssertTrue(originalTB.identifier.hasPrefix("com.gerbee.gerbeepdf.mainToolbar"), "工具栏 identifier 应以 com.gerbee.gerbeepdf.mainToolbar 开头并带窗口唯一后缀（防跨窗口 AppKit 自动同步冲突）")
+        XCTAssertEqual(originalTB.identifier, "test.swiftui.native.toolbar")
 
-        // 2. 映射与搜索项存在性
+        // 2. 映射与原生 NSSearchToolbarItem 存在性
         let cmdItems = originalTB.items.filter { $0.itemIdentifier.rawValue.hasPrefix(ToolbarItemMapping.commandPrefix) }
         XCTAssertFalse(cmdItems.isEmpty)
         for it in cmdItems {
             XCTAssertFalse(it.label.isEmpty)
             XCTAssertNotNil(it.image, "工具项 \(it.label) 应有 SF Symbol 图标")
+            XCTAssertNotNil(it.menuFormRepresentation, "工具项 \(it.label) 应配置窄窗口溢出菜单项")
         }
+        XCTAssertTrue(originalTB.items.contains(where: { $0 is NSSearchToolbarItem }), "搜索框应使用原生 NSSearchToolbarItem")
 
-        // 3. 间距允许多个实例插入，普通命令不重复
-        ctrl.items = [.command(.fileOpen), .space, .space, .flexibleSpace, .search]
+        // 3. 固定/弹性间距允许在首尾和中间多次插入，普通命令不重复
+        ctrl.items = [.flexibleSpace, .command(.fileOpen), .space, .space, .flexibleSpace, .search]
         ctrl.applyLayout()
         XCTAssertEqual(originalTB.items.filter { $0.itemIdentifier == .space }.count, 2)
+        XCTAssertEqual(originalTB.items.filter { $0.itemIdentifier == .flexibleSpace }.count, 2)
         XCTAssertEqual(originalTB.items.filter { $0.itemIdentifier.rawValue.hasPrefix(ToolbarItemMapping.commandPrefix) }.count, 1)
 
         // 4. 映射纯函数往返
@@ -250,5 +253,61 @@ final class ToolbarNativeAppKitRegressionTests: XCTestCase {
 
         XCTAssertFalse(tb.items.contains(where: { $0.itemIdentifier == .toggleSidebar }), "不得使用系统 toggleSidebar（NSSplitView 专用 action）")
         XCTAssertTrue(tb.items.contains(where: { $0.itemIdentifier == GerbeeToolbarAttachment.sidebarToggleIdentifier }), "必须包含自研侧栏开关 gerbee.sidebar.toggle")
+    }
+
+    @MainActor
+    func testNativeCustomizationPaletteAndFlexibleSpacePersistenceRoundTrip() {
+        _ = NSApplication.shared
+        UserDefaults.standard.removeObject(forKey: ToolbarLayoutStore.defaultsKey)
+        defer { UserDefaults.standard.removeObject(forKey: ToolbarLayoutStore.defaultsKey) }
+
+        let win = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1200, height: 760),
+                           styleMask: [.titled, .closable, .resizable],
+                           backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        let tb = NSToolbar(identifier: "com.gerbee.gerbeepdf.testPalette.\(UUID().uuidString)")
+        win.toolbar = tb
+        win.orderFrontRegardless()
+
+        let ctrl = GerbeeToolbarAttachment(window: win, toolbar: tb)
+        defer { ctrl.detach(); win.orderOut(nil) }
+
+        // 1. 允许项必须包含原生固定间距、弹性间距与搜索框
+        let allowed = ctrl.allowedToolbarItemIdentifiers()
+        XCTAssertTrue(allowed.contains(.flexibleSpace), "allowed 必须包含原生弹性间距")
+        XCTAssertTrue(allowed.contains(.space), "allowed 必须包含原生固定间距")
+        XCTAssertTrue(allowed.contains(GerbeeToolbarAttachment.searchItemIdentifier))
+
+        // 2. 模拟用户在原生工具栏首、中、尾插入多个弹性间距与固定间距
+        ctrl.items = [.flexibleSpace, .command(.fileOpen), .space, .flexibleSpace, .command(.filePrint), .flexibleSpace]
+        ctrl.applyLayout()
+        let idsBefore = tb.items.map(\.itemIdentifier)
+        XCTAssertEqual(idsBefore.filter { $0 == .flexibleSpace }.count, 3, "首、中、尾 3 个弹性间距必须完整呈现")
+        XCTAssertEqual(idsBefore.filter { $0 == .space }.count, 1)
+
+        // 3. 保存并在新窗口/新工具栏模拟重启恢复
+        ToolbarLayoutStore.shared.save(ctrl.items, notify: false)
+        let win2 = NSWindow(contentRect: NSRect(x: 120, y: 120, width: 1200, height: 760),
+                            styleMask: [.titled, .closable, .resizable],
+                            backing: .buffered, defer: false)
+        win2.isReleasedWhenClosed = false
+        let tb2 = NSToolbar(identifier: "com.gerbee.gerbeepdf.testPalette2.\(UUID().uuidString)")
+        win2.toolbar = tb2
+        win2.orderFrontRegardless()
+        let ctrl2 = GerbeeToolbarAttachment(window: win2, toolbar: tb2)
+        defer { ctrl2.detach(); win2.orderOut(nil) }
+
+        XCTAssertEqual(tb2.items.filter { $0.itemIdentifier == .flexibleSpace }.count, 3, "重启后首、中、尾 3 个弹性间距必须保持")
+        XCTAssertEqual(tb2.items.filter { $0.itemIdentifier == .space }.count, 1)
+
+        // 4. 呼出 macOS 原生定制面板（runToolbarCustomizationPalette）不崩溃且成功运行
+        ctrl.openCustomizationPanel()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+        XCTAssertTrue(tb.customizationPaletteIsRunning, "应弹出 macOS 原生 NSToolbar 定制面板")
+        // 清理关闭定制面板 sheet
+        if let sheet = win.attachedSheet {
+            win.endSheet(sheet)
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        }
     }
 }

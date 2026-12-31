@@ -302,4 +302,18 @@ final class ScannedTextEditTests: XCTestCase {
         }
         return total > 0 ? Double(diff) / Double(total) : 0
     }
+
+    func testEncryptedScannedPDFCanExtractOCRBlocksWithPassword() throws {
+        let plainScan = tmp.appendingPathComponent("scan.pdf")
+        try makeScannedLikePDF(url: plainScan)
+        let encURL = tmp.appendingPathComponent("scan-encrypted.pdf")
+        guard let doc = PDFDocument(url: plainScan),
+              doc.write(to: encURL, withOptions: [.userPasswordOption: "secret", .ownerPasswordOption: "secret"]) else {
+            return XCTFail("加密扫描测试 PDF 写出失败")
+        }
+
+        let (blocks, info) = try PDFTextEditService.extractEditableBlocksWithScanInfo(url: encURL, pageIndex: 0, password: "secret")
+        XCTAssertTrue(info.isScannedPage, "加密扫描页解锁后应识别为扫描页")
+        XCTAssertFalse(blocks.isEmpty, "加密扫描页解锁后应成功提取 OCR 文本块")
+    }
 }

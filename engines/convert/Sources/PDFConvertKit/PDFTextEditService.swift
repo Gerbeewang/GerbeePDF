@@ -762,7 +762,8 @@ public enum PDFTextEditService {
     /// 提取指定页上的可编辑文本块（自动识别扫描页/混合页并运行本地 OCR；返回扫描识别附加信息）。
     public static func extractEditableBlocksWithScanInfo(url: URL, pageIndex: Int, password: String? = nil) throws -> (blocks: [EditableTextBlock], scanInfo: ScannedPageEditInfo) {
         let native = try extractNativeEditableBlocks(url: url, pageIndex: pageIndex, password: password)
-        guard let doc = PDFDocument(url: url), pageIndex >= 0, pageIndex < doc.pageCount, let page = doc.page(at: pageIndex) else {
+        let doc = try PDFDocumentService.open(url: url, password: password)
+        guard pageIndex >= 0, pageIndex < doc.pageCount, let page = doc.page(at: pageIndex) else {
             return (native, .none)
         }
         let nativeChars = native.reduce(0) { $0 + $1.originalText.filter { !$0.isWhitespace }.count }

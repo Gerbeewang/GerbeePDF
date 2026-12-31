@@ -529,6 +529,7 @@ final class WorkspaceCoordinator: ObservableObject {
         window.configureForGerbeeMainWindow()
         window.toolbarStyle = .unified
         window.toolbar = NSToolbar(identifier: "com.gerbee.gerbeepdf.mainToolbar")
+        LiquidGlassWindowCoordinator.shared.register(window)
         GerbeeToolbarAttachmentRegistry.attach(to: window)
 
         let hosting = NSHostingView(rootView: WorkspaceShellView(windowModel: model)
@@ -745,6 +746,7 @@ struct WorkspaceShellView: View {
     @EnvironmentObject var coordinator: WorkspaceCoordinator
     @EnvironmentObject var env: AppEnvironment
     @EnvironmentObject var updater: UpdateChecker
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
     /// 窗口级持久化兜底状态：无标签时承接导入/合并/重命名/修复/批量工作流的进度与提示，避免每次渲染重建 AppState()（M-03/M-04）。
     @StateObject private var fallbackState = AppState()
 
@@ -782,11 +784,15 @@ struct WorkspaceShellView: View {
     }
 
     var body: some View {
+        let isGlass = glassState.isActive(for: env.appearance)
         ZStack {
+            LiquidGlassWindowBackdrop()
             VStack(spacing: 0) {
                 if !windowModel.tabs.isEmpty {
                     DocumentTabBar(windowModel: windowModel)
-                    Divider()
+                    if !isGlass {
+                        Divider()
+                    }
                 }
                 if let tab = windowModel.activeTab {
                     ContentView()
@@ -809,7 +815,8 @@ struct WorkspaceShellView: View {
                     }
                     .padding(.horizontal, 18)
                     .padding(.vertical, 10)
-                    .background(.regularMaterial, in: Capsule())
+                    .gerbeeLiquidGlassCapsule(interactive: false)
+                    .background(isGlass ? AnyShapeStyle(.clear) : AnyShapeStyle(.regularMaterial), in: Capsule())
                     .shadow(radius: 10)
                     .padding(.bottom, 26)
                 }
@@ -828,7 +835,8 @@ struct WorkspaceShellView: View {
                     Button("取消当前操作") { fallbackState.cancelActiveTask() }.controlSize(.small)
                 }
                 .padding(24)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                .gerbeeLiquidGlassSurface(cornerRadius: 18, paddingH: 0, paddingV: 0)
+                .background(isGlass ? AnyShapeStyle(.clear) : AnyShapeStyle(.regularMaterial), in: RoundedRectangle(cornerRadius: 18))
                 .shadow(radius: 20)
             }
         }
@@ -907,6 +915,7 @@ struct WorkspaceShellView: View {
         .background(WindowAccessor { window in
             window.configureForGerbeeMainWindow()
             window.toolbarStyle = .unified
+            LiquidGlassWindowCoordinator.shared.register(window)
             if windowModel.isMain {
                 coordinator.register(mainWindow: window)
             } else if windowModel.nsWindow !== window {
@@ -922,24 +931,34 @@ struct WorkspaceShellView: View {
 struct ShellEmptyStateView: View {
     @EnvironmentObject var coordinator: WorkspaceCoordinator
     @EnvironmentObject var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
 
     var body: some View {
-        VStack(spacing: 18) {
-            Image(systemName: "doc.on.doc").font(.system(size: 64, weight: .light)).foregroundStyle(.tint)
+        let isGlass = glassState.isActive(for: env.appearance)
+        VStack(spacing: 20) {
+            AppBrandIconView(size: 80)
             Text("GerbeePDF").font(.largeTitle.bold())
             Text("打开多个 PDF 会以标签页并排显示，可随时切换，也可以把标签拖出为独立窗口。")
                 .foregroundStyle(.secondary)
-            HStack(spacing: 12) {
-                Button("打开 PDF 或图片…") { OpenPanel.openDocuments(for: nil) }
-                    .buttonStyle(.borderedProminent)
-                Button("合并多个文件…") { env.present(\.showMergeSheet) }
-                Button("批量重命名…") { env.present(\.showRenameSheet) }
-                Button("批量打印…") { env.present(\.showBatchPrintSheet) }
+                .multilineTextAlignment(.center)
+            GerbeeGlassContainer(spacing: 10) {
+                HStack(spacing: 12) {
+                    Button("打开 PDF 或图片…") { OpenPanel.openDocuments(for: nil) }
+                        .gerbeeAdaptiveGlassButton(prominent: true)
+                    Button("合并多个文件…") { env.present(\.showMergeSheet) }
+                        .gerbeeAdaptiveGlassButton()
+                    Button("批量重命名…") { env.present(\.showRenameSheet) }
+                        .gerbeeAdaptiveGlassButton()
+                    Button("批量打印…") { env.present(\.showBatchPrintSheet) }
+                        .gerbeeAdaptiveGlassButton()
+                }
             }
             Text("支持 PDF、图片（JPG/PNG/HEIC/WebP/TIFF/BMP/GIF/ICO/AVIF/SVG）及 Office / CSV / Markdown / HTML 拖入自动转 PDF")
                 .font(.footnote).foregroundStyle(.tertiary).multilineTextAlignment(.center)
         }
-        .padding(40)
+        .padding(isGlass ? 38 : 40)
+        .frame(maxWidth: isGlass ? 660 : .infinity)
+        .gerbeeLiquidGlassSurface(cornerRadius: 24, paddingH: 0, paddingV: 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
             DropLoader.loadURLs(providers) { urls in
@@ -1007,16 +1026,17 @@ private struct TabItemGlassBackgroundModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         if glassState.isActive(for: env.appearance), isActive {
+            #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 content
-                    .background {
-                        Capsule().fill(Color.clear)
-                            .glassEffect(.regular, in: Capsule())
-                    }
-                    .overlay(Capsule().stroke(Color.accentColor.opacity(0.35), lineWidth: 1))
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .overlay(Capsule().stroke(Color.accentColor.opacity(0.35), lineWidth: 1).allowsHitTesting(false))
             } else {
                 content.background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
             }
+            #else
+            content.background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
+            #endif
         } else {
             content
                 .background(

@@ -66,28 +66,130 @@ extension GerbeePDFView {
     }
 }
 
-// MARK: - #35 液体玻璃（Liquid Glass）外观表面组件
+// MARK: - #35 液体玻璃（Liquid Glass）外观表面与窗口协调器
 
-/// 轻量全局观察器：在液体玻璃模式下监听系统「减少透明度」开关变化，让玻璃表面即时切换/回退。
+/// 轻量全局观察器：在液体玻璃模式下监听系统「减少透明度」和「提高对比度」辅助功能开关，
+/// 确保玻璃材质即时生效或安全回退。
 @MainActor
 final class LiquidGlassEnvironmentState: ObservableObject {
     static let shared = LiquidGlassEnvironmentState()
     @Published private(set) var reduceTransparency: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+    @Published private(set) var increaseContrast: Bool = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
 
     private init() {
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSNotification.Name("NSWorkspaceAccessibilityDisplayShouldReduceTransparencyDidChangeNotification"),
+        let nc = NSWorkspace.shared.notificationCenter
+        nc.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil,
             queue: .main
         ) { _ in
             Task { @MainActor in
-                LiquidGlassEnvironmentState.shared.reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+                let st = LiquidGlassEnvironmentState.shared
+                st.reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+                st.increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+                LiquidGlassWindowCoordinator.shared.applyToAllWindows()
             }
         }
     }
 
     func isActive(for appearance: AppAppearance) -> Bool {
         appearance == .liquidGlass && AppAppearance.isLiquidGlassSupported(reduceTransparency: reduceTransparency)
+    }
+}
+
+/// 窗口级液体玻璃协调器：根据当前外观模式自动切换窗口的通透标题栏、`.fullSizeContentView` 与分隔线样式。
+/// 切换至「液体玻璃」时激活全窗口通透玻璃底层；切回「跟随系统 / 浅色 / 深色」或开启减少透明度时自动还原。
+@MainActor
+final class LiquidGlassWindowCoordinator {
+    static let shared = LiquidGlassWindowCoordinator()
+    private var windows: [ObjectIdentifier: WeakWindowBox] = [:]
+
+    private final class WeakWindowBox {
+        weak var window: NSWindow?
+        init(_ w: NSWindow) { self.window = w }
+    }
+
+    private init() {
+        NotificationCenter.default.addObserver(
+            forName: .gerbeeAppearanceChanged,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                LiquidGlassWindowCoordinator.shared.applyToAllWindows()
+            }
+        }
+    }
+
+    func register(_ window: NSWindow) {
+        let key = ObjectIdentifier(window)
+        windows[key] = WeakWindowBox(window)
+        apply(to: window)
+    }
+
+    func applyToAllWindows() {
+        windows = windows.filter { $0.value.window != nil }
+        for box in windows.values {
+            if let w = box.window {
+                apply(to: w)
+            }
+        }
+    }
+
+    func apply(to window: NSWindow) {
+        let glassActive = LiquidGlassEnvironmentState.shared.isActive(for: AppEnvironment.shared.appearance)
+        if glassActive {
+            if !window.styleMask.contains(.fullSizeContentView) {
+                window.styleMask.insert(.fullSizeContentView)
+            }
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
+            window.isOpaque = false
+            window.backgroundColor = .clear
+        } else {
+            if window.styleMask.contains(.fullSizeContentView) {
+                window.styleMask.remove(.fullSizeContentView)
+            }
+            window.titlebarAppearsTransparent = false
+            window.titlebarSeparatorStyle = .automatic
+            window.isOpaque = true
+            window.backgroundColor = .windowBackgroundColor
+        }
+    }
+}
+
+/// 窗口背后透射材质底衬（仅在液体玻璃激活时启用）：让桌面壁纸的柔和色光透过窗口边缘、工具栏与悬浮侧栏自然映射，
+/// 为前方的 Apple 原生 `.glassEffect()` 卡片与胶囊提供真实的光线折射层次。
+struct LiquidGlassWindowBackdrop: View {
+    @EnvironmentObject private var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
+
+    var body: some View {
+        if glassState.isActive(for: env.appearance) {
+            BehindWindowVibrancyView()
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        } else {
+            Color(nsColor: .windowBackgroundColor)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+private struct BehindWindowVibrancyView: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = NSVisualEffectView()
+        v.material = .underWindowBackground
+        v.blendingMode = .behindWindow
+        v.state = .followsWindowActiveState
+        return v
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.material = .underWindowBackground
+        nsView.blendingMode = .behindWindow
+        nsView.state = .followsWindowActiveState
     }
 }
 
@@ -105,12 +207,14 @@ struct NativeGlassBackground: NSViewRepresentable {
     }
 
     func makeView() -> NSView {
+        #if compiler(>=6.2)
         if !reduceTransparencyFallback, #available(macOS 26.0, *) {
             let v = NSGlassEffectView()
             v.cornerRadius = cornerRadius
             v.style = .regular
             return v
         }
+        #endif
         let v = NSVisualEffectView()
         v.material = .popover
         v.blendingMode = .withinWindow
@@ -129,29 +233,54 @@ private struct LiquidGlassSurfaceModifier: ViewModifier {
     var cornerRadius: CGFloat
     var paddingH: CGFloat
     var paddingV: CGFloat
+    var interactive: Bool
 
     @ViewBuilder
     func body(content: Content) -> some View {
         let active = glassState.isActive(for: env.appearance)
         if active {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                content
+                    .padding(.horizontal, paddingH)
+                    .padding(.vertical, paddingV)
+                    .glassEffect(
+                        interactive ? .regular.interactive() : .regular,
+                        in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .stroke(
+                                Color.primary.opacity(glassState.increaseContrast ? 0.35 : 0.08),
+                                lineWidth: glassState.increaseContrast ? 1.2 : 0.5
+                            )
+                            .allowsHitTesting(false)
+                    )
+            } else {
+                content
+                    .padding(.horizontal, paddingH)
+                    .padding(.vertical, paddingV)
+                    .background(NativeGlassBackground(cornerRadius: cornerRadius))
+            }
+            #else
             content
                 .padding(.horizontal, paddingH)
                 .padding(.vertical, paddingV)
-                .background {
-                    if #available(macOS 26.0, *) {
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(Color.clear)
-                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                    } else {
-                        NativeGlassBackground(cornerRadius: cornerRadius)
-                    }
-                }
+                .background(NativeGlassBackground(cornerRadius: cornerRadius))
+            #endif
         } else if env.appearance == .liquidGlass {
-            // 系统不支持或开启「减少透明度」时的安全回退：使用半透明语义色与低透明度细边框，保证可读性
+            // 系统不支持或开启「减少透明度」时的安全高对比回退
             content
+                .padding(.horizontal, paddingH)
+                .padding(.vertical, paddingV)
                 .background(
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(Color(nsColor: .windowBackgroundColor).opacity(0.96))
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(Color.primary.opacity(glassState.increaseContrast ? 0.35 : 0.14), lineWidth: 1)
+                        .allowsHitTesting(false)
                 )
         } else {
             // 跟随系统 / 浅色 / 深色：完全保持原有视图与背景不变
@@ -160,10 +289,27 @@ private struct LiquidGlassSurfaceModifier: ViewModifier {
     }
 }
 
-extension View {
-    /// #35 液体玻璃浮动/分组表面：仅在液体玻璃模式且系统支持时启用原生玻璃，否则回退标准外观。
-    func gerbeeLiquidGlassSurface(cornerRadius: CGFloat = 12, paddingH: CGFloat = 10, paddingV: CGFloat = 6) -> some View {
-        modifier(LiquidGlassSurfaceModifier(cornerRadius: cornerRadius, paddingH: paddingH, paddingV: paddingV))
+private struct LiquidGlassCapsuleModifier: ViewModifier {
+    @EnvironmentObject private var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
+    var interactive: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if glassState.isActive(for: env.appearance) {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                content
+                    .glassEffect(interactive ? .regular.interactive() : .regular, in: Capsule())
+            } else {
+                content.background(.regularMaterial, in: Capsule())
+            }
+            #else
+            content.background(.regularMaterial, in: Capsule())
+            #endif
+        } else {
+            content
+        }
     }
 }
 
@@ -171,18 +317,33 @@ private struct LiquidGlassBarBackgroundModifier: ViewModifier {
     @EnvironmentObject private var env: AppEnvironment
     @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
 
+    @ViewBuilder
     func body(content: Content) -> some View {
         if glassState.isActive(for: env.appearance) {
+            #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
-                content.background(
-                    Rectangle()
-                        .fill(Color.clear)
-                        .glassEffect(.regular.interactive(false), in: Rectangle())
-                        .allowsHitTesting(false)
-                )
+                content
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(
+                                Color.primary.opacity(glassState.increaseContrast ? 0.32 : 0.08),
+                                lineWidth: glassState.increaseContrast ? 1.0 : 0.5
+                            )
+                            .allowsHitTesting(false)
+                    )
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
             } else {
-                content.background(NativeGlassBackground(cornerRadius: 0))
+                content.background(NativeGlassBackground(cornerRadius: 12))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
             }
+            #else
+            content.background(NativeGlassBackground(cornerRadius: 12))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+            #endif
         } else {
             // 非液体玻璃模式保持系统标准窗口背景
             content
@@ -190,45 +351,137 @@ private struct LiquidGlassBarBackgroundModifier: ViewModifier {
     }
 }
 
-/// 液体玻璃模式下侧栏容器背景透明化：让原生玻璃材质直接透出而非被默认侧栏实色遮挡。
+/// 液体玻璃模式下侧栏容器：转为 macOS 26 标志性的悬浮圆角液体玻璃侧栏卡片（列表底色透明以透出原生玻璃折射）。
 private struct LiquidGlassSidebarContainerModifier: ViewModifier {
     @EnvironmentObject private var env: AppEnvironment
     @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
 
+    @ViewBuilder
     func body(content: Content) -> some View {
         if glassState.isActive(for: env.appearance) {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                content
+                    .scrollContentBackground(.hidden)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(
+                                Color.primary.opacity(glassState.increaseContrast ? 0.35 : 0.09),
+                                lineWidth: glassState.increaseContrast ? 1.2 : 0.6
+                            )
+                            .allowsHitTesting(false)
+                    )
+                    .padding(.leading, 10)
+                    .padding(.vertical, 8)
+            } else {
+                content
+                    .scrollContentBackground(.hidden)
+                    .background(NativeGlassBackground(cornerRadius: 16))
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .padding(.leading, 10)
+                    .padding(.vertical, 8)
+            }
+            #else
             content
                 .scrollContentBackground(.hidden)
-                .background {
-                    if #available(macOS 26.0, *) {
-                        Rectangle()
-                            .fill(Color.clear)
-                            .glassEffect(.clear, in: Rectangle())
-                            .allowsHitTesting(false)
-                    } else {
-                        NativeGlassBackground(cornerRadius: 0)
-                    }
-                }
+                .background(NativeGlassBackground(cornerRadius: 16))
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.leading, 10)
+                .padding(.vertical, 8)
+            #endif
         } else {
             content
         }
     }
 }
 
+private struct LiquidGlassActionButtonModifier: ViewModifier {
+    @EnvironmentObject private var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
+    let prominent: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if glassState.isActive(for: env.appearance) {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                if prominent {
+                    content.buttonStyle(.glassProminent)
+                } else {
+                    content.buttonStyle(.glass)
+                }
+            } else {
+                if prominent { content.buttonStyle(.borderedProminent) } else { content.buttonStyle(.bordered) }
+            }
+            #else
+            if prominent { content.buttonStyle(.borderedProminent) } else { content.buttonStyle(.bordered) }
+            #endif
+        } else {
+            if prominent {
+                content.buttonStyle(.borderedProminent)
+            } else {
+                content.buttonStyle(.bordered)
+            }
+        }
+    }
+}
+
+/// 跨 SDK 安全的 `GlassEffectContainer` 包装：在液体玻璃激活且 SDK >= macOS 26 时启用苹果原生玻璃容器融合渲染。
+struct GerbeeGlassContainer<Content: View>: View {
+    @EnvironmentObject private var env: AppEnvironment
+    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
+    var spacing: CGFloat = 8
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        if glassState.isActive(for: env.appearance) {
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                GlassEffectContainer(spacing: spacing) {
+                    content()
+                }
+            } else {
+                content()
+            }
+            #else
+            content()
+            #endif
+        } else {
+            content()
+        }
+    }
+}
+
 extension View {
-    /// #35 整条栏（标签栏 / 文档头栏）玻璃背景：非液体玻璃模式下保持原样。
+    /// #35 液体玻璃浮动/分组表面：仅在液体玻璃模式且系统支持时启用原生玻璃，否则回退标准外观。
+    func gerbeeLiquidGlassSurface(cornerRadius: CGFloat = 12, paddingH: CGFloat = 10, paddingV: CGFloat = 6, interactive: Bool = false) -> some View {
+        modifier(LiquidGlassSurfaceModifier(cornerRadius: cornerRadius, paddingH: paddingH, paddingV: paddingV, interactive: interactive))
+    }
+
+    /// #35 液体玻璃胶囊控件（支持液态交互高光）。
+    func gerbeeLiquidGlassCapsule(interactive: Bool = true) -> some View {
+        modifier(LiquidGlassCapsuleModifier(interactive: interactive))
+    }
+
+    /// #35 整条栏（标签栏 / 文档头栏）悬浮圆角玻璃背景：非液体玻璃模式下保持原样。
     func gerbeeLiquidGlassBarBackground() -> some View {
         modifier(LiquidGlassBarBackgroundModifier())
     }
 
-    /// #35 侧栏容器玻璃背景（隐藏默认列表实色背景，透出原生玻璃材质）。
+    /// #35 侧栏容器悬浮圆角玻璃面板（隐藏默认列表实色背景，透出原生玻璃材质）。
     func gerbeeLiquidGlassSidebarContainer() -> some View {
         modifier(LiquidGlassSidebarContainerModifier())
     }
+
+    /// #35 按钮在液体玻璃模式下使用原生 `.glass` / `.glassProminent` 样式，其余外观保持 `.bordered` / `.borderedProminent`。
+    func gerbeeAdaptiveGlassButton(prominent: Bool = false) -> some View {
+        modifier(LiquidGlassActionButtonModifier(prominent: prominent))
+    }
 }
 
-/// #37 按窗口生命周期把定制控制器挂到 SwiftUI 原生 `window.toolbar` 上（绝不替换 toolbar 指针身份，
-/// 防止 SwiftUI BarAppearanceBridge 在销毁旧 bridge 时对 displayMode 执行 removeObserver 崩溃）。
+/// #37 按窗口生命周期把定制控制器挂到 `window.toolbar` 上。
 @MainActor
 enum GerbeeToolbarAttachmentRegistry {
     private static var controllers: [ObjectIdentifier: GerbeeToolbarAttachment] = [:]

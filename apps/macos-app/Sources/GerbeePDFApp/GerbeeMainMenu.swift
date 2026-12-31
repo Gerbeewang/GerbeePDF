@@ -23,10 +23,11 @@ final class GerbeeMenuActionTarget: NSObject {
     }
 
     @objc func openCustomToolbar(_ sender: Any?) {
-        ToolbarCustomizationPanelPresenter.shared.open(
-            initialItems: ToolbarLayoutStore.shared.load(),
-            window: NSApp.keyWindow
-        )
+        ToolbarCustomizationPanelPresenter.shared.openNative(window: NSApp.keyWindow ?? NSApp.mainWindow)
+    }
+
+    @objc func restoreDefaultToolbar(_ sender: Any?) {
+        ToolbarLayoutStore.shared.resetToDefault(notify: true)
     }
 
     @objc func toggleSidebarPanel(_ sender: Any?) {
@@ -134,6 +135,7 @@ enum GerbeeMainMenuBuilder {
         viewMenu.addItem(makeItem("进入全屏幕", action: #selector(GerbeeMenuActionTarget.enterFullScreen(_:)), key: "f", modifiers: [.command, .control], target: target))
         viewMenu.addItem(.separator())
         viewMenu.addItem(makeItem("自定义工具栏…", action: #selector(GerbeeMenuActionTarget.openCustomToolbar(_:)), key: "", target: target))
+        viewMenu.addItem(makeItem("恢复默认工具栏", action: #selector(GerbeeMenuActionTarget.restoreDefaultToolbar(_:)), key: "", target: target))
 
         let appearanceItem = NSMenuItem(title: "外观", action: nil, keyEquivalent: "")
         let appearanceMenu = NSMenu(title: "外观")
