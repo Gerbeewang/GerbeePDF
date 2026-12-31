@@ -49,6 +49,8 @@ struct ScannedGlyphStyle {
     var inkLeftDisplayX: CGFloat
     /// 原墨迹紧凑高度（pt）。
     var inkCapHeightPt: CGFloat
+    /// 扫描行相对水平方向的倾斜角（弧度，显示坐标系逆时针为正）。
+    var skewAngleRadians: CGFloat
     /// 背景复杂度 0...1（印章/彩色底纹/复杂纹理较高）。
     var backgroundComplexity: Float
     /// 风格匹配置信度 0...1。
@@ -251,6 +253,7 @@ enum ScannedTextEditSupport {
                 originalBaselineDisplayY: style.baselineDisplayY,
                 characterSpacing: style.characterSpacing,
                 originalCharacterSpacing: style.characterSpacing,
+                skewAngleRadians: style.skewAngleRadians,
                 estimatedBackgroundComplexity: style.backgroundComplexity,
                 erasePatchRectDisplay: patchDisplayRect,
                 originalInkLeftDisplayX: style.inkLeftDisplayX
@@ -656,62 +659,92 @@ enum ScannedTextEditSupport {
                 fontSize: fallbackSize, characterSpacing: 0, fontPostScriptName: "Helvetica",
                 colorRGBA: [0.15, 0.15, 0.15, 1], baselineDisplayY: rectDisplay.minY + rectDisplay.height * 0.2,
                 inkLeftDisplayX: rectDisplay.minX, inkCapHeightPt: fallbackSize * 0.7,
+                skewAngleRadians: 0,
                 backgroundComplexity: 0.2, styleMatchScore: 0
             )
             return (st, bg, erasePatchRect(for: rectDisplay, pageSize: pageSize))
         }
 
-        // 行投影裁剪上下孤立噪点
+        // 行投影裁剪上下孤立噪点（注意 r0/r1 是相对于 minY 的偏移，绝对坐标必须加 minY！）
         var rowCounts = [Int](repeating: 0, count: maxY - minY + 1)
         for y in 0..<rowCounts.count { for x in minX...maxX where filtered[(minY + y) * pxW + x] > 0.5 { rowCounts[y] += 1 } }
-        let rowTh = max(2, Int(Double(rowCounts.max() ?? 1) * 0.1))
+        let rowTh = max(2, Int(Double(rowCounts.max() ?? 1) * 0.08))
         var r0 = 0, r1 = rowCounts.count - 1
         while r0 < r1 && rowCounts[r0] < rowTh { r0 += 1 }
         while r1 > r0 && rowCounts[r1] < rowTh { r1 -= 1 }
+        let absR0 = minY + r0
+        let absR1 = minY + r1
 
-        // 基线与字身高度：按「每列自上而下第一段连续墨迹段」（容许 <= 2px 抗锯齿断点）测量，
-        // 彻底避免下方表格底线或下伸部残影把基线拉到表格线上。
+        // 基线与字身高度：在绝对纵坐标区间 [absR0, absR1] 内，逐列采集每列墨迹底端（跳过顶部极细噪点），
+        // 同时收集 (x, bottomY) 样本用于估计扫描行的轻微倾斜角。
+        var colBottoms: [(x: Int, y: Int)] = []
         var bottoms: [Int] = []
-        var firstRunHeights: [Int] = []
-        let maxBridgeGap = 2
         for x in minX...maxX {
-            var y = minY
-            // 找第一段非空连续墨迹起点（起点落在 OCR 文字主体区内，排除顶部孤立细噪点）
-            while y <= r1 {
-                if filtered[y * pxW + x] > 0.5 { break }
-                y += 1
-            }
-            guard y <= r1 else { continue }
-            let startY = y
-            var lastInkY = y
-            var gap = 0
-            y += 1
-            while y <= r1 {
+            var lastInkY = -1
+            for y in stride(from: absR1, through: absR0, by: -1) {
                 if filtered[y * pxW + x] > 0.5 {
                     lastInkY = y
-                    gap = 0
-                } else {
-                    gap += 1
-                    if gap > maxBridgeGap { break }
+                    break
                 }
-                y += 1
             }
-            bottoms.append(lastInkY)
-            if lastInkY - startY >= 2 { firstRunHeights.append(lastInkY - startY + 1) }
+            if lastInkY >= absR0 {
+                bottoms.append(lastInkY)
+                colBottoms.append((x, lastInkY))
+            }
         }
         bottoms.sort()
-        firstRunHeights.sort()
-        let baselinePx = bottoms.isEmpty ? (minY + r1) : bottoms[min(bottoms.count - 1, Int(Double(bottoms.count) * 0.72))]
-        _ = firstRunHeights
-        // 字身带顶：从基线向上扫描行投影，连续 4 行墨迹数低于峰值 12% 处即为字身带上沿（抗锯齿断点不敏感，不受框上沿表格线干扰）
+        let baselinePx = bottoms.isEmpty ? absR1 : bottoms[min(bottoms.count - 1, Int(Double(bottoms.count) * 0.78))]
+
+        // 估计行倾斜角（把有效列分成若干水平桶，对每桶基线 78% 分位做线性回归；限制在 ±4.5° 以内）
+        var skewAngleRad: CGFloat = 0
+        var leftBaselinePx: CGFloat = CGFloat(baselinePx)
+        let spanX = maxX - minX + 1
+        if spanX >= 80 && colBottoms.count >= 24 {
+            let bucketCount = min(10, max(4, spanX / 45))
+            var pts: [(x: Double, y: Double)] = []
+            for b in 0..<bucketCount {
+                let bx0 = minX + b * spanX / bucketCount
+                let bx1 = minX + (b + 1) * spanX / bucketCount
+                var ys = colBottoms.filter { $0.x >= bx0 && $0.x < bx1 }.map(\.y)
+                guard ys.count >= 4 else { continue }
+                ys.sort()
+                let by = Double(ys[min(ys.count - 1, Int(Double(ys.count) * 0.78))])
+                pts.append((Double(bx0 + bx1) * 0.5, by))
+            }
+            if pts.count >= 3 {
+                let n = Double(pts.count)
+                let meanX = pts.reduce(0.0) { $0 + $1.x } / n
+                let meanY = pts.reduce(0.0) { $0 + $1.y } / n
+                var num = 0.0, den = 0.0
+                for p in pts {
+                    let dx = p.x - meanX
+                    num += dx * (p.y - meanY)
+                    den += dx * dx
+                }
+                if den > 100 {
+                    // 像素坐标 y 向下增大，显示坐标系 y 向上增大，因此显示坐标系斜率 = -(dy_px / dx_px)
+                    let slopePx = num / den
+                    let angle = atan(-slopePx)
+                    let maxRad = 4.5 * Double.pi / 180.0
+                    let minRad = 0.12 * Double.pi / 180.0
+                    if abs(angle) <= maxRad && abs(angle) >= minRad {
+                        skewAngleRad = CGFloat(angle)
+                        let interceptAtLeft = meanY + slopePx * (Double(minX) - meanX)
+                        leftBaselinePx = CGFloat(interceptAtLeft)
+                    }
+                }
+            }
+        }
+
+        // 字身带顶：从基线向上扫描行投影，连续 4 行墨迹数低于峰值 10% 处即为字身带上沿
         var rowInk: [Int] = []
-        for y in minY...baselinePx {
+        for y in absR0...baselinePx {
             var c = 0
             for x in minX...maxX where filtered[y * pxW + x] > 0.5 { c += 1 }
             rowInk.append(c)
         }
         let peakRow = rowInk.max() ?? 1
-        let inkCut = max(2, Int(Double(peakRow) * 0.12))
+        let inkCut = max(2, Int(Double(peakRow) * 0.10))
         var topOffset = 0
         var gapRows = 0
         for idx in stride(from: rowInk.count - 1, through: 0, by: -1) {
@@ -723,10 +756,13 @@ enum ScannedTextEditSupport {
                 topOffset = (rowInk.count - 1) - idx
             }
         }
-        let effFirstRowY = max(minY, baselinePx - max(2, topOffset))
-        let capPx = max(2, baselinePx - effFirstRowY + 1)
+        let effFirstRowY = max(absR0, baselinePx - max(2, topOffset))
+        // 若行存在倾斜，整行投影的 capPx 会因左右高低差被略微拉宽约 spanX * |tan(skew)|，予以扣减得到真实垂直字高
+        let skewHeightInflation = abs(Double(spanX) * tan(Double(skewAngleRad))) * 0.75
+        let rawCapPx = max(2, baselinePx - effFirstRowY + 1)
+        let capPx = max(4, Int((Double(rawCapPx) - skewHeightInflation).rounded()))
 
-        // 左右最左最右真实墨迹边界（连通域去噪已完成，直接取边界避免吃掉细笔画外沿）
+        // 左右最左最右真实墨迹边界
         let cMinX = minX, cMaxX = maxX
         let tw = max(1, cMaxX - cMinX + 1), th = max(1, baselinePx - effFirstRowY + 1)
         var sub = [Float](repeating: 0, count: tw * th)
@@ -739,7 +775,7 @@ enum ScannedTextEditSupport {
         }
         let density = Double(inkCount) / Double(max(1, tw * capPx))
 
-        // 墨迹颜色：取过滤区中最暗 25% 的平均 RGB（避免抗锯齿浅灰边缘稀释墨色）
+        // 墨迹颜色：取墨迹像素中亮度 20% ~ 55% 分位区间均值（既避开孤立黑噪点，也避开边缘浅灰抗锯齿，准确还原原稿墨色深浅）
         var darkPix: [(Int, Int, Int, Int)] = []
         for y in effFirstRowY...min(maxY, baselinePx) {
             for x in cMinX...cMaxX where filtered[y * pxW + x] > 0.5 {
@@ -749,9 +785,11 @@ enum ScannedTextEditSupport {
             }
         }
         darkPix.sort { $0.0 < $1.0 }
-        let sampleN = max(1, darkPix.count / 4)
+        let loIdx = min(darkPix.count - 1, Int(Double(darkPix.count) * 0.20))
+        let hiIdx = max(loIdx + 1, min(darkPix.count, Int(Double(darkPix.count) * 0.55)))
+        let sampleN = max(1, hiIdx - loIdx)
         var sr = 0, sg = 0, sb = 0
-        for i in 0..<sampleN { sr += darkPix[i].1; sg += darkPix[i].2; sb += darkPix[i].3 }
+        for i in loIdx..<hiIdx { sr += darkPix[i].1; sg += darkPix[i].2; sb += darkPix[i].3 }
         let colorRGBA: [CGFloat] = [
             CGFloat(sr) / CGFloat(sampleN) / 255.0,
             CGFloat(sg) / CGFloat(sampleN) / 255.0,
@@ -799,13 +837,12 @@ enum ScannedTextEditSupport {
             let isBold = NSFontManager.shared.traits(of: font).contains(.boldFontMask)
                 || font.fontName.lowercased().contains("semibold")
             guard let tpl = cachedTemplate(text: text, font: font) else { continue }
-            // capPx 与模板字身带高度 tpl.h 严格同构（均为 capHeight），直接按比例换算字号
-            let capAt100 = font.capHeight
-            let fsH = CGFloat(capPx) / scale * (100.0 / max(8, CGFloat(tpl.h))) * 0.97
-            // OCR 行框高度约束：扫描行框含上下少量留白，字高通常约为框高的 0.50~0.78 倍，防止外扩区邻线把 capPx 推高
-            let fs = max(5, min(min(180, fsH), rectDisplay.height * 0.78))
+            // 用字体真实 capHeight（100pt 下约 71pt）与实测 capPx 精确换算字号；
+            // 全大写扫描行的真实 fontSize = capHeight / 0.715，可略大于 OCR 框高（放宽封顶至 1.35× 避免把大写行字号砍小）。
+            let capAt100 = max(20, font.capHeight)
+            let fsH = CGFloat(capPx) / scale * (100.0 / capAt100)
+            let fs = max(5, min(min(180, fsH), rectDisplay.height * 1.35))
 
-            // 将模板缩放到 th=capPx 像素高度（保持原始字宽比例），与目标掩膜直接比 IoU（按左边缘对齐 + 居中微调）
             let tplScalePx = CGFloat(capPx) / CGFloat(max(1, tpl.h))
             let tplExpectedPxW = CGFloat(tpl.w) * tplScalePx
             let actualW = CGFloat(tw)
@@ -814,14 +851,13 @@ enum ScannedTextEditSupport {
             let iou = cmp.iou
             let widthDev = abs(log(max(0.2, widthRatio)))
             let widthPenalty = Float(min(1.2, widthDev)) * 0.42
-            // 笔画厚度非对称惩罚：扫描抗锯齿使原字看起来略粗约 3~5%，候选明显偏粗重罚、略细轻罚
+            // 笔画厚度非对称惩罚：扫描件抗锯齿会让墨迹偏胖，候选比原字粗重罚；同时当原字墨迹密度偏细（<0.30）时额外抑制 Bold 误判
             let td = cmp.thicknessDiff
-            let thicknessPenalty: Float = td > 0.012 ? td * 6.5 : (-td) * 2.2
+            let boldOverPenalty: Float = (isBold && density < 0.30) ? 0.14 : 0
+            let thicknessPenalty: Float = (td > 0.008 ? td * 7.0 : (-td) * 2.2) + boldOverPenalty
             let lown = font.fontName.lowercased()
-            // 商务扫描件先验：非衬线无衬线体最常见，Georgia/Times 若无显著形状优势（IoU 高出 0.15+）不优先；Serif 真实稿仍靠高 IoU 胜出
             let sansPrior: Float = lown.contains("times") || lown.contains("georgia") ? -0.16 : ((lown.contains("helvetica") || lown.contains("arial")) ? 0.03 : 0)
             let score = iou - widthPenalty - thicknessPenalty + sansPrior
-            _ = density; _ = isBold
             if score > bestScore {
                 bestScore = score
                 bestPS = font.fontName
@@ -833,10 +869,10 @@ enum ScannedTextEditSupport {
         let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [.font: chosenFont]))
         let natW = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
         let inkWpt = CGFloat(cMaxX - cMinX + 1) / scale
-        let kern = max(-bestSize * 0.025, min(bestSize * 0.06, (inkWpt - natW) / CGFloat(max(1, text.count))))
+        let kern = max(-bestSize * 0.03, min(bestSize * 0.08, (inkWpt - natW) / CGFloat(max(1, text.count - 1))))
 
-        // 基线换算（注意像素底部边界 +0.5px 修正）
-        let baselineFromTopPt = CGFloat(pxY0 + baselinePx + 1) / scale
+        // 左端点处基线换算（配合倾斜角旋转绘制，确保整行首尾都精准落在原扫描基线上）
+        let baselineFromTopPt = (CGFloat(pxY0) + leftBaselinePx + 0.5) / scale
         let baselineY = pageSize.height - baselineFromTopPt
         let inkLeftX = CGFloat(pxX0 + cMinX) / scale
 
@@ -848,6 +884,7 @@ enum ScannedTextEditSupport {
             baselineDisplayY: baselineY,
             inkLeftDisplayX: inkLeftX,
             inkCapHeightPt: CGFloat(capPx) / scale,
+            skewAngleRadians: skewAngleRad,
             backgroundComplexity: complexity,
             styleMatchScore: max(0, min(1, bestScore))
         )
@@ -856,7 +893,7 @@ enum ScannedTextEditSupport {
     }
 
     static func erasePatchRect(for rect: CGRect, pageSize: CGSize) -> CGRect {
-        let padX: CGFloat = 2.5, padTop: CGFloat = 2.5, padBottom: CGFloat = 2.5
+        let padX: CGFloat = 3.5, padTop: CGFloat = 3.5, padBottom: CGFloat = 3.5
         let minX = max(0, rect.minX - padX)
         let maxX = min(pageSize.width, rect.maxX + padX)
         let minY = max(0, rect.minY - padBottom)
@@ -960,13 +997,16 @@ enum ScannedTextEditSupport {
         }
         var protect = [Bool](repeating: false, count: w * h)
 
-        // 横向规则线：水平连续长度 >= 55% patch 宽度（普通字母横划不可能达 300px）
+        // 横向规则线（支持微倾 ±3° 扫描表格线）：
+        // 1) 单行水平连续段 >= max(45, w * 0.45) 直接保护；
+        // 2) 对微倾横线：允许每步向右 y 偏移 ±1px 追踪细长暗线（局部垂直厚度 <= 12px），
+        //    总水平跨度 >= max(90, w * 0.32) 即判定为表格横线并完整保护。
         for y in 0..<h {
             var x = 0
             while x < w {
                 if lineCand[y * w + x] {
                     var e = x; while e < w && lineCand[y * w + e] { e += 1 }
-                    if e - x >= max(45, Int(Double(w) * 0.55)) {
+                    if e - x >= max(45, Int(Double(w) * 0.45)) {
                         for xx in x..<e {
                             protect[y * w + xx] = true
                             if y > 0 && lineCand[(y - 1) * w + xx] { protect[(y - 1) * w + xx] = true }
@@ -977,18 +1017,94 @@ enum ScannedTextEditSupport {
                 } else { x += 1 }
             }
         }
+        // 微倾横线追踪（BFS/连通域，识别细长横条：高度小、水平跨度大，避开高大的文字连通域）
+        var hVisited = [Bool](repeating: false, count: w * h)
+        let minTiltedSpan = max(90, Int(Double(w) * 0.30))
+        for sy in 0..<h {
+            for sx in 0..<w where lineCand[sy * w + sx] && !hVisited[sy * w + sx] && !protect[sy * w + sx] {
+                var stack = [(sx, sy)]
+                hVisited[sy * w + sx] = true
+                var pixels: [(Int, Int)] = []
+                var minX = sx, maxX = sx
+                var colMinY: [Int: Int] = [:]
+                var colMaxY: [Int: Int] = [:]
+                while let (cx, cy) = stack.popLast() {
+                    pixels.append((cx, cy))
+                    if cx < minX { minX = cx }
+                    if cx > maxX { maxX = cx }
+                    colMinY[cx] = min(colMinY[cx] ?? cy, cy)
+                    colMaxY[cx] = max(colMaxY[cx] ?? cy, cy)
+                    for dy in -1...1 {
+                        for dx in -1...1 where !(dx == 0 && dy == 0) {
+                            let nx = cx + dx, ny = cy + dy
+                            if nx >= 0 && nx < w && ny >= 0 && ny < h && lineCand[ny * w + nx] && !hVisited[ny * w + nx] {
+                                hVisited[ny * w + nx] = true
+                                stack.append((nx, ny))
+                            }
+                        }
+                    }
+                }
+                let span = maxX - minX + 1
+                if span >= minTiltedSpan {
+                    // 计算各列垂直厚度的中位数：表格横线极细（通常 2~10px），而粘连文字区域会较厚
+                    var thicknesses = colMinY.keys.map { (colMaxY[$0] ?? 0) - (colMinY[$0] ?? 0) + 1 }
+                    thicknesses.sort()
+                    let medianThick = thicknesses.isEmpty ? 99 : thicknesses[thicknesses.count / 2]
+                    if medianThick <= 14 {
+                        for (px, py) in pixels {
+                            // 仅保护厚度正常的横线列（若局部某列恰好粘到字母顶部，不保护该列厚突出的字母部分）
+                            let colH = (colMaxY[px] ?? py) - (colMinY[px] ?? py) + 1
+                            if colH <= 16 {
+                                protect[py * w + px] = true
+                                if py > 0 { protect[(py - 1) * w + px] = true }
+                                if py < h - 1 { protect[(py + 1) * w + px] = true }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
-        // 纵向规则线：必须在 patch 上边界上方与下边界下方 30px 内同时存在连通暗像素（跨出字行才是真表格线）
-        let ext = 30
+        // 纵向规则线：必须是真正贯穿整条 patch 的连续竖线（patch 内部 ≥85% 垂直暗像素且最大断点 ≤2px），
+        // 并且紧贴 patch 上边界向上或下边界向下连续延伸 ≥12px（绝不能因为上方有表格横线、下方有下一行字就把字母竖笔画误判为表格竖线！）。
         for x in 0..<w {
-            var above = false, below = false
-            for gy in max(0, globalOriginY - ext)..<globalOriginY where lumGlobal(globalOriginX + x, gy) < 205 {
-                above = true; break
+            var insideDark = 0
+            var maxGap = 0
+            var curGap = 0
+            for y in 0..<h {
+                if lineCand[y * w + x] {
+                    insideDark += 1
+                    curGap = 0
+                } else {
+                    curGap += 1
+                    if curGap > maxGap { maxGap = curGap }
+                }
             }
-            for gy in (globalOriginY + h)..<min(globalHeight, globalOriginY + h + ext) where lumGlobal(globalOriginX + x, gy) < 205 {
-                below = true; break
+            guard insideDark * 100 >= h * 82 && maxGap <= 3 else { continue }
+
+            // 检查紧贴上边界向上连续延伸长度（允许 ±1px 微倾偏移）
+            var extAbove = 0
+            for dy in 1...24 {
+                let gy = globalOriginY - dy
+                guard gy >= 0 else { break }
+                let gx = globalOriginX + x
+                let hit = lumGlobal(gx, gy) < 205
+                    || (gx > 0 && lumGlobal(gx - 1, gy) < 205)
+                    || (gx + 1 < globalWidth && lumGlobal(gx + 1, gy) < 205)
+                if hit { extAbove += 1 } else { break }
             }
-            if above && below {
+            // 检查紧贴下边界向下连续延伸长度
+            var extBelow = 0
+            for dy in 0..<24 {
+                let gy = globalOriginY + h + dy
+                guard gy < globalHeight else { break }
+                let gx = globalOriginX + x
+                let hit = lumGlobal(gx, gy) < 205
+                    || (gx > 0 && lumGlobal(gx - 1, gy) < 205)
+                    || (gx + 1 < globalWidth && lumGlobal(gx + 1, gy) < 205)
+                if hit { extBelow += 1 } else { break }
+            }
+            if extAbove >= 12 || extBelow >= 12 || (extAbove >= 6 && extBelow >= 6) {
                 for y in 0..<h where lineCand[y * w + x] {
                     protect[y * w + x] = true
                     if x > 0 { protect[y * w + x - 1] = true }
@@ -1120,8 +1236,12 @@ enum ScannedTextEditSupport {
         let baselineY = block.originalBaselineDisplayY + movedDY
 
         ctx.saveGState()
+        ctx.translateBy(x: targetInkLeftX, y: baselineY)
+        if abs(block.skewAngleRadians) > 0.001 {
+            ctx.rotate(by: block.skewAngleRadians)
+        }
         ctx.textMatrix = .identity
-        ctx.textPosition = CGPoint(x: targetInkLeftX - glyphBounds.minX, y: baselineY)
+        ctx.textPosition = CGPoint(x: -glyphBounds.minX, y: 0)
         CTLineDraw(line, ctx)
         ctx.restoreGState()
     }

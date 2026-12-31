@@ -138,18 +138,17 @@ final class LiquidGlassWindowCoordinator {
 
     func apply(to window: NSWindow) {
         let glassActive = LiquidGlassEnvironmentState.shared.isActive(for: AppEnvironment.shared.appearance)
+        window.titleVisibility = .hidden
+        // 绝不强插 .fullSizeContentView，避免 SwiftUI contentView 侵占顶部 NSToolbar 的原生拖拽吸附热区
+        if window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.remove(.fullSizeContentView)
+        }
         if glassActive {
-            if !window.styleMask.contains(.fullSizeContentView) {
-                window.styleMask.insert(.fullSizeContentView)
-            }
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
             window.isOpaque = false
             window.backgroundColor = .clear
         } else {
-            if window.styleMask.contains(.fullSizeContentView) {
-                window.styleMask.remove(.fullSizeContentView)
-            }
             window.titlebarAppearsTransparent = false
             window.titlebarSeparatorStyle = .automatic
             window.isOpaque = true
@@ -226,6 +225,78 @@ struct NativeGlassBackground: NSViewRepresentable {
     }
 }
 
+/// 液体玻璃镜面高光反射边框：还原 macOS 26 Apple Liquid Glass 左上角高光与右下角柔光折射边缘。
+private struct LiquidGlassSpecularRim<S: InsettableShape>: View {
+    let shape: S
+    let opacity: Double
+    let increaseContrast: Bool
+
+    var body: some View {
+        let topHighlight = increaseContrast ? 0.80 : (0.52 + (1.0 - opacity) * 0.28)
+        let bottomReflect = increaseContrast ? 0.45 : (0.20 + (1.0 - opacity) * 0.16)
+        shape
+            .strokeBorder(
+                LinearGradient(
+                    stops: [
+                        .init(color: Color.white.opacity(topHighlight), location: 0.0),
+                        .init(color: Color.white.opacity(0.08), location: 0.42),
+                        .init(color: Color.white.opacity(0.04), location: 0.68),
+                        .init(color: Color.white.opacity(bottomReflect), location: 1.0),
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: increaseContrast ? 1.4 : 1.0
+            )
+            .allowsHitTesting(false)
+    }
+}
+
+/// 液体玻璃顶部柔光折射层：在通透模式下模拟玻璃表层的微妙光泽反射。
+private struct LiquidGlassGlossOverlay<S: Shape>: View {
+    let shape: S
+    let opacity: Double
+
+    var body: some View {
+        LinearGradient(
+            colors: [
+                Color.white.opacity(max(0.04, (1.0 - opacity) * 0.16)),
+                Color.clear,
+                Color.white.opacity(max(0.02, (1.0 - opacity) * 0.06)),
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        .clipShape(shape)
+        .allowsHitTesting(false)
+    }
+}
+
+/// 根据用户设置的 `liquidGlassOpacity`（0.05 极透 ~ 0.90 磨砂）生成对应的 macOS 26 原生 `Glass` 材质。
+#if compiler(>=6.2)
+@available(macOS 26.0, *)
+private func adaptiveNativeGlass(opacity: Double, interactive: Bool) -> Glass {
+    // 透明度较低时优先使用 `.clear` 清透液态玻璃，让背后 PDF 文字与桌面壁纸产生真实透明折射；
+    // 滑块向右侧磨砂拖动时，平滑叠加温和 tint 并在高段切换至 `.regular`。
+    let clamped = AppAppearance.clampLiquidGlassOpacity(opacity)
+    if clamped < 0.55 {
+        let tintAlpha = max(0.0, (clamped - 0.05) * 0.36)
+        var g = Glass.clear
+        if tintAlpha > 0.005 {
+            g = g.tint(Color(nsColor: .windowBackgroundColor).opacity(tintAlpha))
+        }
+        return interactive ? g.interactive() : g
+    } else {
+        let tintAlpha = max(0.0, (clamped - 0.55) * 0.65)
+        var g = Glass.regular
+        if tintAlpha > 0.005 {
+            g = g.tint(Color(nsColor: .windowBackgroundColor).opacity(tintAlpha))
+        }
+        return interactive ? g.interactive() : g
+    }
+}
+#endif
+
 private struct LiquidGlassSurfaceModifier: ViewModifier {
     @EnvironmentObject private var env: AppEnvironment
     @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
@@ -238,24 +309,20 @@ private struct LiquidGlassSurfaceModifier: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         let active = glassState.isActive(for: env.appearance)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         if active {
             #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 content
                     .padding(.horizontal, paddingH)
                     .padding(.vertical, paddingV)
+                    .background(LiquidGlassGlossOverlay(shape: shape, opacity: env.liquidGlassOpacity))
                     .glassEffect(
-                        interactive ? .regular.interactive() : .regular,
-                        in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        adaptiveNativeGlass(opacity: env.liquidGlassOpacity, interactive: interactive),
+                        in: shape
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(
-                                Color.primary.opacity(glassState.increaseContrast ? 0.35 : 0.08),
-                                lineWidth: glassState.increaseContrast ? 1.2 : 0.5
-                            )
-                            .allowsHitTesting(false)
-                    )
+                    .overlay(LiquidGlassSpecularRim(shape: shape, opacity: env.liquidGlassOpacity, increaseContrast: glassState.increaseContrast))
+                    .shadow(color: Color.black.opacity(0.14), radius: 14, y: 4)
             } else {
                 content
                     .padding(.horizontal, paddingH)
@@ -274,11 +341,11 @@ private struct LiquidGlassSurfaceModifier: ViewModifier {
                 .padding(.horizontal, paddingH)
                 .padding(.vertical, paddingV)
                 .background(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    shape
                         .fill(Color(nsColor: .controlBackgroundColor))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    shape
                         .stroke(Color.primary.opacity(glassState.increaseContrast ? 0.35 : 0.14), lineWidth: 1)
                         .allowsHitTesting(false)
                 )
@@ -300,7 +367,9 @@ private struct LiquidGlassCapsuleModifier: ViewModifier {
             #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 content
-                    .glassEffect(interactive ? .regular.interactive() : .regular, in: Capsule())
+                    .background(LiquidGlassGlossOverlay(shape: Capsule(), opacity: env.liquidGlassOpacity))
+                    .glassEffect(adaptiveNativeGlass(opacity: env.liquidGlassOpacity, interactive: interactive), in: Capsule())
+                    .overlay(LiquidGlassSpecularRim(shape: Capsule(), opacity: env.liquidGlassOpacity, increaseContrast: glassState.increaseContrast))
             } else {
                 content.background(.regularMaterial, in: Capsule())
             }
@@ -319,19 +388,15 @@ private struct LiquidGlassBarBackgroundModifier: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
         if glassState.isActive(for: env.appearance) {
             #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 content
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(
-                                Color.primary.opacity(glassState.increaseContrast ? 0.32 : 0.08),
-                                lineWidth: glassState.increaseContrast ? 1.0 : 0.5
-                            )
-                            .allowsHitTesting(false)
-                    )
+                    .background(LiquidGlassGlossOverlay(shape: shape, opacity: env.liquidGlassOpacity))
+                    .glassEffect(adaptiveNativeGlass(opacity: env.liquidGlassOpacity, interactive: false), in: shape)
+                    .overlay(LiquidGlassSpecularRim(shape: shape, opacity: env.liquidGlassOpacity, increaseContrast: glassState.increaseContrast))
+                    .shadow(color: Color.black.opacity(0.12), radius: 12, y: 3)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
             } else {
@@ -358,28 +423,24 @@ private struct LiquidGlassSidebarContainerModifier: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         if glassState.isActive(for: env.appearance) {
             #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
                 content
                     .scrollContentBackground(.hidden)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .stroke(
-                                Color.primary.opacity(glassState.increaseContrast ? 0.35 : 0.09),
-                                lineWidth: glassState.increaseContrast ? 1.2 : 0.6
-                            )
-                            .allowsHitTesting(false)
-                    )
+                    .clipShape(shape)
+                    .background(LiquidGlassGlossOverlay(shape: shape, opacity: env.liquidGlassOpacity))
+                    .glassEffect(adaptiveNativeGlass(opacity: env.liquidGlassOpacity, interactive: false), in: shape)
+                    .overlay(LiquidGlassSpecularRim(shape: shape, opacity: env.liquidGlassOpacity, increaseContrast: glassState.increaseContrast))
+                    .shadow(color: Color.black.opacity(0.14), radius: 14, y: 4)
                     .padding(.leading, 10)
                     .padding(.vertical, 8)
             } else {
                 content
                     .scrollContentBackground(.hidden)
                     .background(NativeGlassBackground(cornerRadius: 16))
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .clipShape(shape)
                     .padding(.leading, 10)
                     .padding(.vertical, 8)
             }
@@ -387,7 +448,7 @@ private struct LiquidGlassSidebarContainerModifier: ViewModifier {
             content
                 .scrollContentBackground(.hidden)
                 .background(NativeGlassBackground(cornerRadius: 16))
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .clipShape(shape)
                 .padding(.leading, 10)
                 .padding(.vertical, 8)
             #endif

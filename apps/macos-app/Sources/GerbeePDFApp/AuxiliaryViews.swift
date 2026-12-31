@@ -695,24 +695,88 @@ struct ChangelogView: View {
 
 // MARK: - 设置
 
+/// 原生独立设置窗口控制器：带标准左上角关闭红叉与标题栏，可拖到主窗口旁实时观察外观/透明度变化。
+@MainActor
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    static let shared = SettingsWindowController()
+    private var window: NSWindow?
+
+    func open(tab: String = "shortcuts") {
+        AppEnvironment.shared.requestedSettingsTab = tab
+        NotificationCenter.default.post(name: .gerbeeOpenSettings, object: tab)
+
+        if let existing = window {
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+
+        let root = SettingsView(onClose: { [weak self] in
+            self?.close()
+        })
+        .environmentObject(AppEnvironment.shared)
+        .environmentObject(UpdateChecker.shared)
+
+        let hc = NSHostingController(rootView: root)
+        hc.sizingOptions = [.minSize]
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 660, height: 560),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "设置"
+        win.isReleasedWhenClosed = false
+        win.minSize = NSSize(width: 580, height: 480)
+        win.contentViewController = hc
+        win.setContentSize(NSSize(width: 660, height: 560))
+        win.delegate = self
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window = win
+    }
+
+    func close() {
+        window?.close()
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject var env: AppEnvironment
     @EnvironmentObject var updater: UpdateChecker
     @Environment(\.dismiss) private var dismiss
+    var onClose: (() -> Void)? = nil
 
     private enum Tab: Hashable { case general, appearance, shortcuts, ai, finder, update }
     @State private var selectedTab: Tab = .general
 
     var body: some View {
-        TabView(selection: $selectedTab) {
-            generalTab.tabItem { Label("通用", systemImage: "gearshape") }.tag(Tab.general)
-            appearanceTab.tabItem { Label("外观", systemImage: "circle.lefthalf.filled") }.tag(Tab.appearance)
-            shortcutsTab.tabItem { Label("快捷键", systemImage: "keyboard") }.tag(Tab.shortcuts)
-            aiTab.tabItem { Label("AI 助手", systemImage: "sparkles") }.tag(Tab.ai)
-            finderTab.tabItem { Label("访达扩展", systemImage: "contextualmenu.and.cursorarrow") }.tag(Tab.finder)
-            updateTab.tabItem { Label("更新", systemImage: "arrow.triangle.2.circlepath") }.tag(Tab.update)
+        VStack(spacing: 0) {
+            TabView(selection: $selectedTab) {
+                generalTab.tabItem { Label("通用", systemImage: "gearshape") }.tag(Tab.general)
+                appearanceTab.tabItem { Label("外观", systemImage: "circle.lefthalf.filled") }.tag(Tab.appearance)
+                shortcutsTab.tabItem { Label("快捷键", systemImage: "keyboard") }.tag(Tab.shortcuts)
+                aiTab.tabItem { Label("AI 助手", systemImage: "sparkles") }.tag(Tab.ai)
+                finderTab.tabItem { Label("访达扩展", systemImage: "contextualmenu.and.cursorarrow") }.tag(Tab.finder)
+                updateTab.tabItem { Label("更新", systemImage: "arrow.triangle.2.circlepath") }.tag(Tab.update)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+
+            Divider()
+            HStack {
+                Spacer()
+                Button("完成") {
+                    if let onClose { onClose() } else { dismiss() }
+                }
+                .keyboardShortcut(.cancelAction)
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 10)
         }
-        .padding(18)
+        .frame(minWidth: 580, minHeight: 480)
         .onAppear {
             applyRequestedTabIfNeeded()
         }
@@ -766,9 +830,34 @@ struct SettingsView: View {
                 .font(.caption).foregroundStyle(.secondary)
             if env.appearance == .liquidGlass {
                 if AppAppearance.isLiquidGlassSupported() {
-                    Label("已启用 Apple 原生液体玻璃效果：工具栏、侧边栏、标签栏与浮动控件采用玻璃材质，深浅色随系统自动适配。", systemImage: "drop.fill")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("玻璃不透明度")
+                                .font(.callout.weight(.medium))
+                            Spacer()
+                            Text("\(Int(round(env.liquidGlassOpacity * 100)))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Button("默认") {
+                                env.liquidGlassOpacity = AppAppearance.defaultLiquidGlassOpacity
+                            }
+                            .controlSize(.mini)
+                        }
+                        HStack(spacing: 10) {
+                            Text("极透")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Slider(value: $env.liquidGlassOpacity, in: 0.05...0.90)
+                            Text("磨砂")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Label("已启用 Apple 原生液体玻璃（清透折射 + 镜面高光反射）：向左拉更透明清澈，向右拉更偏向磨砂。可把本窗口移到一侧实时查看主窗口效果。", systemImage: "drop.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(10)
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
                 } else {
                     let reduceOn = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
                     Label(

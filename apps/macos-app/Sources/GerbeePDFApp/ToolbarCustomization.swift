@@ -145,12 +145,12 @@ public enum ToolbarCatalog {
         .appBatchWorkflow: "gearshape.2",
     ]
 
-    /// 默认工具栏布局（沿用原主工具栏的核心动作 + 文本编辑、批注、压缩、更多与全文搜索框）。
+    /// 默认工具栏布局（精简留白，让两侧弹性间距在标准窗口宽度下清晰推开左/中/右三组工具）。
     public static var defaultLayout: [ToolbarSlotItem] {
         [
             .command(.fileOpen), .command(.fileSave), .command(.editUndo), .command(.editRedo),
             .flexibleSpace,
-            .command(.editTextToggle), .command(.moreAnnotation), .command(.moreOcr), .command(.fileCompress), .command(.filePrint),
+            .command(.editTextToggle), .command(.moreAnnotation), .command(.moreOcr), .command(.filePrint),
             .flexibleSpace,
             .command(.appMoreTools), .search,
         ]
@@ -502,12 +502,12 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
         return id.rawValue.hasPrefix(ToolbarItemMapping.commandPrefix)
     }
 
-    /// 原生定制面板「可用工具」网格的候选列表：包含侧栏开关、所有命令、搜索框、固定间距与弹性间距。
+    /// 原生定制面板「可用工具」网格的候选列表：将可调弹性间距与固定间距置顶方便拖拽，随后为侧栏、搜索框与所有命令。
     func allowedToolbarItemIdentifiers() -> [NSToolbarItem.Identifier] {
         var ids: [NSToolbarItem.Identifier] = [
-            Self.sidebarToggleIdentifier,
             .flexibleSpace,
             .space,
+            Self.sidebarToggleIdentifier,
             Self.searchItemIdentifier,
         ]
         if UpdateChecker.shared.availableUpdate != nil {
@@ -706,7 +706,7 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
         item.paletteLabel = "搜索文档"
         item.toolTip = "搜索文档内容"
         item.visibilityPriority = .low
-        item.preferredWidthForSearchField = 200
+        item.preferredWidthForSearchField = 165
         item.resignsFirstResponderWithCancel = true
 
         let field = item.searchField

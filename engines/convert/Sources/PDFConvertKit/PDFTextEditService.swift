@@ -693,6 +693,8 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
     /// 字距（CoreText kern，单位 pt）。
     public var characterSpacing: CGFloat
     public var originalCharacterSpacing: CGFloat
+    /// 扫描行相对水平方向的轻微倾斜角（弧度，逆时针为正，用于贴合原扫描稿倾斜角度）。
+    public var skewAngleRadians: CGFloat
     /// 背景复杂度估计（印章/彩底，0~1）。
     public let estimatedBackgroundComplexity: Float
     /// 局部背景修复补丁矩形（显示坐标系）。
@@ -726,7 +728,8 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
                 backgroundColorRGBA: [CGFloat]?, isNewBlock: Bool, isDeleted: Bool = false,
                 isScannedBlock: Bool = false, ocrConfidence: Float? = nil,
                 originalBaselineDisplayY: CGFloat = 0, characterSpacing: CGFloat = 0,
-                originalCharacterSpacing: CGFloat = 0, estimatedBackgroundComplexity: Float = 0,
+                originalCharacterSpacing: CGFloat = 0, skewAngleRadians: CGFloat = 0,
+                estimatedBackgroundComplexity: Float = 0,
                 erasePatchRectDisplay: CGRect? = nil, originalInkLeftDisplayX: CGFloat? = nil) {
         self.id = id
         self.pageIndex = pageIndex
@@ -751,6 +754,7 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
         self.originalInkLeftDisplayX = originalInkLeftDisplayX
         self.characterSpacing = characterSpacing
         self.originalCharacterSpacing = originalCharacterSpacing
+        self.skewAngleRadians = skewAngleRadians
         self.estimatedBackgroundComplexity = estimatedBackgroundComplexity
         self.erasePatchRectDisplay = erasePatchRectDisplay
     }

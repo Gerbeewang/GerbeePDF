@@ -17,9 +17,20 @@ import PDFExtrasKit
 final class AppEnvironment: ObservableObject {
     static let shared = AppEnvironment()
 
-    // 外观与页面显示模式（#14）
+    // 外观与页面显示模式（#14 / #35）
     @Published var appearance: AppAppearance = AppAppearance.load() {
         didSet { appearance.save(); appearance.apply() }
+    }
+    @Published var liquidGlassOpacity: Double = AppAppearance.loadLiquidGlassOpacity() {
+        didSet {
+            let clamped = AppAppearance.clampLiquidGlassOpacity(liquidGlassOpacity)
+            if abs(clamped - liquidGlassOpacity) > 0.0001 {
+                liquidGlassOpacity = clamped
+                return
+            }
+            AppAppearance.saveLiquidGlassOpacity(clamped)
+            NotificationCenter.default.post(name: .gerbeeAppearanceChanged, object: appearance)
+        }
     }
     @Published var pdfDisplayMode: GerbeePDFDisplayMode = GerbeePDFDisplayMode.load() {
         didSet {
@@ -523,6 +534,7 @@ final class WorkspaceCoordinator: ObservableObject {
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.title = model.activeTab?.title ?? "GerbeePDF"
+        window.titleVisibility = .hidden
         window.tabbingMode = .disallowed
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 640, height: 520)

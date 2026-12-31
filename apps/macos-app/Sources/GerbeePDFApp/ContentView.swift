@@ -158,6 +158,7 @@ final class MainWindowController {
             defer: false
         )
         win.title = "GerbeePDF"
+        win.titleVisibility = .hidden
         win.tabbingMode = .disallowed
         win.isReleasedWhenClosed = false
         win.minSize = NSSize(width: 640, height: 520)
@@ -822,35 +823,14 @@ struct DocumentHeaderBar: View {
             )) {
                 Label("阅读", systemImage: "doc.text").tag(false)
                 Label("组织", systemImage: "square.grid.2x2").tag(true)
-            }.pickerStyle(.segmented).frame(width: 160).fixedSize().layoutPriority(1)
-            GerbeeGlassContainer(spacing: 6) {
-                HStack(spacing: 6) {
-                    Button {
-                        ShortcutCenter.shared.perform(.editTextToggle)
-                    } label: {
-                        Label("编辑文字", systemImage: "character.textbox")
-                            .fixedSize()
-                    }
-                    .gerbeeAdaptiveGlassButton(prominent: state.isTextEditMode)
-                    .tint(state.isTextEditMode ? .accentColor : nil)
-                    .help("编辑 PDF 已有文字并智能匹配字体" + ShortcutCenter.shared.keyHint(for: .editTextToggle))
-                    Button {
-                        ShortcutCenter.shared.perform(.richMediaToggle)
-                    } label: {
-                        Label("富媒体", systemImage: "film.stack")
-                            .fixedSize()
-                    }
-                    .gerbeeAdaptiveGlassButton(prominent: state.isRichMediaMode)
-                    .tint(state.isRichMediaMode ? .accentColor : nil)
-                    .help("进入富媒体编辑通道：添加 3D、按钮、声音、视频并管理对象" + ShortcutCenter.shared.keyHint(for: .richMediaToggle))
-                    Button { ShortcutCenter.shared.perform(.moreAnnotation) } label: { Label("批注", systemImage: "highlighter") }
-                        .gerbeeAdaptiveGlassButton()
-                    Button { ShortcutCenter.shared.perform(.appMoreTools) } label: { Label("更多", systemImage: "ellipsis.circle") }
-                        .gerbeeAdaptiveGlassButton()
-                }
             }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 128)
+            .fixedSize()
+            .layoutPriority(1)
         }
-        .padding(.horizontal, 14).padding(.vertical, 8)
+        .padding(.horizontal, 14).padding(.vertical, 7)
         .gerbeeLiquidGlassBarBackground()
     }
 

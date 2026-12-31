@@ -635,11 +635,13 @@ struct PDFTextEditorWorkspaceView: View {
             } else if block.isModified {
                 Text(block.editedText)
                     .font(Font(scaledNSFont))
+                    .kerning(block.isScannedBlock ? block.characterSpacing * z : 0)
                     .foregroundStyle(Color(nsColor: fgNSColor))
                     .lineSpacing(1)
                     .frame(width: block.isScannedBlock ? boxW + 30 : boxW + 6, alignment: .topLeading)
                     .fixedSize(horizontal: false, vertical: true)
                     .background(block.backgroundColorRGBA == nil || block.isScannedBlock ? Color.clear : bgColor)
+                    .rotationEffect(.radians(block.isScannedBlock ? Double(-block.skewAngleRadians) : 0), anchor: .bottomLeading)
                     .overlay(
                         RoundedRectangle(cornerRadius: 2)
                             .stroke(Color.green.opacity(0.75), style: StrokeStyle(lineWidth: 1, dash: [4, 2]))

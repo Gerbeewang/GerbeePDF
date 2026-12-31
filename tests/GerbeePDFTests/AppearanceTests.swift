@@ -167,7 +167,8 @@ extension AppearanceTests {
         env.appearance = .liquidGlass
         LiquidGlassWindowCoordinator.shared.register(win)
         if LiquidGlassEnvironmentState.shared.isActive(for: .liquidGlass) {
-            XCTAssertTrue(win.styleMask.contains(.fullSizeContentView))
+            XCTAssertFalse(win.styleMask.contains(.fullSizeContentView), "不得强插 fullSizeContentView 侵占顶部 NSToolbar 拖拽吸附热区")
+            XCTAssertEqual(win.titleVisibility, .hidden)
             XCTAssertTrue(win.titlebarAppearsTransparent)
             XCTAssertEqual(win.titlebarSeparatorStyle, .none)
             XCTAssertFalse(win.isOpaque)
@@ -178,5 +179,18 @@ extension AppearanceTests {
         XCTAssertFalse(win.styleMask.contains(.fullSizeContentView))
         XCTAssertFalse(win.titlebarAppearsTransparent)
         XCTAssertTrue(win.isOpaque)
+
+        // 透明度滑块夹紧与持久化往返
+        let oldOpacity = UserDefaults.standard.object(forKey: AppAppearance.liquidGlassOpacityDefaultsKey)
+        defer {
+            if let oldOpacity { UserDefaults.standard.set(oldOpacity, forKey: AppAppearance.liquidGlassOpacityDefaultsKey) }
+            else { UserDefaults.standard.removeObject(forKey: AppAppearance.liquidGlassOpacityDefaultsKey) }
+        }
+        AppAppearance.saveLiquidGlassOpacity(0.01)
+        XCTAssertEqual(AppAppearance.loadLiquidGlassOpacity(), 0.05, accuracy: 0.001)
+        AppAppearance.saveLiquidGlassOpacity(0.42)
+        XCTAssertEqual(AppAppearance.loadLiquidGlassOpacity(), 0.42, accuracy: 0.001)
+        AppAppearance.saveLiquidGlassOpacity(1.5)
+        XCTAssertEqual(AppAppearance.loadLiquidGlassOpacity(), 0.90, accuracy: 0.001)
     }
 }

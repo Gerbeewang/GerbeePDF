@@ -259,6 +259,8 @@ final class ScannedTextEditTests: XCTestCase {
         for i in edited.indices {
             if edited[i].originalText == "INVOICE" {
                 edited[i].editedText = "PROFORMA INVOICE"
+            } else if edited[i].originalText.contains("TOP AND BEST") {
+                edited[i].editedText = "TOP AND BEST TRAVEL SERVICE CO.,LT"
             } else if edited[i].originalText.contains("USD838") {
                 edited[i].editedText = edited[i].originalText.replacingOccurrences(of: "USD838", with: "USD950")
             } else if edited[i].originalText == "USD 838.-" {
@@ -284,8 +286,17 @@ final class ScannedTextEditTests: XCTestCase {
         let stampDiff = diffRatio(imgA: origImg, imgB: outImg, xRangePt: 800..<1100, yFromTopPt: 1470..<1690, pageW: 1234.45, pageH: 1778.55)
         XCTAssertLessThan(stampDiff, 0.01, "未编辑印章区域应保持原样，差异率 \(stampDiff)")
 
-        // 保存一张测试输出副本供外部烟测目检
+        // 保存测试输出副本与顶部对比图供目检
+        try? FileManager.default.createDirectory(atPath: "/tmp/gerbee_smoke", withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(atPath: "/tmp/gerbee_smoke/real_invoice_engine_test.pdf")
         try? FileManager.default.copyItem(at: out, to: URL(fileURLWithPath: "/tmp/gerbee_smoke/real_invoice_engine_test.pdf"))
+        if let crop = outImg.cropping(to: CGRect(x: 0, y: 0, width: outImg.width, height: min(outImg.height, 700))),
+           let png = Rasterizer.encode(crop, format: .png) {
+            try? png.write(to: URL(fileURLWithPath: "/tmp/gerbee_smoke/real_invoice_top_check.png"))
+        }
+        if let topBlock = blocks.first(where: { $0.originalText.contains("TOP AND BEST") }) {
+            print("[SCAN_DIAG] TOP AND BEST => font=\(topBlock.selectedFontName) size=\(String(format: "%.2f", topBlock.fontSize)) kern=\(String(format: "%.2f", topBlock.characterSpacing)) skewDeg=\(String(format: "%.2f", topBlock.skewAngleRadians * 180 / .pi)) color=\(topBlock.colorRGBA.map { String(format: "%.2f", $0) }) rect=\(topBlock.originalBoundsDisplay)")
+        }
     }
 
     private func diffRatio(imgA: CGImage, imgB: CGImage, xRangePt: Range<CGFloat>, yFromTopPt: Range<CGFloat>, pageW: CGFloat, pageH: CGFloat) -> Double {

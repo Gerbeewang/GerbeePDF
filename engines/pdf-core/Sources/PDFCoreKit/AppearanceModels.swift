@@ -37,6 +37,24 @@ public enum AppAppearance: String, CaseIterable {
     }
 
     public static let defaultsKey = "GerbeePDFAppearance"
+    public static let liquidGlassOpacityDefaultsKey = "GerbeePDFLiquidGlassOpacity"
+    /// 液体玻璃默认不透明度（0.05 极透 ~ 0.90 磨砂，默认 0.22 呈现清透液态玻璃折射感）。
+    public static let defaultLiquidGlassOpacity: Double = 0.22
+
+    public static func clampLiquidGlassOpacity(_ value: Double) -> Double {
+        max(0.05, min(0.90, value))
+    }
+
+    public static func loadLiquidGlassOpacity() -> Double {
+        if UserDefaults.standard.object(forKey: liquidGlassOpacityDefaultsKey) != nil {
+            return clampLiquidGlassOpacity(UserDefaults.standard.double(forKey: liquidGlassOpacityDefaultsKey))
+        }
+        return defaultLiquidGlassOpacity
+    }
+
+    public static func saveLiquidGlassOpacity(_ value: Double) {
+        UserDefaults.standard.set(clampLiquidGlassOpacity(value), forKey: liquidGlassOpacityDefaultsKey)
+    }
 
     /// 系统是否满足原生 Liquid Glass 条件：macOS 26+ 且未开启「减少透明度」辅助功能。
     /// 低版本系统或「减少透明度」开启时安全回退为标准系统外观（自动跟随系统深浅色），不影响应用运行与文档内容。
