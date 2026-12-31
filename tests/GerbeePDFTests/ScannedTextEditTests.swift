@@ -256,15 +256,32 @@ final class ScannedTextEditTests: XCTestCase {
         }
 
         var edited = blocks
+        var editedTopCompany = false
         for i in edited.indices {
             if edited[i].originalText == "INVOICE" {
                 edited[i].editedText = "PROFORMA INVOICE"
-            } else if edited[i].originalText.contains("TOP AND BEST") {
+            } else if edited[i].originalText.contains("TOP AND BEST") && edited[i].originalBoundsDisplay.minY > 1200 {
                 edited[i].editedText = "TOP AND BEST TRAVEL SERVICE CO.,LT"
+            } else if edited[i].originalText.contains("SONG JIANG") && edited[i].originalBoundsDisplay.minY > 1200 {
+                edited[i].editedText = "5F-1,NO.158,SONG JIANG ROAD,TAIPEI,TAIWAN R.O"
+            } else if edited[i].originalText.contains("25626300") && edited[i].originalBoundsDisplay.minY > 1200 {
+                edited[i].editedText = "TEL : 886 2 25626300 FAX : 886 2 25626335"
+            } else if !editedTopCompany && edited[i].originalText.contains("Shanghai Texfuture") && edited[i].originalBoundsDisplay.minY > 1200 {
+                edited[i].editedText = "Shanghai Texfuture Exhibition Co.,Ltd"
+                editedTopCompany = true
             } else if edited[i].originalText.contains("USD838") {
                 edited[i].editedText = edited[i].originalText.replacingOccurrences(of: "USD838", with: "USD950")
             } else if edited[i].originalText == "USD 838.-" {
                 edited[i].editedText = "USD 950.-"
+            }
+        }
+
+        // 断言用户图 1 中的全部 4 行长文本字号估算均合理（绝不因行长×倾斜角塌缩为 6pt 蚂蚁字）
+        for keyword in ["TOP AND BEST", "SONG JIANG", "25626300", "Shanghai Texfuture"] {
+            if let b = blocks.first(where: { $0.originalText.contains(keyword) }) {
+                print("[SCAN_DIAG] \(keyword) => font=\(b.selectedFontName) size=\(String(format: "%.2f", b.fontSize)) kern=\(String(format: "%.2f", b.characterSpacing)) skewDeg=\(String(format: "%.2f", b.skewAngleRadians * 180 / .pi)) rectH=\(String(format: "%.1f", b.originalBoundsDisplay.height))")
+                XCTAssertGreaterThanOrEqual(b.fontSize, 18.0, "长行「\(keyword)」字号不得塌缩，实际 \(b.fontSize)")
+                XCTAssertLessThanOrEqual(b.fontSize, 40.0, "长行「\(keyword)」字号异常偏大，实际 \(b.fontSize)")
             }
         }
 
@@ -286,16 +303,13 @@ final class ScannedTextEditTests: XCTestCase {
         let stampDiff = diffRatio(imgA: origImg, imgB: outImg, xRangePt: 800..<1100, yFromTopPt: 1470..<1690, pageW: 1234.45, pageH: 1778.55)
         XCTAssertLessThan(stampDiff, 0.01, "未编辑印章区域应保持原样，差异率 \(stampDiff)")
 
-        // 保存测试输出副本与顶部对比图供目检
+        // 保存测试输出副本与顶部四行对比图供目检
         try? FileManager.default.createDirectory(atPath: "/tmp/gerbee_smoke", withIntermediateDirectories: true)
         try? FileManager.default.removeItem(atPath: "/tmp/gerbee_smoke/real_invoice_engine_test.pdf")
         try? FileManager.default.copyItem(at: out, to: URL(fileURLWithPath: "/tmp/gerbee_smoke/real_invoice_engine_test.pdf"))
-        if let crop = outImg.cropping(to: CGRect(x: 0, y: 0, width: outImg.width, height: min(outImg.height, 700))),
+        if let crop = outImg.cropping(to: CGRect(x: 0, y: 0, width: outImg.width, height: min(outImg.height, 920))),
            let png = Rasterizer.encode(crop, format: .png) {
             try? png.write(to: URL(fileURLWithPath: "/tmp/gerbee_smoke/real_invoice_top_check.png"))
-        }
-        if let topBlock = blocks.first(where: { $0.originalText.contains("TOP AND BEST") }) {
-            print("[SCAN_DIAG] TOP AND BEST => font=\(topBlock.selectedFontName) size=\(String(format: "%.2f", topBlock.fontSize)) kern=\(String(format: "%.2f", topBlock.characterSpacing)) skewDeg=\(String(format: "%.2f", topBlock.skewAngleRadians * 180 / .pi)) color=\(topBlock.colorRGBA.map { String(format: "%.2f", $0) }) rect=\(topBlock.originalBoundsDisplay)")
         }
     }
 

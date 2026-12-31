@@ -180,17 +180,33 @@ extension AppearanceTests {
         XCTAssertFalse(win.titlebarAppearsTransparent)
         XCTAssertTrue(win.isOpaque)
 
-        // 透明度滑块夹紧与持久化往返
+        // 透明度滑块 0% ~ 100% 全区间夹紧与持久化往返
         let oldOpacity = UserDefaults.standard.object(forKey: AppAppearance.liquidGlassOpacityDefaultsKey)
         defer {
             if let oldOpacity { UserDefaults.standard.set(oldOpacity, forKey: AppAppearance.liquidGlassOpacityDefaultsKey) }
             else { UserDefaults.standard.removeObject(forKey: AppAppearance.liquidGlassOpacityDefaultsKey) }
         }
-        AppAppearance.saveLiquidGlassOpacity(0.01)
-        XCTAssertEqual(AppAppearance.loadLiquidGlassOpacity(), 0.05, accuracy: 0.001)
+        AppAppearance.saveLiquidGlassOpacity(-0.2)
+        XCTAssertEqual(AppAppearance.loadLiquidGlassOpacity(), 0.0, accuracy: 0.001)
         AppAppearance.saveLiquidGlassOpacity(0.42)
         XCTAssertEqual(AppAppearance.loadLiquidGlassOpacity(), 0.42, accuracy: 0.001)
         AppAppearance.saveLiquidGlassOpacity(1.5)
-        XCTAssertEqual(AppAppearance.loadLiquidGlassOpacity(), 0.90, accuracy: 0.001)
+        XCTAssertEqual(AppAppearance.loadLiquidGlassOpacity(), 1.0, accuracy: 0.001)
+
+        // 验证 0% 全透明 vs 100% 不透明对窗口属性的实际控制
+        let oldEnvOp = env.liquidGlassOpacity
+        defer { env.liquidGlassOpacity = oldEnvOp }
+        env.appearance = .liquidGlass
+        if LiquidGlassEnvironmentState.shared.isActive(for: .liquidGlass) {
+            env.liquidGlassOpacity = 0.0
+            LiquidGlassWindowCoordinator.shared.apply(to: win)
+            XCTAssertFalse(win.isOpaque)
+            XCTAssertLessThanOrEqual(win.backgroundColor.alphaComponent, 0.05)
+
+            env.liquidGlassOpacity = 1.0
+            LiquidGlassWindowCoordinator.shared.apply(to: win)
+            XCTAssertTrue(win.isOpaque)
+            XCTAssertGreaterThanOrEqual(win.backgroundColor.alphaComponent, 0.99)
+        }
     }
 }

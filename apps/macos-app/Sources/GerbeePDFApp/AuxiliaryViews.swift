@@ -844,15 +844,15 @@ struct SettingsView: View {
                             .controlSize(.mini)
                         }
                         HStack(spacing: 10) {
-                            Text("极透")
+                            Text("全透明")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Slider(value: $env.liquidGlassOpacity, in: 0.05...0.90)
-                            Text("磨砂")
+                            Slider(value: $env.liquidGlassOpacity, in: 0.0...1.0)
+                            Text("不透明")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        Label("已启用 Apple 原生液体玻璃（清透折射 + 镜面高光反射）：向左拉更透明清澈，向右拉更偏向磨砂。可把本窗口移到一侧实时查看主窗口效果。", systemImage: "drop.fill")
+                        Label("已启用 Apple 原生液体玻璃（0% 全透明 ~ 100% 不透明连续可调，同步作用于顶栏、侧栏、标签栏与窗口主体）。可把本窗口移到一侧实时查看主窗口效果。", systemImage: "drop.fill")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

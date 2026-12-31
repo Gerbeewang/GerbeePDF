@@ -300,14 +300,27 @@ final class ToolbarNativeAppKitRegressionTests: XCTestCase {
         XCTAssertEqual(tb2.items.filter { $0.itemIdentifier == .flexibleSpace }.count, 3, "重启后首、中、尾 3 个弹性间距必须保持")
         XCTAssertEqual(tb2.items.filter { $0.itemIdentifier == .space }.count, 1)
 
-        // 4. 呼出 macOS 原生定制面板（runToolbarCustomizationPalette）不崩溃且成功运行
+        // 4. 呼出 macOS 原生定制面板：验证注入了「取消」按钮，且取消后 100% 恢复原布局不保存
+        let savedBeforeOpen = ToolbarLayoutStore.shared.load()
         ctrl.openCustomizationPanel()
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.25))
         XCTAssertTrue(tb.customizationPaletteIsRunning, "应弹出 macOS 原生 NSToolbar 定制面板")
-        // 清理关闭定制面板 sheet
-        if let sheet = win.attachedSheet {
-            win.endSheet(sheet)
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+
+        // 验证原生 sheet 底部栏已注入「取消」按钮
+        if let sheetContent = win.attachedSheet?.contentView {
+            func hasCancelBtn(_ v: NSView) -> Bool {
+                if let b = v as? NSButton, b.title == "取消" { return true }
+                return v.subviews.contains(where: hasCancelBtn)
+            }
+            XCTAssertTrue(hasCancelBtn(sheetContent), "原生定制面板底部应注入「取消」按钮")
         }
+
+        // 模拟用户在面板打开期间改动了工具栏，随后点击「取消」/ 按 Esc
+        tb.insertItem(withItemIdentifier: ToolbarItemMapping.identifier(for: .moreWatermark), at: 1)
+        ctrl.cancelCustomizationPalette()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+        XCTAssertFalse(tb.customizationPaletteIsRunning, "取消后应关闭定制面板")
+        XCTAssertEqual(ToolbarLayoutStore.shared.load(), savedBeforeOpen, "点击取消/Esc 后绝不能保存临时改动")
+        XCTAssertFalse(tb.items.contains(where: { $0.itemIdentifier == ToolbarItemMapping.identifier(for: .moreWatermark) }), "取消后工具栏应恢复为打开前快照")
     }
 }

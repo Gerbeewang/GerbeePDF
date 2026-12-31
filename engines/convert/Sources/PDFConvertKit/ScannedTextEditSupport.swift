@@ -588,7 +588,7 @@ enum ScannedTextEditSupport {
         var m = [Float](repeating: 0, count: pxW * pxH)
         for i in 0..<(pxW * pxH) where lums[i] < inkTh { m[i] = 1 }
 
-        // 去除横向规则线（连续长度 >= 38% 框宽）
+        // 1) 去除横向规则线（单行长段 >= 38% 框宽）
         var cleaned = m
         for y in 0..<pxH {
             var x = 0
@@ -603,47 +603,73 @@ enum ScannedTextEditSupport {
             }
         }
 
-        // 连通域去孤立噪点与贴边线条
+        // 2) 连通域分析：剔除噪点、竖表格线、微倾横表格线，以及碰触上下边缘的邻行文字碎片
+        struct GlyphComp {
+            let pixels: [Int]
+            let minX: Int, maxX: Int, minY: Int, maxY: Int
+            var w: Int { maxX - minX + 1 }
+            var h: Int { maxY - minY + 1 }
+            var centerX: Double { Double(minX + maxX) * 0.5 }
+            var centerY: Double { Double(minY + maxY) * 0.5 }
+        }
         var compId = [Int](repeating: 0, count: pxW * pxH)
-        var comps: [(pixels: [Int], touchesBorder: Bool)] = []
+        var rawComps: [GlyphComp] = []
         var nextId = 1
         for start in 0..<(pxW * pxH) where cleaned[start] > 0.5 && compId[start] == 0 {
             var stack = [start]
             compId[start] = nextId
             var pix: [Int] = []
-            var touch = false
+            var cMinX = pxW, cMaxX = -1, cMinY = pxH, cMaxY = -1
             while let cur = stack.popLast() {
                 pix.append(cur)
                 let cx = cur % pxW, cy = cur / pxW
-                _ = cx; _ = cy
-                let nbs = [(cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)]
-                for (nx, ny) in nbs where nx >= 0 && nx < pxW && ny >= 0 && ny < pxH {
-                    let ni = ny * pxW + nx
-                    if cleaned[ni] > 0.5 && compId[ni] == 0 {
-                        compId[ni] = nextId
-                        stack.append(ni)
+                if cx < cMinX { cMinX = cx }; if cx > cMaxX { cMaxX = cx }
+                if cy < cMinY { cMinY = cy }; if cy > cMaxY { cMaxY = cy }
+                // 8-连通可把微倾横表格线完整聚成单个连通域便于整体剔除
+                for dy in -1...1 {
+                    for dx in -1...1 where !(dx == 0 && dy == 0) {
+                        let nx = cx + dx, ny = cy + dy
+                        if nx >= 0 && nx < pxW && ny >= 0 && ny < pxH {
+                            let ni = ny * pxW + nx
+                            if cleaned[ni] > 0.5 && compId[ni] == 0 {
+                                compId[ni] = nextId
+                                stack.append(ni)
+                            }
+                        }
                     }
                 }
             }
-            comps.append((pix, touch))
+            rawComps.append(GlyphComp(pixels: pix, minX: cMinX, maxX: cMaxX, minY: cMinY, maxY: cMaxY))
             nextId += 1
         }
+
         var filtered = [Float](repeating: 0, count: pxW * pxH)
-        let maxArea = comps.map { $0.pixels.count }.max() ?? 10
-        // 过滤极小噪点；若某连通域跨越几乎整行高度（如竖表格线），予以剔除
-        for c in comps {
-            guard c.pixels.count >= max(3, maxArea / 150) else { continue }
-            var tY = pxH, bY = -1
-            for p in c.pixels {
-                let y = p / pxW
-                if y < tY { tY = y }
-                if y > bY { bY = y }
-            }
-            let isFullHeightBar = (bY - tY) >= Int(Double(pxH) * 0.88) && (tY <= 2 || bY >= pxH - 3)
+        var glyphComps: [GlyphComp] = []
+        let maxArea = rawComps.map { $0.pixels.count }.max() ?? 10
+        for c in rawComps {
+            guard c.pixels.count >= max(4, maxArea / 150) else { continue }
+            // 剔除贯穿全高的竖表格线
+            let isFullHeightBar = c.h >= Int(Double(pxH) * 0.88) && (c.minY <= 2 || c.maxY >= pxH - 3) && c.w <= max(18, pxH / 3)
             if isFullHeightBar { continue }
+            // 剔除微倾横表格线（水平跨度 >= max(55, pxW * 0.28) 且平均列厚 <= 14px）
+            if c.w >= max(55, Int(Double(pxW) * 0.28)) {
+                let avgColThickness = Double(c.pixels.count) / Double(max(1, c.w))
+                if avgColThickness <= 14.0 { continue }
+            }
+            // 剔除紧贴窗口最上边/最下边且中心偏离主文字带的邻行残片（例如下一行字母顶部探入 padYPx 边缘）
+            let touchesTop = c.minY <= 1
+            let touchesBottom = c.maxY >= pxH - 2
+            if (touchesTop && c.centerY < Double(pxH) * 0.16 && c.h < Int(Double(pxH) * 0.35))
+                || (touchesBottom && c.centerY > Double(pxH) * 0.84 && c.h < Int(Double(pxH) * 0.35)) {
+                continue
+            }
+            glyphComps.append(c)
             for p in c.pixels { filtered[p] = 1 }
         }
-        if !filtered.contains(1) { filtered = cleaned }
+        if glyphComps.isEmpty {
+            glyphComps = rawComps
+            filtered = cleaned
+        }
 
         var minX = pxW, minY = pxH, maxX = -1, maxY = -1
         for y in 0..<pxH {
@@ -652,7 +678,7 @@ enum ScannedTextEditSupport {
                 if y < minY { minY = y }; if y > maxY { maxY = y }
             }
         }
-        guard maxX >= minX else {
+        guard maxX >= minX, !glyphComps.isEmpty else {
             let fallbackSize = max(8, rectDisplay.height * 0.72)
             let bg = medianBackground(canvas: canvas, around: rectDisplay, pageSize: pageSize, scale: scale)
             let st = ScannedGlyphStyle(
@@ -665,120 +691,80 @@ enum ScannedTextEditSupport {
             return (st, bg, erasePatchRect(for: rectDisplay, pageSize: pageSize))
         }
 
-        // 行投影裁剪上下孤立噪点（注意 r0/r1 是相对于 minY 的偏移，绝对坐标必须加 minY！）
-        var rowCounts = [Int](repeating: 0, count: maxY - minY + 1)
-        for y in 0..<rowCounts.count { for x in minX...maxX where filtered[(minY + y) * pxW + x] > 0.5 { rowCounts[y] += 1 } }
-        let rowTh = max(2, Int(Double(rowCounts.max() ?? 1) * 0.08))
-        var r0 = 0, r1 = rowCounts.count - 1
-        while r0 < r1 && rowCounts[r0] < rowTh { r0 += 1 }
-        while r1 > r0 && rowCounts[r1] < rowTh { r1 -= 1 }
-        let absR0 = minY + r0
-        let absR1 = minY + r1
+        // 3) 基于真实字形连通域估计行倾斜角、基线与字身高度（绝不受表格线、邻行字或长行斜率拖累）
+        let compHeights = glyphComps.map(\.h).sorted()
+        let refGlyphH = compHeights[min(compHeights.count - 1, Int(Double(compHeights.count) * 0.75))]
+        // 挑出正常字高构件（过滤掉逗号、句号、短横线、冒号点等小标点）
+        let mainGlyphs = glyphComps.filter { $0.h >= max(5, Int(Double(refGlyphH) * 0.55)) }
+        let usableGlyphs = mainGlyphs.count >= 3 ? mainGlyphs : glyphComps
 
-        // 基线与字身高度：在绝对纵坐标区间 [absR0, absR1] 内，逐列采集每列墨迹底端（跳过顶部极细噪点），
-        // 同时收集 (x, bottomY) 样本用于估计扫描行的轻微倾斜角。
-        var colBottoms: [(x: Int, y: Int)] = []
-        var bottoms: [Int] = []
-        for x in minX...maxX {
-            var lastInkY = -1
-            for y in stride(from: absR1, through: absR0, by: -1) {
-                if filtered[y * pxW + x] > 0.5 {
-                    lastInkY = y
-                    break
-                }
-            }
-            if lastInkY >= absR0 {
-                bottoms.append(lastInkY)
-                colBottoms.append((x, lastInkY))
-            }
-        }
-        bottoms.sort()
-        let baselinePx = bottoms.isEmpty ? absR1 : bottoms[min(bottoms.count - 1, Int(Double(bottoms.count) * 0.78))]
-
-        // 估计行倾斜角（把有效列分成若干水平桶，对每桶基线 78% 分位做线性回归；限制在 ±4.5° 以内）
         var skewAngleRad: CGFloat = 0
-        var leftBaselinePx: CGFloat = CGFloat(baselinePx)
+        var slopePx: Double = 0
         let spanX = maxX - minX + 1
-        if spanX >= 80 && colBottoms.count >= 24 {
-            let bucketCount = min(10, max(4, spanX / 45))
-            var pts: [(x: Double, y: Double)] = []
-            for b in 0..<bucketCount {
-                let bx0 = minX + b * spanX / bucketCount
-                let bx1 = minX + (b + 1) * spanX / bucketCount
-                var ys = colBottoms.filter { $0.x >= bx0 && $0.x < bx1 }.map(\.y)
-                guard ys.count >= 4 else { continue }
-                ys.sort()
-                let by = Double(ys[min(ys.count - 1, Int(Double(ys.count) * 0.78))])
-                pts.append((Double(bx0 + bx1) * 0.5, by))
+        if spanX >= 80 && usableGlyphs.count >= 4 {
+            let pts = usableGlyphs.map { (x: $0.centerX, y: Double($0.maxY)) }
+            let n = Double(pts.count)
+            let meanX = pts.reduce(0.0) { $0 + $1.x } / n
+            let meanY = pts.reduce(0.0) { $0 + $1.y } / n
+            var num = 0.0, den = 0.0
+            for p in pts {
+                let dx = p.x - meanX
+                num += dx * (p.y - meanY)
+                den += dx * dx
             }
-            if pts.count >= 3 {
-                let n = Double(pts.count)
-                let meanX = pts.reduce(0.0) { $0 + $1.x } / n
-                let meanY = pts.reduce(0.0) { $0 + $1.y } / n
-                var num = 0.0, den = 0.0
-                for p in pts {
-                    let dx = p.x - meanX
-                    num += dx * (p.y - meanY)
-                    den += dx * dx
-                }
-                if den > 100 {
-                    // 像素坐标 y 向下增大，显示坐标系 y 向上增大，因此显示坐标系斜率 = -(dy_px / dx_px)
-                    let slopePx = num / den
-                    let angle = atan(-slopePx)
-                    let maxRad = 4.5 * Double.pi / 180.0
-                    let minRad = 0.12 * Double.pi / 180.0
-                    if abs(angle) <= maxRad && abs(angle) >= minRad {
-                        skewAngleRad = CGFloat(angle)
-                        let interceptAtLeft = meanY + slopePx * (Double(minX) - meanX)
-                        leftBaselinePx = CGFloat(interceptAtLeft)
-                    }
+            if den > 100 {
+                let candidateSlope = num / den
+                var residuals = pts.map { abs($0.y - (meanY + candidateSlope * ($0.x - meanX))) }
+                residuals.sort()
+                let medianRes = residuals[residuals.count / 2]
+                let angle = atan(-candidateSlope)
+                let maxRad = 3.5 * Double.pi / 180.0
+                let minRad = 0.12 * Double.pi / 180.0
+                if abs(angle) <= maxRad && abs(angle) >= minRad && medianRes <= max(6.0, Double(refGlyphH) * 0.18) {
+                    skewAngleRad = CGFloat(angle)
+                    slopePx = candidateSlope
                 }
             }
         }
 
-        // 字身带顶：从基线向上扫描行投影，连续 4 行墨迹数低于峰值 10% 处即为字身带上沿
-        var rowInk: [Int] = []
-        for y in absR0...baselinePx {
-            var c = 0
-            for x in minX...maxX where filtered[y * pxW + x] > 0.5 { c += 1 }
-            rowInk.append(c)
-        }
-        let peakRow = rowInk.max() ?? 1
-        let inkCut = max(2, Int(Double(peakRow) * 0.10))
-        var topOffset = 0
-        var gapRows = 0
-        for idx in stride(from: rowInk.count - 1, through: 0, by: -1) {
-            if rowInk[idx] < inkCut {
-                gapRows += 1
-                if gapRows >= 4 { break }
-            } else {
-                gapRows = 0
-                topOffset = (rowInk.count - 1) - idx
-            }
-        }
-        let effFirstRowY = max(absR0, baselinePx - max(2, topOffset))
-        // 若行存在倾斜，整行投影的 capPx 会因左右高低差被略微拉宽约 spanX * |tan(skew)|，予以扣减得到真实垂直字高
-        let skewHeightInflation = abs(Double(spanX) * tan(Double(skewAngleRad))) * 0.75
-        let rawCapPx = max(2, baselinePx - effFirstRowY + 1)
-        let capPx = max(4, Int((Double(rawCapPx) - skewHeightInflation).rounded()))
+        // 去倾斜后在每个主字形连通域上取精确底端（基线）与顶端（字身顶）：
+        // 基线取 60% 分位（跳过 g/p/y/q/逗号 等下伸部），字身顶取 20% 分位（捕捉大写字母与 ascender 高度）。
+        var corrGlyphBottoms = usableGlyphs.map { Double($0.maxY) - ($0.centerX - Double(minX)) * slopePx }
+        corrGlyphBottoms.sort()
+        let leftBaselinePx = CGFloat(corrGlyphBottoms[min(corrGlyphBottoms.count - 1, Int(Double(corrGlyphBottoms.count) * 0.60))])
+        let leftBaselineInt = Int(leftBaselinePx.rounded())
 
-        // 左右最左最右真实墨迹边界
+        var corrGlyphTops = usableGlyphs.map { Double($0.minY) - ($0.centerX - Double(minX)) * slopePx }
+        corrGlyphTops.sort()
+        let corrTopYFloat = corrGlyphTops[min(corrGlyphTops.count - 1, Int(Double(corrGlyphTops.count) * 0.18))]
+        let corrTopY = Int(corrTopYFloat.rounded())
+        let capPx = max(6, leftBaselineInt - corrTopY + 1)
+
+        // 去倾斜后的水平字身带掩膜（用于精确字体/字重模板匹配）
         let cMinX = minX, cMaxX = maxX
-        let tw = max(1, cMaxX - cMinX + 1), th = max(1, baselinePx - effFirstRowY + 1)
+        let tw = max(1, cMaxX - cMinX + 1), th = max(1, capPx)
         var sub = [Float](repeating: 0, count: tw * th)
         var inkCount = 0
-        for y in 0..<th {
-            for x in 0..<tw where filtered[(effFirstRowY + y) * pxW + cMinX + x] > 0.5 {
-                sub[y * tw + x] = 1
-                inkCount += 1
+        for c in glyphComps {
+            for p in c.pixels {
+                let x = p % pxW, y = p / pxW
+                let cy = y - Int((Double(x - minX) * slopePx).rounded())
+                let sy = cy - corrTopY
+                if sy >= 0 && sy < th && x >= cMinX && x <= cMaxX {
+                    sub[sy * tw + (x - cMinX)] = 1
+                    inkCount += 1
+                }
             }
         }
         let density = Double(inkCount) / Double(max(1, tw * capPx))
 
-        // 墨迹颜色：取墨迹像素中亮度 20% ~ 55% 分位区间均值（既避开孤立黑噪点，也避开边缘浅灰抗锯齿，准确还原原稿墨色深浅）
+        // 墨迹颜色：取字身带内亮度 20% ~ 55% 分位区间均值（避开极黑噪点与边缘抗锯齿浅灰，还原原稿真实炭灰/深黑墨色）
         var darkPix: [(Int, Int, Int, Int)] = []
-        for y in effFirstRowY...min(maxY, baselinePx) {
-            for x in cMinX...cMaxX where filtered[y * pxW + x] > 0.5 {
+        for c in glyphComps {
+            for p in c.pixels {
+                let x = p % pxW, y = p / pxW
+                let cy = y - Int((Double(x - minX) * slopePx).rounded())
+                guard cy >= corrTopY && cy <= leftBaselineInt else { continue }
                 let o = (pxY0 + y) * canvas.bytesPerRow + (pxX0 + x) * 4
                 let l = (Int(canvas.storage[o]) * 299 + Int(canvas.storage[o + 1]) * 587 + Int(canvas.storage[o + 2]) * 114) / 1000
                 darkPix.append((l, Int(canvas.storage[o]), Int(canvas.storage[o + 1]), Int(canvas.storage[o + 2])))
@@ -837,11 +823,15 @@ enum ScannedTextEditSupport {
             let isBold = NSFontManager.shared.traits(of: font).contains(.boldFontMask)
                 || font.fontName.lowercased().contains("semibold")
             guard let tpl = cachedTemplate(text: text, font: font) else { continue }
-            // 用字体真实 capHeight（100pt 下约 71pt）与实测 capPx 精确换算字号；
-            // 全大写扫描行的真实 fontSize = capHeight / 0.715，可略大于 OCR 框高（放宽封顶至 1.35× 避免把大写行字号砍小）。
+            // 用字体真实 capHeight（100pt 下约 71pt）与去倾斜实测 capPx 精确换算字号；
+            // 同时结合去倾斜后的有效行框高度做合理上下界保护，避免异常噪声导致字号塌缩或飞大。
             let capAt100 = max(20, font.capHeight)
             let fsH = CGFloat(capPx) / scale * (100.0 / capAt100)
-            let fs = max(5, min(min(180, fsH), rectDisplay.height * 1.35))
+            let skewSpanPt = abs(rectDisplay.width * tan(skewAngleRad))
+            let effBoxH = max(8, rectDisplay.height - skewSpanPt * 0.65)
+            let minReasonableFS = max(6, effBoxH * 0.48)
+            let maxReasonableFS = max(minReasonableFS + 2, effBoxH * 1.38)
+            let fs = max(minReasonableFS, min(min(180, fsH), maxReasonableFS))
 
             let tplScalePx = CGFloat(capPx) / CGFloat(max(1, tpl.h))
             let tplExpectedPxW = CGFloat(tpl.w) * tplScalePx
@@ -893,7 +883,7 @@ enum ScannedTextEditSupport {
     }
 
     static func erasePatchRect(for rect: CGRect, pageSize: CGSize) -> CGRect {
-        let padX: CGFloat = 3.5, padTop: CGFloat = 3.5, padBottom: CGFloat = 3.5
+        let padX: CGFloat = 2.5, padTop: CGFloat = 1.5, padBottom: CGFloat = 1.2
         let minX = max(0, rect.minX - padX)
         let maxX = min(pageSize.width, rect.maxX + padX)
         let minY = max(0, rect.minY - padBottom)
@@ -1229,7 +1219,7 @@ enum ScannedTextEditSupport {
         let line = CTLineCreateWithAttributedString(attr)
         let glyphBounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
         let movedDX = block.editedBoundsDisplay.minX - block.originalBoundsDisplay.minX
-        let baseInkLeft = block.originalInkLeftDisplayX ?? block.originalBoundsDisplay.minX
+        let baseInkLeft = max(block.originalBoundsDisplay.minX, block.originalInkLeftDisplayX ?? block.originalBoundsDisplay.minX)
         let targetInkLeftX = baseInkLeft + movedDX
 
         let movedDY = block.editedBoundsDisplay.minY - block.originalBoundsDisplay.minY
