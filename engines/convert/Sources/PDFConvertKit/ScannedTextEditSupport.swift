@@ -232,6 +232,15 @@ enum ScannedTextEditSupport {
             if line.confidence < 0.65 { lowConfCount += 1 }
             if style.backgroundComplexity > 0.35 { complexBgCount += 1 }
 
+            let charBoundsDisp: [CGRect] = line.charBoundsNormalized.map { cb in
+                CGRect(
+                    x: cb.minX * pageSize.width,
+                    y: cb.minY * pageSize.height,
+                    width: cb.width * pageSize.width,
+                    height: cb.height * pageSize.height
+                )
+            }
+
             blocks.append(EditableTextBlock(
                 pageIndex: pageIndex,
                 originalText: text,
@@ -256,7 +265,8 @@ enum ScannedTextEditSupport {
                 skewAngleRadians: style.skewAngleRadians,
                 estimatedBackgroundComplexity: style.backgroundComplexity,
                 erasePatchRectDisplay: patchDisplayRect,
-                originalInkLeftDisplayX: style.inkLeftDisplayX
+                originalInkLeftDisplayX: style.inkLeftDisplayX,
+                ocrCharBoundsDisplay: charBoundsDisp
             ))
         }
 
@@ -316,12 +326,14 @@ enum ScannedTextEditSupport {
         let text: String
         let confidence: Float
         let boundingBox: CGRect // 归一化，左下原点
+        let charBoundsNormalized: [CGRect]
     }
 
     struct OCRRawLine {
         let text: String
         let confidence: Float
         let boundingBox: CGRect
+        let charBoundsNormalized: [CGRect]
     }
 
     /// 评分：奖励清晰西文/数字与合理汉字，惩罚把西文逗号/句号误识成全角符号（如 ， ： ．）的候选。
@@ -382,17 +394,70 @@ enum ScannedTextEditSupport {
                 else if cand.score >= cur.score + 3 { winnerIsCand = true }
                 else { winnerIsCand = cand.line.text.count >= cur.line.text.count }
                 let winnerText = winnerIsCand ? cand.line.text : cur.line.text
+                let winnerCharBounds = winnerIsCand ? cand.line.charBoundsNormalized : cur.line.charBoundsNormalized
                 // 框采用「文字胜出候选」的原生行框（避免取并集把相邻行框/上方细线合并进来放大框高），
                 // 但仅当两个框宽度差异悬殊（短词被并入长句）且分数相当时保留覆盖更全的原生框。
                 let winnerBox = winnerIsCand ? cand.rect : cur.rect
                 let norm = CGRect(x: winnerBox.minX / pageSize.width, y: winnerBox.minY / pageSize.height,
                                   width: winnerBox.width / pageSize.width, height: winnerBox.height / pageSize.height)
-                chosen[idx] = Cand(line: OCRRawLine(text: winnerText, confidence: max(cur.line.confidence, cand.line.confidence), boundingBox: norm), rect: winnerBox, score: max(cur.score, cand.score))
+                chosen[idx] = Cand(line: OCRRawLine(text: winnerText, confidence: max(cur.line.confidence, cand.line.confidence), boundingBox: norm, charBoundsNormalized: winnerCharBounds), rect: winnerBox, score: max(cur.score, cand.score))
             } else {
                 chosen.append(cand)
             }
         }
-        return chosen.map { OCRLine(text: $0.line.text.trimmingCharacters(in: .whitespacesAndNewlines), confidence: $0.line.confidence, boundingBox: $0.line.boundingBox) }
+        return chosen.map { OCRLine(text: $0.line.text.trimmingCharacters(in: .whitespacesAndNewlines), confidence: $0.line.confidence, boundingBox: $0.line.boundingBox, charBoundsNormalized: $0.line.charBoundsNormalized) }
+    }
+
+    /// 从 Vision 识别候选中提取与 trimmed 字符串逐字符对应的归一化外接框（缺失字符如空格按相邻框线性插值补齐）。
+    private static func extractCharBoxesNormalized(candidate: VNRecognizedText, raw: String, trimmed: String, fallbackLineBox: CGRect) -> [CGRect] {
+        guard !trimmed.isEmpty else { return [] }
+        var startIdx = raw.startIndex
+        while startIdx < raw.endIndex && raw[startIdx].isWhitespace { startIdx = raw.index(after: startIdx) }
+        var endIdx = raw.endIndex
+        while endIdx > startIdx {
+            let prev = raw.index(before: endIdx)
+            if raw[prev].isWhitespace { endIdx = prev } else { break }
+        }
+        var rawBoxes: [CGRect?] = []
+        var cur = startIdx
+        while cur < endIdx {
+            let next = raw.index(after: cur)
+            if let rect = (try? candidate.boundingBox(for: cur..<next))?.boundingBox,
+               !rect.isNull, !rect.isEmpty, rect.width > 0, rect.height > 0 {
+                rawBoxes.append(rect)
+            } else {
+                rawBoxes.append(nil)
+            }
+            cur = next
+        }
+        let n = rawBoxes.count
+        guard n > 0 else { return [] }
+        var result = [CGRect](repeating: .zero, count: n)
+        let stepW = fallbackLineBox.width / CGFloat(n)
+        for i in 0..<n {
+            if let b = rawBoxes[i] {
+                result[i] = b
+            } else {
+                let leftIdx = (0..<i).reversed().first { rawBoxes[$0] != nil }
+                let rightIdx = ((i + 1)..<n).first { rawBoxes[$0] != nil }
+                if let li = leftIdx, let ri = rightIdx, let lb = rawBoxes[li], let rb = rawBoxes[ri] {
+                    let gap = max(0.0001, rb.minX - lb.maxX)
+                    let segW = gap / CGFloat(ri - li - 1)
+                    let x = lb.maxX + segW * CGFloat(i - li - 1)
+                    let minY = min(lb.minY, rb.minY)
+                    let maxY = max(lb.maxY, rb.maxY)
+                    result[i] = CGRect(x: x, y: minY, width: max(0.0005, segW), height: max(0.0005, maxY - minY))
+                } else {
+                    result[i] = CGRect(
+                        x: fallbackLineBox.minX + stepW * CGFloat(i),
+                        y: fallbackLineBox.minY,
+                        width: max(0.0005, stepW),
+                        height: fallbackLineBox.height
+                    )
+                }
+            }
+        }
+        return result
     }
 
     static func runSingleOCR(cg: CGImage, languages: [String]) -> [OCRRawLine] {
@@ -404,7 +469,11 @@ enum ScannedTextEditSupport {
         try? handler.perform([req])
         return (req.results ?? []).compactMap { obs in
             guard let cand = obs.topCandidates(1).first else { return nil }
-            return OCRRawLine(text: cand.string, confidence: cand.confidence, boundingBox: obs.boundingBox)
+            let raw = cand.string
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let charBoxes = extractCharBoxesNormalized(candidate: cand, raw: raw, trimmed: trimmed, fallbackLineBox: obs.boundingBox)
+            return OCRRawLine(text: trimmed, confidence: cand.confidence, boundingBox: obs.boundingBox, charBoundsNormalized: charBoxes)
         }
     }
 
@@ -420,7 +489,7 @@ enum ScannedTextEditSupport {
 
         let enLines = enLangs.isEmpty ? [] : runSingleOCR(cg: cg, languages: enLangs)
         let zhLines = zhLangs.isEmpty ? enLines : runSingleOCR(cg: cg, languages: zhLangs)
-        if zhLangs.isEmpty { return enLines.map { OCRLine(text: $0.text, confidence: $0.confidence, boundingBox: $0.boundingBox) } }
+        if zhLangs.isEmpty { return enLines.map { OCRLine(text: $0.text, confidence: $0.confidence, boundingBox: $0.boundingBox, charBoundsNormalized: $0.charBoundsNormalized) } }
 
         return mergeDualOCR(enLines: enLines, zhLines: zhLines, pageSize: page.gerbeeDisplaySize)
     }
@@ -1190,10 +1259,116 @@ enum ScannedTextEditSupport {
         }
     }
 
+    // MARK: - 纯删字编辑定位（保留未删原字，仅擦除被删字符区域）
+
+    /// 判断 edited 是否为 original 仅通过删除部分字符得到的非空严格子序列，若是则返回被删除字符的连续下标区间列表。
+    static func pureDeletionRanges(original: String, edited: String) -> [Range<Int>]? {
+        let orig = Array(original)
+        let edit = Array(edited)
+        guard !edit.isEmpty, edit.count < orig.count else { return nil }
+
+        var p = 0
+        while p < edit.count && orig[p] == edit[p] { p += 1 }
+        var s = 0
+        while s < edit.count - p && orig[orig.count - 1 - s] == edit[edit.count - 1 - s] { s += 1 }
+        if p + s == edit.count {
+            let delStart = p
+            let delEnd = orig.count - s
+            return delStart < delEnd ? [delStart..<delEnd] : nil
+        }
+
+        let origMidEnd = orig.count - s
+        let editMidEnd = edit.count - s
+        var oi = p
+        var ei = p
+        var deleted: [Range<Int>] = []
+        var runStart: Int? = nil
+        while oi < origMidEnd {
+            if ei < editMidEnd && orig[oi] == edit[ei] {
+                if let rs = runStart { deleted.append(rs..<oi); runStart = nil }
+                ei += 1
+            } else {
+                if runStart == nil { runStart = oi }
+            }
+            oi += 1
+        }
+        if let rs = runStart { deleted.append(rs..<origMidEnd) }
+        guard ei == editMidEnd, !deleted.isEmpty else { return nil }
+        return deleted
+    }
+
+    /// 计算纯删字编辑中需要局部背景修复擦除的显示坐标矩形（相邻未删字符边界严格夹紧，绝不侵蚀未删原字）。
+    static func pureDeletionPatchRects(for block: EditableTextBlock, pageSize: CGSize) -> [CGRect] {
+        guard let ranges = pureDeletionRanges(original: block.originalText, edited: block.editedText) else { return [] }
+        let origChars = Array(block.originalText)
+        let n = origChars.count
+        guard n > 0 else { return [] }
+
+        let charRects: [CGRect]
+        if block.ocrCharBoundsDisplay.count == n {
+            charRects = block.ocrCharBoundsDisplay
+        } else {
+            let stepW = block.originalBoundsDisplay.width / CGFloat(n)
+            charRects = (0..<n).map { i in
+                CGRect(
+                    x: block.originalBoundsDisplay.minX + stepW * CGFloat(i),
+                    y: block.originalBoundsDisplay.minY,
+                    width: max(1, stepW),
+                    height: block.originalBoundsDisplay.height
+                )
+            }
+        }
+
+        var deletedSet = Set<Int>()
+        for r in ranges { for i in r { deletedSet.insert(i) } }
+
+        var rects: [CGRect] = []
+        for r in ranges {
+            let nonSpaceIndices = r.filter { !origChars[$0].isWhitespace }
+            guard let nr0 = nonSpaceIndices.first, let nr1 = nonSpaceIndices.last else { continue }
+
+            var unionRect = charRects[nr0]
+            for i in (nr0 + 1)...nr1 where !origChars[i].isWhitespace {
+                unionRect = unionRect.union(charRects[i])
+            }
+
+            let minX: CGFloat
+            if nr0 > 0 && !deletedSet.contains(nr0 - 1) && !origChars[nr0 - 1].isWhitespace {
+                let keptMaxX = charRects[nr0 - 1].maxX
+                if unionRect.minX > keptMaxX {
+                    minX = max(keptMaxX + 0.15, unionRect.minX - 0.6)
+                } else {
+                    minX = max(keptMaxX, (keptMaxX + unionRect.minX) * 0.5 + 0.1)
+                }
+            } else {
+                minX = max(0, unionRect.minX - 2.0)
+            }
+
+            let maxX: CGFloat
+            if nr1 + 1 < n && !deletedSet.contains(nr1 + 1) && !origChars[nr1 + 1].isWhitespace {
+                let keptMinX = charRects[nr1 + 1].minX
+                if unionRect.maxX < keptMinX {
+                    maxX = min(keptMinX - 0.15, unionRect.maxX + 0.6)
+                } else {
+                    maxX = min(keptMinX, (keptMinX + unionRect.maxX) * 0.5 - 0.1)
+                }
+            } else {
+                maxX = min(pageSize.width, unionRect.maxX + 2.5)
+            }
+
+            let minY = max(0, unionRect.minY - 1.5)
+            let maxY = min(pageSize.height, unionRect.maxY + 1.8)
+            guard maxX > minX + 0.5, maxY > minY + 0.5 else { continue }
+            rects.append(CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY))
+        }
+        return rects
+    }
+
     // MARK: - 扫描块矢量文字绘制（精确基线锚定 + 字距 + 无白块）
 
     /// 绘制扫描 OCR 块的修改后文字：锚定原基线与左墨迹边缘；用户移动块时按 editedBoundsDisplay 的位移平移；字号/字距/颜色随用户调整生效。
-    static func drawScannedBlockText(_ block: EditableTextBlock, context ctx: CGContext) {
+    /// 当 `invisible == true` 时（纯删字编辑），仅写入不可见可搜索文字层（kCGTextInvisible），视觉上完全保留未删原扫描字形。
+    static func drawScannedBlockText(_ block: EditableTextBlock, context ctx: CGContext, invisible: Bool = false) {
         let text = block.editedText
         guard !text.isEmpty else { return }
         let size = max(4, block.fontSize)
@@ -1229,6 +1404,9 @@ enum ScannedTextEditSupport {
         ctx.translateBy(x: targetInkLeftX, y: baselineY)
         if abs(block.skewAngleRadians) > 0.001 {
             ctx.rotate(by: block.skewAngleRadians)
+        }
+        if invisible {
+            ctx.setTextDrawingMode(.invisible)
         }
         ctx.textMatrix = .identity
         ctx.textPosition = CGPoint(x: -glyphBounds.minX, y: 0)

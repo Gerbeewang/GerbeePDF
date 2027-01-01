@@ -341,4 +341,70 @@ final class ScannedTextEditTests: XCTestCase {
         XCTAssertTrue(info.isScannedPage, "加密扫描页解锁后应识别为扫描页")
         XCTAssertFalse(blocks.isEmpty, "加密扫描页解锁后应成功提取 OCR 文本块")
     }
+
+    /// 任务 2：扫描件「纯删字编辑」保留未删原字（删末尾字母、删开头词、删中间词），仅局部擦除被删字符且写入不可见可搜索文字层。
+    func testPureDeletionPreservesUntouchedScannedGlyphs() throws {
+        let src = tmp.appendingPathComponent("pure-del-scan.pdf")
+        try makeScannedLikePDF(url: src)
+
+        let (blocks, _) = try PDFTextEditService.extractEditableBlocksWithScanInfo(url: src, pageIndex: 0)
+        guard let target = blocks.first(where: { $0.originalText.contains("1280") }) else {
+            return XCTFail("未识别到 USD 1280.50")
+        }
+        XCTAssertEqual(target.ocrCharBoundsDisplay.count, target.originalText.count, "应保留逐字符显示坐标框")
+
+        // 1) 删末尾字符：USD 1280.50 -> USD 1280.5
+        var suffixBlock = target
+        suffixBlock.editedText = String(target.originalText.dropLast())
+        XCTAssertTrue(suffixBlock.isPureDeletionEdit, "删末尾字符应识别为纯删字编辑")
+        let suffixRects = suffixBlock.pureDeletionPatchRects(pageSize: CGSize(width: 612, height: 792))
+        XCTAssertEqual(suffixRects.count, 1)
+        XCTAssertLessThan(suffixRects[0].width, target.originalBoundsDisplay.width * 0.4, "纯删字补丁宽度应仅覆盖被删字符而非整行")
+
+        // 2) 删开头词：USD 1280.50 -> 1280.50
+        var prefixBlock = target
+        prefixBlock.editedText = target.originalText.replacingOccurrences(of: "USD ", with: "")
+        XCTAssertTrue(prefixBlock.isPureDeletionEdit, "删开头词应识别为纯删字编辑")
+
+        // 3) 删中间段：AMOUNT DUE -> AMT DUE
+        if let amt = blocks.first(where: { $0.originalText.contains("AMOUNT") }) {
+            var midBlock = amt
+            midBlock.editedText = amt.originalText.replacingOccurrences(of: "OUN", with: "")
+            XCTAssertTrue(midBlock.isPureDeletionEdit, "删中间字符段应识别为纯删字编辑")
+        }
+
+        // 4) 改动字号或替换成新字 -> 退出纯删字模式，走整行重绘
+        var resized = suffixBlock
+        resized.fontSize += 2
+        XCTAssertFalse(resized.isPureDeletionEdit, "主动修改字号后应退出纯删字模式")
+        var replaced = target
+        replaced.editedText = "USD 9999.75"
+        XCTAssertFalse(replaced.isPureDeletionEdit, "替换成新字应退出纯删字模式")
+
+        // 5) 端到端写回：删末尾字符后，前半段未删原字像素差异应接近 0，且搜索命中删后文本
+        var editedBlocks = blocks
+        let idx = editedBlocks.firstIndex(where: { $0.id == target.id })!
+        editedBlocks[idx] = suffixBlock
+
+        let out = tmp.appendingPathComponent("pure-del-out.pdf")
+        try PDFTextEditService.applyEdits(url: src, editsByPage: [0: editedBlocks], removeUnderlyingText: false, outputURL: out)
+
+        let reopened = try PDFDocumentService.open(url: out)
+        let text = reopened.page(at: 0)?.string ?? ""
+        XCTAssertTrue(text.contains(suffixBlock.editedText), "纯删字后应写入不可见可搜索文字层，实际：\(text)")
+        XCTAssertFalse(text.contains(target.originalText), "旧完整字符串不应再被搜索到，实际：\(text)")
+
+        let origDoc = PDFDocument(url: src)!
+        guard let origImg = Rasterizer.render(page: origDoc.page(at: 0)!, dpi: 144),
+              let outImg = Rasterizer.render(page: reopened.page(at: 0)!, dpi: 144) else {
+            return XCTFail("渲染失败")
+        }
+        // 前半段 "USD 128" 区域（约占行宽前 60%）应与原扫描稿像素完全一致（diff ≈ 0）
+        let keptX0 = target.originalBoundsDisplay.minX
+        let keptX1 = target.originalBoundsDisplay.minX + target.originalBoundsDisplay.width * 0.60
+        let yTop0 = 792 - target.originalBoundsDisplay.maxY
+        let yTop1 = 792 - target.originalBoundsDisplay.minY
+        let keptDiff = diffRatio(imgA: origImg, imgB: outImg, xRangePt: keptX0..<keptX1, yFromTopPt: yTop0..<yTop1, pageW: 612, pageH: 792)
+        XCTAssertLessThan(keptDiff, 0.005, "纯删字未删部分原扫描像素必须保持原稿不变，实际差异率 \(keptDiff)")
+    }
 }

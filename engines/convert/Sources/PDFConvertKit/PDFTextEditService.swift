@@ -699,6 +699,8 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
     public let estimatedBackgroundComplexity: Float
     /// 局部背景修复补丁矩形（显示坐标系）。
     public var erasePatchRectDisplay: CGRect?
+    /// 扫描 OCR 逐字符显示坐标框（与 originalText 字符一一对应，用于纯删字时精确定位被删字符并保留未删原字）。
+    public let ocrCharBoundsDisplay: [CGRect]
 
     /// 是否需要提示用户复核（低置信度或复杂背景）。
     public var needsManualReview: Bool {
@@ -713,11 +715,34 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
             || abs(editedBoundsDisplay.minX - originalBoundsDisplay.minX) > 0.5
             || abs(editedBoundsDisplay.minY - originalBoundsDisplay.minY) > 0.5
             || abs(editedBoundsDisplay.width - originalBoundsDisplay.width) > 0.5
-            || selectedFontName != fontMatch.matchedFontName
+            || (selectedFontName != originalPDFFontName && selectedFontName != fontMatch.matchedFontName)
             || abs(fontSize - originalFontSize) > 0.2
             || abs(characterSpacing - originalCharacterSpacing) > 0.1
             || colorRGBA != originalColorRGBA
             || backgroundColorRGBA != originalBackgroundColorRGBA
+    }
+
+    /// 判断当前扫描块编辑是否为「纯删字编辑」：仅删除部分字符且未修改字体/字号/字距/颜色/位置，其余原扫描字形可 100% 保持原稿不变。
+    public var isPureDeletionEdit: Bool {
+        guard isScannedBlock, !isNewBlock, !isDeleted else { return false }
+        guard editedText != originalText, !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard abs(editedBoundsDisplay.minX - originalBoundsDisplay.minX) <= 0.5,
+              abs(editedBoundsDisplay.minY - originalBoundsDisplay.minY) <= 0.5,
+              abs(editedBoundsDisplay.width - originalBoundsDisplay.width) <= 0.5,
+              (selectedFontName == originalPDFFontName || selectedFontName == fontMatch.matchedFontName),
+              abs(fontSize - originalFontSize) <= 0.2,
+              abs(characterSpacing - originalCharacterSpacing) <= 0.1,
+              colorRGBA == originalColorRGBA,
+              backgroundColorRGBA == originalBackgroundColorRGBA else {
+            return false
+        }
+        return ScannedTextEditSupport.pureDeletionRanges(original: originalText, edited: editedText) != nil
+    }
+
+    /// 计算纯删字编辑中需要局部背景修复擦除的显示坐标矩形列表（未删除字符区域绝不触碰）。
+    public func pureDeletionPatchRects(pageSize: CGSize) -> [CGRect] {
+        guard isPureDeletionEdit else { return [] }
+        return ScannedTextEditSupport.pureDeletionPatchRects(for: self, pageSize: pageSize)
     }
 
     public init(id: UUID = UUID(), pageIndex: Int, originalText: String, editedText: String,
@@ -730,7 +755,8 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
                 originalBaselineDisplayY: CGFloat = 0, characterSpacing: CGFloat = 0,
                 originalCharacterSpacing: CGFloat = 0, skewAngleRadians: CGFloat = 0,
                 estimatedBackgroundComplexity: Float = 0,
-                erasePatchRectDisplay: CGRect? = nil, originalInkLeftDisplayX: CGFloat? = nil) {
+                erasePatchRectDisplay: CGRect? = nil, originalInkLeftDisplayX: CGFloat? = nil,
+                ocrCharBoundsDisplay: [CGRect] = []) {
         self.id = id
         self.pageIndex = pageIndex
         self.originalText = originalText
@@ -757,6 +783,7 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
         self.skewAngleRadians = skewAngleRadians
         self.estimatedBackgroundComplexity = estimatedBackgroundComplexity
         self.erasePatchRectDisplay = erasePatchRectDisplay
+        self.ocrCharBoundsDisplay = ocrCharBoundsDisplay
     }
 }
 
@@ -935,26 +962,32 @@ public enum PDFTextEditService {
             CGPDFPageRenderer.drawPage(cgPage, in: mediaBox, context: ctx)
         }
 
-        // 1. 扫描块背景修复补丁（无论 removeUnderlyingText 开关如何，被修改/删除的扫描块原字形都彻底擦除，避免残影与旧字重影）
+        // 1. 扫描块背景修复补丁（纯删字编辑仅擦除被删字符矩形并 100% 保留未删原字；其余修改/整行删除擦除整行）
         if !scannedModified.isEmpty {
             let patchDPI: CGFloat = 300
             let scale = patchDPI / 72.0
             if let canvas = ScannedTextEditSupport.renderCanvas(page: page, dpi: patchDPI) {
                 for block in scannedModified {
-                    let baseRect = block.erasePatchRectDisplay ?? ScannedTextEditSupport.erasePatchRect(for: block.originalBoundsDisplay, pageSize: dispSize)
-                    if let (patchImg, patchRect) = ScannedTextEditSupport.makeRepairedPatch(
-                        pageCanvas: canvas, patchDisplayRect: baseRect, pageDisplaySize: dispSize, scale: scale
-                    ) {
-                        ctx.saveGState()
-                        ctx.draw(patchImg, in: patchRect)
-                        ctx.restoreGState()
+                    let targetRects: [CGRect]
+                    if block.isPureDeletionEdit {
+                        targetRects = block.pureDeletionPatchRects(pageSize: dispSize)
                     } else {
-                        // 极端情况回退采样纸色（绝不使用刺眼的纯白默认色）
-                        let bg = block.backgroundColorRGBA ?? [0.95, 0.95, 0.95, 1]
-                        ctx.saveGState()
-                        ctx.setFillColor(red: bg[0], green: bg[1], blue: bg[2], alpha: bg.count >= 4 ? bg[3] : 1)
-                        ctx.fill(baseRect)
-                        ctx.restoreGState()
+                        targetRects = [block.erasePatchRectDisplay ?? ScannedTextEditSupport.erasePatchRect(for: block.originalBoundsDisplay, pageSize: dispSize)]
+                    }
+                    for baseRect in targetRects {
+                        if let (patchImg, patchRect) = ScannedTextEditSupport.makeRepairedPatch(
+                            pageCanvas: canvas, patchDisplayRect: baseRect, pageDisplaySize: dispSize, scale: scale
+                        ) {
+                            ctx.saveGState()
+                            ctx.draw(patchImg, in: patchRect)
+                            ctx.restoreGState()
+                        } else {
+                            let bg = block.backgroundColorRGBA ?? [0.95, 0.95, 0.95, 1]
+                            ctx.saveGState()
+                            ctx.setFillColor(red: bg[0], green: bg[1], blue: bg[2], alpha: bg.count >= 4 ? bg[3] : 1)
+                            ctx.fill(baseRect)
+                            ctx.restoreGState()
+                        }
                     }
                 }
             }
@@ -970,11 +1003,11 @@ public enum PDFTextEditService {
             ctx.restoreGState()
         }
 
-        // 3. 用 CoreText 写出修改后 / 新增的矢量文字
+        // 3. 用 CoreText 写出修改后 / 新增的矢量文字（纯删字扫描块仅写不可见可搜索文字层，保留未删原扫描字形）
         for block in blocks where block.isModified && !block.isDeleted {
-            guard !block.editedText.isEmpty else { continue }
+            guard !block.editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             if block.isScannedBlock {
-                ScannedTextEditSupport.drawScannedBlockText(block, context: ctx)
+                ScannedTextEditSupport.drawScannedBlockText(block, context: ctx, invisible: block.isPureDeletionEdit)
             } else {
                 drawVectorTextBlock(block, in: dispSize, context: ctx)
             }

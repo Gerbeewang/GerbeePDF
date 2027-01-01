@@ -375,29 +375,8 @@ struct PDFTextEditorWorkspaceView: View {
                         .help("切换斜体")
                     }
 
-                    // 字号控制
-                    HStack(spacing: 3) {
-                        Button {
-                            blockBinding.fontSize.wrappedValue = max(6, block.fontSize - 1)
-                        } label: { Image(systemName: "minus") }
-                        .buttonStyle(.borderless)
-
-                        Menu {
-                            ForEach([8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48, 64, 72], id: \.self) { sz in
-                                Button("\(sz) pt") { blockBinding.fontSize.wrappedValue = CGFloat(sz) }
-                            }
-                        } label: {
-                            Text("\(Int(round(block.fontSize))) pt")
-                                .font(.caption.monospacedDigit())
-                                .frame(minWidth: 40)
-                        }
-                        .menuStyle(.borderlessButton)
-
-                        Button {
-                            blockBinding.fontSize.wrappedValue = min(144, block.fontSize + 1)
-                        } label: { Image(systemName: "plus") }
-                        .buttonStyle(.borderless)
-                    }
+                    // 字号控制（支持手动键入整数/一位小数 6~144、加减微调与下拉预设）
+                    FontSizeInputControl(blockID: block.id, fontSize: blockBinding.fontSize)
 
                     Divider().frame(height: 16)
 
@@ -502,15 +481,25 @@ struct PDFTextEditorWorkspaceView: View {
                         }
 
                     ForEach(currentBlocks) { block in
-                        // 扫描块：无论修改、选中编辑还是删除，均用局部背景修复补丁覆盖原字（不盖死白块、删除后无旧字残影）
+                        // 扫描块：纯删字未选中态仅局部擦除被删字符并保留原扫描字；选中编辑/整行删除/非纯删修改时覆盖整行背景修复补丁
                         if block.isScannedBlock, !block.isNewBlock,
                            (block.isDeleted || block.isModified || selectedBlockID == block.id) {
                             let z = editorZoom
-                            let pr = block.erasePatchRectDisplay ?? block.originalBoundsDisplay.insetBy(dx: -2, dy: -2)
-                            ScannedPatchPreviewView(page: page, displayRect: pr, scale: z)
-                                .frame(width: max(4, pr.width * z), height: max(4, pr.height * z))
-                                .offset(x: max(0, pr.minX * z), y: max(0, (dispSize.height - pr.maxY) * z))
-                                .allowsHitTesting(false)
+                            if block.isPureDeletionEdit && selectedBlockID != block.id {
+                                let delRects = block.pureDeletionPatchRects(pageSize: dispSize)
+                                ForEach(Array(delRects.enumerated()), id: \.offset) { _, pr in
+                                    ScannedPatchPreviewView(page: page, displayRect: pr, scale: z)
+                                        .frame(width: max(4, pr.width * z), height: max(4, pr.height * z))
+                                        .offset(x: max(0, pr.minX * z), y: max(0, (dispSize.height - pr.maxY) * z))
+                                        .allowsHitTesting(false)
+                                }
+                            } else {
+                                let pr = block.erasePatchRectDisplay ?? block.originalBoundsDisplay.insetBy(dx: -2, dy: -2)
+                                ScannedPatchPreviewView(page: page, displayRect: pr, scale: z)
+                                    .frame(width: max(4, pr.width * z), height: max(4, pr.height * z))
+                                    .offset(x: max(0, pr.minX * z), y: max(0, (dispSize.height - pr.maxY) * z))
+                                    .allowsHitTesting(false)
+                            }
                         }
                         // 原生文字块：被选中、修改或删除时在原始位置覆盖精确采样背景色块
                         if !block.isScannedBlock, !block.isNewBlock,
@@ -633,21 +622,33 @@ struct PDFTextEditorWorkspaceView: View {
                         .help("向右拖动加宽文本框")
                 }
             } else if block.isModified {
-                Text(block.editedText)
-                    .font(Font(scaledNSFont))
-                    .kerning(block.isScannedBlock ? block.characterSpacing * z : 0)
-                    .foregroundStyle(Color(nsColor: fgNSColor))
-                    .lineSpacing(1)
-                    .frame(width: block.isScannedBlock ? boxW + 30 : boxW + 6, alignment: .topLeading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .background(block.backgroundColorRGBA == nil || block.isScannedBlock ? Color.clear : bgColor)
-                    .rotationEffect(.radians(block.isScannedBlock ? Double(-block.skewAngleRadians) : 0), anchor: .bottomLeading)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 2)
-                            .stroke(Color.green.opacity(0.75), style: StrokeStyle(lineWidth: 1, dash: [4, 2]))
-                    )
-                    .contentShape(Rectangle())
-                    .onTapGesture { selectedBlockID = block.id }
+                if block.isPureDeletionEdit {
+                    Rectangle()
+                        .fill(Color.clear)
+                        .frame(width: boxW, height: boxH)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 2)
+                                .stroke(Color.green.opacity(0.75), style: StrokeStyle(lineWidth: 1, dash: [4, 2]))
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture { selectedBlockID = block.id }
+                } else {
+                    Text(block.editedText)
+                        .font(Font(scaledNSFont))
+                        .kerning(block.isScannedBlock ? block.characterSpacing * z : 0)
+                        .foregroundStyle(Color(nsColor: fgNSColor))
+                        .lineSpacing(1)
+                        .frame(width: block.isScannedBlock ? boxW + 30 : boxW + 6, alignment: .topLeading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background(block.backgroundColorRGBA == nil || block.isScannedBlock ? Color.clear : bgColor)
+                        .rotationEffect(.radians(block.isScannedBlock ? Double(-block.skewAngleRadians) : 0), anchor: .bottomLeading)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 2)
+                                .stroke(Color.green.opacity(0.75), style: StrokeStyle(lineWidth: 1, dash: [4, 2]))
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture { selectedBlockID = block.id }
+                }
             } else {
                 Rectangle()
                     .fill(isHovered ? Color.accentColor.opacity(0.09) : Color.clear)
@@ -1016,6 +1017,115 @@ private struct InlineEditableNSTextView: NSViewRepresentable {
                 parent.text = tv.string
             }
             tv.invalidateIntrinsicContentSize()
+        }
+    }
+}
+
+// MARK: - 可手动输入字号数值的字号控件（支持整数/一位小数 6~144 + 预设菜单 + 加减微调）
+
+private struct FontSizeInputControl: View {
+    let blockID: UUID
+    @Binding var fontSize: CGFloat
+    @State private var inputText: String = ""
+    @FocusState private var isFocused: Bool
+
+    private static let presets = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48, 64, 72]
+
+    private static func format(_ value: CGFloat) -> String {
+        let rounded = (value * 10).rounded() / 10
+        if abs(rounded - rounded.rounded()) < 0.05 {
+            return "\(Int(rounded.rounded()))"
+        }
+        return String(format: "%.1f", rounded)
+    }
+
+    private func commitInput() {
+        let cleaned = inputText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "pt", with: "", options: .caseInsensitive)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsed = Double(cleaned), parsed.isFinite {
+            let clamped = min(144.0, max(6.0, (parsed * 10).rounded() / 10))
+            if abs(CGFloat(clamped) - fontSize) > 0.01 {
+                fontSize = CGFloat(clamped)
+            }
+            inputText = Self.format(CGFloat(clamped))
+        } else {
+            inputText = Self.format(fontSize)
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Button {
+                isFocused = false
+                fontSize = max(6, ((fontSize - 1) * 10).rounded() / 10)
+            } label: { Image(systemName: "minus") }
+            .buttonStyle(.borderless)
+            .help("减小字号")
+
+            HStack(spacing: 2) {
+                TextField("", text: $inputText)
+                    .textFieldStyle(.plain)
+                    .font(.caption.monospacedDigit())
+                    .multilineTextAlignment(.trailing)
+                    .frame(width: 34)
+                    .focused($isFocused)
+                    .onSubmit {
+                        commitInput()
+                        isFocused = false
+                    }
+                Text("pt")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Menu {
+                    ForEach(Self.presets, id: \.self) { sz in
+                        Button("\(sz) pt") {
+                            isFocused = false
+                            fontSize = CGFloat(sz)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12, height: 16)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .stroke(isFocused ? Color.accentColor : Color.primary.opacity(0.14), lineWidth: isFocused ? 1.2 : 0.75)
+            )
+            .help("直接输入字号数值（6~144，支持一位小数，回车生效）或点击下拉选择预设")
+
+            Button {
+                isFocused = false
+                fontSize = min(144, ((fontSize + 1) * 10).rounded() / 10)
+            } label: { Image(systemName: "plus") }
+            .buttonStyle(.borderless)
+            .help("增大字号")
+        }
+        .onAppear {
+            inputText = Self.format(fontSize)
+        }
+        .onChange(of: blockID) { _, _ in
+            isFocused = false
+            inputText = Self.format(fontSize)
+        }
+        .onChange(of: fontSize) { _, newVal in
+            if !isFocused {
+                inputText = Self.format(newVal)
+            }
+        }
+        .onChange(of: isFocused) { _, focused in
+            if !focused {
+                commitInput()
+            }
         }
     }
 }

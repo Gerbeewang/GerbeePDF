@@ -29,7 +29,9 @@ public sealed record ScannedPageEditInfo(
     public static readonly ScannedPageEditInfo None = new(false, false, 0, 0, 0, null);
 }
 
-internal sealed record OcrTextLine(string Text, double X, double Y, double Width, double Height, double QualityScore);
+internal sealed record OcrWordBox(string Text, double X, double Y, double Width, double Height);
+
+internal sealed record OcrTextLine(string Text, double X, double Y, double Width, double Height, double QualityScore, IReadOnlyList<OcrWordBox> Words);
 
 internal sealed record TemplateMask(int W, int H, float[] Pixels, double CapHeightAt100, double NaturalWidthAt100);
 
@@ -39,6 +41,7 @@ internal sealed class StyleEstimate
     public bool IsBold;
     public double FontSize = 16;
     public double Kern;
+    public double SkewAngleRadians;
     public double[] ColorRgba = [0.15, 0.15, 0.15, 1];
     /// <summary>基线到页面顶部的距离（显示坐标 pt，左上角原点）。</summary>
     public double BaselineYFromTop;
@@ -136,7 +139,13 @@ public static class ScannedTextEditSupport
                     double maxX = words.Max(w => w.BoundingRect.X + w.BoundingRect.Width);
                     double maxY = words.Max(w => w.BoundingRect.Y + w.BoundingRect.Height);
                     var cleanText = line.Text.Trim();
-                    list.Add(new OcrTextLine(cleanText, minX, minY, Math.Max(1, maxX - minX), Math.Max(1, maxY - minY), ScoreLineText(cleanText)));
+                    var wordBoxes = words.Select(w => new OcrWordBox(
+                        w.Text,
+                        w.BoundingRect.X,
+                        w.BoundingRect.Y,
+                        Math.Max(1, w.BoundingRect.Width),
+                        Math.Max(1, w.BoundingRect.Height))).ToList();
+                    list.Add(new OcrTextLine(cleanText, minX, minY, Math.Max(1, maxX - minX), Math.Max(1, maxY - minY), ScoreLineText(cleanText), wordBoxes));
                 }
                 return list;
             }
@@ -285,10 +294,10 @@ public static class ScannedTextEditSupport
             if (OverlapsNative(rect, nativeBlocks)) continue;
 
             var (st, bg, patchRect) = EstimateStyle(line.Text, rect, styleBmp, sScale, dim.HeightPt);
+            var charBounds = BuildCharBoundsDisplay(line, rect, scaleX, scaleY, styleBmp, sScale, dim.WidthPt, dim.HeightPt);
 
             // 用系统已安装字体匹配结果（优先使用模板匹配到的精确族名 + 粗体属性）
             var match = WindowsFontMatcher.Match(st.Family, new PdfFontDescriptorHint(st.Family, st.IsBold ? 262144 : null, null, st.IsBold ? 700 : 400), line.Text);
-            bool isBold = st.IsBold || match.IsBold && st.IsBold;
             var fam = st.Family;
             bool famInstalled = WindowsFontMatcher.AvailableSystemFontFamilies()
                 .Any(f => string.Equals(f.FamilyName, fam, StringComparison.OrdinalIgnoreCase));
@@ -329,8 +338,10 @@ public static class ScannedTextEditSupport
                 OriginalInkLeftX = st.InkLeftX,
                 CharacterSpacing = st.Kern,
                 OriginalCharacterSpacing = st.Kern,
+                SkewAngleRadians = st.SkewAngleRadians,
                 BackgroundComplexity = st.BackgroundComplexity,
-                ErasePatchRect = patchRect
+                ErasePatchRect = patchRect,
+                OcrCharBoundsDisplay = charBounds
             });
         }
 
@@ -374,6 +385,308 @@ public static class ScannedTextEditSupport
         return false;
     }
 
+    // MARK: 纯删除字符级定位与局部修复范围计算（任务 2：仅删字不改其余原字）
+
+    /// <summary>判断 edited 是否为 original 仅删除部分字符所得，返回被删字符的闭开下标区间列表。</summary>
+    public static List<(int Start, int End)>? ComputePureDeletionRanges(string original, string edited)
+    {
+        if (string.IsNullOrEmpty(original) || string.IsNullOrEmpty(edited)) return null;
+        if (edited.Length >= original.Length) return null;
+
+        // 优先匹配单段连续删除（删前缀、删后缀、删中间某一段），与用户在输入框连续退格/选中删除完全一致
+        int prefix = 0;
+        while (prefix < edited.Length && original[prefix] == edited[prefix]) prefix++;
+        int suffix = 0;
+        int maxSuffix = edited.Length - prefix;
+        while (suffix < maxSuffix && original[original.Length - 1 - suffix] == edited[edited.Length - 1 - suffix]) suffix++;
+        if (prefix + suffix == edited.Length)
+        {
+            int delStart = prefix;
+            int delEnd = original.Length - suffix;
+            if (delEnd > delStart) return [(delStart, delEnd)];
+        }
+
+        // 多段非连续删除回退：贪心子序列匹配
+        var deleted = new List<(int Start, int End)>();
+        int ei = 0;
+        int segStart = -1;
+        for (int oi = 0; oi < original.Length; oi++)
+        {
+            if (ei < edited.Length && original[oi] == edited[ei])
+            {
+                if (segStart >= 0)
+                {
+                    deleted.Add((segStart, oi));
+                    segStart = -1;
+                }
+                ei++;
+            }
+            else
+            {
+                if (segStart < 0) segStart = oi;
+            }
+        }
+        if (ei != edited.Length) return null;
+        if (segStart >= 0) deleted.Add((segStart, original.Length));
+        return deleted.Count > 0 ? deleted : null;
+    }
+
+    /// <summary>计算纯删除编辑需要局部背景修复的矩形列表（严格避让邻近未删字符像素）。</summary>
+    public static List<PdfRectPt> ComputePureDeletionPatchRects(EditableTextBlock block, double pageWidthPt, double pageHeightPt)
+    {
+        var ranges = ComputePureDeletionRanges(block.OriginalText, block.EditedText);
+        if (ranges is null || ranges.Count == 0) return [];
+
+        var charBoxes = block.OcrCharBoundsDisplay;
+        int n = block.OriginalText.Length;
+        if (charBoxes.Count != n)
+        {
+            // 若外部手动构造测试块未填字符框，按字符宽度权重均匀切分 OriginalBoundsDisplay
+            var fallback = new List<PdfRectPt>(n);
+            double totalW = 0;
+            var weights = new double[n];
+            for (int i = 0; i < n; i++)
+            {
+                char ch = block.OriginalText[i];
+                weights[i] = ch == ' ' ? 0.55 : (ch is 'i' or 'l' or 'I' or '.' or ',' or ':' or ';' ? 0.48 : (ch >= 0x4E00 ? 1.55 : 1.0));
+                totalW += weights[i];
+            }
+            double curX = block.OriginalBoundsDisplay.X;
+            double inv = block.OriginalBoundsDisplay.Width / Math.Max(0.1, totalW);
+            for (int i = 0; i < n; i++)
+            {
+                double cw = weights[i] * inv;
+                fallback.Add(new PdfRectPt(curX, block.OriginalBoundsDisplay.Y, Math.Max(0.5, cw), block.OriginalBoundsDisplay.Height));
+                curX += cw;
+            }
+            charBoxes = fallback;
+        }
+
+        var result = new List<PdfRectPt>();
+        foreach (var (start, end) in ranges)
+        {
+            double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
+            for (int i = start; i < end && i < charBoxes.Count; i++)
+            {
+                var b = charBoxes[i];
+                if (b.Width <= 0 || b.Height <= 0) continue;
+                minX = Math.Min(minX, b.X);
+                minY = Math.Min(minY, b.Y);
+                maxX = Math.Max(maxX, b.X + b.Width);
+                maxY = Math.Max(maxY, b.Y + b.Height);
+            }
+            if (maxX <= minX || maxY <= minY) continue;
+
+            double leftLimit = 0;
+            for (int li = start - 1; li >= 0; li--)
+            {
+                if (!char.IsWhiteSpace(block.OriginalText[li]))
+                {
+                    leftLimit = charBoxes[li].X + charBoxes[li].Width + 0.35;
+                    break;
+                }
+            }
+            double rightLimit = pageWidthPt;
+            for (int ri = end; ri < n; ri++)
+            {
+                if (!char.IsWhiteSpace(block.OriginalText[ri]))
+                {
+                    rightLimit = charBoxes[ri].X - 0.35;
+                    break;
+                }
+            }
+
+            double x0 = Math.Max(0, Math.Max(leftLimit, minX - 1.2));
+            double x1 = Math.Min(pageWidthPt, Math.Min(rightLimit, maxX + 1.2));
+            if (x1 <= x0 + 0.5)
+            {
+                x0 = Math.Clamp(minX, 0, Math.Max(0, pageWidthPt - 1));
+                x1 = Math.Clamp(maxX, x0 + 1, pageWidthPt);
+            }
+            double y0 = Math.Max(0, Math.Min(minY, block.OriginalBoundsDisplay.Y) - 2.5);
+            double y1 = Math.Min(pageHeightPt, Math.Max(maxY, block.OriginalBoundsDisplay.Y + block.OriginalBoundsDisplay.Height) + 2.5);
+            result.Add(new PdfRectPt(x0, y0, Math.Max(1.0, x1 - x0), Math.Max(1.0, y1 - y0)));
+        }
+        return result;
+    }
+
+    /// <summary>结合 WinRT OcrWord 词框与 300 DPI 列墨迹投影，生成与 line.Text 逐字符对齐的显示坐标框。</summary>
+    private static List<PdfRectPt> BuildCharBoundsDisplay(
+        OcrTextLine line, PdfRectPt lineRect, double scaleX, double scaleY,
+        RenderedBitmapData styleBmp, double sScale, double pageWidthPt, double pageHeightPt)
+    {
+        string text = line.Text;
+        int n = text.Length;
+        if (n == 0) return [];
+        var boxes = new PdfRectPt?[n];
+
+        int cursor = 0;
+        foreach (var word in line.Words)
+        {
+            if (string.IsNullOrEmpty(word.Text)) continue;
+            int idx = text.IndexOf(word.Text, cursor, StringComparison.Ordinal);
+            if (idx < 0) idx = text.IndexOf(word.Text.Trim(), cursor, StringComparison.Ordinal);
+            if (idx < 0) continue;
+
+            double wx = Math.Clamp(word.X * scaleX, 0, Math.Max(0, pageWidthPt - 1));
+            double wy = Math.Clamp(word.Y * scaleY, 0, Math.Max(0, pageHeightPt - 1));
+            double ww = Math.Clamp(word.Width * scaleX, 1, pageWidthPt - wx);
+            double wh = Math.Clamp(word.Height * scaleY, 1, pageHeightPt - wy);
+            var wordRect = new PdfRectPt(wx, wy, ww, wh);
+            var slices = SliceWordIntoCharBoxes(word.Text, wordRect, styleBmp, sScale);
+            for (int k = 0; k < slices.Count && idx + k < n; k++)
+            {
+                boxes[idx + k] = slices[k];
+            }
+            cursor = idx + word.Text.Length;
+        }
+
+        // 填补空格或未对齐字符框（按左右邻近字符插值）
+        var result = new List<PdfRectPt>(n);
+        double avgW = lineRect.Width / Math.Max(1, n);
+        for (int i = 0; i < n; i++)
+        {
+            if (boxes[i] is { } b) { result.Add(b); continue; }
+            double leftX = lineRect.X + i * avgW;
+            double rightX = Math.Min(lineRect.X + lineRect.Width, leftX + avgW);
+            for (int l = i - 1; l >= 0; l--) if (boxes[l] is { } lb) { leftX = lb.X + lb.Width; break; }
+            for (int r = i + 1; r < n; r++) if (boxes[r] is { } rb) { rightX = rb.X; break; }
+            if (rightX <= leftX) rightX = leftX + Math.Max(1.0, avgW * 0.5);
+            result.Add(new PdfRectPt(leftX, lineRect.Y, Math.Max(0.5, rightX - leftX), lineRect.Height));
+        }
+        return result;
+    }
+
+    private static List<PdfRectPt> SliceWordIntoCharBoxes(string wordText, PdfRectPt wordRect, RenderedBitmapData styleBmp, double sScale)
+    {
+        int m = wordText.Length;
+        if (m <= 1) return [wordRect];
+
+        var weights = new double[m];
+        double totalW = 0;
+        for (int i = 0; i < m; i++)
+        {
+            char ch = wordText[i];
+            weights[i] = ch is 'i' or 'l' or 'I' or '.' or ',' or ':' or ';' or '!' or '\'' ? 0.45
+                : (ch is 'W' or 'M' or 'w' or 'm' ? 1.35 : (ch >= 0x4E00 ? 1.45 : 1.0));
+            totalW += weights[i];
+        }
+
+        // 在 300 DPI 位图上计算单词区域内的列墨迹投影，微调切分边界到墨迹谷底，避免切在字形正中
+        int pxX0 = Math.Clamp((int)Math.Floor(wordRect.X * sScale), 0, Math.Max(0, styleBmp.Width - 1));
+        int pxY0 = Math.Clamp((int)Math.Floor(wordRect.Y * sScale), 0, Math.Max(0, styleBmp.Height - 1));
+        int pxW = Math.Clamp((int)Math.Ceiling(wordRect.Width * sScale), 1, styleBmp.Width - pxX0);
+        int pxH = Math.Clamp((int)Math.Ceiling(wordRect.Height * sScale), 1, styleBmp.Height - pxY0);
+        var colInk = new int[pxW];
+        var px = styleBmp.BgraPixels;
+        for (int x = 0; x < pxW; x++)
+        {
+            int cnt = 0;
+            for (int y = 0; y < pxH; y++)
+            {
+                int o = (pxY0 + y) * styleBmp.Stride + (pxX0 + x) * 4;
+                int lum = (px[o + 2] * 299 + px[o + 1] * 587 + px[o] * 114) / 1000;
+                if (lum < 185) cnt++;
+            }
+            colInk[x] = cnt;
+        }
+
+        var cuts = new double[m + 1];
+        cuts[0] = 0;
+        cuts[m] = pxW;
+        double acc = 0;
+        for (int i = 1; i < m; i++)
+        {
+            acc += weights[i - 1];
+            int expected = (int)Math.Round(pxW * (acc / totalW));
+            int searchRad = Math.Max(2, (int)Math.Round(pxW * 0.25 / m));
+            int lo = Math.Clamp(expected - searchRad, (int)cuts[i - 1] + 1, Math.Max((int)cuts[i - 1] + 1, pxW - (m - i)));
+            int hi = Math.Clamp(expected + searchRad, lo, Math.Max(lo, pxW - (m - i)));
+            int bestX = expected;
+            int bestVal = int.MaxValue;
+            for (int cx = lo; cx <= hi; cx++)
+            {
+                int v = colInk[Math.Clamp(cx, 0, pxW - 1)];
+                if (v < bestVal || (v == bestVal && Math.Abs(cx - expected) < Math.Abs(bestX - expected)))
+                {
+                    bestVal = v;
+                    bestX = cx;
+                }
+            }
+            cuts[i] = bestX;
+        }
+
+        var list = new List<PdfRectPt>(m);
+        for (int i = 0; i < m; i++)
+        {
+            double x0 = wordRect.X + cuts[i] / Math.Max(1.0, pxW) * wordRect.Width;
+            double x1 = wordRect.X + cuts[i + 1] / Math.Max(1.0, pxW) * wordRect.Width;
+            list.Add(new PdfRectPt(x0, wordRect.Y, Math.Max(0.5, x1 - x0), wordRect.Height));
+        }
+        return list;
+    }
+
+    /// <summary>识别 8-连通域中的细长微倾横线（水平跨度 >= max(90, w*0.30) 且中位列厚 <= 14px，返回需要标记的像素）。</summary>
+    private static bool[] DetectTiltedHorizontalRules(bool[] cand, int w, int h)
+    {
+        var ruleMask = new bool[w * h];
+        var visited = new bool[w * h];
+        int minSpan = Math.Max(90, (int)(w * 0.30));
+        var stack = new Stack<int>();
+        var comp = new List<int>();
+        var colMinY = new Dictionary<int, int>();
+        var colMaxY = new Dictionary<int, int>();
+
+        for (int start = 0; start < w * h; start++)
+        {
+            if (!cand[start] || visited[start]) continue;
+            visited[start] = true;
+            comp.Clear();
+            colMinY.Clear();
+            colMaxY.Clear();
+            stack.Push(start);
+            int minX = w, maxX = -1;
+            while (stack.Count > 0)
+            {
+                int cur = stack.Pop();
+                comp.Add(cur);
+                int cx = cur % w, cy = cur / w;
+                if (cx < minX) minX = cx;
+                if (cx > maxX) maxX = cx;
+                if (!colMinY.TryGetValue(cx, out int ly) || cy < ly) colMinY[cx] = cy;
+                if (!colMaxY.TryGetValue(cx, out int hy) || cy > hy) colMaxY[cx] = cy;
+                for (int dy = -1; dy <= 1; dy++)
+                {
+                    int ny = cy + dy;
+                    if (ny < 0 || ny >= h) continue;
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        if (dx == 0 && dy == 0) continue;
+                        int nx = cx + dx;
+                        if (nx < 0 || nx >= w) continue;
+                        int ni = ny * w + nx;
+                        if (cand[ni] && !visited[ni]) { visited[ni] = true; stack.Push(ni); }
+                    }
+                }
+            }
+            int spanX = maxX - minX + 1;
+            if (spanX < minSpan || colMinY.Count == 0) continue;
+            var thicks = new List<int>(colMinY.Count);
+            foreach (var kv in colMinY) thicks.Add(colMaxY[kv.Key] - kv.Value + 1);
+            thicks.Sort();
+            int medThick = thicks[thicks.Count / 2];
+            if (medThick <= 14)
+            {
+                foreach (int idx in comp)
+                {
+                    int cx = idx % w;
+                    if (colMaxY[cx] - colMinY[cx] + 1 <= 16) ruleMask[idx] = true;
+                }
+            }
+        }
+        return ruleMask;
+    }
+
     private static (StyleEstimate style, double[] bgRgba, PdfRectPt patchRect) EstimateStyle(
         string text, PdfRectPt rect, RenderedBitmapData canvas, double scale, double pageHeightPt)
     {
@@ -402,7 +715,7 @@ public static class ScannedTextEditSupport
         var m = new bool[pxW * pxH];
         for (int i = 0; i < m.Length; i++) m[i] = lums[i] < inkTh;
 
-        // 去横向长规则线
+        // 去水平与微倾表格横线
         var cleaned = (bool[])m.Clone();
         for (int y = 0; y < pxH; y++)
         {
@@ -422,10 +735,12 @@ public static class ScannedTextEditSupport
                 else x++;
             }
         }
+        var tiltedRules = DetectTiltedHorizontalRules(cleaned, pxW, pxH);
+        for (int i = 0; i < cleaned.Length; i++) if (tiltedRules[i]) cleaned[i] = false;
 
-        // 连通域去小噪点与整高竖表格线
+        // 8-连通域：剔除噪点、整高竖表格线与贴边邻行碎片，同时收集字形连通域用于线性回归行倾斜角
         var visited = new bool[pxW * pxH];
-        var comps = new List<(List<int> pixels, int minY, int maxY)>();
+        var comps = new List<(List<int> pixels, int minX, int maxX, int minY, int maxY)>();
         for (int start = 0; start < pxW * pxH; start++)
         {
             if (!cleaned[start] || visited[start]) continue;
@@ -433,37 +748,103 @@ public static class ScannedTextEditSupport
             var stack = new Stack<int>();
             stack.Push(start);
             var pix = new List<int>();
-            int tY = pxH, bY = -1;
+            int lX = pxW, rX = -1, tY = pxH, bY = -1;
             while (stack.Count > 0)
             {
                 int cur = stack.Pop();
                 pix.Add(cur);
                 int cx = cur % pxW, cy = cur / pxW;
-                if (cy < tY) tY = cy;
-                if (cy > bY) bY = cy;
-                if (cx > 0 && cleaned[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = true; stack.Push(cur - 1); }
-                if (cx < pxW - 1 && cleaned[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = true; stack.Push(cur + 1); }
-                if (cy > 0 && cleaned[cur - pxW] && !visited[cur - pxW]) { visited[cur - pxW] = true; stack.Push(cur - pxW); }
-                if (cy < pxH - 1 && cleaned[cur + pxW] && !visited[cur + pxW]) { visited[cur + pxW] = true; stack.Push(cur + pxW); }
+                if (cx < lX) lX = cx; if (cx > rX) rX = cx;
+                if (cy < tY) tY = cy; if (cy > bY) bY = cy;
+                for (int dy = -1; dy <= 1; dy++)
+                {
+                    int ny = cy + dy;
+                    if (ny < 0 || ny >= pxH) continue;
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        if (dx == 0 && dy == 0) continue;
+                        int nx = cx + dx;
+                        if (nx < 0 || nx >= pxW) continue;
+                        int ni = ny * pxW + nx;
+                        if (cleaned[ni] && !visited[ni]) { visited[ni] = true; stack.Push(ni); }
+                    }
+                }
             }
-            comps.Add((pix, tY, bY));
+            comps.Add((pix, lX, rX, tY, bY));
         }
 
         var filtered = new bool[pxW * pxH];
+        var keptGlyphComps = new List<(double cx, double botY, int h)>();
         int maxArea = comps.Count > 0 ? comps.Max(c => c.pixels.Count) : 10;
         foreach (var c in comps)
         {
             if (c.pixels.Count < Math.Max(3, maxArea / 150)) continue;
             bool fullBar = (c.maxY - c.minY) >= (int)(pxH * 0.88) && (c.minY <= 2 || c.maxY >= pxH - 3);
             if (fullBar) continue;
+            // 剔除贴顶/贴底的相邻行文字碎片，避免拉偏倾斜角与基线
+            bool edgeNeighbor = (c.minY == 0 && c.maxY < pxH * 0.35) || (c.maxY == pxH - 1 && c.minY > pxH * 0.65);
+            if (edgeNeighbor) continue;
             foreach (var p in c.pixels) filtered[p] = true;
+            int gh = c.maxY - c.minY + 1;
+            if (gh >= 6 && c.maxX - c.minX + 1 >= 2)
+            {
+                keptGlyphComps.Add(((c.minX + c.maxX) * 0.5, c.maxY, gh));
+            }
         }
         if (!filtered.Any(x => x)) filtered = cleaned;
+
+        // 字形连通域线性回归行倾斜角（限制在 ±3.5° 以内）
+        double skewAngleRadians = 0;
+        if (keptGlyphComps.Count >= 3)
+        {
+            double spanX = keptGlyphComps.Max(g => g.cx) - keptGlyphComps.Min(g => g.cx);
+            if (spanX >= pxW * 0.30)
+            {
+                double meanX = keptGlyphComps.Average(g => g.cx);
+                double meanY = keptGlyphComps.Average(g => g.botY);
+                double num = 0, den = 0;
+                foreach (var g in keptGlyphComps)
+                {
+                    double dx = g.cx - meanX;
+                    num += dx * (g.botY - meanY);
+                    den += dx * dx;
+                }
+                if (den > 1.0)
+                {
+                    double slope = num / den;
+                    double angle = Math.Atan(slope);
+                    const double maxSkew = 3.5 * Math.PI / 180.0;
+                    if (Math.Abs(angle) > 0.002)
+                    {
+                        skewAngleRadians = Math.Clamp(angle, -maxSkew, maxSkew);
+                    }
+                }
+            }
+        }
+
+        // 逐像素去倾斜拉平后再测精确基线与字身高度（修复长行轻微倾斜导致的字号塌缩）
+        bool[] measureMask = filtered;
+        if (Math.Abs(skewAngleRadians) > 0.002)
+        {
+            var deskewed = new bool[pxW * pxH];
+            double tanA = Math.Tan(skewAngleRadians);
+            double midX = pxW * 0.5;
+            for (int y = 0; y < pxH; y++)
+            {
+                for (int x = 0; x < pxW; x++)
+                {
+                    if (!filtered[y * pxW + x]) continue;
+                    int ny = (int)Math.Round(y - tanA * (x - midX));
+                    if (ny >= 0 && ny < pxH) deskewed[ny * pxW + x] = true;
+                }
+            }
+            if (deskewed.Any(v => v)) measureMask = deskewed;
+        }
 
         int minX = pxW, maxX = -1, minY = pxH, maxY = -1;
         for (int y = 0; y < pxH; y++)
             for (int x = 0; x < pxW; x++)
-                if (filtered[y * pxW + x])
+                if (measureMask[y * pxW + x])
                 {
                     if (x < minX) minX = x;
                     if (x > maxX) maxX = x;
@@ -478,29 +859,30 @@ public static class ScannedTextEditSupport
                 FontSize = Math.Max(8, rect.Height * 0.72),
                 BaselineYFromTop = rect.Y + rect.Height * 0.78,
                 InkLeftX = rect.X,
+                SkewAngleRadians = skewAngleRadians,
                 BackgroundComplexity = 0.1
             };
             return (fallback, SampleBg(canvas, rect, scale), MakePatchRect(rect, pageHeightPt, rect.X + Math.Max(1.0, rect.Width + 10000)));
         }
 
-        // 基线：每列自上而下第一段连续墨迹（容许 <= 2px 抗锯齿断点）的底部 72% 分位，彻底避开下方表格底线
+        // 基线：去倾斜后每列自上而下第一段连续墨迹（容许 <= 2px 抗锯齿断点）的底部 72% 分位
         int r1 = minY;
         for (int y = minY; y <= maxY; y++)
         {
             int c = 0;
-            for (int x = minX; x <= maxX; x++) if (filtered[y * pxW + x]) c++;
+            for (int x = minX; x <= maxX; x++) if (measureMask[y * pxW + x]) c++;
             if (c >= 2) r1 = y;
         }
         var bottoms = new List<int>();
         for (int x = minX; x <= maxX; x++)
         {
             int y = minY;
-            while (y <= r1 && !filtered[y * pxW + x]) y++;
+            while (y <= r1 && !measureMask[y * pxW + x]) y++;
             if (y > r1) continue;
             int lastInkY = y, gap = 0;
             for (int yy = y + 1; yy <= r1; yy++)
             {
-                if (filtered[yy * pxW + x]) { lastInkY = yy; gap = 0; }
+                if (measureMask[yy * pxW + x]) { lastInkY = yy; gap = 0; }
                 else { gap++; if (gap > 2) break; }
             }
             bottoms.Add(lastInkY);
@@ -514,7 +896,7 @@ public static class ScannedTextEditSupport
         for (int y = 0; y < rowSpan; y++)
         {
             int c = 0;
-            for (int x = minX; x <= maxX; x++) if (filtered[(minY + y) * pxW + x]) c++;
+            for (int x = minX; x <= maxX; x++) if (measureMask[(minY + y) * pxW + x]) c++;
             rowInk[y] = c;
         }
         int peakRow = rowInk.Length > 0 ? rowInk.Max() : 1;
@@ -534,10 +916,10 @@ public static class ScannedTextEditSupport
         int tw = Math.Max(1, maxX - minX + 1);
         int th = capPx;
 
-        // 字身带墨迹密度与字色
+        // 字色取 20%~55% 分位暗像素均值（避免扫描噪点过黑或边缘泛白）
         int inkCount = 0;
         var darkPix = new List<(int lum, byte r, byte g, byte b)>();
-        for (int y = firstRowY; y <= Math.Min(maxY, baselinePx); y++)
+        for (int y = 0; y < pxH; y++)
         {
             for (int x = minX; x <= maxX; x++)
             {
@@ -549,9 +931,11 @@ public static class ScannedTextEditSupport
             }
         }
         darkPix.Sort((a, b) => a.lum.CompareTo(b.lum));
-        int sampleN = Math.Max(1, darkPix.Count / 4);
+        int iStart = Math.Min(darkPix.Count - 1, Math.Max(0, (int)(darkPix.Count * 0.20)));
+        int iEnd = Math.Min(darkPix.Count, Math.Max(iStart + 1, (int)(darkPix.Count * 0.55)));
         double sr = 0, sg = 0, sb = 0;
-        for (int i = 0; i < sampleN; i++) { sr += darkPix[i].r; sg += darkPix[i].g; sb += darkPix[i].b; }
+        int sampleN = Math.Max(1, iEnd - iStart);
+        for (int i = iStart; i < iEnd; i++) { sr += darkPix[i].r; sg += darkPix[i].g; sb += darkPix[i].b; }
         var colorRgba = darkPix.Count > 0
             ? new[] { sr / sampleN / 255.0, sg / sampleN / 255.0, sb / sampleN / 255.0, 1.0 }
             : new[] { 0.15, 0.15, 0.15, 1.0 };
@@ -578,9 +962,11 @@ public static class ScannedTextEditSupport
             ? new[] { "Microsoft YaHei", "DengXian", "SimHei", "SimSun", "Arial" }
             : new[] { "Arial", "Segoe UI", "Calibri", "Tahoma", "Times New Roman", "Georgia" };
 
-        var targetMask = ExtractSubMask(filtered, pxW, minX, firstRowY, tw, th);
+        var targetMask = ExtractSubMask(measureMask, pxW, minX, firstRowY, tw, th);
         var targetNorm = ResizeMask(targetMask, tw, th, Math.Clamp((int)Math.Round((double)tw * 32 / th), 4, 900), 32);
 
+        // 若存在倾斜角，将去倾斜中心基线换算回左端 minX 处的实际基线 Y
+        double leftBaselinePx = baselinePx + Math.Tan(skewAngleRadians) * (minX - pxW * 0.5);
         double capHApprox = capPx / scale; // pt
         double bestScore = -10;
         var best = new StyleEstimate
@@ -589,8 +975,9 @@ public static class ScannedTextEditSupport
             IsBold = false,
             FontSize = Math.Max(6, Math.Min(120, capHApprox / 0.72 * 0.95)),
             Kern = 0,
+            SkewAngleRadians = skewAngleRadians,
             ColorRgba = colorRgba,
-            BaselineYFromTop = (pxY0 + baselinePx + 1) / scale,
+            BaselineYFromTop = (pxY0 + leftBaselinePx + 1) / scale,
             InkLeftX = (pxX0 + minX) / scale,
             BackgroundComplexity = complexity
         };
@@ -619,8 +1006,7 @@ public static class ScannedTextEditSupport
                 if (score > bestScore)
                 {
                     bestScore = score;
-                    double capH = Math.Max(10.0, tpl.CapHeightAt100);
-                    double fs = Math.Min(capPx / scale * (100.0 / Math.Max(8.0, tpl.H)) * 0.96, rect.Height * 0.78);
+                    double fs = Math.Min(capPx / scale * (100.0 / Math.Max(8.0, tpl.H)) * 0.96, rect.Height * 1.15);
                     fs = Math.Clamp(fs, 5, 180);
                     // 字宽交叉校验字距
                     double kern = ComputeKern(text, family, isBold, fs, tw / scale);
@@ -632,8 +1018,9 @@ public static class ScannedTextEditSupport
                         IsBold = isBold,
                         FontSize = fs,
                         Kern = kern,
+                        SkewAngleRadians = skewAngleRadians,
                         ColorRgba = colorRgba,
-                        BaselineYFromTop = (pxY0 + baselinePx + 1) / scale,
+                        BaselineYFromTop = (pxY0 + leftBaselinePx + 1) / scale,
                         InkLeftX = (pxX0 + minX) / scale,
                         BackgroundComplexity = complexity
                     };
@@ -941,7 +1328,7 @@ public static class ScannedTextEditSupport
             }
 
         var protect = new bool[w * h];
-        // 横向规则线保护（连续 >= 55% patch 宽）
+        // 横向规则线保护（水平连续 >= 55% patch 宽）
         for (int y = 0; y < h; y++)
         {
             int x = 0;
@@ -964,23 +1351,54 @@ public static class ScannedTextEditSupport
                 else x++;
             }
         }
-        // 纵向规则线保护（必须在 patch 外上/下 30px 处同时存在暗线连通）
-        const int ext = 30;
+        // 微倾表格横线保护（8-连通域水平跨度 >= max(90, w*0.30) 且中位列厚 <= 14px）
+        var tiltedProtect = DetectTiltedHorizontalRules(lineCand, w, h);
+        for (int i = 0; i < protect.Length; i++) if (tiltedProtect[i]) protect[i] = true;
+
+        // 纵向规则线保护：补丁内必须 >=82% 垂直连续暗像素（最大断点 <=3px）且紧贴边界连续延伸 >=12px（或上下各 >=6px），
+        // 彻底消除上方横线 + 下方下一行字将字母竖笔画误判为竖表格线产生的竖条残影。
+        const int maxExt = 24;
         for (int x = 0; x < w; x++)
         {
-            bool above = false, below = false;
-            for (int gy = Math.Max(0, originY - ext); gy < originY; gy++)
-                if (LumGlobal(originX + x, gy) < 205) { above = true; break; }
-            for (int gy = originY + h; gy < Math.Min(globalH, originY + h + ext); gy++)
-                if (LumGlobal(originX + x, gy) < 205) { below = true; break; }
-            if (above && below)
+            int darkRows = 0, curGap = 0, maxGap = 0;
+            for (int y = 0; y < h; y++)
+            {
+                if (lineCand[y * w + x]) { darkRows++; curGap = 0; }
+                else { curGap++; if (curGap > maxGap) maxGap = curGap; }
+            }
+            if (h <= 0 || (double)darkRows / h < 0.82 || maxGap > 3) continue;
+
+            int extUp = 0, gapUp = 0;
+            for (int d = 1; d <= maxExt; d++)
+            {
+                int gy = originY - d;
+                if (gy < 0) break;
+                bool dark = LumGlobal(originX + x, gy) < lineTh
+                    || (originX + x > 0 && LumGlobal(originX + x - 1, gy) < lineTh)
+                    || (originX + x + 1 < globalW && LumGlobal(originX + x + 1, gy) < lineTh);
+                if (dark) { extUp = d; gapUp = 0; }
+                else { gapUp++; if (gapUp > 1) break; }
+            }
+            int extDown = 0, gapDown = 0;
+            for (int d = 0; d < maxExt; d++)
+            {
+                int gy = originY + h + d;
+                if (gy >= globalH) break;
+                bool dark = LumGlobal(originX + x, gy) < lineTh
+                    || (originX + x > 0 && LumGlobal(originX + x - 1, gy) < lineTh)
+                    || (originX + x + 1 < globalW && LumGlobal(originX + x + 1, gy) < lineTh);
+                if (dark) { extDown = d + 1; gapDown = 0; }
+                else { gapDown++; if (gapDown > 1) break; }
+            }
+
+            if (extUp >= 12 || extDown >= 12 || (extUp >= 6 && extDown >= 6))
             {
                 for (int y = 0; y < h; y++)
                     if (lineCand[y * w + x])
                     {
                         protect[y * w + x] = true;
-                        if (x > 0) protect[y * w + x - 1] = true;
-                        if (x < w - 1) protect[y * w + x + 1] = true;
+                        if (x > 0 && lineCand[y * w + x - 1]) protect[y * w + x - 1] = true;
+                        if (x < w - 1 && lineCand[y * w + x + 1]) protect[y * w + x + 1] = true;
                     }
             }
         }
@@ -1062,9 +1480,9 @@ public static class ScannedTextEditSupport
         }
     }
 
-    // MARK: 矢量文字绘制（基线对齐 + Tc 字距 + Tz 横向缩放）
+    // MARK: 矢量文字绘制（基线对齐 + 微倾斜角旋转 + Tc 字距 + Tz 横向缩放 + 不可见可搜索层 3 Tr）
 
-    public static void DrawScannedBlockText(XGraphics gfx, EditableTextBlock block)
+    public static void DrawScannedBlockText(XGraphics gfx, EditableTextBlock block, bool invisible = false)
     {
         string text = block.EditedText;
         if (string.IsNullOrEmpty(text)) return;
@@ -1119,41 +1537,54 @@ public static class ScannedTextEditSupport
             tzPercent = Math.Clamp(newBoxW / measuredW * 100.0, 45.0, 220.0);
         }
 
+        bool hasSkew = Math.Abs(block.SkewAngleRadians) > 0.001;
+        bool needsStreamInject = invisible || Math.Abs(kern) >= 0.005 || Math.Abs(tzPercent - 100.0) >= 0.1;
         var sb = gfx.Internals.ContentStringBuilder;
-        if (sb == null || (Math.Abs(kern) < 0.005 && Math.Abs(tzPercent - 100.0) < 0.1))
+        if (!hasSkew && (!needsStreamInject || sb == null))
         {
             gfx.DrawString(text, font, brush, x, baselineY);
             return;
         }
 
         // 关键：Save() 会强制闭合上一个未闭合的 BT 块并压栈 q，使本次 DrawString 成为独立的 BT...ET 块；
-        // Restore() 写入 ET\nQ 闭合，因此在其中插入的 Tc/Tz 完全作用域隔离，绝不影响其它文字块或坐标系。
-        int startPos = sb.Length;
+        // Restore() 写入 ET\nQ 闭合，因此在其中插入的 3 Tr / Tc / Tz 与旋转矩阵完全作用域隔离，绝不影响其它文字块或坐标系。
+        int startPos = sb?.Length ?? 0;
         var state = gfx.Save();
+        if (hasSkew)
+        {
+            double deg = block.SkewAngleRadians * 180.0 / Math.PI;
+            gfx.TranslateTransform(x, baselineY);
+            gfx.RotateTransform(deg);
+            gfx.TranslateTransform(-x, -baselineY);
+        }
         gfx.DrawString(text, font, brush, x, baselineY);
 
-        int segLen = sb.Length - startPos;
-        if (segLen > 0)
+        if (sb != null && needsStreamInject)
         {
-            string seg = sb.ToString(startPos, segLen);
-            // 必须插入到「包含字符串字面量/hex 的 Tj 行」的行首（不能插在字符串参数与 Tj 操作符之间，
-            // 否则 Tc 执行时字符串残留在 PDF 操作数栈上，导致 Tj 报 "Too few args" 且文字提取为空）！
-            int tjIdx = seg.LastIndexOf(" Tj", StringComparison.Ordinal);
-            var inject = new StringBuilder();
-            if (Math.Abs(kern) > 0.005) inject.Append(kern.ToString("0.###", CultureInfo.InvariantCulture)).Append(" Tc\n");
-            if (Math.Abs(tzPercent - 100.0) > 0.1) inject.Append(tzPercent.ToString("0.#", CultureInfo.InvariantCulture)).Append(" Tz\n");
-            if (inject.Length > 0)
+            int segLen = sb.Length - startPos;
+            if (segLen > 0)
             {
-                if (tjIdx >= 0)
+                string seg = sb.ToString(startPos, segLen);
+                // 必须插入到「包含字符串字面量/hex 的 Tj 行」的行首（不能插在字符串参数与 Tj 操作符之间，
+                // 否则操作符执行时字符串残留在 PDF 操作数栈上，导致 Tj 报 "Too few args" 且文字提取为空）！
+                int tjIdx = seg.LastIndexOf(" Tj", StringComparison.Ordinal);
+                var inject = new StringBuilder();
+                if (invisible) inject.Append("3 Tr\n");
+                if (Math.Abs(kern) > 0.005) inject.Append(kern.ToString("0.###", CultureInfo.InvariantCulture)).Append(" Tc\n");
+                if (Math.Abs(tzPercent - 100.0) > 0.1) inject.Append(tzPercent.ToString("0.#", CultureInfo.InvariantCulture)).Append(" Tz\n");
+                if (inject.Length > 0)
                 {
-                    int lineStart = seg.LastIndexOf('\n', tjIdx) + 1;
-                    sb.Insert(startPos + lineStart, inject.ToString());
-                }
-                else
-                {
-                    int tfIdx = seg.IndexOf(" Tf", StringComparison.Ordinal);
-                    int tfLineEnd = tfIdx >= 0 ? (seg.IndexOf('\n', tfIdx) is int e && e > 0 ? e : seg.Length - 1) : seg.Length - 1;
-                    sb.Insert(startPos + tfLineEnd + 1, inject.ToString());
+                    if (tjIdx >= 0)
+                    {
+                        int lineStart = seg.LastIndexOf('\n', tjIdx) + 1;
+                        sb.Insert(startPos + lineStart, inject.ToString());
+                    }
+                    else
+                    {
+                        int tfIdx = seg.IndexOf(" Tf", StringComparison.Ordinal);
+                        int tfLineEnd = tfIdx >= 0 ? (seg.IndexOf('\n', tfIdx) is int e && e > 0 ? e : seg.Length - 1) : seg.Length - 1;
+                        sb.Insert(startPos + tfLineEnd + 1, inject.ToString());
+                    }
                 }
             }
         }

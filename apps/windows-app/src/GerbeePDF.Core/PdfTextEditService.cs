@@ -94,11 +94,47 @@ public sealed class EditableTextBlock
     public double OriginalInkLeftX { get; set; }
     public double CharacterSpacing { get; set; }
     public double OriginalCharacterSpacing { get; set; }
+    /// <summary>扫描行微倾斜角（弧度，顺时针为正，范围约 ±3.5°）。</summary>
+    public double SkewAngleRadians { get; set; }
     public double BackgroundComplexity { get; init; }
     public PdfRectPt? ErasePatchRect { get; set; }
+    /// <summary>OCR 字符级显示坐标框（与 OriginalText 逐字符对齐，用于纯删除局部擦除）。</summary>
+    public IReadOnlyList<PdfRectPt> OcrCharBoundsDisplay { get; init; } = Array.Empty<PdfRectPt>();
 
     public bool NeedsManualReview =>
         (OcrConfidence.HasValue && OcrConfidence.Value < 0.65) || BackgroundComplexity > 0.35;
+
+    private bool HasUnchangedStyleAndBounds =>
+        Math.Abs(CharacterSpacing - OriginalCharacterSpacing) <= 0.1
+        && Math.Abs(FontSize - OriginalFontSize) <= 0.25
+        && Math.Abs(EditedBoundsDisplay.X - OriginalBoundsDisplay.X) <= 0.5
+        && Math.Abs(EditedBoundsDisplay.Y - OriginalBoundsDisplay.Y) <= 0.5
+        && Math.Abs(EditedBoundsDisplay.Width - OriginalBoundsDisplay.Width) <= 0.5
+        && Math.Abs(EditedBoundsDisplay.Height - OriginalBoundsDisplay.Height) <= 0.5
+        && ColorsClose(ColorRgba, OriginalColorRgba)
+        && (string.Equals(SelectedFamilyName, FontMatch.MatchedFamilyName, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(SelectedFamilyName, OriginalPdfFontName, StringComparison.OrdinalIgnoreCase))
+        && IsBold == FontMatch.IsBold
+        && IsItalic == FontMatch.IsItalic;
+
+    /// <summary>
+    /// 扫描件纯删除判定：仅删掉了原文本中的部分字符（剩余非空），且未改动字体/字号/字距/颜色/位置。
+    /// 命中时未删除部分的原始扫描图像 100% 保留原稿不变，只局部擦除被删字符区域并写入透明可搜索文字层。
+    /// </summary>
+    public bool IsPureDeletionEdit
+    {
+        get
+        {
+            if (!IsScannedBlock || IsNewBlock || IsDeleted) return false;
+            if (string.IsNullOrWhiteSpace(EditedText)) return false;
+            if (string.Equals(EditedText, OriginalText, StringComparison.Ordinal)) return false;
+            if (!HasUnchangedStyleAndBounds) return false;
+            return ScannedTextEditSupport.ComputePureDeletionRanges(OriginalText, EditedText) is { Count: > 0 };
+        }
+    }
+
+    public IReadOnlyList<PdfRectPt> GetPureDeletionPatchRects(double pageWidthPt, double pageHeightPt) =>
+        ScannedTextEditSupport.ComputePureDeletionPatchRects(this, pageWidthPt, pageHeightPt);
 
     public bool IsModified
     {
@@ -119,37 +155,7 @@ public sealed class EditableTextBlock
                 return true;
             }
 
-            if (Math.Abs(CharacterSpacing - OriginalCharacterSpacing) > 0.1)
-            {
-                return true;
-            }
-
-            if (Math.Abs(FontSize - OriginalFontSize) > 0.25)
-            {
-                return true;
-            }
-
-            if (Math.Abs(EditedBoundsDisplay.X - OriginalBoundsDisplay.X) > 0.5
-                || Math.Abs(EditedBoundsDisplay.Y - OriginalBoundsDisplay.Y) > 0.5
-                || Math.Abs(EditedBoundsDisplay.Width - OriginalBoundsDisplay.Width) > 0.5
-                || Math.Abs(EditedBoundsDisplay.Height - OriginalBoundsDisplay.Height) > 0.5)
-            {
-                return true;
-            }
-
-            if (!ColorsClose(ColorRgba, OriginalColorRgba))
-            {
-                return true;
-            }
-
-            if (!string.Equals(SelectedFamilyName, FontMatch.MatchedFamilyName, StringComparison.OrdinalIgnoreCase)
-                || IsBold != FontMatch.IsBold
-                || IsItalic != FontMatch.IsItalic)
-            {
-                return true;
-            }
-
-            return false;
+            return !HasUnchangedStyleAndBounds;
         }
     }
 
@@ -197,8 +203,10 @@ public sealed class EditableTextBlock
             OriginalInkLeftX = OriginalInkLeftX,
             CharacterSpacing = CharacterSpacing,
             OriginalCharacterSpacing = OriginalCharacterSpacing,
+            SkewAngleRadians = SkewAngleRadians,
             BackgroundComplexity = BackgroundComplexity,
-            ErasePatchRect = ErasePatchRect
+            ErasePatchRect = ErasePatchRect,
+            OcrCharBoundsDisplay = OcrCharBoundsDisplay
         };
     }
 
@@ -892,18 +900,37 @@ public static class PdfTextEditService
             var canvas = PdfRenderService.RenderPageToBgra(pdfBytes, pageIndex, dpi: ScannedTextEditSupport.PatchDpi, false, false, 12000, password);
             foreach (var block in scannedModified)
             {
-                var pr = block.ErasePatchRect ?? new PdfRectPt(
-                    Math.Max(0, block.OriginalBoundsDisplay.X - 2.5),
-                    Math.Max(0, block.OriginalBoundsDisplay.Y - 2.5),
-                    Math.Min(dimW - block.OriginalBoundsDisplay.X + 2.5, block.OriginalBoundsDisplay.Width + 5),
-                    block.OriginalBoundsDisplay.Height + 5);
-                var patch = ScannedTextEditSupport.MakeRepairedPatch(canvas, pr, dimW, dimH);
-                if (patch is { } p)
+                IReadOnlyList<PdfRectPt> rectsToRepair;
+                if (block.IsPureDeletionEdit)
                 {
-                    var ms = new MemoryStream(p.JpegBytes);
-                    streams.Add(ms);
-                    using var ximg = XImage.FromStream(ms);
-                    gfx.DrawImage(ximg, p.DisplayRect.X, p.DisplayRect.Y, p.DisplayRect.Width, p.DisplayRect.Height);
+                    var partial = block.GetPureDeletionPatchRects(dimW, dimH);
+                    rectsToRepair = partial.Count > 0
+                        ? partial
+                        : [block.ErasePatchRect ?? new PdfRectPt(
+                            Math.Max(0, block.OriginalBoundsDisplay.X - 2.5),
+                            Math.Max(0, block.OriginalBoundsDisplay.Y - 2.5),
+                            Math.Min(dimW - Math.Max(0, block.OriginalBoundsDisplay.X - 2.5), block.OriginalBoundsDisplay.Width + 5),
+                            block.OriginalBoundsDisplay.Height + 5)];
+                }
+                else
+                {
+                    rectsToRepair = [block.ErasePatchRect ?? new PdfRectPt(
+                        Math.Max(0, block.OriginalBoundsDisplay.X - 2.5),
+                        Math.Max(0, block.OriginalBoundsDisplay.Y - 2.5),
+                        Math.Min(dimW - Math.Max(0, block.OriginalBoundsDisplay.X - 2.5), block.OriginalBoundsDisplay.Width + 5),
+                        block.OriginalBoundsDisplay.Height + 5)];
+                }
+
+                foreach (var pr in rectsToRepair)
+                {
+                    var patch = ScannedTextEditSupport.MakeRepairedPatch(canvas, pr, dimW, dimH);
+                    if (patch is { } p)
+                    {
+                        var ms = new MemoryStream(p.JpegBytes);
+                        streams.Add(ms);
+                        using var ximg = XImage.FromStream(ms);
+                        gfx.DrawImage(ximg, p.DisplayRect.X, p.DisplayRect.Y, p.DisplayRect.Width, p.DisplayRect.Height);
+                    }
                 }
             }
         }
@@ -933,13 +960,13 @@ public static class PdfTextEditService
             }
         }
 
-        // 3. 用纯矢量写出修改后 / 新增的文字
+        // 3. 用纯矢量写出修改后 / 新增的文字（扫描纯删除写入不可见可搜索文字层，保留未删原稿像素）
         foreach (var block in blocks)
         {
-            if (!block.IsModified || block.IsDeleted || string.IsNullOrEmpty(block.EditedText)) continue;
+            if (!block.IsModified || block.IsDeleted || string.IsNullOrWhiteSpace(block.EditedText)) continue;
             if (block.IsScannedBlock)
             {
-                ScannedTextEditSupport.DrawScannedBlockText(gfx, block);
+                ScannedTextEditSupport.DrawScannedBlockText(gfx, block, invisible: block.IsPureDeletionEdit);
             }
             else
             {

@@ -45,7 +45,10 @@ public partial class TextEditorWorkspaceControl : UserControl
     private readonly List<Dictionary<int, List<EditableTextBlock>>> _undoDraftStack = new();
     private readonly List<Dictionary<int, List<EditableTextBlock>>> _redoDraftStack = new();
     private DateTime _lastTypingSnapshotTime = DateTime.MinValue;
-    private readonly Dictionary<Guid, System.Windows.Media.ImageSource> _repairedPatchImageCache = new();
+    private readonly Dictionary<string, System.Windows.Media.ImageSource> _repairedPatchImageCache = new();
+    private int _cachedPreviewPageIndex = -1;
+    private string _cachedPreviewPath = string.Empty;
+    private RenderedBitmapData? _cachedPreviewPageBgra;
     private EditableTextBlock? _selectedBlock;
     private TextBox? _activeTextBox;
     private CancellationTokenSource? _loadCts;
@@ -125,6 +128,9 @@ public partial class TextEditorWorkspaceControl : UserControl
         _redoDraftStack.Clear();
         _scanInfoByPage.Clear();
         _repairedPatchImageCache.Clear();
+        _cachedPreviewPageBgra = null;
+        _cachedPreviewPageIndex = -1;
+        _cachedPreviewPath = string.Empty;
         UpdateUndoRedoButtons();
     }
 
@@ -216,6 +222,10 @@ public partial class TextEditorWorkspaceControl : UserControl
         _pageCount = pageCount;
         _pageDims = pageDims;
         _blocksByPage.Clear();
+        _repairedPatchImageCache.Clear();
+        _cachedPreviewPageBgra = null;
+        _cachedPreviewPageIndex = -1;
+        _cachedPreviewPath = string.Empty;
         if (draftBlocks is not null)
         {
             foreach (var kv in draftBlocks) _blocksByPage[kv.Key] = kv.Value.ToList();
@@ -359,7 +369,14 @@ public partial class TextEditorWorkspaceControl : UserControl
 
         foreach (var block in blocks)
         {
-            if (block.IsDeleted) continue;
+            if (block.IsDeleted)
+            {
+                if (block.IsScannedBlock && !block.IsNewBlock)
+                {
+                    AddScannedRepairPreview(block, pxScale);
+                }
+                continue;
+            }
 
             if (ReferenceEquals(block, _selectedBlock))
             {
@@ -378,41 +395,62 @@ public partial class TextEditorWorkspaceControl : UserControl
     {
         if (block.IsModified)
         {
-            // 已修改/新增块：先覆盖旧位置（若未设透明），再渲染实时文字预览
-            if (block.IsScannedBlock && !block.IsNewBlock)
+            bool usedPureDeletionPreview = false;
+            if (block.IsScannedBlock && !block.IsNewBlock && block.IsPureDeletionEdit && _currentPageIndex < _pageDims.Count)
             {
-                AddScannedRepairPreview(block, pxScale);
-            }
-            else if (!block.IsNewBlock && HasOpaqueCover(block))
-            {
-                var ob = block.OriginalBoundsDisplay;
-                var cover = new Rectangle
+                var dim = _pageDims[_currentPageIndex];
+                var patchRects = block.GetPureDeletionPatchRects(dim.WidthPt, dim.HeightPt);
+                if (patchRects is { Count: > 0 })
                 {
-                    Width = Math.Max(4, (ob.Width + 3) * pxScale),
-                    Height = Math.Max(4, (ob.Height + 3) * pxScale),
-                    Fill = ToSolidBrush(block.BackgroundColorRgba!),
-                    IsHitTestVisible = false
-                };
-                Canvas.SetLeft(cover, Math.Max(0, (ob.X - 1.5) * pxScale));
-                Canvas.SetTop(cover, Math.Max(0, (ob.Y - 1.5) * pxScale));
-                BlocksOverlayCanvas.Children.Add(cover);
+                    foreach (var pr in patchRects)
+                    {
+                        AddScannedRepairPreviewRect(block.Id, pr, pxScale);
+                    }
+                    usedPureDeletionPreview = true;
+                }
             }
 
-            var preview = new TextBlock
+            if (!usedPureDeletionPreview)
             {
-                Text = block.EditedText,
-                FontFamily = new FontFamily(block.SelectedFamilyName),
-                FontWeight = block.IsBold ? FontWeights.Bold : FontWeights.Normal,
-                FontStyle = block.IsItalic ? FontStyles.Italic : FontStyles.Normal,
-                FontSize = Math.Max(4, block.FontSize * pxScale),
-                Foreground = ToSolidBrush(block.ColorRgba),
-                TextWrapping = TextWrapping.Wrap,
-                MaxWidth = Math.Max(28, (block.EditedBoundsDisplay.Width + 6) * pxScale),
-                IsHitTestVisible = false
-            };
-            Canvas.SetLeft(preview, block.EditedBoundsDisplay.X * pxScale);
-            Canvas.SetTop(preview, Math.Max(0, (block.EditedBoundsDisplay.Y - block.FontSize * 0.12) * pxScale));
-            BlocksOverlayCanvas.Children.Add(preview);
+                // 已修改/新增块：先覆盖旧位置（若未设透明），再渲染实时文字预览
+                if (block.IsScannedBlock && !block.IsNewBlock)
+                {
+                    AddScannedRepairPreview(block, pxScale);
+                }
+                else if (!block.IsNewBlock && HasOpaqueCover(block))
+                {
+                    var ob = block.OriginalBoundsDisplay;
+                    var cover = new Rectangle
+                    {
+                        Width = Math.Max(4, (ob.Width + 3) * pxScale),
+                        Height = Math.Max(4, (ob.Height + 3) * pxScale),
+                        Fill = ToSolidBrush(block.BackgroundColorRgba!),
+                        IsHitTestVisible = false
+                    };
+                    Canvas.SetLeft(cover, Math.Max(0, (ob.X - 1.5) * pxScale));
+                    Canvas.SetTop(cover, Math.Max(0, (ob.Y - 1.5) * pxScale));
+                    BlocksOverlayCanvas.Children.Add(cover);
+                }
+
+                if (!string.IsNullOrWhiteSpace(block.EditedText))
+                {
+                    var preview = new TextBlock
+                    {
+                        Text = block.EditedText,
+                        FontFamily = new FontFamily(block.SelectedFamilyName),
+                        FontWeight = block.IsBold ? FontWeights.Bold : FontWeights.Normal,
+                        FontStyle = block.IsItalic ? FontStyles.Italic : FontStyles.Normal,
+                        FontSize = Math.Max(4, block.FontSize * pxScale),
+                        Foreground = ToSolidBrush(block.ColorRgba),
+                        TextWrapping = TextWrapping.Wrap,
+                        MaxWidth = Math.Max(28, (block.EditedBoundsDisplay.Width + 6) * pxScale),
+                        IsHitTestVisible = false
+                    };
+                    Canvas.SetLeft(preview, block.EditedBoundsDisplay.X * pxScale);
+                    Canvas.SetTop(preview, Math.Max(0, (block.EditedBoundsDisplay.Y - block.FontSize * 0.12) * pxScale));
+                    BlocksOverlayCanvas.Children.Add(preview);
+                }
+            }
         }
 
         // 未选中块只画轻量虚线边框（绝不用不透明背景遮挡其他文字）
@@ -625,38 +663,45 @@ public partial class TextEditorWorkspaceControl : UserControl
 
     private void AddScannedRepairPreview(EditableTextBlock block, double pxScale)
     {
-        const double previewDpi = 200.0;
-        double ppPt = previewDpi / 72.0;
         var r = block.ErasePatchRect ?? new PdfRectPt(
             block.OriginalBoundsDisplay.X - 2, block.OriginalBoundsDisplay.Y - 2,
             block.OriginalBoundsDisplay.Width + 4, block.OriginalBoundsDisplay.Height + 4);
+        AddScannedRepairPreviewRect(block.Id, r, pxScale);
+    }
 
-        if (!_repairedPatchImageCache.TryGetValue(block.Id, out var src) || src == null)
+    private void AddScannedRepairPreviewRect(Guid blockId, PdfRectPt r, double pxScale)
+    {
+        const double previewDpi = 200.0;
+        double ppPt = previewDpi / 72.0;
+        string cacheKey = $"{blockId:N}:{_currentPageIndex}:{r.X:F1},{r.Y:F1},{r.Width:F1},{r.Height:F1}";
+
+        if (!_repairedPatchImageCache.TryGetValue(cacheKey, out var src) || src == null)
         {
             try
             {
                 var dim = _pageDims[_currentPageIndex];
-                var fullBmp = PdfRenderService.RenderPageToBgra(_activePath, _currentPageIndex, dpi: previewDpi, false, false, 3200, _password);
+                if (_cachedPreviewPageBgra is null || _cachedPreviewPageIndex != _currentPageIndex || !string.Equals(_cachedPreviewPath, _activePath, StringComparison.Ordinal))
+                {
+                    _cachedPreviewPageBgra = PdfRenderService.RenderPageToBgra(_activePath, _currentPageIndex, dpi: previewDpi, false, false, 3200, _password);
+                    _cachedPreviewPageIndex = _currentPageIndex;
+                    _cachedPreviewPath = _activePath;
+                }
+                var fullBmp = _cachedPreviewPageBgra;
                 double sX = (double)fullBmp.Width / Math.Max(1, dim.WidthPt);
                 double sY = (double)fullBmp.Height / Math.Max(1, dim.HeightPt);
-                int ox0 = Math.Clamp((int)Math.Floor(r.X * ppPt), 0, fullBmp.Width - 1);
-                int oy0 = Math.Clamp((int)Math.Floor(r.Y * ppPt), 0, fullBmp.Height - 1);
-                int ox1 = Math.Clamp((int)Math.Ceiling((r.X + r.Width) * ppPt), ox0 + 4, fullBmp.Width);
-                int oy1 = Math.Clamp((int)Math.Ceiling((r.Y + r.Height) * ppPt), oy0 + 4, fullBmp.Height);
+                int ox0 = Math.Clamp((int)Math.Floor(r.X * sX), 0, fullBmp.Width - 1);
+                int oy0 = Math.Clamp((int)Math.Floor(r.Y * sY), 0, fullBmp.Height - 1);
+                int ox1 = Math.Clamp((int)Math.Ceiling((r.X + r.Width) * sX), ox0 + 4, fullBmp.Width);
+                int oy1 = Math.Clamp((int)Math.Ceiling((r.Y + r.Height) * sY), oy0 + 4, fullBmp.Height);
                 int pw = ox1 - ox0, ph = oy1 - oy0;
-                // 同时用同一像素网格对齐 fullBmp 与 local
-                int fx0 = (int)Math.Round(ox0 * (sX / ppPt));
-                int fy0 = (int)Math.Round(oy0 * (sY / ppPt));
-                fx0 = Math.Clamp(fx0, 0, Math.Max(0, fullBmp.Width - pw));
-                fy0 = Math.Clamp(fy0, 0, Math.Max(0, fullBmp.Height - ph));
                 var local = new byte[pw * ph * 4];
-                for (int y = 0; y < ph; y++) Buffer.BlockCopy(fullBmp.BgraPixels, (fy0 + y) * fullBmp.Stride + fx0 * 4, local, y * pw * 4, pw * 4);
-                ScannedTextEditSupport.RepairBgraInPlace(local, pw, ph, fullBmp.BgraPixels, fullBmp.Width, fullBmp.Height, fullBmp.Stride, fx0, fy0);
+                for (int y = 0; y < ph; y++) Buffer.BlockCopy(fullBmp.BgraPixels, (oy0 + y) * fullBmp.Stride + ox0 * 4, local, y * pw * 4, pw * 4);
+                ScannedTextEditSupport.RepairBgraInPlace(local, pw, ph, fullBmp.BgraPixels, fullBmp.Width, fullBmp.Height, fullBmp.Stride, ox0, oy0);
                 var wb = BitmapSource.Create(pw, ph, previewDpi, previewDpi, PixelFormats.Bgra32, null, local, pw * 4);
                 wb.Freeze();
                 src = wb;
-                if (_repairedPatchImageCache.Count > 80) _repairedPatchImageCache.Clear();
-                _repairedPatchImageCache[block.Id] = src;
+                if (_repairedPatchImageCache.Count > 120) _repairedPatchImageCache.Clear();
+                _repairedPatchImageCache[cacheKey] = src;
             }
             catch
             {
@@ -680,7 +725,6 @@ public partial class TextEditorWorkspaceControl : UserControl
         Canvas.SetLeft(img, drawX * pxScale);
         Canvas.SetTop(img, drawY * pxScale);
         BlocksOverlayCanvas.Children.Add(img);
-
     }
 
     private void SelectBlock(EditableTextBlock? block, bool focusEditor)
@@ -1000,23 +1044,41 @@ public partial class TextEditorWorkspaceControl : UserControl
         }
     }
 
+    private void CommitOrRevertFontSizeInput()
+    {
+        if (_selectedBlock is null) return;
+        var raw = FontSizeCombo.Text.Trim().Replace("pt", "", StringComparison.OrdinalIgnoreCase).Trim();
+        if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var val) && !double.IsNaN(val) && !double.IsInfinity(val))
+        {
+            ApplyFontSize(Math.Round(val, 1));
+        }
+        else
+        {
+            _suppressInspectorEvents = true;
+            FontSizeCombo.Text = Math.Round(_selectedBlock.FontSize, 1).ToString(CultureInfo.InvariantCulture);
+            _suppressInspectorEvents = false;
+        }
+    }
+
     private void OnFontSizeComboLostFocus(object sender, RoutedEventArgs e)
     {
         if (_suppressInspectorEvents || _selectedBlock is null) return;
-        if (double.TryParse(FontSizeCombo.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var val))
-        {
-            ApplyFontSize(val);
-        }
+        CommitOrRevertFontSizeInput();
     }
 
     private void OnFontSizeComboKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Enter && _selectedBlock is not null)
+        if (_selectedBlock is null) return;
+        if (e.Key == Key.Enter)
         {
-            if (double.TryParse(FontSizeCombo.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var val))
-            {
-                ApplyFontSize(val);
-            }
+            CommitOrRevertFontSizeInput();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape)
+        {
+            _suppressInspectorEvents = true;
+            FontSizeCombo.Text = Math.Round(_selectedBlock.FontSize, 1).ToString(CultureInfo.InvariantCulture);
+            _suppressInspectorEvents = false;
             e.Handled = true;
         }
     }

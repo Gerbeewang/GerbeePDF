@@ -272,4 +272,139 @@ public sealed class ScannedTextEditTests : IDisposable
             File.Copy(outPdf, exported, overwrite: true);
         }
     }
+
+    [Fact]
+    public void PureDeletion_PreservesUntouchedScannedGlyphsAndRemainsSearchable()
+    {
+        var src = MakeScannedPdf("pure_del.pdf");
+        var (blocks, info) = PdfTextEditService.ExtractEditableBlocksWithScanInfo(src, 0);
+        Assert.True(info.IsScannedPage);
+
+        var target = blocks.FirstOrDefault(b => b.OriginalText.Contains("AMOUNT") && b.OriginalText.Contains("DUE"));
+        Assert.NotNull(target);
+
+        var idx = target!.OriginalText.IndexOf("DUE", StringComparison.Ordinal);
+        Assert.True(idx > 0);
+        target.EditedText = target.OriginalText[..idx].TrimEnd();
+
+        Assert.True(target.IsPureDeletionEdit, "仅删字且未改样式/位置时应命中纯删除模式");
+        var patchRects = target.GetPureDeletionPatchRects(612, 792);
+        Assert.NotNull(patchRects);
+        Assert.NotEmpty(patchRects!);
+
+        var origSize = target.FontSize;
+        target.FontSize = origSize + 4;
+        Assert.False(target.IsPureDeletionEdit, "调整字号后应走重绘模式而非纯删除");
+        target.FontSize = origSize;
+        Assert.True(target.IsPureDeletionEdit);
+
+        var outPdf = Path.Combine(_workDir, "pure_del_out.pdf");
+        PdfTextEditService.ApplyEdits(src, new Dictionary<int, IReadOnlyList<EditableTextBlock>> { [0] = blocks }, removeUnderlyingText: false, outPdf);
+
+        Assert.NotEmpty(PdfRenderService.SearchText(outPdf, "AMOUNT"));
+        Assert.Empty(PdfRenderService.SearchText(outPdf, "DUE"));
+
+        var origBmp = PdfRenderService.RenderPageToBgra(src, 0, 144, false, false, null, null);
+        var outBmp = PdfRenderService.RenderPageToBgra(outPdf, 0, 144, false, false, null, null);
+        double sx = (double)origBmp.Width / 612.0, sy = (double)origBmp.Height / 792.0;
+
+        var ob = target.OriginalBoundsDisplay;
+        int untouchedDiff = 0, untouchedTotal = 0;
+        int xStart = Math.Max(0, (int)(ob.X * sx));
+        int xMid = Math.Min(origBmp.Width, (int)((ob.X + ob.Width * 0.48) * sx));
+        int yStart = Math.Max(0, (int)(ob.Y * sy));
+        int yEnd = Math.Min(origBmp.Height, (int)((ob.Y + ob.Height) * sy));
+        for (int y = yStart; y < yEnd; y++)
+        {
+            for (int x = xStart; x < xMid; x++)
+            {
+                int o = y * origBmp.Stride + x * 4;
+                if (Math.Abs(origBmp.BgraPixels[o] - outBmp.BgraPixels[o]) > 18) untouchedDiff++;
+                untouchedTotal++;
+            }
+        }
+        double untouchedRatio = untouchedTotal > 0 ? (double)untouchedDiff / untouchedTotal : 1.0;
+        Assert.True(untouchedRatio < 0.02, $"未删原字像素应保持不变，实际差异率 {untouchedRatio:P2}");
+
+        int origRightDark = 0, outRightDark = 0;
+        int xRightStart = Math.Min(origBmp.Width, (int)((ob.X + ob.Width * 0.72) * sx));
+        int xRightEnd = Math.Min(origBmp.Width, (int)((ob.X + ob.Width) * sx));
+        for (int y = yStart; y < yEnd; y++)
+        {
+            for (int x = xRightStart; x < xRightEnd; x++)
+            {
+                int o = y * origBmp.Stride + x * 4;
+                if (origBmp.BgraPixels[o] < 150) origRightDark++;
+                if (outBmp.BgraPixels[o] < 150) outRightDark++;
+            }
+        }
+        Assert.True(origRightDark > 30, $"原图右侧应有文字墨迹，实际 {origRightDark}");
+        Assert.True(outRightDark < origRightDark * 0.15, $"被删文字应被擦除干净，原 {origRightDark} / 后 {outRightDark}");
+    }
+
+    [Fact]
+    public void RepairBgraInPlace_DoesNotLeaveVerticalStripesAndProtectsTiltedRule()
+    {
+        int fw = 300, fh = 120, fstride = fw * 4;
+        var full = new byte[fh * fstride];
+        for (int i = 0; i < full.Length; i += 4)
+        {
+            full[i] = 242; full[i + 1] = 246; full[i + 2] = 248; full[i + 3] = 255;
+        }
+        void SetDark(int x, int y)
+        {
+            if (x < 0 || x >= fw || y < 0 || y >= fh) return;
+            int o = y * fstride + x * 4;
+            full[o] = 25; full[o + 1] = 25; full[o + 2] = 25; full[o + 3] = 255;
+        }
+
+        for (int x = 20; x < 280; x++) { SetDark(x, 14); SetDark(x, 15); }
+        for (int y = 108; y <= 113; y++) for (int x = 50; x < 200; x++) SetDark(x, y);
+
+        for (int y = 32; y <= 68; y++)
+        {
+            for (int x = 60; x <= 64; x++) SetDark(x, y);
+            for (int x = 84; x <= 88; x++) SetDark(x, y);
+        }
+
+        for (int x = 20; x < 280; x++)
+        {
+            int y = 88 + (int)Math.Round(4.0 * (x - 20) / 260.0);
+            SetDark(x, y);
+            SetDark(x, y + 1);
+        }
+
+        int px0 = 40, py0 = 24, pw = 200, ph = 74;
+        var patch = new byte[pw * ph * 4];
+        for (int y = 0; y < ph; y++) Buffer.BlockCopy(full, (py0 + y) * fstride + px0 * 4, patch, y * pw * 4, pw * 4);
+
+        ScannedTextEditSupport.RepairBgraInPlace(patch, pw, ph, full, fw, fh, fstride, px0, py0);
+
+        int residue = 0;
+        for (int y = 8; y <= 44; y++)
+        {
+            for (int x = 20; x <= 24; x++) if (patch[(y * pw + x) * 4] < 160) residue++;
+            for (int x = 44; x <= 48; x++) if (patch[(y * pw + x) * 4] < 160) residue++;
+        }
+        Assert.True(residue < 10, $"字形竖笔画不应留下竖条残影，实际残留 {residue}px");
+
+        int rulePreserved = 0;
+        for (int lx = 10; lx < pw - 10; lx += 2)
+        {
+            int fx = px0 + lx;
+            int fy = 88 + (int)Math.Round(4.0 * (fx - 20) / 260.0);
+            int ly = fy - py0;
+            bool hasDark = false;
+            for (int dy = -1; dy <= 2; dy++)
+            {
+                if (ly + dy >= 0 && ly + dy < ph && patch[((ly + dy) * pw + lx) * 4] < 160)
+                {
+                    hasDark = true;
+                    break;
+                }
+            }
+            if (hasDark) rulePreserved++;
+        }
+        Assert.True(rulePreserved > 70, $"微倾表格横线应被保护，实际保留采样点 {rulePreserved}");
+    }
 }
