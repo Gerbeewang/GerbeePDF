@@ -42,6 +42,9 @@ public partial class TextEditorWorkspaceControl : UserControl
 
     private readonly Dictionary<int, List<EditableTextBlock>> _blocksByPage = new();
     private readonly Dictionary<int, ScannedPageEditInfo> _scanInfoByPage = new();
+    private readonly Dictionary<int, Task<(List<EditableTextBlock> Blocks, ScannedPageEditInfo ScanInfo)>> _pageExtractions = new();
+    private readonly Func<string, int, string?, (List<EditableTextBlock> Blocks, ScannedPageEditInfo ScanInfo)> _extractPage;
+    private int _documentGeneration;
     private readonly List<Dictionary<int, List<EditableTextBlock>>> _undoDraftStack = new();
     private readonly List<Dictionary<int, List<EditableTextBlock>>> _redoDraftStack = new();
     private DateTime _lastTypingSnapshotTime = DateTime.MinValue;
@@ -152,6 +155,7 @@ public partial class TextEditorWorkspaceControl : UserControl
         RecordDraftSnapshot();
         _blocksByPage.Remove(_currentPageIndex);
         _scanInfoByPage.Remove(_currentPageIndex);
+        _pageExtractions.Remove(_currentPageIndex);
         _selectedBlock = null;
         _activeTextBox = null;
         _ = LoadPageAsync(_currentPageIndex);
@@ -164,8 +168,14 @@ public partial class TextEditorWorkspaceControl : UserControl
         return TryUndoDraft();
     }
 
-    public TextEditorWorkspaceControl()
+    public TextEditorWorkspaceControl() : this(PdfTextEditService.ExtractEditableBlocksWithScanInfo)
     {
+    }
+
+    internal TextEditorWorkspaceControl(
+        Func<string, int, string?, (List<EditableTextBlock> Blocks, ScannedPageEditInfo ScanInfo)> extractPage)
+    {
+        _extractPage = extractPage;
         InitializeComponent();
         InitializeStaticPickers();
     }
@@ -219,6 +229,9 @@ public partial class TextEditorWorkspaceControl : UserControl
         bool draftRemoveUnderlying = false)
     {
         _loadCts?.Cancel();
+        _documentGeneration++;
+        _pageExtractions.Clear();
+        _scanInfoByPage.Clear();
         _activePath = activePath;
         _password = password;
         _pageCount = pageCount;
@@ -265,6 +278,8 @@ public partial class TextEditorWorkspaceControl : UserControl
     public void ResetState()
     {
         _loadCts?.Cancel();
+        _documentGeneration++;
+        _pageExtractions.Clear();
         _blocksByPage.Clear();
         ClearDraftHistory();
         _selectedBlock = null;
@@ -287,37 +302,48 @@ public partial class TextEditorWorkspaceControl : UserControl
         LoadingBadge.Visibility = Visibility.Visible;
         var activePath = _activePath;
         var password = _password;
-        var needExtract = !_blocksByPage.ContainsKey(pageIndex);
+        var generation = _documentGeneration;
         var renderDpi = Math.Clamp(135.0 * _editorZoom, 110.0, 320.0);
+        Task<(List<EditableTextBlock> Blocks, ScannedPageEditInfo ScanInfo)>? extraction = null;
 
         try
         {
-            var (bitmap, extracted, scanInfo) = await Task.Run(() =>
+            if (!_blocksByPage.ContainsKey(pageIndex))
+            {
+                // 缩放只取消旧背景渲染；同页已开始的 OCR/字体匹配继续由新请求共享。
+                if (!_pageExtractions.TryGetValue(pageIndex, out extraction))
+                {
+                    extraction = Task.Run(() => _extractPage(activePath, pageIndex, password));
+                    _pageExtractions[pageIndex] = extraction;
+                }
+            }
+            var render = Task.Run(() =>
             {
                 ct.ThrowIfCancellationRequested();
                 var bgData = PdfRenderService.RenderPageToBgra(activePath, pageIndex, renderDpi, false, false, 3600, password);
-                var bs = PdfRenderService.ToFrozenBitmapSource(bgData, 96.0);
-                List<EditableTextBlock>? blocks = null;
-                ScannedPageEditInfo scanInfo = ScannedPageEditInfo.None;
-                if (needExtract)
-                {
-                    var (extractedBlocks, si) = PdfTextEditService.ExtractEditableBlocksWithScanInfo(activePath, pageIndex, password);
-                    blocks = extractedBlocks;
-                    scanInfo = si;
-                }
-                return (bs, blocks, scanInfo);
+                return PdfRenderService.ToFrozenBitmapSource(bgData, 96.0);
             }, ct);
+            if (extraction is not null) await Task.WhenAll(render, extraction);
+            var bitmap = await render;
 
-            if (ct.IsCancellationRequested || pageIndex != _currentPageIndex)
+            if (ct.IsCancellationRequested || generation != _documentGeneration || pageIndex != _currentPageIndex)
             {
                 return;
             }
 
             PageBackgroundImage.Source = bitmap;
-            if (extracted is not null && !_blocksByPage.ContainsKey(pageIndex))
+            if (extraction is not null)
             {
-                _blocksByPage[pageIndex] = extracted;
-                _scanInfoByPage[pageIndex] = scanInfo;
+                var (blocks, scanInfo) = await extraction;
+                if (!_blocksByPage.ContainsKey(pageIndex))
+                {
+                    _blocksByPage[pageIndex] = blocks;
+                    _scanInfoByPage[pageIndex] = scanInfo;
+                }
+                if (_pageExtractions.TryGetValue(pageIndex, out var pending) && ReferenceEquals(pending, extraction))
+                {
+                    _pageExtractions.Remove(pageIndex);
+                }
             }
             RebuildCanvasOverlays();
             UpdateChrome();
@@ -327,6 +353,11 @@ public partial class TextEditorWorkspaceControl : UserControl
         }
         catch (Exception ex)
         {
+            if (generation == _documentGeneration && extraction?.IsFaulted == true &&
+                _pageExtractions.TryGetValue(pageIndex, out var pending) && ReferenceEquals(pending, extraction))
+            {
+                _pageExtractions.Remove(pageIndex);
+            }
             if (!ct.IsCancellationRequested)
             {
                 MessageBox.Show(Window.GetWindow(this), $"读取页内文字失败：{ex.Message}", "编辑文字", MessageBoxButton.OK, MessageBoxImage.Warning);

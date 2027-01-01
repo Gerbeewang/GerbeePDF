@@ -8,9 +8,13 @@
 
 修复扫描文字在选中或进入活动编辑态时被重新排版的问题：未修改的文字、仅删除后保留的字符维持原扫描像素及位置；重复字符按实际选区/删除范围（range）处理，避免删错同字；保存重开后可继续编辑，并同步刷新 GerbeePDF 自有透明搜索层。插入/替换文字使用系统可用字体匹配，不承诺还原扫描稿中无法取得的原字体。合并默认先在系统临时目录生成工作副本，并以未保存新标签打开，确认结果后按 `⌘S` / `Ctrl+S` 选择位置保存；取消或关闭并放弃不会在原文件夹写入正式结果。显式「合并并保存」须先选择并确认目标；Finder 快速合并同样默认未保存。真正的 N 合 1 拼版与插页继续复用现有入口及编辑会话，不新增重复入口。统一版本号升至 `1.7.1`（Build 28），Windows 继续读取根目录 `VERSION`。
 
+[仅 Windows] 修复扫描页首次识别期间缩放或切页返回导致重复 OCR/样式匹配，以及字体模板并发请求可能永久等待的问题；同页复用进行中的提取任务，并缓存固定字体测量。保留中英双语择优、原有分辨率与字体候选，不通过降低识别质量提速。
+
 ### English (`[Dual-Platform]` · Scanned Text Editing & Merge/Save Workflow Fixes)
 
 Fix scanned text reflow when selected or actively edited: unchanged text and characters retained after deletion keep their original scanned pixels and positions. Delete repeated characters using the actual selection/deletion range rather than matching text alone. Preserve editability after saving and reopening, and refresh GerbeePDF's own invisible search layer. Inserted or replacement text uses available system-font matching; this does not promise exact recovery of an unavailable original scan font. By default, merge into a working copy in the system temporary directory and open it in a new unsaved tab; press `⌘S` / `Ctrl+S` to choose a destination and save. Cancelling or closing and discarding does not write a final result into the source folder. Explicit Merge and Save requires choosing and confirming a destination first; Finder quick merge also defaults to an unsaved result. Actual N-up imposition and page insertion reuse their existing entry points and editing sessions without duplicate tools. Align the unified version to `1.7.1` (Build 28); Windows continues to read the root `VERSION` file.
+
+[Windows only] Fix duplicate OCR/style matching when zooming or returning to a page during its initial extraction, and a font-template concurrency race that could leave requests waiting indefinitely. Reuse in-flight page extractions and cache fixed font measurements, while retaining dual-language selection, existing resolution and font candidates without trading recognition quality for speed.
 
 ## v1.7.0 — 2026-12-31
 

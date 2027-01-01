@@ -11,6 +11,8 @@
     <ProjectReference Include="..\..\src\GerbeePDF.Core\GerbeePDF.Core.csproj" />
     <ProjectReference Include="..\..\src\GerbeePDF.Ocr\GerbeePDF.Ocr.csproj" />
     <Compile Include="..\..\src\GerbeePDF.Desktop\Controls\ScannedInlineTextEditor.cs" Link="Desktop\ScannedInlineTextEditor.cs" />
+    <Compile Include="..\..\src\GerbeePDF.Desktop\Controls\TextEditorWorkspaceControl.xaml.cs" Link="Desktop\TextEditorWorkspaceControl.xaml.cs" />
+    <Page Include="..\..\src\GerbeePDF.Desktop\Controls\TextEditorWorkspaceControl.xaml" Link="Desktop\TextEditorWorkspaceControl.xaml" />
   </ItemGroup>
 
   <ItemGroup>

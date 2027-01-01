@@ -736,9 +736,8 @@ public sealed class TextSelectionTests : IDisposable
             });
         // autoOcr=false：打开时仅提取 PDF 文本层（空白页 → Source=None），不 OCR
         mgr.ResetDocument(bytes, null, 1, 0, autoOcr: false);
-        await Task.Delay(300);
+        var before = await WaitForLayoutAsync(mgr, 0);
         Assert.Equal(0, calls);
-        var before = mgr.TryGetLayout(0);
         Assert.NotNull(before);
         Assert.Equal(PageTextSource.None, before!.Source);
         Assert.False(before.HasSelectableText);

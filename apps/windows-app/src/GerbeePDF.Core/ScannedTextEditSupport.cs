@@ -68,7 +68,7 @@ public static class ScannedTextEditSupport
 
     public static bool IsOcrAvailable => OcrAvailableLazy.Value;
 
-    private static readonly ConcurrentDictionary<string, TemplateMask?> TemplateCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, TemplateMask?> TemplateCache = new(StringComparer.Ordinal);
 
     /// <summary>从 PDF 页判断是否存在内嵌图像资源（避免在纯原生文本 PDF 上浪费时间跑 OCR）。</summary>
     public static bool PageContainsRasterImages(string filePath, int pageIndex, string? password)
@@ -1084,8 +1084,10 @@ public static class ScannedTextEditSupport
 
     // MARK: WPF 模板渲染（专用 STA 后台线程缓存渲染一次）
 
-    private static readonly BlockingCollection<(string Key, string Text, string Family, bool Bold)> TemplateQueue = new();
-    private static readonly ConcurrentDictionary<string, TaskCompletionSource<TemplateMask?>> TemplatePending = new();
+    private static readonly BlockingCollection<(string Key, string Text, string Family, bool Bold, TaskCompletionSource<TemplateMask?> Completion)> TemplateQueue = new();
+    private static readonly ConcurrentDictionary<string, TaskCompletionSource<TemplateMask?>> TemplatePending = new(StringComparer.Ordinal);
+    // 仅由专用 STA worker 访问；固定 100pt 的 H 测量与具体文字无关。
+    private static readonly Dictionary<(string Family, bool Bold), double> TemplateCapHeightCache = new();
     private static Thread? _templateWorkerThread;
     private static readonly object WorkerSync = new();
 
@@ -1100,7 +1102,10 @@ public static class ScannedTextEditSupport
                 {
                     TemplateMask? result = null;
                     try { result = RenderTemplateOnSta(job.Text, job.Family, job.Bold); } catch { result = null; }
-                    if (TemplatePending.TryRemove(job.Key, out var tcs)) tcs.SetResult(result);
+                    TemplateCache[job.Key] = result;
+                    job.Completion.TrySetResult(result);
+                    ((ICollection<KeyValuePair<string, TaskCompletionSource<TemplateMask?>>>)TemplatePending)
+                        .Remove(new(job.Key, job.Completion));
                 }
             }) { IsBackground = true, Name = "GerbeeTemplateRenderer" };
             _templateWorkerThread.SetApartmentState(ApartmentState.STA);
@@ -1110,15 +1115,26 @@ public static class ScannedTextEditSupport
 
     internal static TemplateMask? GetTemplate(string text, string family, bool bold)
     {
-        string key = $"{family}|{bold}|{text}";
+        string key = $"{family.ToUpperInvariant()}|{bold}|{text}";
         if (TemplateCache.TryGetValue(key, out var cached)) return cached;
-        var tcs = new TaskCompletionSource<TemplateMask?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        TemplatePending[key] = tcs;
-        EnsureTemplateWorker();
-        TemplateQueue.Add((key, text, family, bold));
-        var res = tcs.Task.GetAwaiter().GetResult();
-        TemplateCache[key] = res;
-        return res;
+        var completion = new TaskCompletionSource<TemplateMask?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = TemplatePending.GetOrAdd(key, completion);
+        if (ReferenceEquals(pending, completion))
+        {
+            // 初次查缓存后，前一任务可能已完成并移除 pending；此时不要重复渲染。
+            if (TemplateCache.TryGetValue(key, out cached))
+            {
+                completion.TrySetResult(cached);
+                ((ICollection<KeyValuePair<string, TaskCompletionSource<TemplateMask?>>>)TemplatePending)
+                    .Remove(new(key, completion));
+            }
+            else
+            {
+                EnsureTemplateWorker();
+                TemplateQueue.Add((key, text, family, bold, completion));
+            }
+        }
+        return pending.Task.GetAwaiter().GetResult();
     }
 
     private static TemplateMask? RenderTemplateOnSta(string text, string family, bool bold)
@@ -1172,7 +1188,12 @@ public static class ScannedTextEditSupport
             return (topRow >= 0 && bottomRow >= topRow) ? (bottomRow - topRow + 1) : fontSize * 0.7;
         }
 
-        double hHeight = MeasureInkHeight("H", out _);
+        var capHeightKey = (family.ToUpperInvariant(), bold);
+        if (!TemplateCapHeightCache.TryGetValue(capHeightKey, out double hHeight))
+        {
+            hHeight = MeasureInkHeight("H", out _);
+            TemplateCapHeightCache[capHeightKey] = hHeight;
+        }
         double capH = Math.Max(20, hHeight);
         var ftText = new FormattedText(text, culture, flow, typeface, fontSize, Brushes.Black, 1.0);
         double natW = ftText.WidthIncludingTrailingWhitespace;
