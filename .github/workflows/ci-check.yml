@@ -80,11 +80,16 @@ jobs:
 
       - name: Select Xcode
         run: |
-          for xc in /Applications/Xcode_26*.app; do
+          FOUND=""
+          for ver in 26.3 26.2 26.1.1 26.1 26.0.1 26.0; do
+            xc="/Applications/Xcode_${ver}.app"
             if [ -d "$xc" ]; then
-              sudo xcode-select -s "$xc" && break
+              sudo xcode-select -s "$xc" && FOUND="$xc" && break
             fi
-          done || sudo xcode-select -s /Applications/Xcode.app
+          done
+          if [ -z "$FOUND" ]; then
+            sudo xcode-select -s /Applications/Xcode.app || true
+          fi
           sudo xcodebuild -license accept || true
 
       - name: Show toolchain

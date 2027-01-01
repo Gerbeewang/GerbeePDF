@@ -26,24 +26,21 @@ mkdir -p "$SCRATCH" "$DIST"
 # 防止 SwiftPM 默认把 LC_BUILD_VERSION.sdk 写成 14.0 导致 macOS 26+ 关闭原生 Liquid Glass 渲染管线。
 SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || echo "14.0")"
 echo "==> swift build (universal, minos=14.0, sdk=$SDK_VER)"
-# swiftbuild 后端支持 -Xlinker 参数透传；Swift 6.0（如 Xcode 16）多架构构建走 xcodebuild 后端时，
-# -Xlinker 会被拼接成单个字符串传给 clang（报 unknown argument: '-platform_version'），
-# 而 xcodebuild 后端本身会自动写入真实 SDK 版本到 LC_BUILD_VERSION.sdk，因此该后端下不传 -Xlinker。
-BUILD_SYSTEM_ARGS=(--build-system swiftbuild)
-LINKER_PLATFORM_FLAGS=(-Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VER")
-if ! swift build --help 2>/dev/null | grep -q "swiftbuild"; then
-    BUILD_SYSTEM_ARGS=()
-    LINKER_PLATFORM_FLAGS=()
+# 统一使用 xcodebuild 构建后端（--build-system xcode）：不传 -Xlinker -platform_version，
+# 因为 xcodebuild 后端会把 -Xlinker 拼接成单个字符串传给 clang（报 unknown argument: '-platform_version'），
+# 而 xcodebuild 后端本身会自动把 minos=14.0（Package.swift platforms）与真实 SDK 版本写入 LC_BUILD_VERSION。
+BUILD_SYSTEM_ARGS=()
+if swift build --help 2>/dev/null | grep -q "\-\-build-system"; then
+    BUILD_SYSTEM_ARGS=(--build-system xcode)
 fi
 swift build -c release "${BUILD_SYSTEM_ARGS[@]}" --arch arm64 --arch x86_64 --scratch-path "$SCRATCH" \
-    "${LINKER_PLATFORM_FLAGS[@]}" --product GerbeePDFApp
+    --product GerbeePDFApp
 swift build -c release "${BUILD_SYSTEM_ARGS[@]}" --arch arm64 --arch x86_64 --scratch-path "$SCRATCH" \
-    "${LINKER_PLATFORM_FLAGS[@]}" --product GerbeePDFFinderSync
+    --product GerbeePDFFinderSync
 swift build -c release "${BUILD_SYSTEM_ARGS[@]}" --arch arm64 --arch x86_64 --scratch-path "$SCRATCH" \
-    "${LINKER_PLATFORM_FLAGS[@]}" --product gerbeepdf
+    --product gerbeepdf
 
-# 产物目录由 swift build 自己解析：swiftbuild 输出到 <scratch>/out/Products/Release，
-# xcodebuild 后端输出到 <scratch>/apple/...，不能写死路径。
+# 产物目录由 swift build 自己解析：xcodebuild 后端输出到 <scratch>/apple/...，不能写死路径。
 BIN_DIR="$(swift build -c release "${BUILD_SYSTEM_ARGS[@]}" --arch arm64 --arch x86_64 --scratch-path "$SCRATCH" --show-bin-path)"
 if [ ! -x "$BIN_DIR/GerbeePDFApp" ] || [ ! -x "$BIN_DIR/gerbeepdf" ] || [ ! -x "$BIN_DIR/GerbeePDFFinderSync" ]; then
     echo "ERROR: 产物目录缺少可执行文件: $BIN_DIR" >&2
