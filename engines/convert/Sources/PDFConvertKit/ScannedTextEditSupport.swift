@@ -1328,8 +1328,10 @@ enum ScannedTextEditSupport {
             guard let nr0 = nonSpaceIndices.first, let nr1 = nonSpaceIndices.last else { continue }
 
             var unionRect = charRects[nr0]
-            for i in (nr0 + 1)...nr1 where !origChars[i].isWhitespace {
-                unionRect = unionRect.union(charRects[i])
+            if nr0 < nr1 {
+                for i in (nr0 + 1)...nr1 where !origChars[i].isWhitespace {
+                    unionRect = unionRect.union(charRects[i])
+                }
             }
 
             let minX: CGFloat
