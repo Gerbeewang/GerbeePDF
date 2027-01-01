@@ -31,7 +31,14 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Select Xcode
-        run: sudo xcode-select -s /Applications/Xcode_16.app || true
+        # 液体玻璃依赖 #if compiler(>=6.2) + macOS 26 SDK，优先选 Xcode 26.x，旧 runner 回退默认 Xcode
+        run: |
+          for xc in /Applications/Xcode_26*.app; do
+            if [ -d "$xc" ]; then
+              sudo xcode-select -s "$xc" && break
+            fi
+          done || sudo xcode-select -s /Applications/Xcode.app
+          sudo xcodebuild -license accept || true
 
       - name: Show toolchain
         run: swift --version && xcodebuild -version || true
