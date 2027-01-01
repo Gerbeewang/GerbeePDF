@@ -2186,16 +2186,8 @@ enum FinderRequestBridge {
         case .open:
             break
         case .quickMerge:
-            let out = OutputNaming.uniqueURL(basedOn: urls[0], suffix: "-合并", directory: urls[0].deletingLastPathComponent())
-            state.runTask("正在合并 \(urls.count) 个文件…", onSuccess: { _ in
-                Task { @MainActor in
-                    state.openInNewTab(url: out)
-                    cleanupTempHostIfUnused()
-                }
-            }) { progress in
-                try PDFDocumentService.merge(inputs: urls, outputURL: out, progress: progress)
-                return "已合并为 \(out.lastPathComponent)"
-            }
+            state.mergeDocuments(inputs: urls, sourceURL: urls.first,
+                                 onCompletion: cleanupTempHostIfUnused)
         case .compress:
             // 多选时逐个压缩，结果各开一个标签
             let targets = urls.filter { $0.pathExtension.lowercased() == "pdf" }

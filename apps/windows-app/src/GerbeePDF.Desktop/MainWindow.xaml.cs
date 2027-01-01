@@ -41,6 +41,11 @@ public partial class MainWindow : FluentWindow
     /// <summary>当前界面实际展示中的标签，用于在切换标签前精准保存旧标签视图状态（W-02）。</summary>
     private DocumentTab? _displayedTab;
     private bool _isClosing;
+    private bool _isConfirmingClose;
+    // RunBusyTaskAsync 在成功/失败回调前已清除 _isBusy；合并仍须保护到结果接管与保存收尾结束。
+    private bool _mergeInProgress;
+    private bool HasPendingWindowTask => _isBusy || _mergeInProgress;
+    private bool CanMoveTabs => !HasPendingWindowTask && !_isClosing && !_isConfirmingClose;
 
     /// <summary>当前活动标签的文档会话（无标签时为回退空会话）。</summary>
     private DocumentSessionManager _session => Workspace.ActiveTab?.Session ?? _fallbackSession;
@@ -465,25 +470,36 @@ public partial class MainWindow : FluentWindow
     /// <summary>关闭标签：未保存确认；取消保留；关闭后清理会话/临时目录。</summary>
     private bool CloseTabWithConfirm(DocumentTab tab)
     {
-        if (_isBusy)
+        if (_isClosing || _isConfirmingClose || !Workspace.Tabs.Contains(tab)) return false;
+        if (HasPendingWindowTask)
         {
             ShowToast("当前有后台任务正在处理，请稍候完成后再关闭标签", showUndo: false, isError: false);
             return false;
         }
-        if (!ConfirmDiscardTab(tab)) return false;
-        var wasActive = ReferenceEquals(tab, ActiveTab);
-        // 仅当关闭的是当前活动标签时才重置共享的 TextEditorControl（W-10）
-        if (tab.IsTextEditMode)
+        _isConfirmingClose = true;
+        try
         {
-            if (wasActive) TextEditorControl.ResetState();
-            tab.IsTextEditMode = false;
+            if (!ConfirmDiscardTab(tab)) return false;
+            // 保存/放弃确认会进入嵌套消息循环，不能继续关闭已迁移或新增任务正在使用的标签。
+            if (HasPendingWindowTask || !ReferenceEquals(tab.Owner, Workspace) || !Workspace.Tabs.Contains(tab)) return false;
+            var wasActive = ReferenceEquals(tab, ActiveTab);
+            // 仅当关闭的是当前活动标签时才重置共享的 TextEditorControl（W-10）
+            if (tab.IsTextEditMode)
+            {
+                if (wasActive) TextEditorControl.ResetState();
+                tab.IsTextEditMode = false;
+            }
+            if (ReferenceEquals(_displayedTab, tab)) _displayedTab = null;
+            Workspace.Remove(tab);
+            tab.Dispose();
+            // Workspace.Remove 改变 ActiveTab 时已通过 OnActiveTabChanged 自动刷新；仅未触发变更时才补刷标签栏（W-12）
+            if (!wasActive) RebuildTabStrip();
+            return true;
         }
-        if (ReferenceEquals(_displayedTab, tab)) _displayedTab = null;
-        Workspace.Remove(tab);
-        tab.Dispose();
-        // Workspace.Remove 改变 ActiveTab 时已通过 OnActiveTabChanged 自动刷新；仅未触发变更时才补刷标签栏（W-12）
-        if (!wasActive) RebuildTabStrip();
-        return true;
+        finally
+        {
+            _isConfirmingClose = false;
+        }
     }
 
     private void OnActiveTabChanged()
@@ -726,6 +742,7 @@ public partial class MainWindow : FluentWindow
 
     private void StartTabDragSession(DependencyObject source, DocumentTab tab)
     {
+        if (!CanMoveTabs || !Workspace.Tabs.Contains(tab)) return;
         var data = new DataObject();
         data.SetData(TabDragFormat, tab.Id.ToString());
         _tabDragOrigin = tab;
@@ -739,9 +756,14 @@ public partial class MainWindow : FluentWindow
             _tabDragOrigin = null;
         }
         // 未落在任何窗口 Drop 目标：用 Win32 GetCursorPos + TabBarBorder 真实屏幕矩形判断是否拖出（W-11）
-        if (effect == DragDropEffects.None && Workspace.Tabs.Contains(tab) && TabBarBorder.ActualHeight > 0)
+        if (effect == DragDropEffects.None && CanMoveTabs && Workspace.Tabs.Contains(tab) && TabBarBorder.ActualHeight > 0)
         {
             var pt = GetScreenCursorPhysicalPoint();
+            // 拒绝落到忙碌/关闭确认中的窗口时，不应被兜底逻辑误当成“拖到桌面”再拆出新窗。
+            if (WorkspaceWindowRegistry.Shared.Windows.Any(w => w.IsVisible && !w.CanMoveTabs
+                && w.WindowState != WindowState.Minimized
+                && new Rect(w.PointToScreen(new Point(0, 0)),
+                    w.PointToScreen(new Point(w.ActualWidth, w.ActualHeight))).Contains(pt))) return;
             var barTopLeft = TabBarBorder.PointToScreen(new Point(0, 0));
             var barBottomRight = TabBarBorder.PointToScreen(new Point(TabBarBorder.ActualWidth, TabBarBorder.ActualHeight));
             var inOwnTabBar = pt.X >= barTopLeft.X - 8 && pt.X <= barBottomRight.X + 8
@@ -755,11 +777,18 @@ public partial class MainWindow : FluentWindow
 
     private DocumentTab? _tabDragOrigin;
 
+    private bool CanAcceptTabDrag(IDataObject data)
+    {
+        if (!CanMoveTabs || data.GetData(TabDragFormat) is not string text || !Guid.TryParse(text, out var tabId)) return false;
+        var sourceWindow = WorkspaceWindowRegistry.Shared.FindWindowWithTab(tabId);
+        return sourceWindow is not null && sourceWindow.CanMoveTabs;
+    }
+
     private void OnTabStripDragOver(object sender, DragEventArgs e)
     {
         if (e.Data.GetDataPresent(TabDragFormat))
         {
-            e.Effects = DragDropEffects.Move;
+            e.Effects = CanAcceptTabDrag(e.Data) ? DragDropEffects.Move : DragDropEffects.None;
             e.Handled = true;
         }
     }
@@ -768,6 +797,11 @@ public partial class MainWindow : FluentWindow
     {
         if (e.Data.GetData(TabDragFormat) is not string idText || !Guid.TryParse(idText, out var tabId)) return;
         e.Handled = true;
+        if (!CanAcceptTabDrag(e.Data))
+        {
+            e.Effects = DragDropEffects.None;
+            return;
+        }
         var sourceWindow = WorkspaceWindowRegistry.Shared.FindWindowWithTab(tabId);
         if (sourceWindow is null) return;
         var tab = sourceWindow.Workspace.Find(tabId);
@@ -790,6 +824,8 @@ public partial class MainWindow : FluentWindow
     /// <summary>跨窗口迁移标签：保留文字编辑态与草稿，源窗口空标签时直接 Close 避免僵尸窗（W-01/W-10/W-12）。</summary>
     private void MoveTabFromWindow(MainWindow sourceWindow, DocumentTab tab, int targetIndex)
     {
+        // 任务持有的工作快照不能迁入空闲窗口后被关闭；目标窗口收尾/关闭时也不能接管新标签。
+        if (!CanMoveTabs || !sourceWindow.CanMoveTabs || !sourceWindow.Workspace.Tabs.Contains(tab)) return;
         if (ReferenceEquals(sourceWindow.ActiveTab, tab))
         {
             sourceWindow.CaptureTabViewState(tab);
@@ -828,7 +864,7 @@ public partial class MainWindow : FluentWindow
     /// <summary>把标签从本窗口迁移到新的独立窗口（保留同一个 Session/撤销栈/未保存状态与文字编辑态，W-01/W-10/W-11）。</summary>
     private bool DetachTabToNewWindow(DocumentTab tab)
     {
-        if (!Workspace.Tabs.Contains(tab)) return false;
+        if (!CanMoveTabs || !Workspace.Tabs.Contains(tab)) return false;
         // 仅剩 1 个标签时不再拆出，避免源窗口变成 Hide() 僵尸窗口导致进程永不退出（W-01）
         if (Workspace.Tabs.Count <= 1) return false;
 
@@ -1151,20 +1187,45 @@ public partial class MainWindow : FluentWindow
 
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
-        if (_isBusy)
+        if (_isClosing || _isConfirmingClose)
+        {
+            e.Cancel = true;
+            return;
+        }
+        if (HasPendingWindowTask)
         {
             e.Cancel = true;
             ShowToast("当前有后台任务正在处理，请稍候完成后再关闭窗口", showUndo: false, isError: false);
             return;
         }
-        // 关闭窗口：逐个标签确认（取消任一则中止关闭）
-        foreach (var tab in Workspace.Tabs.ToList())
+        // 模态确认期间仍会处理异步回调；只有标签集合与任务状态均未变化才可释放会话。
+        var expectedTabs = Workspace.Tabs.ToArray();
+        _isConfirmingClose = true;
+        try
         {
-            if (!ConfirmDiscardTab(tab))
+            foreach (var tab in expectedTabs)
+            {
+                if (!ConfirmDiscardTab(tab))
+                {
+                    e.Cancel = true;
+                    return;
+                }
+                if (HasPendingWindowTask || !Workspace.Tabs.SequenceEqual(expectedTabs))
+                {
+                    e.Cancel = true;
+                    ShowToast("确认期间文档或任务已变化，请检查所有标签后再次关闭", showUndo: false, isError: false);
+                    return;
+                }
+            }
+            if (HasPendingWindowTask || !Workspace.Tabs.SequenceEqual(expectedTabs))
             {
                 e.Cancel = true;
                 return;
             }
+        }
+        finally
+        {
+            _isConfirmingClose = false;
         }
         _isClosing = true;
         StopFloatingMediaPlayers();
@@ -1397,12 +1458,7 @@ public partial class MainWindow : FluentWindow
         try
         {
             tab.Session.OpenDocument(workingPath, password, sourceWasEncrypted, displayName, outputAnchorPath, allowDirectSave);
-            tab.Zoom = Math.Clamp(_prefs.DefaultZoom, 0.05, 64.0);
-            tab.CurrentPageIndex = 0;
-            tab.SelectedPages.Add(0);
-            tab.SelectionAnchor = 0;
-            // Workspace.Add(activate: true) 会触发 ActiveTab PropertyChanged → OnActiveTabChanged → RestoreTabView，无需二次渲染（W-12）
-            Workspace.Add(tab, activate: true);
+            AddPreparedDocumentTab(tab);
         }
         catch (Exception ex)
         {
@@ -1411,6 +1467,17 @@ public partial class MainWindow : FluentWindow
             return;
         }
         SetStatus($"已打开「{tab.Session.DisplayFileName}」（共 {tab.PageCount} 页）");
+    }
+
+    /// <summary>普通打开与工具生成结果共用新标签激活，结果会话绝不归来源标签管理。</summary>
+    private void AddPreparedDocumentTab(DocumentTab tab)
+    {
+        tab.Zoom = Math.Clamp(_prefs.DefaultZoom, 0.05, 64.0);
+        tab.CurrentPageIndex = 0;
+        tab.SelectedPages.Add(0);
+        tab.SelectionAnchor = 0;
+        // ActiveTab PropertyChanged → OnActiveTabChanged → RestoreTabView，无需二次渲染（W-12）
+        Workspace.Add(tab, activate: true);
     }
 
     /// <summary>兼容旧调用：加载到新的独立标签。</summary>
@@ -1574,19 +1641,14 @@ public partial class MainWindow : FluentWindow
         if (!tab.Session.HasDocument) return false;
         if (!EnsureRichMediaDraftAppliedBeforeSave(tab)) return false;
 
-        string? target = (!saveAs && tab.Session.SaveTargetPath is not null)
-            ? tab.Session.SaveTargetPath
-            : DialogHelpers.PickSavePdf(
+        try
+        {
+            if (!tab.Session.TrySave(saveAs, () => DialogHelpers.PickSavePdf(
                 this,
                 saveAs ? "另存为 PDF" : "保存 PDF",
                 string.IsNullOrWhiteSpace(tab.Session.DisplayFileName) ? "未命名.pdf" : tab.Session.DisplayFileName,
-                Path.GetDirectoryName(tab.Session.OutputAnchorPath));
-
-        if (string.IsNullOrEmpty(target)) return false;
-
-        try
-        {
-            tab.Session.SaveToPath(target);
+                Path.GetDirectoryName(tab.Session.OutputAnchorPath)))) return false;
+            var target = tab.Session.SaveTargetPath!;
             tab.NotifyStateChanged();
             if (ReferenceEquals(tab, ActiveTab)) UpdateChromeState();
             RebuildTabStrip();
@@ -4149,21 +4211,56 @@ public partial class MainWindow : FluentWindow
     private void OnRenameClick(object sender, RoutedEventArgs e) =>
         V1FeatureDialogs.ShowRenameByContentDialog(this, _session.ActiveWorkingPath, _session.CurrentPassword);
 
-    private void ShowMergeWithInitialFiles(IEnumerable<string>? initial)
+    private async void ShowMergeWithInitialFiles(IEnumerable<string>? initial)
     {
-        var choice = CoreToolDialogs.ShowMergeDialog(this, _session.ActiveWorkingPath, _session.CurrentPassword, initial);
-        if (choice is null) return;
+        if (_isClosing || _isConfirmingClose) return;
+        if (HasPendingWindowTask)
+        {
+            ShowToast("已有任务正在后台处理，请稍候完成后再合并", showUndo: false, isError: false);
+            return;
+        }
+        var resultTab = new DocumentTab();
+        // 对话框也会进入嵌套消息循环；保护来源临时快照，并持续覆盖成功/失败回调与显式保存。
+        _mergeInProgress = true;
+        try
+        {
+            var sourceSession = _session;
+            var pw = sourceSession.CurrentPassword;
+            var choice = CoreToolDialogs.ShowMergeDialog(this, sourceSession.ActiveWorkingPath, pw, initial,
+                sourceSession.OutputAnchorPath, sourceSession.DisplayFileName);
+            if (choice is null) return;
 
-        var pw = _session.CurrentPassword;
-        _ = RunBusyTaskAsync($"正在合并 {choice.Inputs.Count} 个文件…", async progress =>
+            await RunBusyTaskAsync($"正在合并 {choice.Inputs.Count} 个文件…", async progress =>
+            {
+                await Task.Run(() => resultTab.Session.OpenGeneratedDocument(
+                    output => PdfDocumentOperations.Merge(choice.Inputs, output, pw, progress),
+                    choice.DisplayName, choice.OutputAnchorPath));
+                return resultTab;
+            }, tab =>
+            {
+                AddPreparedDocumentTab(tab);
+                if (choice.OutputPath is not null)
+                {
+                    // 与默认预览相同的生成流程；只有明确选择过目标才写入正式文件。
+                    tab.Session.SaveToPath(choice.OutputPath);
+                    tab.NotifyStateChanged();
+                    UpdateChromeState();
+                    RebuildTabStrip();
+                    SetStatus($"已合并并保存到：{choice.OutputPath}", AppStatusKind.Saved);
+                }
+                else
+                {
+                    SetStatus($"已合并 {choice.Inputs.Count} 个文件（尚未保存）");
+                    ShowToast("合并结果已在新标签预览；按 Ctrl+S 选择保存位置", showUndo: false);
+                }
+            });
+        }
+        finally
         {
-            await Task.Run(() => PdfDocumentOperations.Merge(choice.Inputs, choice.OutputPath, pw, progress));
-            return choice.OutputPath;
-        }, outPath =>
-        {
-            SetStatus($"已合并 {choice.Inputs.Count} 个文件 → {Path.GetFileName(outPath)}");
-            OpenPathAsync(outPath);
-        });
+            // 忙碌拒绝、合并失败或放弃时，仅清理本次结果会话；不删除用户已有文件。
+            if (resultTab.Owner is null) resultTab.Dispose();
+            _mergeInProgress = false;
+        }
     }
 
     private void OnSplitClick(object sender, RoutedEventArgs e)
@@ -6418,8 +6515,8 @@ public partial class MainWindow : FluentWindow
         }
         if (e.Data.GetDataPresent(TabDragFormat))
         {
-            // 落在窗口标签栏区域 → 允许合并/重排；其余位置在 DoDragDrop 返回后按“窗口外拖出”处理
-            e.Effects = DragDropEffects.Move;
+            // 来源/目标任一窗口仍有任务或正在关闭确认时，不能跨窗口迁移来源快照。
+            e.Effects = CanAcceptTabDrag(e.Data) ? DragDropEffects.Move : DragDropEffects.None;
             e.Handled = true;
             return;
         }
@@ -6453,6 +6550,11 @@ public partial class MainWindow : FluentWindow
         if (e.Data.GetData(TabDragFormat) is string tabIdText && Guid.TryParse(tabIdText, out var tabId))
         {
             e.Handled = true;
+            if (!CanAcceptTabDrag(e.Data))
+            {
+                e.Effects = DragDropEffects.None;
+                return;
+            }
             var pos = e.GetPosition(TabItemsPanel);
             var inTabBar = pos.Y >= -8 && pos.Y <= TabBarBorder.ActualHeight + 12;
             var sourceWindow = WorkspaceWindowRegistry.Shared.FindWindowWithTab(tabId);

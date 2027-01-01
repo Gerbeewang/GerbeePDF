@@ -699,8 +699,14 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
     public let estimatedBackgroundComplexity: Float
     /// 局部背景修复补丁矩形（显示坐标系）。
     public var erasePatchRectDisplay: CGRect?
-    /// 扫描 OCR 逐字符显示坐标框（与 originalText 字符一一对应，用于纯删字时精确定位被删字符并保留未删原字）。
+    /// 扫描 OCR 逐个扩展字素（Swift Character）的原始显示坐标框。
     public let ocrCharBoundsDisplay: [CGRect]
+    // 映射属于草稿值本身，复制/撤销/重做不会丢失重复字符的实际删除位置。
+    var mappedEditedText: String
+    var mappedOriginalCharacterIndices: [Int?]
+    let originalSkewAngleRadians: CGFloat
+    let originalBaselineForPixelPreservation: CGFloat
+    let originalInkLeftForPixelPreservation: CGFloat?
 
     /// 是否需要提示用户复核（低置信度或复杂背景）。
     public var needsManualReview: Bool {
@@ -711,10 +717,19 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
     public var isModified: Bool {
         if isNewBlock { return !isDeleted && !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if isDeleted { return true }
+        if isScannedBlock {
+            return editedText != originalText
+                || !hasUnchangedScannedGeometryAndStyle
+                || effectiveOriginalCharacterMapping != (0..<originalText.count).map { Optional($0) }
+        }
         return editedText != originalText
             || abs(editedBoundsDisplay.minX - originalBoundsDisplay.minX) > 0.5
             || abs(editedBoundsDisplay.minY - originalBoundsDisplay.minY) > 0.5
             || abs(editedBoundsDisplay.width - originalBoundsDisplay.width) > 0.5
+            || abs(editedBoundsDisplay.height - originalBoundsDisplay.height) > 0.5
+            || abs(skewAngleRadians - originalSkewAngleRadians) > 0.0001
+            || abs(originalBaselineDisplayY - originalBaselineForPixelPreservation) > 0.0001
+            || originalInkLeftDisplayX != originalInkLeftForPixelPreservation
             || (selectedFontName != originalPDFFontName && selectedFontName != fontMatch.matchedFontName)
             || abs(fontSize - originalFontSize) > 0.2
             || abs(characterSpacing - originalCharacterSpacing) > 0.1
@@ -722,21 +737,17 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
             || backgroundColorRGBA != originalBackgroundColorRGBA
     }
 
-    /// 判断当前扫描块编辑是否为「纯删字编辑」：仅删除部分字符且未修改字体/字号/字距/颜色/位置，其余原扫描字形可 100% 保持原稿不变。
+    /// 未改或仅删除（包括清空）且样式/位置未变时，保留仍存活的原扫描像素。
+    /// UI 必须使用 replaceText(inUTF16Range:with:) 记录真实编辑范围；直接赋 editedText 仅兼容旧调用。
+    public var preservesScannedPixels: Bool {
+        guard isScannedBlock, !isNewBlock, hasUnchangedScannedGeometryAndStyle else { return false }
+        if isDeleted { return true }
+        return retainedOriginalCharacterIndices != nil
+    }
+
+    /// 纯删除也包括整行清空；未修改块由 preservesScannedPixels 单独涵盖。
     public var isPureDeletionEdit: Bool {
-        guard isScannedBlock, !isNewBlock, !isDeleted else { return false }
-        guard editedText != originalText, !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        guard abs(editedBoundsDisplay.minX - originalBoundsDisplay.minX) <= 0.5,
-              abs(editedBoundsDisplay.minY - originalBoundsDisplay.minY) <= 0.5,
-              abs(editedBoundsDisplay.width - originalBoundsDisplay.width) <= 0.5,
-              (selectedFontName == originalPDFFontName || selectedFontName == fontMatch.matchedFontName),
-              abs(fontSize - originalFontSize) <= 0.2,
-              abs(characterSpacing - originalCharacterSpacing) <= 0.1,
-              colorRGBA == originalColorRGBA,
-              backgroundColorRGBA == originalBackgroundColorRGBA else {
-            return false
-        }
-        return ScannedTextEditSupport.pureDeletionRanges(original: originalText, edited: editedText) != nil
+        preservesScannedPixels && (isDeleted || editedText != originalText)
     }
 
     /// 计算纯删字编辑中需要局部背景修复擦除的显示坐标矩形列表（未删除字符区域绝不触碰）。
@@ -783,7 +794,12 @@ public struct EditableTextBlock: Identifiable, Sendable, Equatable {
         self.skewAngleRadians = skewAngleRadians
         self.estimatedBackgroundComplexity = estimatedBackgroundComplexity
         self.erasePatchRectDisplay = erasePatchRectDisplay
-        self.ocrCharBoundsDisplay = ocrCharBoundsDisplay
+        self.ocrCharBoundsDisplay = ScannedCharacterMap.characterRects(ocrCharBoundsDisplay, for: originalText)
+        self.mappedEditedText = originalText
+        self.mappedOriginalCharacterIndices = (0..<originalText.count).map { Optional($0) }
+        self.originalSkewAngleRadians = skewAngleRadians
+        self.originalBaselineForPixelPreservation = originalBaselineDisplayY
+        self.originalInkLeftForPixelPreservation = originalInkLeftDisplayX
     }
 }
 
@@ -796,6 +812,15 @@ public enum PDFTextEditService {
         let doc = try PDFDocumentService.open(url: url, password: password)
         guard pageIndex >= 0, pageIndex < doc.pageCount, let page = doc.page(at: pageIndex) else {
             return (native, .none)
+        }
+        if let restored = try ScannedEditPersistence.storedBlocks(page: page, pageIndex: pageIndex) {
+            let mixed = !native.isEmpty
+            return (native + restored, ScannedPageEditInfo(
+                isScannedPage: !mixed, isMixedPage: mixed, ocrLineCount: restored.filter { !$0.originalText.isEmpty }.count,
+                lowConfidenceCount: restored.filter { ($0.ocrConfidence ?? 1) < 0.65 }.count,
+                complexBackgroundCount: restored.filter { $0.estimatedBackgroundComplexity > 0.35 }.count,
+                failureMessage: nil
+            ))
         }
         let nativeChars = native.reduce(0) { $0 + $1.originalText.filter { !$0.isWhitespace }.count }
         let coverage = ScannedTextEditSupport.imageCoverageRatio(page: page)
@@ -829,6 +854,20 @@ public enum PDFTextEditService {
         guard pageIndex >= 0, pageIndex < doc.pageCount, let page = doc.page(at: pageIndex) else {
             throw PDFEngineError.invalidSelection("页码超出范围")
         }
+        let unlocked = try ScannedEditPersistence.editableInput(url: url, document: doc, password: password)
+        defer { if let unlocked { try? FileManager.default.removeItem(at: unlocked) } }
+        let workingURL = unlocked ?? url
+        let extractionCopy = try ScannedEditPersistence.nativeExtractionCopy(url: workingURL, pageIndex: pageIndex, page: page, password: nil)
+        defer { if let extractionCopy { try? FileManager.default.removeItem(at: extractionCopy) } }
+        if let extractionCopy {
+            let nativeDocument = try PDFDocumentService.open(url: extractionCopy)
+            guard let nativePage = nativeDocument.page(at: pageIndex) else { throw PDFEngineError.invalidPageIndex(pageIndex) }
+            return extractNativeEditableBlocks(page: nativePage, pageIndex: pageIndex)
+        }
+        return extractNativeEditableBlocks(page: page, pageIndex: pageIndex)
+    }
+
+    private static func extractNativeEditableBlocks(page: PDFPage, pageIndex: Int) -> [EditableTextBlock] {
         let dispSize = page.gerbeeDisplaySize
         let pageTransform = page.transform(for: .mediaBox)
         let crop = page.bounds(for: .cropBox)
@@ -904,13 +943,23 @@ public enum PDFTextEditService {
 
         let activePages = editsByPage.filter { _, list in list.contains(where: { $0.isModified }) }
         guard !activePages.isEmpty else {
-            // 没有任何修改：安全复制一份
-            let fresh = PDFDocument()
-            for i in 0..<total {
-                if let p = doc.page(at: i)?.copy() as? PDFPage { fresh.insert(p, at: fresh.pageCount) }
+            // 无改动保留原始字节与自定义扫描状态，不经 PDFKit 重写。
+            if url.standardizedFileURL != outputURL.standardizedFileURL {
+                let data = try Data(contentsOf: url, options: .mappedIfSafe)
+                try data.write(to: outputURL, options: .atomic)
             }
-            guard fresh.write(to: outputURL) else { throw PDFEngineError.writeFailed(outputURL.lastPathComponent) }
             progress?(1)
+            return
+        }
+
+        let containsScannedEdits = activePages.contains { index, blocks in
+            blocks.contains(where: \.isScannedBlock)
+                || (index >= 0 && index < total && doc.page(at: index).map { (try? ScannedEditPersistence.storedBlocks(page: $0, pageIndex: index)) != nil } == true)
+        }
+        if containsScannedEdits {
+            try applyScannedEditsIncrementally(url: url, document: doc, activePages: activePages,
+                                              removeUnderlyingText: removeUnderlyingText, outputURL: outputURL,
+                                              password: password, progress: progress)
             return
         }
 
@@ -927,6 +976,176 @@ public enum PDFTextEditService {
         }
         guard outDoc.write(to: outputURL) else {
             throw PDFEngineError.writeFailed(outputURL.lastPathComponent)
+        }
+    }
+
+    // MARK: - 扫描页增量事务（可见补丁/路径与专用隐藏层完全隔离）
+
+    private static func applyScannedEditsIncrementally(url: URL, document: PDFDocument,
+                                                       activePages: [Int: [EditableTextBlock]],
+                                                       removeUnderlyingText: Bool, outputURL: URL,
+                                                       password: String?, progress: ProgressHandler?) throws {
+        let unlocked = try ScannedEditPersistence.editableInput(url: url, document: document, password: password)
+        defer { if let unlocked { try? FileManager.default.removeItem(at: unlocked) } }
+        let updater = try PDFIncrementalUpdater(url: unlocked ?? url)
+        let references = updater.pageReferences()
+        guard references.count == document.pageCount else {
+            throw PDFEngineError.unsupported("扫描编辑页面树无法完整解析，未写入不完整文档。")
+        }
+        let pageIndices = activePages.keys.sorted()
+        for (ordinal, index) in pageIndices.enumerated() {
+            guard references.indices.contains(index), let page = document.page(at: index), let submitted = activePages[index] else {
+                throw PDFEngineError.invalidPageIndex(index)
+            }
+            let stored = try ScannedEditPersistence.storedBlocks(page: page, pageIndex: index)
+            let hasScan = stored != nil || submitted.contains(where: \.isScannedBlock)
+            if !hasScan {
+                // 同一次跨页事务中的普通原生页沿用原有重绘行为，但不重拼整个 PDF。
+                let rewritten = try rewritePage(page, blocks: submitted, removeUnderlyingText: removeUnderlyingText)
+                let onePage = PDFDocument()
+                onePage.insert(rewritten, at: 0)
+                guard let data = onePage.dataRepresentation() else { throw PDFEngineError.writeFailed("创建原生文字编辑页失败") }
+                updater.updateDictionary(references[index], updates: ["Contents": .array([])])
+                try ScannedEditPersistence.appendOverlay(data, to: references[index], page: page, hidden: false, updater: updater)
+                progress?(Double(ordinal + 1) / Double(pageIndices.count))
+                continue
+            }
+            var blocks = submitted
+            let originals: [EditableTextBlock]
+            if let stored { originals = stored }
+            else {
+                originals = try extractEditableBlocks(url: url, pageIndex: index, password: password).filter(\.isScannedBlock)
+            }
+            // 调用方可只提交改动块；其余已存活扫描块仍必须写入新的唯一隐藏层。
+            for original in originals {
+                let alreadySubmitted = blocks.contains { candidate in
+                    guard candidate.isScannedBlock else { return false }
+                    if candidate.id == original.id { return true }
+                    // 已保存状态的身份稳定；不同 ID 即使行框相交也不能互相吞掉。
+                    // 首次 OCR 重取会生成新 ID，才用同文且同位的原块匹配本次提交。
+                    guard stored == nil, candidate.originalText == original.originalText else { return false }
+                    let intersection = candidate.originalBoundsDisplay.intersection(original.originalBoundsDisplay)
+                    let smaller = min(candidate.originalBoundsDisplay.width * candidate.originalBoundsDisplay.height,
+                                      original.originalBoundsDisplay.width * original.originalBoundsDisplay.height)
+                    return !intersection.isNull && smaller > 0 && intersection.width * intersection.height / smaller > 0.8
+                }
+                if !alreadySubmitted { blocks.append(original) }
+            }
+            let size = page.gerbeeDisplaySize
+            let state = try ScannedEditPersistence.encodedState(blocks: blocks, pageSize: size)
+            // 所有验证和补丁生成先完成；任一步失败都不会触碰 outputURL。
+            let visual = try scannedVisualOverlay(page: page, blocks: blocks)
+            let hidden = try makeScannedOverlay(size: size) { context in
+                for block in blocks where block.isScannedBlock && !block.isDeleted && !block.editedText.isEmpty {
+                    ScannedTextEditSupport.drawPositionedHiddenText(block, context: context)
+                }
+            }
+            #if DEBUG
+            if let directory = ProcessInfo.processInfo.environment["GERBEE_SCAN_DEBUG_DIR"] {
+                let debugURL = URL(fileURLWithPath: directory, isDirectory: true)
+                try? FileManager.default.createDirectory(at: debugURL, withIntermediateDirectories: true)
+                try? visual.write(to: debugURL.appendingPathComponent("page-\(index)-visual.pdf"))
+                try? hidden.write(to: debugURL.appendingPathComponent("page-\(index)-hidden.pdf"))
+            }
+            #endif
+            try ScannedEditPersistence.removeHiddenText(from: references[index], updater: updater)
+            try ScannedEditPersistence.appendOverlay(visual, to: references[index], page: page, hidden: false, updater: updater)
+            try ScannedEditPersistence.appendOverlay(hidden, to: references[index], page: page, hidden: true, updater: updater)
+            updater.updateDictionary(references[index], updates: [ScannedEditPersistence.pageKey: state])
+            progress?(Double(ordinal + 1) / Double(pageIndices.count))
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let temporary = outputURL.deletingLastPathComponent().appendingPathComponent(".gerbee-scan-result-\(UUID().uuidString).pdf")
+        defer { try? fm.removeItem(at: temporary) }
+        _ = try updater.writeIncremental(outputURL: temporary)
+        #if DEBUG
+        if let directory = ProcessInfo.processInfo.environment["GERBEE_SCAN_DEBUG_DIR"] {
+            let destination = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(outputURL.lastPathComponent)
+            try? FileManager.default.removeItem(at: destination)
+            try? FileManager.default.copyItem(at: temporary, to: destination)
+        }
+        #endif
+        guard let verified = PDFDocument(url: temporary), !verified.isLocked, verified.pageCount == document.pageCount else {
+            throw PDFEngineError.writeFailed("扫描编辑后 PDF 校验失败，未覆盖输出文件")
+        }
+        if fm.fileExists(atPath: outputURL.path) { _ = try fm.replaceItemAt(outputURL, withItemAt: temporary) }
+        else { try fm.moveItem(at: temporary, to: outputURL) }
+        progress?(1)
+    }
+
+    private static func makeScannedOverlay(size: CGSize, draw: (CGContext) throws -> Void) throws -> Data {
+        var mediaBox = CGRect(origin: .zero, size: size)
+        let data = NSMutableData()
+        guard let consumer = CGDataConsumer(data: data as CFMutableData),
+              let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            throw PDFEngineError.writeFailed("创建扫描编辑叠层失败")
+        }
+        context.beginPDFPage(nil)
+        do { try draw(context) }
+        catch { context.endPDFPage(); context.closePDF(); throw error }
+        context.endPDFPage()
+        context.closePDF()
+        return data as Data
+    }
+
+    private static func scannedVisualOverlay(page: PDFPage, blocks: [EditableTextBlock]) throws -> Data {
+        let size = page.gerbeeDisplaySize
+        let modified = blocks.filter(\.isModified)
+        let scanned = modified.filter { $0.isScannedBlock && !$0.isNewBlock }
+        var patches: [(CGImage, CGRect)] = []
+        if !scanned.isEmpty {
+            guard let canvas = ScannedTextEditSupport.renderCanvas(page: page, dpi: ScannedTextEditSupport.patchDPI) else {
+                throw PDFEngineError.writeFailed("扫描页渲染失败，无法安全修复被删字符背景")
+            }
+            for block in scanned {
+                let strictDeletion = block.isPureDeletionEdit
+                let rectangles = strictDeletion
+                    ? try block.validatedDeletionPatchRects(pageSize: size)
+                    : [block.erasePatchRectDisplay ?? ScannedTextEditSupport.erasePatchRect(for: block.originalBoundsDisplay, pageSize: size)]
+                for rect in rectangles {
+                    if strictDeletion {
+                        for other in blocks where other.id != block.id && !other.isDeleted {
+                            let protected: [CGRect]
+                            if other.isScannedBlock {
+                                protected = zip(other.editedText, other.currentCharacterBoundsDisplay).compactMap { character, bounds in
+                                    !character.isWhitespace && ScannedCharacterMap.validRect(bounds) ? bounds : nil
+                                }
+                            } else { protected = other.isModified ? [] : [other.originalBoundsDisplay] }
+                            if let conflict = protected.first(where: { $0.intersects(rect) && !$0.intersection(rect).isEmpty }) {
+                                if ProcessInfo.processInfo.environment["GERBEE_SCAN_TEST_DIAGNOSTICS"] == "1" {
+                                    print("[SCAN_CROSS_GEOMETRY] deleting=\(block.originalText) patch=\(rect) preserved=\(other.originalText) bounds=\(conflict)")
+                                }
+                                throw PDFEngineError.invalidSelection("被删字符与相邻保留文字框重叠，无法安全擦除；未应用此次修改。")
+                            }
+                        }
+                    }
+                    guard let patch = ScannedTextEditSupport.makeRepairedPatch(
+                        pageCanvas: canvas, patchDisplayRect: rect, pageDisplaySize: size,
+                        scale: ScannedTextEditSupport.patchDPI / 72, lossless: strictDeletion
+                    ) else { throw PDFEngineError.writeFailed("无法生成安全的扫描字符背景补丁，未回退为整行擦除") }
+                    patches.append((patch.image, patch.rect))
+                }
+            }
+        }
+        return try makeScannedOverlay(size: size) { context in
+            for (image, rect) in patches {
+                context.saveGState()
+                context.clip(to: rect)
+                context.interpolationQuality = .none
+                context.draw(image, in: rect)
+                context.restoreGState()
+            }
+            for block in modified where !block.isScannedBlock && !block.isNewBlock {
+                let rgba = block.backgroundColorRGBA ?? [1, 1, 1, 1]
+                context.setFillColor(red: rgba[0], green: rgba[1], blue: rgba[2], alpha: rgba.count >= 4 ? rgba[3] : 1)
+                context.fill(block.originalBoundsDisplay.insetBy(dx: -1.5, dy: -1.5))
+            }
+            for block in modified where !block.isDeleted && !block.editedText.isEmpty {
+                if block.isScannedBlock {
+                    if !block.preservesScannedPixels { ScannedTextEditSupport.drawScannedBlockText(block, context: context) }
+                } else { drawVectorTextBlock(block, in: size, context: context) }
+            }
         }
     }
 

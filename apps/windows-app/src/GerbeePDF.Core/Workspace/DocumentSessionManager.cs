@@ -52,27 +52,59 @@ public sealed class DocumentSessionManager : IDisposable
         bool sourceWasEncrypted,
         string? displayName = null,
         string? outputAnchorPath = null,
-        bool allowDirectSave = true)
+        bool allowDirectSave = true,
+        bool markUnsaved = false)
     {
+        // 先复制到全新目录再替换旧会话：输入可能就是旧会话 AllocateTempOutputPath 产生的文件。
+        var newSessionDir = Path.Combine(Path.GetTempPath(), $"gerbee-session-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(newSessionDir);
+        var initialCopy = Path.Combine(newSessionDir, "step-000.pdf");
+        try
+        {
+            File.Copy(workingPdfPath, initialCopy, overwrite: true);
+        }
+        catch
+        {
+            try { Directory.Delete(newSessionDir, recursive: true); } catch { }
+            throw;
+        }
         CleanupSessionDir();
-        _sessionTempDir = Path.Combine(Path.GetTempPath(), $"gerbee-session-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(_sessionTempDir);
-
-        // 复制初始快照到会话目录，避免后续覆盖源文件时破坏第 0 步撤销点
-        var initialCopy = Path.Combine(_sessionTempDir, "step-000.pdf");
-        File.Copy(workingPdfPath, initialCopy, overwrite: true);
+        _sessionTempDir = newSessionDir;
 
         _history.Clear();
         _history.Add(new SessionSnapshot(initialCopy, "初始文档", password));
         _historyIndex = 0;
-        _savedHistoryIndex = 0;
+        // 新生成结果从未保存过；即使撤销回第 0 步也仍须提示保存。
+        _savedHistoryIndex = markUnsaved ? -1 : 0;
 
         OutputAnchorPath = outputAnchorPath ?? workingPdfPath;
         DisplayFileName = string.IsNullOrWhiteSpace(displayName)
             ? Path.GetFileName(OutputAnchorPath)
             : displayName;
         SourceWasEncrypted = sourceWasEncrypted;
-        SaveTargetPath = (allowDirectSave && !sourceWasEncrypted) ? workingPdfPath : null;
+        SaveTargetPath = (allowDirectSave && !sourceWasEncrypted && !markUnsaved) ? workingPdfPath : null;
+    }
+
+    /// <summary>
+    /// 新生成 PDF 使用独立暂存目录；OpenDocument 复制到结果标签自己的会话后即清理暂存。
+    /// 失败时保留原会话，且绝不把来源文件或显式保存目标当成临时文件删除。
+    /// </summary>
+    public void OpenGeneratedDocument(Action<string> generate, string displayName, string? outputAnchorPath = null,
+        string? password = null)
+    {
+        var stagingDir = Path.Combine(Path.GetTempPath(), $"gerbee-generated-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stagingDir);
+        try
+        {
+            var output = Path.Combine(stagingDir, "result.pdf");
+            generate(output);
+            OpenDocument(output, password, sourceWasEncrypted: false, displayName: displayName,
+                outputAnchorPath: outputAnchorPath, allowDirectSave: false, markUnsaved: true);
+        }
+        finally
+        {
+            try { Directory.Delete(stagingDir, recursive: true); } catch { }
+        }
     }
 
     /// <summary>分配一个新的临时输出路径供引擎写入，再通过 CommitEditSnapshot 提交入历史栈。</summary>
@@ -139,6 +171,16 @@ public sealed class DocumentSessionManager : IDisposable
         if (!CanRedo) return null;
         _historyIndex++;
         return _history[_historyIndex];
+    }
+
+    /// <summary>保存/另存为共用入口；用户取消选择目标时不改写任何会话状态。</summary>
+    public bool TrySave(bool saveAs, Func<string?> chooseDestination)
+    {
+        if (!HasDocument) return false;
+        var destination = !saveAs && SaveTargetPath is not null ? SaveTargetPath : chooseDestination();
+        if (string.IsNullOrWhiteSpace(destination)) return false;
+        SaveToPath(destination);
+        return true;
     }
 
     public void SaveToPath(string destinationPath)

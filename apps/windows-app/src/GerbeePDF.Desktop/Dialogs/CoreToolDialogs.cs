@@ -53,18 +53,35 @@ internal static class CoreToolDialogs
         return result;
     }
 
-    public sealed record MergeDialogResult(List<string> Inputs, string OutputPath);
+    public sealed record MergeDialogResult(List<string> Inputs, string? OutputPath, string DisplayName, string? OutputAnchorPath);
 
     public static MergeDialogResult? ShowMergeDialog(
         Window owner,
         string? currentDocPath,
         string? currentPassword,
-        IEnumerable<string>? initialFiles = null)
+        IEnumerable<string>? initialFiles = null,
+        string? currentOutputAnchorPath = null,
+        string? currentDisplayName = null)
     {
         MergeDialogResult? result = null;
         var win = DialogHelpers.CreateDialog(owner, "合并 PDF / 图片", 640, 500, resizable: true);
         var items = new ObservableCollection<string>(initialFiles ?? Array.Empty<string>());
         string? chosenOutput = null;
+
+        (string Name, string? Anchor) SuggestedResult()
+        {
+            var first = items.FirstOrDefault();
+            var isCurrent = first is not null && currentDocPath is not null
+                && Path.GetFullPath(first).Equals(Path.GetFullPath(currentDocPath), StringComparison.OrdinalIgnoreCase);
+            var anchor = isCurrent ? currentOutputAnchorPath ?? first : first;
+            var sourceName = isCurrent && !string.IsNullOrWhiteSpace(currentDisplayName)
+                ? currentDisplayName
+                : Path.GetFileName(anchor);
+            var name = string.IsNullOrWhiteSpace(sourceName)
+                ? "合并结果.pdf"
+                : Path.GetFileNameWithoutExtension(sourceName) + "-合并.pdf";
+            return (name, anchor);
+        }
 
         var listBox = new ListBox
         {
@@ -87,7 +104,7 @@ internal static class CoreToolDialogs
 
         var outLabel = new TextBlock
         {
-            Text = "输出：同目录自动命名（防重名）",
+            Text = "输出：新标签预览（尚未保存）",
             Foreground = new SolidColorBrush(Color.FromRgb(100, 106, 118)),
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
@@ -140,13 +157,17 @@ internal static class CoreToolDialogs
         });
         delBtn.Margin = new Thickness(0, 0, 8, 4);
 
-        var pickOutBtn = DialogHelpers.MakeSecondaryButton("选择输出…", (_, _) =>
+        Button? start = null;
+        var pickOutBtn = DialogHelpers.MakeSecondaryButton("选择保存位置…", (_, _) =>
         {
-            var p = DialogHelpers.PickSavePdf(win, "选择合并后的输出 PDF", "合并结果.pdf");
+            var suggestion = SuggestedResult();
+            var p = DialogHelpers.PickSavePdf(win, "选择合并后的保存位置", suggestion.Name,
+                Path.GetDirectoryName(suggestion.Anchor));
             if (p is not null)
             {
                 chosenOutput = p;
-                outLabel.Text = $"输出：{Path.GetFileName(p)}";
+                outLabel.Text = $"保存到：{p}";
+                if (start is not null) start.Content = "合并并保存";
             }
         });
         pickOutBtn.Margin = new Thickness(0, 0, 8, 4);
@@ -157,6 +178,12 @@ internal static class CoreToolDialogs
         btnBar.Children.Add(downBtn);
         btnBar.Children.Add(delBtn);
         btnBar.Children.Add(pickOutBtn);
+        btnBar.Children.Add(DialogHelpers.MakeSecondaryButton("仅预览", (_, _) =>
+        {
+            chosenOutput = null;
+            outLabel.Text = "输出：新标签预览（尚未保存）";
+            if (start is not null) start.Content = "合并并预览";
+        }));
 
         var body = new StackPanel();
         body.Children.Add(listBox);
@@ -164,22 +191,22 @@ internal static class CoreToolDialogs
         body.Children.Add(outLabel);
 
         var cancel = DialogHelpers.MakeSecondaryButton("取消", (_, _) => win.Close());
-        var start = DialogHelpers.MakePrimaryButton("开始合并", (_, _) =>
+        start = DialogHelpers.MakePrimaryButton("合并并预览", (_, _) =>
         {
             if (items.Count < 2)
             {
                 MessageBox.Show(win, "请至少添加 2 个 PDF 或图片文件。", "提示", MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
-            var finalOut = chosenOutput ?? OutputNaming.UniqueBasedOn(items[0], "-合并");
-            result = new MergeDialogResult(items.ToList(), finalOut);
+            var suggestion = SuggestedResult();
+            result = new MergeDialogResult(items.ToList(), chosenOutput, suggestion.Name, suggestion.Anchor);
             win.DialogResult = true;
             win.Close();
         });
 
         win.Content = DialogHelpers.CreatePinnedDialogLayout(
             "合并 PDF / 图片",
-            "支持 PDF、JPG、PNG 等混合选择（可直接把文件拖入列表）；按列表顺序合并，图片各成一页。",
+            "按列表顺序合并 PDF 与图片（含多页 TIFF）；默认只在新标签预览，按 Ctrl+S 再选择保存位置。",
             body,
             [cancel, start]);
         win.ShowDialog();

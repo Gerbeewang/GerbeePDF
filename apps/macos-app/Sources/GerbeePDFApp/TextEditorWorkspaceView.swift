@@ -418,13 +418,7 @@ struct PDFTextEditorWorkspaceView: View {
                     if !block.isNewBlock && block.isModified {
                         Button("还原此块") {
                             var restored = block
-                            restored.editedText = block.originalText
-                            restored.editedBoundsDisplay = block.originalBoundsDisplay
-                            restored.selectedFontName = block.fontMatch.matchedFontName
-                            restored.fontSize = block.originalFontSize
-                            restored.colorRGBA = block.originalColorRGBA
-                            restored.backgroundColorRGBA = block.originalBackgroundColorRGBA
-                            restored.isDeleted = false
+                            restored.restoreOriginal()
                             blockBinding.wrappedValue = restored
                         }
                         .font(.caption)
@@ -481,23 +475,19 @@ struct PDFTextEditorWorkspaceView: View {
                         }
 
                     ForEach(currentBlocks) { block in
-                        // 扫描块：纯删字未选中态仅局部擦除被删字符并保留原扫描字；选中编辑/整行删除/非纯删修改时覆盖整行背景修复补丁
+                        // 扫描块无论是否选中都保留原字；只有被删除字符生成局部补丁，改字/调样式才擦除整行。
                         if block.isScannedBlock, !block.isNewBlock,
-                           (block.isDeleted || block.isModified || selectedBlockID == block.id) {
+                           block.isModified {
                             let z = editorZoom
-                            if block.isPureDeletionEdit && selectedBlockID != block.id {
+                            if block.preservesScannedPixels {
                                 let delRects = block.pureDeletionPatchRects(pageSize: dispSize)
                                 ForEach(Array(delRects.enumerated()), id: \.offset) { _, pr in
-                                    ScannedPatchPreviewView(page: page, displayRect: pr, scale: z)
-                                        .frame(width: max(4, pr.width * z), height: max(4, pr.height * z))
-                                        .offset(x: max(0, pr.minX * z), y: max(0, (dispSize.height - pr.maxY) * z))
+                                    ScannedPatchPreviewView(page: page, displayRect: pr, scale: z, lossless: true)
                                         .allowsHitTesting(false)
                                 }
                             } else {
                                 let pr = block.erasePatchRectDisplay ?? block.originalBoundsDisplay.insetBy(dx: -2, dy: -2)
-                                ScannedPatchPreviewView(page: page, displayRect: pr, scale: z)
-                                    .frame(width: max(4, pr.width * z), height: max(4, pr.height * z))
-                                    .offset(x: max(0, pr.minX * z), y: max(0, (dispSize.height - pr.maxY) * z))
+                                ScannedPatchPreviewView(page: page, displayRect: pr, scale: z, lossless: false)
                                     .allowsHitTesting(false)
                             }
                         }
@@ -557,15 +547,28 @@ struct PDFTextEditorWorkspaceView: View {
 
         ZStack(alignment: .topLeading) {
             if isSelected, let binding = selectedBinding {
-                InlineEditableNSTextView(
-                    text: binding.editedText,
-                    font: scaledNSFont,
-                    textColor: fgNSColor
-                )
+                Group {
+                    if block.isScannedBlock {
+                        ScannedInlineTextEditor(
+                            block: binding,
+                            pageSize: pageSize,
+                            zoom: z,
+                            undoDraft: { state.undoTextEditDraft() },
+                            redoDraft: { state.redoTextEditDraft() }
+                        )
+                        .id(block.id)
+                    } else {
+                        InlineEditableNSTextView(
+                            text: binding.editedText,
+                            font: scaledNSFont,
+                            textColor: fgNSColor
+                        )
+                    }
+                }
                 .frame(width: boxW + 8)
                 .frame(minHeight: boxH + 6)
                 .fixedSize(horizontal: false, vertical: true)
-                .background(block.backgroundColorRGBA == nil ? Color.white.opacity(0.65) : bgColor)
+                .background(block.isScannedBlock ? Color.clear : (block.backgroundColorRGBA == nil ? Color.white.opacity(0.65) : bgColor))
                 .overlay(
                     RoundedRectangle(cornerRadius: 2)
                         .stroke(Color.accentColor, lineWidth: 1.5)
@@ -622,7 +625,7 @@ struct PDFTextEditorWorkspaceView: View {
                         .help("向右拖动加宽文本框")
                 }
             } else if block.isModified {
-                if block.isPureDeletionEdit {
+                if block.preservesScannedPixels {
                     Rectangle()
                         .fill(Color.clear)
                         .frame(width: boxW, height: boxH)
@@ -1214,26 +1217,30 @@ private struct ScannedPatchPreviewView: View {
     let page: PDFPage
     let displayRect: CGRect
     let scale: CGFloat
+    let lossless: Bool
 
     var body: some View {
-        ScannedPatchBitmapView(page: page, displayRect: displayRect)
+        if let patch = ScannedPatchCache.shared.patch(page: page, displayRect: displayRect, lossless: lossless) {
+            ScannedPatchBitmapView(image: patch.image)
+                .frame(width: patch.rect.width * scale, height: patch.rect.height * scale)
+                .clipped()
+                .offset(x: patch.rect.minX * scale, y: (page.gerbeeDisplaySize.height - patch.rect.maxY) * scale)
+        }
     }
 }
 
 private struct ScannedPatchBitmapView: NSViewRepresentable {
-    let page: PDFPage
-    let displayRect: CGRect
+    let image: CGImage
 
-    func makeNSView(context: Context) -> NSView {
-        let v = PatchCanvasView()
-        v.image = ScannedPatchCache.shared.image(page: page, displayRect: displayRect)
-        return v
+    func makeNSView(context: Context) -> PatchCanvasView {
+        let view = PatchCanvasView()
+        view.image = image
+        return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
-        let v = nsView as! PatchCanvasView
-        v.image = ScannedPatchCache.shared.image(page: page, displayRect: displayRect)
-        v.needsDisplay = true
+    func updateNSView(_ view: PatchCanvasView, context: Context) {
+        view.image = image
+        view.needsDisplay = true
     }
 
     final class PatchCanvasView: NSView {
@@ -1241,98 +1248,47 @@ private struct ScannedPatchBitmapView: NSViewRepresentable {
         override var isOpaque: Bool { false }
         override func draw(_ dirtyRect: NSRect) {
             guard let ctx = NSGraphicsContext.current?.cgContext, let image else { return }
+            ctx.saveGState()
+            ctx.clip(to: bounds)
+            ctx.interpolationQuality = .none
             ctx.draw(image, in: bounds)
+            ctx.restoreGState()
         }
     }
 }
 
-private final class ScannedPatchCache: @unchecked Sendable {
+@MainActor
+private final class ScannedPatchCache {
+    private struct RectKey: Hashable {
+        let x: CGFloat
+        let y: CGFloat
+        let width: CGFloat
+        let height: CGFloat
+
+        init(_ rect: CGRect) {
+            x = rect.origin.x
+            y = rect.origin.y
+            width = rect.size.width
+            height = rect.size.height
+        }
+    }
+
     static let shared = ScannedPatchCache()
-    private let lock = NSLock()
-    private var cache: [String: CGImage] = [:]
-    private var cachedPageID: ObjectIdentifier?
-    private var cachedFullBuf: Data?
-    private var cachedFullW: Int = 0
-    private var cachedFullH: Int = 0
+    private weak var cachedPage: PDFPage?
+    private var cache: [RectKey: (image: CGImage, rect: CGRect)] = [:]
+    private var cachedLossless = true
 
-    func image(page: PDFPage, displayRect: CGRect) -> CGImage? {
-        let pageID = ObjectIdentifier(page)
-        let key = "\(pageID)-\(Int(displayRect.minX.rounded()))-\(Int(displayRect.minY.rounded()))-\(Int(displayRect.width.rounded()))-\(Int(displayRect.height.rounded()))"
-        lock.lock()
-        if let img = cache[key] { lock.unlock(); return img }
-        let existingFull: (Data, Int, Int)? = (cachedPageID == pageID && cachedFullBuf != nil)
-            ? (cachedFullBuf!, cachedFullW, cachedFullH)
-            : nil
-        lock.unlock()
-
-        let pageSize = page.gerbeeDisplaySize
-        let dpi: CGFloat = 200
-        let s = dpi / 72.0
-        let w = max(4, Int((displayRect.width * s).rounded(.up)))
-        let h = max(4, Int((displayRect.height * s).rounded(.up)))
-
-        let fullData: Data
-        let fullW: Int
-        let fullH: Int
-        if let existingFull {
-            fullData = existingFull.0
-            fullW = existingFull.1
-            fullH = existingFull.2
-        } else {
-            fullW = max(4, Int((pageSize.width * s).rounded()))
-            fullH = max(4, Int((pageSize.height * s).rounded()))
-            var data = Data(count: fullW * fullH * 4)
-            let ok = data.withUnsafeMutableBytes { raw -> Bool in
-                guard let ptr = raw.baseAddress else { return false }
-                guard let gc = CGContext(data: ptr, width: fullW, height: fullH, bitsPerComponent: 8, bytesPerRow: fullW * 4,
-                                         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
-                gc.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-                gc.fill(CGRect(x: 0, y: 0, width: fullW, height: fullH))
-                gc.interpolationQuality = .medium
-                gc.scaleBy(x: s, y: s)
-                page.draw(with: .mediaBox, to: gc)
-                return true
-            }
-            guard ok else { return nil }
-            fullData = data
-            lock.lock()
-            cachedPageID = pageID
-            cachedFullBuf = fullData
-            cachedFullW = fullW
-            cachedFullH = fullH
-            lock.unlock()
+    func patch(page: PDFPage, displayRect: CGRect, lossless: Bool) -> (image: CGImage, rect: CGRect)? {
+        if cachedPage !== page || cachedLossless != lossless {
+            cache.removeAll()
+            cachedPage = page
+            cachedLossless = lossless
         }
-
-        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: w * h * 4)
-        defer { buf.deallocate() }
-        buf.initialize(repeating: 255, count: w * h * 4)
-
-        let fx0 = max(0, min(fullW - w, Int((displayRect.minX * s).rounded(.down))))
-        let fy0 = max(0, min(fullH - h, Int(((pageSize.height - displayRect.maxY) * s).rounded(.down))))
-
-        fullData.withUnsafeBytes { raw in
-            guard let fullPtr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
-            let copyW = min(w, max(0, fullW - fx0))
-            let copyH = min(h, max(0, fullH - fy0))
-            for y in 0..<copyH {
-                memcpy(buf.advanced(by: y * w * 4), fullPtr.advanced(by: (fy0 + y) * fullW * 4 + fx0 * 4), copyW * 4)
-            }
-            ScannedGlyphInpainter.repairRGBABuffer(
-                buf, width: w, height: h,
-                globalRGBA: fullPtr, globalWidth: fullW, globalHeight: fullH,
-                originX: fx0, originY: fy0
-            )
-        }
-
-        guard let data = CGDataProvider(data: Data(bytes: buf, count: w * h * 4) as CFData) else { return nil }
-        let outCG = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
-                            space: CGColorSpaceCreateDeviceRGB(),
-                            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                            provider: data, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
-        lock.lock()
+        let key = RectKey(displayRect)
+        if let patch = cache[key] { return patch }
+        guard let patch = ScannedGlyphInpainter.repairedPatch(page: page, displayRect: displayRect, lossless: lossless) else { return nil }
         if cache.count > 60 { cache.removeAll() }
-        if let outCG { cache[key] = outCG }
-        lock.unlock()
-        return outCG
+        cache[key] = patch
+        return patch
     }
 }

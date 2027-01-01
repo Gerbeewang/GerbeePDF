@@ -67,6 +67,23 @@ final class AppEnvironment: ObservableObject {
     private init() {}
 }
 
+/// 新生成文档的独立暂存目录；不借用来源标签的历史目录，接管失败时只清理本次结果。
+struct GeneratedDocumentOutput: Sendable {
+    let directoryURL: URL
+    let fileURL: URL
+
+    init(displayName: String) throws {
+        directoryURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gerbee-generated-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        fileURL = directoryURL.appendingPathComponent(URL(fileURLWithPath: displayName).lastPathComponent)
+    }
+
+    func cleanup() {
+        try? FileManager.default.removeItem(at: directoryURL)
+    }
+}
+
 // MARK: - #30 多文档标签页：标签模型
 
 /// 一个打开的文档标签：拥有独立 `AppState`，切换标签/拖出窗口时整个对象原样迁移，不重建文档状态。
@@ -117,6 +134,11 @@ final class WorkspaceWindowModel: ObservableObject, Identifiable {
     @Published var importProgressMessage: String?
     /// 进行中的后台导入任务计数，防止连续多次拖入时先结束的任务过早清掉进度提示。
     var activeImportCount: Int = 0
+    /// 空窗口工具任务的承载状态由壳层登记，关闭/退出也必须检查其任务队列。
+    weak var fallbackState: AppState?
+    var hasPendingTasks: Bool {
+        activeImportCount > 0 || fallbackState?.hasPendingTasks == true || tabs.contains { $0.state.hasPendingTasks }
+    }
     weak var nsWindow: NSWindow?
     /// 主窗口标记（SwiftUI 单 `Window` 场景创建的那个窗口）
     let isMain: Bool
@@ -194,6 +216,8 @@ final class WorkspaceCoordinator: ObservableObject {
     private var windowCancellables: [UUID: AnyCancellable] = [:]
     private var keyWindowObserver: NSObjectProtocol?
     private var menuRefreshWork: DispatchWorkItem?
+    /// NSAlert/NSSavePanel 会重入主事件循环；关闭确认期间拒绝再次关闭，且结束前检查集合是否变化。
+    private var isConfirmingClose = false
 
     private init() {
         keyWindowObserver = NotificationCenter.default.addObserver(
@@ -304,6 +328,29 @@ final class WorkspaceCoordinator: ObservableObject {
             target.activeTabID = tab.id
             target.rebindActiveTabObserver()
         }
+        return tab
+    }
+
+    /// 把工具新生成的 PDF 作为未保存文档打开；目录归结果标签，关闭来源/兄弟标签不会删除它。
+    @discardableResult
+    func openGeneratedDocument(_ output: GeneratedDocumentOutput,
+                               in window: WorkspaceWindowModel? = nil,
+                               displayName: String,
+                               outputAnchorURL: URL? = nil,
+                               password: String? = nil) -> DocumentTab? {
+        guard let tab = openFile(output.fileURL, in: window, activate: true,
+                                 password: password, displayName: displayName) else {
+            output.cleanup()
+            return nil
+        }
+        guard tab.state.document != nil else {
+            tab.state.dispose()
+            tab.windowModel?.remove(tab)
+            output.cleanup()
+            return nil
+        }
+        tab.state.adoptGeneratedDocument(output, displayName: displayName,
+                                         outputAnchorURL: outputAnchorURL)
         return tab
     }
 
@@ -460,13 +507,32 @@ final class WorkspaceCoordinator: ObservableObject {
 
     // MARK: 关闭标签
 
-    /// 关闭标签：未保存先确认（保存/放弃/取消），取消时保留标签返回 false。
+    private func showCloseBlocked(_ message: String, in window: WorkspaceWindowModel) {
+        (window.activeState ?? window.fallbackState)?.showToast(message)
+    }
+
+    private func canCloseWhileIdle(_ models: [WorkspaceWindowModel]) -> Bool {
+        guard let busy = models.first(where: { $0.hasPendingTasks }) else { return true }
+        showCloseBlocked("当前有后台任务正在处理或排队，请等待完成，或取消任务后再关闭。", in: busy)
+        return false
+    }
+
+    /// 关闭标签：运行中/排队中的来源不能释放；确认重入或标签迁移时保留文档。
     @discardableResult
     func closeTab(_ tab: DocumentTab, in window: WorkspaceWindowModel? = nil) -> Bool {
-        let model = tab.windowModel ?? window
-        guard let model else { return false }
-        let ok = tab.state.confirmSaveOrDiscardIfNeeded(promptTitle: "关闭标签「\(tab.title)」前是否保存修改？")
-        guard ok else { return false }
+        guard !isConfirmingClose, let model = tab.windowModel ?? window,
+              model.tabs.contains(where: { $0 === tab }) else { return false }
+        guard !tab.state.hasPendingTasks else {
+            showCloseBlocked("当前标签仍有后台任务，请等待完成，或取消任务后再关闭。", in: model)
+            return false
+        }
+        if model.tabs.count == 1 && !model.isMain && !canCloseWhileIdle([model]) { return false }
+        isConfirmingClose = true
+        defer { isConfirmingClose = false }
+        guard tab.state.confirmSaveOrDiscardIfNeeded(promptTitle: "关闭标签「\(tab.title)」前是否保存修改？"),
+              !tab.state.hasPendingTasks, tab.windowModel === model,
+              model.tabs.contains(where: { $0 === tab }) else { return false }
+        if model.tabs.count == 1 && !model.isMain && !canCloseWhileIdle([model]) { return false }
         if tab.state.isTextEditMode { tab.state.isTextEditMode = false }
         if tab.state.isRichMediaMode { tab.state.isRichMediaMode = false }
         tab.state.dispose()
@@ -477,19 +543,28 @@ final class WorkspaceCoordinator: ObservableObject {
         return true
     }
 
-    /// 关闭窗口内所有标签（窗口关闭前逐个确认，取消任一即中止）。
+    /// 关闭窗口内所有标签：先拒绝后台任务，模态确认重入后必须复核当前标签集合，不能仅清理旧快照。
     func closeAllTabs(in window: WorkspaceWindowModel) -> Bool {
+        guard !isConfirmingClose, canCloseWhileIdle([window]) else { return false }
+        isConfirmingClose = true
+        defer { isConfirmingClose = false }
         let ordered = window.tabs
+        let expectedIDs = ordered.map(\.id)
         for tab in ordered {
-            let ok = tab.state.confirmSaveOrDiscardIfNeeded(promptTitle: "关闭「\(tab.title)」前是否保存修改？")
-            if !ok { return false }
+            guard tab.state.confirmSaveOrDiscardIfNeeded(promptTitle: "关闭「\(tab.title)」前是否保存修改？") else { return false }
+            guard canCloseWhileIdle([window]), window.tabs.map(\.id) == expectedIDs else {
+                showCloseBlocked("确认期间文档或任务已变化，请检查所有标签后再次关闭。", in: window)
+                return false
+            }
         }
-        for tab in ordered {
+        guard canCloseWhileIdle([window]), window.tabs.map(\.id) == expectedIDs else { return false }
+        for tab in window.tabs {
             if tab.state.isTextEditMode { tab.state.isTextEditMode = false }
             if tab.state.isRichMediaMode { tab.state.isRichMediaMode = false }
             tab.state.dispose()
             window.remove(tab)
         }
+        window.fallbackState?.cleanupTemporaryHistory()
         return true
     }
 
@@ -562,6 +637,7 @@ final class WorkspaceCoordinator: ObservableObject {
     }
 
     private func closeDetachedWindow(for model: WorkspaceWindowModel) {
+        model.fallbackState?.dispose()
         if let window = detachedWindows[model.id] ?? model.nsWindow {
             window.delegate = nil
             window.close()
@@ -576,6 +652,7 @@ final class WorkspaceCoordinator: ObservableObject {
     /// 独立窗口系统关闭（红叉/⌘W）确认：取消返回 false；通过则清理标签并移出注册表（由 AppKit 完成关窗）。
     func handleDetachedWindowShouldClose(_ model: WorkspaceWindowModel) -> Bool {
         guard closeAllTabs(in: model) else { return false }
+        model.fallbackState?.dispose()
         unobserveWindowModel(model)
         detachedWindows.removeValue(forKey: model.id)
         windowDelegates.removeValue(forKey: model.id)
@@ -620,7 +697,7 @@ final class WorkspaceCoordinator: ObservableObject {
         }
         targetWindow.activeTabID = tab.id
         targetWindow.rebindActiveTabObserver()
-        if source.tabs.isEmpty && !source.isMain {
+        if source.tabs.isEmpty && !source.isMain && !source.hasPendingTasks {
             closeDetachedWindow(for: source)
         }
         return true
@@ -628,25 +705,47 @@ final class WorkspaceCoordinator: ObservableObject {
 
     // MARK: 退出确认与清理
 
-    /// 已通过主窗口关闭按钮完成所有未保存确认（随后立刻 terminate，避免二次弹窗）。
-    private var terminateAlreadyConfirmed = false
-
-    func markTerminateConfirmed() { terminateAlreadyConfirmed = true }
-    func consumeTerminateConfirmed() -> Bool {
-        let v = terminateAlreadyConfirmed
-        terminateAlreadyConfirmed = false
-        return v
+    private struct CloseConfirmationSnapshot: Equatable {
+        let windowID: UUID
+        let tabIDs: [UUID]
     }
 
-    /// ⌘Q / 退出应用：遍历所有窗口所有标签逐个确认；任一取消即中止。
+    private func closeConfirmationSnapshot() -> [CloseConfirmationSnapshot] {
+        windows.map { CloseConfirmationSnapshot(windowID: $0.id, tabIDs: $0.tabs.map(\.id)) }
+    }
+
+    /// 主窗口红叉到 applicationShouldTerminate 之间仍须验证集合与任务未变化，不能盲目信任旧确认。
+    private var terminateConfirmedSnapshot: [CloseConfirmationSnapshot]?
+
+    func markTerminateConfirmed() { terminateConfirmedSnapshot = closeConfirmationSnapshot() }
+    func consumeTerminateConfirmed() -> Bool {
+        let snapshot = terminateConfirmedSnapshot
+        terminateConfirmedSnapshot = nil
+        guard let snapshot else { return false }
+        return snapshot == closeConfirmationSnapshot() && !windows.contains(where: { $0.hasPendingTasks })
+    }
+
+    /// ⌘Q / 退出应用：确认前后均检查所有窗口任务与实时集合；重入或生成新标签时保留全部文档。
     func confirmAllBeforeTerminate() -> Bool {
+        guard !isConfirmingClose else { return false }
+        guard canCloseWhileIdle(windows) else {
+            terminateConfirmedSnapshot = nil
+            return false
+        }
         if consumeTerminateConfirmed() { return true }
+        isConfirmingClose = true
+        defer { isConfirmingClose = false }
+        let expected = closeConfirmationSnapshot()
         for model in windows {
             for tab in model.tabs {
-                let ok = tab.state.confirmSaveOrDiscardIfNeeded(promptTitle: "退出前是否保存「\(tab.title)」的修改？")
-                if !ok { return false }
+                guard tab.state.confirmSaveOrDiscardIfNeeded(promptTitle: "退出前是否保存「\(tab.title)」的修改？") else { return false }
+                guard canCloseWhileIdle(windows), closeConfirmationSnapshot() == expected else {
+                    showCloseBlocked("确认期间文档或任务已变化，请检查所有标签后再次退出。", in: model)
+                    return false
+                }
             }
         }
+        guard canCloseWhileIdle(windows), closeConfirmationSnapshot() == expected else { return false }
         for model in windows {
             for tab in model.tabs where tab.state.isTextEditMode || tab.state.isRichMediaMode {
                 tab.state.isTextEditMode = false
@@ -658,6 +757,7 @@ final class WorkspaceCoordinator: ObservableObject {
 
     func cleanupAll() {
         for model in windows {
+            model.fallbackState?.dispose()
             for tab in model.tabs {
                 tab.state.dispose()
             }
@@ -878,6 +978,7 @@ struct WorkspaceShellView: View {
         .modifier(EnableFullScreenModifier())
         .onAppear {
             fallbackState.windowModel = windowModel
+            windowModel.fallbackState = fallbackState
             FinderRequestBridge.start()
             env.appearance.apply()
             ShortcutCenter.shared.start()

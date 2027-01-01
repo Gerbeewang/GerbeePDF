@@ -232,7 +232,7 @@ enum ScannedTextEditSupport {
             if line.confidence < 0.65 { lowConfCount += 1 }
             if style.backgroundComplexity > 0.35 { complexBgCount += 1 }
 
-            let charBoundsDisp: [CGRect] = line.charBoundsNormalized.map { cb in
+            let rawCharBoundsDisp: [CGRect] = line.charBoundsNormalized.map { cb in
                 CGRect(
                     x: cb.minX * pageSize.width,
                     y: cb.minY * pageSize.height,
@@ -240,6 +240,10 @@ enum ScannedTextEditSupport {
                     height: cb.height * pageSize.height
                 )
             }
+            let charBoundsDisp = ScannedCharacterGeometry.refine(
+                text: text, rects: rawCharBoundsDisp, canvas: canvas, pageSize: pageSize,
+                fontName: selectedPS, fontSize: style.fontSize
+            )
 
             blocks.append(EditableTextBlock(
                 pageIndex: pageIndex,
@@ -988,12 +992,17 @@ enum ScannedTextEditSupport {
     // MARK: - 局部背景修复擦除（保护表格线，绝不盖纯白块）
 
     /// 在给定 300 DPI 整页位图上，就地修复指定显示坐标区域的被替换字形，返回修复后的小块 CGImage 与对应页面框。
-    static func makeRepairedPatch(pageCanvas: BitmapCanvas, patchDisplayRect: CGRect, pageDisplaySize: CGSize, scale: CGFloat)
+    static func makeRepairedPatch(pageCanvas: BitmapCanvas, patchDisplayRect: CGRect, pageDisplaySize: CGSize, scale: CGFloat,
+                                  lossless: Bool = false)
         -> (image: CGImage, rect: CGRect)? {
-        let pxX0 = max(0, Int((patchDisplayRect.minX * scale).rounded(.down)))
-        let pxY0 = max(0, Int(((pageDisplaySize.height - patchDisplayRect.maxY) * scale).rounded(.down)))
-        let pxX1 = min(pageCanvas.width, Int((patchDisplayRect.maxX * scale).rounded(.up)))
-        let pxY1 = min(pageCanvas.height, Int(((pageDisplaySize.height - patchDisplayRect.minY) * scale).rounded(.up)))
+        // 严格删字补丁向内对齐像素，绝不因浮点取整扩到相邻保留字。
+        let minRule: FloatingPointRoundingRule = lossless ? .up : .down
+        let maxRule: FloatingPointRoundingRule = lossless ? .down : .up
+        let epsilon: CGFloat = lossless ? 0.000001 : 0
+        let pxX0 = max(0, Int((patchDisplayRect.minX * scale - epsilon).rounded(minRule)))
+        let pxY0 = max(0, Int(((pageDisplaySize.height - patchDisplayRect.maxY) * scale - epsilon).rounded(minRule)))
+        let pxX1 = min(pageCanvas.width, Int((patchDisplayRect.maxX * scale + epsilon).rounded(maxRule)))
+        let pxY1 = min(pageCanvas.height, Int(((pageDisplaySize.height - patchDisplayRect.minY) * scale + epsilon).rounded(maxRule)))
         let w = pxX1 - pxX0, h = pxY1 - pxY0
         guard w >= 4, h >= 4 else { return nil }
 
@@ -1005,13 +1014,56 @@ enum ScannedTextEditSupport {
 
         eraseGlyphsInBuffer(buf: canvas.storage, w: w, h: h, globalStorage: pageCanvas.storage,
                             globalWidth: pageCanvas.width, globalHeight: pageCanvas.height,
-                            globalRowStride: pageCanvas.bytesPerRow, globalOriginX: pxX0, globalOriginY: pxY0)
+                            globalRowStride: pageCanvas.bytesPerRow, globalOriginX: pxX0, globalOriginY: pxY0,
+                            preserveBackgroundEdges: lossless)
+        if lossless {
+            // 只覆盖真正修复的墨迹及两源像素抗锯齿外沿。其它背景/规则线透明，避免补丁在
+            // 不同缩放下重采样原纸纹；外沿补足 144 DPI 下采样覆盖率，防止弧形笔画透出。
+            var changed = [Bool](repeating: false, count: w * h)
+            var inkEdge = [Bool](repeating: false, count: w * h)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let local = (y * w + x) * 4
+                    let original = (pxY0 + y) * pageCanvas.bytesPerRow + (pxX0 + x) * 4
+                    changed[y * w + x] = canvas.storage[local] != pageCanvas.storage[original]
+                        || canvas.storage[local + 1] != pageCanvas.storage[original + 1]
+                        || canvas.storage[local + 2] != pageCanvas.storage[original + 2]
+                    let before = (Int(pageCanvas.storage[original]) * 299 + Int(pageCanvas.storage[original + 1]) * 587
+                                  + Int(pageCanvas.storage[original + 2]) * 114) / 1000
+                    let after = (Int(canvas.storage[local]) * 299 + Int(canvas.storage[local + 1]) * 587
+                                 + Int(canvas.storage[local + 2]) * 114) / 1000
+                    inkEdge[y * w + x] = changed[y * w + x] && after - before >= 20
+                }
+            }
+            for y in 0..<h {
+                for x in 0..<w {
+                    // 两源像素边带不扩沿；即使几何框不相交，非整数缩放时仍可能
+                    // 与相邻保留框落在同一显示像素，必须让未修复的纸纹保持透明。
+                    let interior = x >= 2 && x < w - 2 && y >= 2 && y < h - 2
+                    let covered = changed[y * w + x] || (interior && ((y - 2)...(y + 2)).contains { row in
+                        ((x - 2)...(x + 2)).contains { inkEdge[row * w + $0] }
+                    })
+                    if !covered {
+                        let local = (y * w + x) * 4
+                        canvas.storage[local] = 0
+                        canvas.storage[local + 1] = 0
+                        canvas.storage[local + 2] = 0
+                        canvas.storage[local + 3] = 0
+                    }
+                }
+            }
+        }
 
-        // 2) 转换为 RGB JPEG 位图（体积小且 CoreGraphics 以 DCTDecode 嵌入）
-        guard let cg = canvas.makeImage(), let jpegData = Rasterizer.encode(cg, format: .jpeg, jpegQuality: 0.94),
-              let src = CGImageSourceCreateWithData(jpegData as CFData, nil),
-              let jimg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
-            return nil
+        guard let cg = canvas.makeImage() else { return nil }
+        let patchImage: CGImage
+        if lossless {
+            patchImage = cg
+        } else {
+            // 整行替换沿用 JPEG；严格局部删除使用无损图，避免边缘重压缩损伤原字。
+            guard let jpegData = Rasterizer.encode(cg, format: .jpeg, jpegQuality: 0.94),
+                  let src = CGImageSourceCreateWithData(jpegData as CFData, nil),
+                  let decoded = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+            patchImage = decoded
         }
         // 精确回算实际像素对应显示框，保证 1:1 对齐原底图
         let actualRect = CGRect(
@@ -1020,12 +1072,13 @@ enum ScannedTextEditSupport {
             width: CGFloat(w) / scale,
             height: CGFloat(h) / scale
         )
-        return (jimg, actualRect)
+        return (patchImage, actualRect)
     }
 
     static func eraseGlyphsInBuffer(buf: UnsafeMutablePointer<UInt8>, w: Int, h: Int,
                                             globalStorage: UnsafePointer<UInt8>, globalWidth: Int, globalHeight: Int,
-                                            globalRowStride: Int, globalOriginX: Int, globalOriginY: Int) {
+                                            globalRowStride: Int, globalOriginX: Int, globalOriginY: Int,
+                                            preserveBackgroundEdges: Bool = false) {
         let pitch = w * 4
         func lumLocal(_ x: Int, _ y: Int) -> Int {
             let o = y * pitch + x * 4
@@ -1056,16 +1109,39 @@ enum ScannedTextEditSupport {
         }
         var protect = [Bool](repeating: false, count: w * h)
 
-        // 横向规则线（支持微倾 ±3° 扫描表格线）：
-        // 1) 单行水平连续段 >= max(45, w * 0.45) 直接保护；
-        // 2) 对微倾横线：允许每步向右 y 偏移 ±1px 追踪细长暗线（局部垂直厚度 <= 12px），
-        //    总水平跨度 >= max(90, w * 0.32) 即判定为表格横线并完整保护。
+        // 逐字补丁只有数十像素宽，D/E/C 的横笔同样可能超过 45px，不能仅靠长度当表格线。
+        // 横线必须连通到补丁外继续延伸；允许 ±3° 微倾与 1px 抗锯齿偏移。
+        func horizontalLineExtendsOutside(leftX: Int, leftY: Int, rightX: Int, rightY: Int) -> Bool {
+            let slope = max(-0.06, min(0.06, Double(rightY - leftY) / Double(max(1, rightX - leftX))))
+            func extensionLength(startX: Int, startY: Int, direction: Int) -> Int {
+                if direction < 0 && startX > 3 { return 0 }
+                if direction > 0 && startX < w - 4 { return 0 }
+                var outside = 0
+                for distance in 1...28 {
+                    let x = startX + distance * direction
+                    let gx = globalOriginX + x
+                    guard gx >= 0, gx < globalWidth else { break }
+                    let expectedY = globalOriginY + startY + Int((slope * Double(distance * direction)).rounded())
+                    let hit = (-1...1).contains { delta in lumGlobal(gx, expectedY + delta) < lineTh }
+                    guard hit else { break }
+                    if x < 0 || x >= w { outside += 1 }
+                }
+                return outside
+            }
+            let left = extensionLength(startX: leftX, startY: leftY, direction: -1)
+            let right = extensionLength(startX: rightX, startY: rightY, direction: 1)
+            return left >= 12 || right >= 12 || (left >= 6 && right >= 6)
+        }
+
+        // 1) 水平连续段足够长且在补丁外仍连通才保护。
+        // 2) 微倾横线按连通域追踪，再以两端真实行号检查框外延伸。
         for y in 0..<h {
             var x = 0
             while x < w {
                 if lineCand[y * w + x] {
                     var e = x; while e < w && lineCand[y * w + e] { e += 1 }
-                    if e - x >= max(45, Int(Double(w) * 0.45)) {
+                    if e - x >= max(45, Int(Double(w) * 0.45)),
+                       horizontalLineExtendsOutside(leftX: x, leftY: y, rightX: e - 1, rightY: y) {
                         for xx in x..<e {
                             protect[y * w + xx] = true
                             if y > 0 && lineCand[(y - 1) * w + xx] { protect[(y - 1) * w + xx] = true }
@@ -1109,7 +1185,10 @@ enum ScannedTextEditSupport {
                     var thicknesses = colMinY.keys.map { (colMaxY[$0] ?? 0) - (colMinY[$0] ?? 0) + 1 }
                     thicknesses.sort()
                     let medianThick = thicknesses.isEmpty ? 99 : thicknesses[thicknesses.count / 2]
-                    if medianThick <= 14 {
+                    let leftY = ((colMinY[minX] ?? sy) + (colMaxY[minX] ?? sy)) / 2
+                    let rightY = ((colMinY[maxX] ?? sy) + (colMaxY[maxX] ?? sy)) / 2
+                    if medianThick <= 14,
+                       horizontalLineExtendsOutside(leftX: minX, leftY: leftY, rightX: maxX, rightY: rightY) {
                         for (px, py) in pixels {
                             // 仅保护厚度正常的横线列（若局部某列恰好粘到字母顶部，不保护该列厚突出的字母部分）
                             let colH = (colMaxY[px] ?? py) - (colMinY[px] ?? py) + 1
@@ -1183,6 +1262,10 @@ enum ScannedTextEditSupport {
                     for dx in -rad...rad where dx * dx + dy * dy <= rad * rad + 2 {
                         let nx = x + dx, ny = y + dy
                         if nx >= 0 && nx < w && ny >= 0 && ny < h && !protect[ny * w + nx] && lumLocal(nx, ny) < bgL - 4 {
+                            // 严格删字的两源像素边带可能与保留框共用一个显示像素；
+                            // 仍擦除实墨，但不外扩浅灰晕，避免软掩膜重采样相邻框内的纸纹。
+                            if preserveBackgroundEdges && (nx < 2 || nx >= w - 2 || ny < 2 || ny >= h - 2)
+                                && !ink[ny * w + nx] { continue }
                             fringe[ny * w + nx] = true
                         }
                     }
@@ -1265,7 +1348,8 @@ enum ScannedTextEditSupport {
     static func pureDeletionRanges(original: String, edited: String) -> [Range<Int>]? {
         let orig = Array(original)
         let edit = Array(edited)
-        guard !edit.isEmpty, edit.count < orig.count else { return nil }
+        guard edit.count < orig.count else { return nil }
+        if edit.isEmpty { return [0..<orig.count] }
 
         var p = 0
         while p < edit.count && orig[p] == edit[p] { p += 1 }
@@ -1297,129 +1381,141 @@ enum ScannedTextEditSupport {
         return deleted
     }
 
-    /// 计算纯删字编辑中需要局部背景修复擦除的显示坐标矩形（相邻未删字符边界严格夹紧，绝不侵蚀未删原字）。
+    /// 预览兼容入口。写回必须用 validatedDeletionPatchRects，让不可靠定位显式报错。
     static func pureDeletionPatchRects(for block: EditableTextBlock, pageSize: CGSize) -> [CGRect] {
-        guard let ranges = pureDeletionRanges(original: block.originalText, edited: block.editedText) else { return [] }
-        let origChars = Array(block.originalText)
-        let n = origChars.count
-        guard n > 0 else { return [] }
-
-        let charRects: [CGRect]
-        if block.ocrCharBoundsDisplay.count == n {
-            charRects = block.ocrCharBoundsDisplay
-        } else {
-            let stepW = block.originalBoundsDisplay.width / CGFloat(n)
-            charRects = (0..<n).map { i in
-                CGRect(
-                    x: block.originalBoundsDisplay.minX + stepW * CGFloat(i),
-                    y: block.originalBoundsDisplay.minY,
-                    width: max(1, stepW),
-                    height: block.originalBoundsDisplay.height
-                )
-            }
-        }
-
-        var deletedSet = Set<Int>()
-        for r in ranges { for i in r { deletedSet.insert(i) } }
-
-        var rects: [CGRect] = []
-        for r in ranges {
-            let nonSpaceIndices = r.filter { !origChars[$0].isWhitespace }
-            guard let nr0 = nonSpaceIndices.first, let nr1 = nonSpaceIndices.last else { continue }
-
-            var unionRect = charRects[nr0]
-            if nr0 < nr1 {
-                for i in (nr0 + 1)...nr1 where !origChars[i].isWhitespace {
-                    unionRect = unionRect.union(charRects[i])
-                }
-            }
-
-            let minX: CGFloat
-            if nr0 > 0 && !deletedSet.contains(nr0 - 1) && !origChars[nr0 - 1].isWhitespace {
-                let keptMaxX = charRects[nr0 - 1].maxX
-                if unionRect.minX > keptMaxX {
-                    minX = max(keptMaxX + 0.15, unionRect.minX - 0.6)
-                } else {
-                    minX = max(keptMaxX, (keptMaxX + unionRect.minX) * 0.5 + 0.1)
-                }
-            } else {
-                minX = max(0, unionRect.minX - 2.0)
-            }
-
-            let maxX: CGFloat
-            if nr1 + 1 < n && !deletedSet.contains(nr1 + 1) && !origChars[nr1 + 1].isWhitespace {
-                let keptMinX = charRects[nr1 + 1].minX
-                if unionRect.maxX < keptMinX {
-                    maxX = min(keptMinX - 0.15, unionRect.maxX + 0.6)
-                } else {
-                    maxX = min(keptMinX, (keptMinX + unionRect.maxX) * 0.5 - 0.1)
-                }
-            } else {
-                maxX = min(pageSize.width, unionRect.maxX + 2.5)
-            }
-
-            let minY = max(0, unionRect.minY - 1.5)
-            let maxY = min(pageSize.height, unionRect.maxY + 1.8)
-            guard maxX > minX + 0.5, maxY > minY + 0.5 else { continue }
-            rects.append(CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY))
-        }
-        return rects
+        (try? block.validatedDeletionPatchRects(pageSize: pageSize)) ?? []
     }
 
     // MARK: - 扫描块矢量文字绘制（精确基线锚定 + 字距 + 无白块）
 
-    /// 绘制扫描 OCR 块的修改后文字：锚定原基线与左墨迹边缘；用户移动块时按 editedBoundsDisplay 的位移平移；字号/字距/颜色随用户调整生效。
-    /// 当 `invisible == true` 时（纯删字编辑），仅写入不可见可搜索文字层（kCGTextInvisible），视觉上完全保留未删原扫描字形。
+    /// 可见扫描改字只输出 glyph paths；可搜索文字在独立 GerbeeScanLayerV1 中写入。
     static func drawScannedBlockText(_ block: EditableTextBlock, context ctx: CGContext, invisible: Bool = false) {
-        let text = block.editedText
-        guard !text.isEmpty else { return }
-        let size = max(4, block.fontSize)
-        let font = NSFont(name: block.selectedFontName, size: size) ?? NSFont.systemFont(ofSize: size)
-        let rgba = block.colorRGBA
-        let color = NSColor(srgbRed: rgba[0], green: rgba[1], blue: rgba[2], alpha: rgba.count >= 4 ? rgba[3] : 1)
-
-        var kern = block.characterSpacing
-        let oldLen = block.originalText.count
-        let newLen = text.count
-        if abs(newLen - oldLen) > 2 {
-            kern = 0
-        } else if newLen > 1 {
-            let probe = NSAttributedString(string: text, attributes: [.font: font])
-            let natW = CGFloat(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(probe), nil, nil, nil))
-            let targetInkW = block.originalBoundsDisplay.width - 4
-            kern = max(-size * 0.06, min(size * 0.08, (targetInkW - natW) / CGFloat(newLen - 1)))
-        }
-
-        let attr = NSAttributedString(string: text, attributes: [
-            .font: font, .foregroundColor: color, .kern: kern,
-        ])
-        let line = CTLineCreateWithAttributedString(attr)
-        let glyphBounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
-        let movedDX = block.editedBoundsDisplay.minX - block.originalBoundsDisplay.minX
-        let baseInkLeft = max(block.originalBoundsDisplay.minX, block.originalInkLeftDisplayX ?? block.originalBoundsDisplay.minX)
-        let targetInkLeftX = baseInkLeft + movedDX
-
-        let movedDY = block.editedBoundsDisplay.minY - block.originalBoundsDisplay.minY
-        let baselineY = block.originalBaselineDisplayY + movedDY
-
-        ctx.saveGState()
-        ctx.translateBy(x: targetInkLeftX, y: baselineY)
-        if abs(block.skewAngleRadians) > 0.001 {
-            ctx.rotate(by: block.skewAngleRadians)
-        }
         if invisible {
-            ctx.setTextDrawingMode(.invisible)
+            drawPositionedHiddenText(block, context: ctx)
+            return
         }
-        ctx.textMatrix = .identity
-        ctx.textPosition = CGPoint(x: -glyphBounds.minX, y: 0)
-        CTLineDraw(line, ctx)
+        let layout = scannedTextLayout(block)
+        ctx.saveGState()
+        ctx.concatenate(layout.transform)
+        let rgba = block.colorRGBA
+        ctx.setFillColor(red: rgba[0], green: rgba[1], blue: rgba[2], alpha: rgba.count >= 4 ? rgba[3] : 1)
+        for run in CTLineGetGlyphRuns(layout.line) as! [CTRun] {
+            let attributes = CTRunGetAttributes(run) as NSDictionary
+            guard let font = attributes[kCTFontAttributeName] as! CTFont? else { continue }
+            let count = CTRunGetGlyphCount(run)
+            var glyphs = [CGGlyph](repeating: 0, count: count)
+            var positions = [CGPoint](repeating: .zero, count: count)
+            CTRunGetGlyphs(run, CFRangeMake(0, 0), &glyphs)
+            CTRunGetPositions(run, CFRangeMake(0, 0), &positions)
+            for index in 0..<count {
+                guard let path = CTFontCreatePathForGlyph(font, glyphs[index], nil) else { continue }
+                ctx.saveGState()
+                ctx.translateBy(x: positions[index].x, y: positions[index].y)
+                ctx.addPath(path)
+                ctx.fillPath()
+                ctx.restoreGState()
+            }
+        }
         ctx.restoreGState()
     }
+
+    private static func scannedTextLayout(_ block: EditableTextBlock) -> (line: CTLine, transform: CGAffineTransform) {
+        let size = max(4, block.fontSize)
+        let font = NSFont(name: block.selectedFontName, size: size) ?? NSFont.systemFont(ofSize: size)
+        // 使用草稿明确的字距，不为了塞进旧行框自动施加负 kern。
+        // 自动压字会让 W/X/Y/Z 等真实 glyph 重叠，下一轮无法在保留原字像素时安全删除。
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: block.editedText, attributes: [
+            .font: font, .kern: block.characterSpacing,
+        ]))
+        let glyphBounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+        let movedX = block.editedBoundsDisplay.minX - block.originalBoundsDisplay.minX
+        let movedY = block.editedBoundsDisplay.minY - block.originalBoundsDisplay.minY
+        let inkLeft = max(block.originalBoundsDisplay.minX, block.originalInkLeftDisplayX ?? block.originalBoundsDisplay.minX) + movedX
+        let transform = CGAffineTransform(translationX: inkLeft, y: block.originalBaselineDisplayY + movedY)
+            .rotated(by: block.skewAngleRadians)
+            .translatedBy(x: -glyphBounds.minX, y: 0)
+        return (line, transform)
+    }
+
+    /// 对替换/新增文字测量真实 glyph 框，作为下一轮纯删除的原坐标，不重新 OCR 或重排。
+    static func drawnCharacterBounds(for block: EditableTextBlock) -> [CGRect] {
+        guard !block.editedText.isEmpty else { return [] }
+        let layout = scannedTextLayout(block)
+        let ranges = block.currentCharacterUTF16Ranges
+        var result = [CGRect](repeating: .null, count: ranges.count)
+        for run in CTLineGetGlyphRuns(layout.line) as! [CTRun] {
+            let attributes = CTRunGetAttributes(run) as NSDictionary
+            guard let font = attributes[kCTFontAttributeName] as! CTFont? else { continue }
+            let count = CTRunGetGlyphCount(run)
+            var glyphs = [CGGlyph](repeating: 0, count: count)
+            var positions = [CGPoint](repeating: .zero, count: count)
+            var indices = [CFIndex](repeating: 0, count: count)
+            CTRunGetGlyphs(run, CFRangeMake(0, 0), &glyphs)
+            CTRunGetPositions(run, CFRangeMake(0, 0), &positions)
+            CTRunGetStringIndices(run, CFRangeMake(0, 0), &indices)
+            for index in 0..<count {
+                guard let characterIndex = ranges.firstIndex(where: { NSLocationInRange(indices[index], $0) }) else { continue }
+                var glyph = glyphs[index]
+                var rect = CGRect.zero
+                CTFontGetBoundingRectsForGlyphs(font, .default, &glyph, &rect, 1)
+                if rect.isEmpty { continue }
+                rect = rect.offsetBy(dx: positions[index].x, dy: positions[index].y).applying(layout.transform).standardized
+                result[characterIndex] = result[characterIndex].union(rect)
+            }
+        }
+        let font = NSFont(name: block.selectedFontName, size: max(4, block.fontSize)) ?? NSFont.systemFont(ofSize: max(4, block.fontSize))
+        for (index, range) in ranges.enumerated() where result[index].isNull {
+            let x0 = CTLineGetOffsetForStringIndex(layout.line, range.location, nil)
+            let x1 = CTLineGetOffsetForStringIndex(layout.line, range.location + range.length, nil)
+            result[index] = CGRect(x: min(x0, x1), y: font.descender, width: max(0.1, abs(x1 - x0)), height: font.ascender - font.descender)
+                .applying(layout.transform).standardized
+        }
+        return result
+    }
+
+    /// 每个存活字素独立放到其原框与原基线，删首/中/尾和重复字都不改变剩余坐标。
+    static func drawPositionedHiddenText(_ block: EditableTextBlock, context ctx: CGContext) {
+        guard !block.isDeleted, !block.editedText.isEmpty else { return }
+        let characters = Array(block.editedText)
+        let rects = block.preservesScannedPixels ? block.currentCharacterBoundsDisplay : drawnCharacterBounds(for: block)
+        let font = NSFont(name: block.selectedFontName, size: max(4, block.fontSize)) ?? NSFont.systemFont(ofSize: max(4, block.fontSize))
+        for (index, character) in characters.enumerated() {
+            guard rects.indices.contains(index), ScannedCharacterMap.validRect(rects[index]) else { continue }
+            let rect = rects[index]
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: String(character), attributes: [.font: font]))
+            let glyphBounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+            let naturalWidth = max(0.01, character.isWhitespace ? CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) : glyphBounds.width)
+            let movedX = block.preservesScannedPixels ? 0 : block.editedBoundsDisplay.minX - block.originalBoundsDisplay.minX
+            let movedY = block.preservesScannedPixels ? 0 : block.editedBoundsDisplay.minY - block.originalBoundsDisplay.minY
+            let anchorX = (block.originalInkLeftDisplayX ?? block.originalBoundsDisplay.minX) + movedX
+            let baseline = block.originalBaselineDisplayY + movedY + tan(block.skewAngleRadians) * (rect.minX - anchorX)
+            ctx.saveGState()
+            ctx.translateBy(x: rect.minX, y: baseline)
+            ctx.rotate(by: block.skewAngleRadians)
+            // 只缩放当前字，不把删除产生的空隙压缩进其它字符。
+            ctx.scaleBy(x: rect.width / naturalWidth, y: 1)
+            ctx.setTextDrawingMode(.invisible)
+            ctx.textMatrix = .identity
+            ctx.textPosition = CGPoint(x: character.isWhitespace ? 0 : -glyphBounds.minX, y: 0)
+            CTLineDraw(line, ctx)
+            ctx.restoreGState()
+        }
+    }
+
 }
 
 
 /// 供 UI 实时预览复用的局部字形背景修复入口（与 PDF 写回完全同一套算法）。
 public enum ScannedGlyphInpainter {
+    /// UI 与保存共用 300 DPI 精确补丁；返回实际像素对齐后的页面框，调用方不可再撑大 frame。
+    public static func repairedPatch(page: PDFPage, displayRect: CGRect, lossless: Bool = true) -> (image: CGImage, rect: CGRect)? {
+        guard let canvas = ScannedTextEditSupport.renderCanvas(page: page, dpi: ScannedTextEditSupport.patchDPI) else { return nil }
+        return ScannedTextEditSupport.makeRepairedPatch(
+            pageCanvas: canvas, patchDisplayRect: displayRect, pageDisplaySize: page.gerbeeDisplaySize,
+            scale: ScannedTextEditSupport.patchDPI / 72, lossless: lossless
+        )
+    }
+
     public static func repairRGBABuffer(_ buf: UnsafeMutablePointer<UInt8>, width: Int, height: Int,
                                         globalRGBA: UnsafePointer<UInt8>, globalWidth: Int, globalHeight: Int,
                                         originX: Int, originY: Int) {

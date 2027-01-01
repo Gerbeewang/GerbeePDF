@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.1
 // Rights-Reserved: TDM reserved under EU 2019/790 Art. 4(3), subject to LICENSE
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Windows;
@@ -10,6 +11,7 @@ using PdfSharp.Pdf;
 using PdfSharp.Pdf.IO;
 using UglyToad.PdfPig.Content;
 using UglyToad.PdfPig.Graphics.Colors;
+using UglyToad.PdfPig.Util;
 using PdfPigDocument = UglyToad.PdfPig.PdfDocument;
 using PdfPigParsingOptions = UglyToad.PdfPig.ParsingOptions;
 
@@ -59,7 +61,21 @@ public sealed class EditableTextBlock
     public Guid Id { get; init; } = Guid.NewGuid();
     public int PageIndex { get; init; }
     public string OriginalText { get; init; } = string.Empty;
-    public string EditedText { get; set; } = string.Empty;
+    private string _editedText = string.Empty;
+    private List<int>? _currentToOriginalUtf16;
+
+    /// <summary>直接赋值仅用于兼容既有调用；交互编辑必须用 ReplaceTextInUtf16Range 保留重复字的真实位置。</summary>
+    public string EditedText
+    {
+        get => _editedText;
+        set
+        {
+            value ??= string.Empty;
+            if (string.Equals(value, _editedText, StringComparison.Ordinal)) return;
+            _editedText = value;
+            _currentToOriginalUtf16 = null;
+        }
+    }
 
     /// <summary>左上角原点显示坐标（pt，与 WPF Canvas / PDFsharp XGraphics 对齐）。</summary>
     public PdfRectPt OriginalBoundsDisplay { get; init; } = new(0, 0, 120, 20);
@@ -117,21 +133,120 @@ public sealed class EditableTextBlock
         && IsBold == FontMatch.IsBold
         && IsItalic == FontMatch.IsItalic;
 
-    /// <summary>
-    /// 扫描件纯删除判定：仅删掉了原文本中的部分字符（剩余非空），且未改动字体/字号/字距/颜色/位置。
-    /// 命中时未删除部分的原始扫描图像 100% 保留原稿不变，只局部擦除被删字符区域并写入透明可搜索文字层。
-    /// </summary>
-    public bool IsPureDeletionEdit
+    /// <summary>未改、仅删（含整行清空）且样式/位置未变时，不重绘任何存活扫描字像素。</summary>
+    public bool PreservesScannedPixels => IsScannedBlock && !IsNewBlock && HasUnchangedStyleAndBounds
+        && TryGetCurrentToOriginalUtf16(out _);
+
+    public bool IsPureDeletionEdit => PreservesScannedPixels && (IsDeleted
+        || !string.Equals(EditedText, OriginalText, StringComparison.Ordinal));
+
+    /// <summary>实际 UTF16 替换；拒绝拆开 surrogate、组合字符或 ZWJ grapheme。返回 false 时不改草稿。</summary>
+    public bool ReplaceTextInUtf16Range(int start, int length, string replacement)
+    {
+        replacement ??= string.Empty;
+        if (start < 0 || length < 0 || start > EditedText.Length - length
+            || !IsTextElementBoundary(EditedText, start) || !IsTextElementBoundary(EditedText, start + length))
+            return false;
+
+        if (length == replacement.Length && string.Equals(EditedText.Substring(start, length), replacement, StringComparison.Ordinal))
+            return true;
+
+        TryGetCurrentToOriginalUtf16(out var previousMap);
+        var nextMap = previousMap is null ? Enumerable.Repeat(-1, EditedText.Length).ToList() : new List<int>(previousMap);
+        nextMap.RemoveRange(start, length);
+        nextMap.InsertRange(start, Enumerable.Repeat(-1, replacement.Length));
+        _editedText = EditedText.Remove(start, length).Insert(start, replacement);
+        _currentToOriginalUtf16 = nextMap;
+        IsDeleted = false;
+        return true;
+    }
+
+    /// <summary>当前每个 UTF16 单元的原扫描框（纯删保持空洞；重绘模式由统一排版计算）。</summary>
+    public IReadOnlyList<PdfRectPt> CurrentCharacterBoundsDisplay
     {
         get
         {
-            if (!IsScannedBlock || IsNewBlock || IsDeleted) return false;
-            if (string.IsNullOrWhiteSpace(EditedText)) return false;
-            if (string.Equals(EditedText, OriginalText, StringComparison.Ordinal)) return false;
-            if (!HasUnchangedStyleAndBounds) return false;
-            return ScannedTextEditSupport.ComputePureDeletionRanges(OriginalText, EditedText) is { Count: > 0 };
+            if (PreservesScannedPixels && TryGetCurrentToOriginalUtf16(out var map) && map is not null && HasValidOriginalCharacterBounds)
+                return map.Select(i => OcrCharBoundsDisplay[i]).ToArray();
+            return ScannedTextEditSupport.LayoutCurrentCharacterBounds(this);
         }
     }
+
+    public IReadOnlyList<PdfRectPt> CharBoundsForRange(int start, int length)
+    {
+        if (start < 0 || length < 0 || start > EditedText.Length - length) return Array.Empty<PdfRectPt>();
+        return CurrentCharacterBoundsDisplay.Skip(start).Take(length).Distinct().ToArray();
+    }
+
+    public int NearestUtf16InsertionIndex(double displayX, double displayY)
+    {
+        var boxes = CurrentCharacterBoundsDisplay;
+        var starts = StringInfo.ParseCombiningCharacters(EditedText);
+        if (starts.Length == 0 || boxes.Count != EditedText.Length) return 0;
+        double bestDistance = double.MaxValue;
+        int bestIndex = 0;
+        foreach (var start in starts)
+        {
+            var box = boxes[start];
+            int end = NextTextElementBoundary(EditedText, start);
+            double dy = displayY < box.Y ? box.Y - displayY : Math.Max(0, displayY - box.Y - box.Height);
+            foreach (var (x, index) in new[] { (box.X, start), (box.X + box.Width, end) })
+            {
+                double distance = Math.Abs(displayX - x) + dy * 2;
+                if (distance < bestDistance) { bestDistance = distance; bestIndex = index; }
+            }
+        }
+        return bestIndex;
+    }
+
+    internal bool HasValidOriginalCharacterBounds => OcrCharBoundsDisplay.Count == OriginalText.Length
+        && OcrCharBoundsDisplay.All(b => double.IsFinite(b.X) && double.IsFinite(b.Y)
+            && double.IsFinite(b.Width) && double.IsFinite(b.Height) && b.Width >= 0 && b.Height > 0);
+
+    internal bool TryGetCurrentToOriginalUtf16(out List<int>? map)
+    {
+        if (_currentToOriginalUtf16 is null)
+        {
+            if (string.Equals(OriginalText, EditedText, StringComparison.Ordinal))
+                _currentToOriginalUtf16 = Enumerable.Range(0, OriginalText.Length).ToList();
+            else
+                _currentToOriginalUtf16 = ScannedTextEditSupport.TryMapUnambiguousDeletion(OriginalText, EditedText)
+                    ?? Enumerable.Repeat(-1, EditedText.Length).ToList();
+        }
+        map = _currentToOriginalUtf16;
+        int previous = -1;
+        foreach (int index in map)
+        {
+            if (index <= previous || index >= OriginalText.Length) return false;
+            previous = index;
+        }
+        return map.Count == EditedText.Length;
+    }
+
+    internal IReadOnlyList<(int Start, int End)> GetDeletedOriginalUtf16Ranges()
+    {
+        if (IsDeleted) return OriginalText.Length == 0 ? [] : [(0, OriginalText.Length)];
+        if (!TryGetCurrentToOriginalUtf16(out var map) || map is null) return [];
+        var retained = map.ToHashSet();
+        var ranges = new List<(int, int)>();
+        int start = -1;
+        for (int i = 0; i <= OriginalText.Length; i++)
+        {
+            bool deleted = i < OriginalText.Length && !retained.Contains(i);
+            if (deleted && start < 0) start = i;
+            if (!deleted && start >= 0) { ranges.Add((start, i)); start = -1; }
+        }
+        return ranges;
+    }
+
+    public static bool IsTextElementBoundary(string text, int index) => index == text.Length
+        || (index >= 0 && Array.BinarySearch(StringInfo.ParseCombiningCharacters(text), index) >= 0);
+
+    public static int PreviousTextElementBoundary(string text, int index) =>
+        StringInfo.ParseCombiningCharacters(text).LastOrDefault(i => i < index);
+
+    public static int NextTextElementBoundary(string text, int index) =>
+        StringInfo.ParseCombiningCharacters(text).FirstOrDefault(i => i > index, text.Length);
 
     public IReadOnlyList<PdfRectPt> GetPureDeletionPatchRects(double pageWidthPt, double pageHeightPt) =>
         ScannedTextEditSupport.ComputePureDeletionPatchRects(this, pageWidthPt, pageHeightPt);
@@ -150,8 +265,10 @@ public sealed class EditableTextBlock
                 return true;
             }
 
-            if (!string.Equals(EditedText, OriginalText, StringComparison.Ordinal))
+            if (!string.Equals(EditedText, OriginalText, StringComparison.Ordinal)
+                || (IsScannedBlock && !TryGetCurrentToOriginalUtf16(out _)))
             {
+                // 同字删后再填仍是新字符；仅文字相等不能视为恢复原扫描像素身份。
                 return true;
             }
 
@@ -162,6 +279,7 @@ public sealed class EditableTextBlock
     public void ResetToOriginal()
     {
         EditedText = OriginalText;
+        _currentToOriginalUtf16 = Enumerable.Range(0, OriginalText.Length).ToList();
         EditedBoundsDisplay = OriginalBoundsDisplay;
         SelectedFamilyName = FontMatch.MatchedFamilyName;
         IsBold = FontMatch.IsBold;
@@ -206,7 +324,8 @@ public sealed class EditableTextBlock
             SkewAngleRadians = SkewAngleRadians,
             BackgroundComplexity = BackgroundComplexity,
             ErasePatchRect = ErasePatchRect,
-            OcrCharBoundsDisplay = OcrCharBoundsDisplay
+            OcrCharBoundsDisplay = OcrCharBoundsDisplay.ToArray(),
+            _currentToOriginalUtf16 = _currentToOriginalUtf16 is null ? null : new List<int>(_currentToOriginalUtf16)
         };
     }
 
@@ -616,8 +735,17 @@ public static class PdfTextEditService
     public static (List<EditableTextBlock> Blocks, ScannedPageEditInfo ScanInfo) ExtractEditableBlocksWithScanInfo(
         string filePath, int pageIndex, string? password = null)
     {
+        // 自有隐藏字不是 native；metadata 先恢复扫描来源，tombstone 也要保留以阻止 OCR 复活。
+        var persisted = ScannedTextEditPersistence.ReadBlocks(filePath, pageIndex, password);
         var native = ExtractNativeEditableBlocks(filePath, pageIndex, password);
         var nativeChars = native.Sum(b => b.OriginalText.Count(c => !char.IsWhiteSpace(c)));
+        if (persisted is not null)
+        {
+            var restored = native.Concat(persisted).ToList();
+            return (restored, new ScannedPageEditInfo(nativeChars < 8, nativeChars >= 8 && persisted.Count > 0,
+                persisted.Count(b => b.OriginalText.Length > 0), persisted.Count(b => b.OcrConfidence < 0.65),
+                persisted.Count(b => b.BackgroundComplexity > 0.35), null));
+        }
         if (nativeChars >= 8 && !ScannedTextEditSupport.PageContainsRasterImages(filePath, pageIndex, password))
         {
             return (native, ScannedPageEditInfo.None);
@@ -664,7 +792,9 @@ public static class PdfTextEditService
         var dim = PdfRenderService.GetPageDimensions(bytes, pageIndex, password);
         var hints = ReadFontDescriptorHints(bytes, pageIndex, password);
 
-        var words = pigPage.GetWords().ToList();
+        // PDF 文本渲染模式 3（不可见）/7（仅裁切）不是可见原生文字，尤其不能用自有 OCR 隐藏层压掉扫描编辑。
+        var visibleLetters = pigPage.Letters.Where(l => (int)l.RenderingMode is not (3 or 7)).ToList();
+        var words = DefaultWordExtractor.Instance.GetWords(visibleLetters).ToList();
         if (words.Count == 0)
         {
             return [];
@@ -785,22 +915,61 @@ public static class PdfTextEditService
 
         using var outDoc = new PdfDocument();
         var tempStreams = new List<MemoryStream>();
+        var metadataByPage = new Dictionary<int, byte[]>();
+        string stagingPath = outputPath + ".scanedit-" + Guid.NewGuid().ToString("N") + ".pdf";
 
         try
         {
             for (var i = 0; i < total; i++)
             {
+                if (ScannedTextEditPersistence.ExistingMetadataBytes(src.Pages[i]) is { } existingJson)
+                    metadataByPage[i] = existingJson;
                 if (modifiedPages.TryGetValue(i, out var pageBlocks))
                 {
-                    bool hasScannedEdits = pageBlocks.Any(b => b.IsScannedBlock && b.IsModified);
+                    if (metadataByPage.ContainsKey(i))
+                    {
+                        var saved = ScannedTextEditPersistence.ReadBlocks(inputPath, i, password) ?? [];
+                        var ids = pageBlocks.Select(b => b.Id).ToHashSet();
+                        pageBlocks = pageBlocks.Concat(saved.Where(b => !ids.Contains(b.Id))).ToArray();
+                    }
+                    bool hasScannedBlocks = pageBlocks.Any(b => b.IsScannedBlock && !b.IsNewBlock);
+                    if (hasScannedBlocks && !metadataByPage.ContainsKey(i))
+                    {
+                        // 首次保存也允许只提交修改块；先补齐其余扫描行，否则 metadata 会让重开跳过整页 OCR。
+                        var native = ExtractNativeEditableBlocks(inputPath, i, password);
+                        var known = native.Concat(pageBlocks.Where(b => !b.IsNewBlock)).ToArray();
+                        if (!ScannedTextEditSupport.IsOcrAvailable)
+                            throw new PdfEngineException("当前系统没有可用的离线 OCR，无法补齐未提交扫描行；请安装 OCR 语言包后再保存。");
+                        var remaining = ScannedTextEditSupport.ExtractScannedBlocks(inputPath, i, known,
+                            out _, password, forceOcr: true);
+                        pageBlocks = pageBlocks.Concat(remaining).ToArray();
+                    }
+                    // 畸形 CropBox 可能被 PDFium 渲成 1×1；擦字取样必须使用与保存页相同的修复范围。
+                    var repairedRenderSource = hasScannedBlocks
+                        ? ScannedTextEditPersistence.CropRepairRenderSource(src.Pages[i]) : null;
+                    var renderBytes = repairedRenderSource ?? pdfBytes;
+                    int renderPageIndex = repairedRenderSource is null ? i : 0;
+                    string? renderPassword = repairedRenderSource is null ? password : null;
                     if (removeUnderlyingText)
                     {
-                        RewritePageRasterClean(pdfBytes, i, pageBlocks, outDoc, tempStreams, password);
+                        RewritePageRasterClean(renderBytes, renderPageIndex, pageBlocks, outDoc, tempStreams, renderPassword);
                     }
                     else
                     {
                         var addedPage = outDoc.AddPage(src.Pages[i]);
-                        OverlayVectorEdits(pdfBytes, i, addedPage, pageBlocks, tempStreams, password, hasScannedEdits);
+                        if (hasScannedBlocks)
+                        {
+                            ScannedTextEditPersistence.RepairInvalidCropBox(addedPage);
+                            ScannedTextEditPersistence.RemoveOwnedHiddenStreams(addedPage);
+                            ScannedTextEditPersistence.RemoveLegacyHiddenText(addedPage);
+                        }
+                        OverlayVectorEdits(renderBytes, renderPageIndex, addedPage, pageBlocks, tempStreams, renderPassword, hasScannedBlocks);
+                    }
+                    if (hasScannedBlocks)
+                    {
+                        var page = outDoc.Pages[outDoc.PageCount - 1];
+                        AppendScannedHiddenLayer(page, pageBlocks);
+                        metadataByPage[i] = ScannedTextEditPersistence.EncodePage(pageBlocks, page);
                     }
                 }
                 else
@@ -811,14 +980,14 @@ public static class PdfTextEditService
                 progress?.Invoke((double)(i + 1) / total);
             }
 
-            PdfDocumentOperations.SaveAtomically(outDoc, outputPath);
+            PdfDocumentOperations.SaveAtomically(outDoc, stagingPath);
+            ScannedTextEditPersistence.WriteMetadata(stagingPath, metadataByPage);
+            File.Move(stagingPath, outputPath, overwrite: true);
         }
         finally
         {
-            foreach (var ms in tempStreams)
-            {
-                ms.Dispose();
-            }
+            foreach (var ms in tempStreams) ms.Dispose();
+            try { if (File.Exists(stagingPath)) File.Delete(stagingPath); } catch { }
         }
     }
 
@@ -834,7 +1003,7 @@ public static class PdfTextEditService
         var bg = PdfRenderService.RenderPageToBgra(pdfBytes, pageIndex, dpi: 300, false, false, null, password);
         // 若用户开启了清除底稿且本页有原生修改块，在内存底图上先按墨迹 IDW 修复原生改字区域，避免任何遮盖色块矩形
         var bgraCopy = (byte[])bg.BgraPixels.Clone();
-        foreach (var b in blocks.Where(x => x.IsModified && !x.IsDeleted))
+        foreach (var b in blocks.Where(x => x.IsModified && !x.IsNewBlock))
         {
             if (b.IsScannedBlock) continue;
             ScannedGlyphErasureHelper.EraseRegionForNativeOnRaster(bgraCopy, bg.Width, bg.Height, bg.Stride, dim.WidthPt, dim.HeightPt, b.OriginalBoundsDisplay);
@@ -859,34 +1028,28 @@ public static class PdfTextEditService
     private static void OverlayVectorEdits(byte[] pdfBytes, int pageIndex, PdfPage page, IReadOnlyList<EditableTextBlock> blocks, List<MemoryStream> streams, string? password, bool hasScannedEdits)
     {
         _ = hasScannedEdits;
-        var rot = ((page.Rotate % 360) + 360) % 360;
-        var mediaW = page.Width.Point;
-        var mediaH = page.Height.Point;
-        var swapped = rot is 90 or 270;
-        var dispW = swapped ? mediaH : mediaW;
-        var dispH = swapped ? mediaW : mediaH;
-
+        var geometry = ScannedTextEditPersistence.Geometry(page);
         using var gfx = XGraphics.FromPdfPage(page, XGraphicsPdfPageOptions.Append);
         var state = gfx.Save();
-
-        switch (rot)
-        {
-            case 90:
-                gfx.TranslateTransform(0, mediaH);
-                gfx.RotateTransform(-90);
-                break;
-            case 180:
-                gfx.TranslateTransform(mediaW, mediaH);
-                gfx.RotateTransform(180);
-                break;
-            case 270:
-                gfx.TranslateTransform(mediaW, 0);
-                gfx.RotateTransform(90);
-                break;
-        }
-
-        DrawScannedPatchesAndAllText(gfx, blocks, pdfBytes, pageIndex, dispW, dispH, streams, password, nativeAlreadyErasedOnBg: false);
+        gfx.MultiplyTransform(geometry.CropToGraphics);
+        DrawScannedPatchesAndAllText(gfx, blocks, pdfBytes, pageIndex, geometry.CropWidth, geometry.CropHeight,
+            streams, password, nativeAlreadyErasedOnBg: false);
         gfx.Restore(state);
+    }
+
+    private static void AppendScannedHiddenLayer(PdfPage page, IReadOnlyList<EditableTextBlock> blocks)
+    {
+        if (!blocks.Any(b => b.IsScannedBlock && !b.IsDeleted && b.EditedText.Length > 0)) return;
+        int previousCount = page.Contents.Elements.Count;
+        using (var gfx = XGraphics.FromPdfPage(page, XGraphicsPdfPageOptions.Append))
+        {
+            var state = gfx.Save();
+            gfx.MultiplyTransform(ScannedTextEditPersistence.Geometry(page).CropToGraphics);
+            foreach (var block in blocks.Where(b => b.IsScannedBlock && !b.IsNewBlock))
+                ScannedTextEditSupport.DrawScannedHiddenTextAtCurrentBounds(gfx, block);
+            gfx.Restore(state);
+        }
+        ScannedTextEditPersistence.MarkLastHiddenStream(page, previousCount);
     }
 
     private static void DrawScannedPatchesAndAllText(
@@ -903,14 +1066,8 @@ public static class PdfTextEditService
                 IReadOnlyList<PdfRectPt> rectsToRepair;
                 if (block.IsPureDeletionEdit)
                 {
-                    var partial = block.GetPureDeletionPatchRects(dimW, dimH);
-                    rectsToRepair = partial.Count > 0
-                        ? partial
-                        : [block.ErasePatchRect ?? new PdfRectPt(
-                            Math.Max(0, block.OriginalBoundsDisplay.X - 2.5),
-                            Math.Max(0, block.OriginalBoundsDisplay.Y - 2.5),
-                            Math.Min(dimW - Math.Max(0, block.OriginalBoundsDisplay.X - 2.5), block.OriginalBoundsDisplay.Width + 5),
-                            block.OriginalBoundsDisplay.Height + 5)];
+                    // 空列表可以是只删空格；绝不回退整行擦除后仍仅写隐藏字。
+                    rectsToRepair = block.GetPureDeletionPatchRects(dimW, dimH);
                 }
                 else
                 {
@@ -966,7 +1123,8 @@ public static class PdfTextEditService
             if (!block.IsModified || block.IsDeleted || string.IsNullOrWhiteSpace(block.EditedText)) continue;
             if (block.IsScannedBlock)
             {
-                ScannedTextEditSupport.DrawScannedBlockText(gfx, block, invisible: block.IsPureDeletionEdit);
+                // 可见扫描替换字只写轮廓，不留可搜索旧字；独立 hidden stream 在本页全部视觉绘制完成后统一追加。
+                if (!block.PreservesScannedPixels) ScannedTextEditSupport.DrawScannedVisibleGlyphPaths(gfx, block);
             }
             else
             {

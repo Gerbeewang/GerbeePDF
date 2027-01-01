@@ -67,6 +67,10 @@ final class AppState: ObservableObject {
     @Published private(set) var undoStack: [DocumentHistoryEntry] = []
     @Published private(set) var redoStack: [DocumentHistoryEntry] = []
     private var historySessionDir: URL?
+    /// 新生成结果的目录独立于来源标签和撤销目录，仅由本标签清理。
+    private var generatedDocumentDirectory: URL?
+    private var suggestedOutputAnchorURL: URL?
+    private var isDisposed = false
     private var historyStepCounter: Int = 0
     private let maxHistoryDepth: Int = 25
 
@@ -193,12 +197,17 @@ final class AppState: ObservableObject {
         let operation: @Sendable (@escaping ProgressHandler) throws -> String
     }
     private var taskQueue: [QueuedTask] = []
+    /// 临时来源标签只能在全部排队任务完成后移除，否则后续合并会失去结果所属窗口。
+    private var taskQueueDrainedCallbacks: [@MainActor () -> Void] = []
+    /// 成功/失败回调可能打开保存框并进入嵌套事件循环，这期间任务仍属于未结束状态。
+    private var isCompletingTask = false
+    var hasPendingTasks: Bool { isBusy || isCompletingTask || !taskQueue.isEmpty }
 
     // MARK: - 计算属性
 
     /// 工具默认输出目录与命名的锚点 URL（优先使用用户原始文档路径，避免编辑暂存文件落入系统临时目录）。
     var outputAnchorURL: URL? {
-        saveTargetURL ?? documentURL
+        saveTargetURL ?? suggestedOutputAnchorURL ?? documentURL
     }
 
     /// 标题栏与弹窗中展示的友好文件名。
@@ -333,12 +342,107 @@ final class AppState: ObservableObject {
         WorkspaceCoordinator.shared.openFile(url, in: window, activate: true, password: password, displayName: displayName)
     }
 
+    /// 接管独立生成目录；来源路径仅用于保存框建议目录，不成为可直接覆盖的保存目标。
+    func adoptGeneratedDocument(_ output: GeneratedDocumentOutput, displayName: String,
+                                outputAnchorURL: URL?) {
+        generatedDocumentDirectory = output.directoryURL
+        suggestedOutputAnchorURL = outputAnchorURL
+        originalDisplayName = displayName
+        saveTargetURL = nil
+        hasUnsavedChanges = true
+    }
+
+    /// 列表首项可能是当前文档的工作快照；建议目录/名称必须取友好锚点，不能暴露快照名。
+    func mergeSourceURL(for inputs: [URL], fallback: URL? = nil) -> URL? {
+        guard let first = inputs.first else { return fallback }
+        if first.standardizedFileURL == documentURL?.standardizedFileURL {
+            return outputAnchorURL ?? fallback ?? first
+        }
+        if !isTemporaryURL(first) { return first }
+        return fallback ?? inputs.first(where: { !isTemporaryURL($0) }) ?? first
+    }
+
+    /// 普通合并只生成临时未保存标签；显式目标也先暂存并预览，再通过同一保存逻辑写入。
+    func mergeDocuments(inputs: [URL], outputURL: URL? = nil, sourceURL: URL? = nil,
+                        onCompletion: (@MainActor () -> Void)? = nil) {
+        // Finder 也允许单张图片或单个多页 TIFF；多文件门槛仅由合并面板限制。
+        guard !inputs.isEmpty else {
+            completeWhenTaskQueueDrains(onCompletion)
+            return
+        }
+        let anchor = mergeSourceURL(for: inputs, fallback: sourceURL)
+        let name = (anchor?.deletingPathExtension().lastPathComponent ?? "合并结果")
+            + (anchor == nil ? ".pdf" : "-合并.pdf")
+        let output: GeneratedDocumentOutput
+        do {
+            output = try GeneratedDocumentOutput(displayName: name)
+        } catch {
+            errorMessage = "无法创建合并暂存目录：\(error.localizedDescription)"
+            onCompletion?()
+            return
+        }
+        let coordinator = WorkspaceCoordinator.shared
+        let originalWindow = windowModel ?? coordinator.keyWindowModel
+        let wasDocumentTab = originalWindow.tabs.contains { $0.state === self }
+        let password = currentPassword
+        let token = activeTaskToken
+        runTask("正在合并 \(inputs.count) 个文件…", onSuccess: { [self] _ in
+            defer { completeWhenTaskQueueDrains(onCompletion) }
+            guard !isDisposed, !token.isCancelled else { output.cleanup(); return }
+            // 合并期间标签可以迁移，旧独立窗口可能已注销；结果始终跟随当前归属。
+            let target: WorkspaceWindowModel?
+            if let current = windowModel,
+               coordinator.windows.contains(where: { $0 === current }),
+               current.tabs.contains(where: { $0.state === self }) {
+                target = current
+            } else if !wasDocumentTab, windowModel === originalWindow,
+                      originalWindow.fallbackState === self,
+                      coordinator.windows.contains(where: { $0 === originalWindow }) {
+                target = originalWindow
+            } else {
+                target = nil
+            }
+            guard let target else {
+                output.cleanup()
+                showToast("合并已取消：来源窗口已关闭，未生成隐藏标签。")
+                return
+            }
+            guard let tab = coordinator.openGeneratedDocument(
+                output, in: target, displayName: name, outputAnchorURL: anchor, password: password
+            ) else { return }
+            if let outputURL {
+                _ = tab.state.saveDocument(to: outputURL)
+            } else {
+                tab.state.showToast("已合并 \(inputs.count) 个来源，尚未保存；按 ⌘S 选择保存位置")
+            }
+        }, onFailure: { [self] _ in
+            output.cleanup()
+            completeWhenTaskQueueDrains(onCompletion)
+        }) { progress in
+            do {
+                guard !token.isCancelled else { throw CancellationError() }
+                try PDFDocumentService.merge(inputs: inputs, outputURL: output.fileURL,
+                                             password: password, progress: progress)
+                guard !token.isCancelled else { throw CancellationError() }
+                return "已合并 \(inputs.count) 个来源（尚未保存）"
+            } catch {
+                output.cleanup()
+                throw error
+            }
+        }
+    }
+
     /// 请求打开全新文件（从 Finder 拖入 / 打开方式 / ⌘O），重置撤销历史会话。
     func open(url: URL, password: String? = nil) {
+        guard !isDisposed else { return }
         do {
             let doc = try PDFDocumentService.open(url: url, password: password)
             let sum = try PDFDocumentService.summary(url: url, password: password)
             RichMediaPlayerController.shared.stop(forOwnerDocumentID: id)
+            if let directory = generatedDocumentDirectory,
+               url.deletingLastPathComponent().standardizedFileURL != directory.standardizedFileURL {
+                cleanupGeneratedDocument()
+            }
             resetHistorySession()
             isTextEditMode = false
             isRichMediaMode = false
@@ -346,6 +450,7 @@ final class AppState: ObservableObject {
             clearRichMediaDraft()
             isHandPanTool = false
             let isTemp = isTemporaryURL(url)
+            suggestedOutputAnchorURL = url
             if !isTemp { originalDisplayName = nil }
             applyLoadedDocument(
                 doc: doc,
@@ -609,6 +714,7 @@ final class AppState: ObservableObject {
 
     /// 关闭标签时释放该标签的后台任务与临时目录（撤销历史、拖出提取临时目录）。
     func dispose() {
+        isDisposed = true
         RichMediaPlayerController.shared.stop(forOwnerDocumentID: id)
         clearRichMediaDraft()
         searchTask?.cancel()
@@ -616,12 +722,18 @@ final class AppState: ObservableObject {
         pageSizeFlashTask?.cancel()
         pageSizeFlashTask = nil
         activeTaskToken.cancel()
+        // 排队任务可能已分配独立 staging；不能仅移除闭包而漏掉其失败清理。
+        let abandonedTasks = taskQueue
+        taskQueue.removeAll()
+        for task in abandonedTasks { task.onFailure?("文档已关闭，操作已取消") }
         cleanupTemporaryHistory()
+        completeDrainedTaskQueueIfNeeded()
     }
 
     /// 应用退出时清理会话历史临时目录与拖出提取的临时目录。
     func cleanupTemporaryHistory() {
         resetHistorySession()
+        cleanupGeneratedDocument()
         for dir in temporaryDragDirectories {
             try? FileManager.default.removeItem(at: dir)
         }
@@ -801,6 +913,14 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func cleanupGeneratedDocument() {
+        if let directory = generatedDocumentDirectory {
+            try? FileManager.default.removeItem(at: directory)
+            generatedDocumentDirectory = nil
+        }
+        suggestedOutputAnchorURL = nil
+    }
+
     private func resetHistorySession() {
         undoStack.removeAll()
         redoStack.removeAll()
@@ -830,6 +950,8 @@ final class AppState: ObservableObject {
     func closeDocument() {
         RichMediaPlayerController.shared.stop(forOwnerDocumentID: id)
         resetHistorySession()
+        cleanupGeneratedDocument()
+        originalDisplayName = nil
         document = nil
         summary = nil
         documentURL = nil
@@ -999,7 +1121,11 @@ final class AppState: ObservableObject {
     func runTask(_ message: String, onSuccess: (@MainActor (String) -> Void)? = nil,
                  onFailure: (@MainActor (String) -> Void)? = nil,
                  operation: @escaping @Sendable (@escaping ProgressHandler) throws -> String) {
-        if isBusy {
+        guard !isDisposed else {
+            onFailure?("文档已关闭，操作已取消")
+            return
+        }
+        if isBusy || isCompletingTask {
             taskQueue.append(QueuedTask(message: message, onSuccess: onSuccess, onFailure: onFailure, operation: operation))
             return
         }
@@ -1009,6 +1135,10 @@ final class AppState: ObservableObject {
     private func startTask(_ message: String, onSuccess: (@MainActor (String) -> Void)?,
                            onFailure: (@MainActor (String) -> Void)?,
                            operation: @escaping @Sendable (@escaping ProgressHandler) throws -> String) {
+        guard !isDisposed else {
+            onFailure?("文档已关闭，操作已取消")
+            return
+        }
         activeTaskToken.reset()
         isBusy = true
         busyMessage = message
@@ -1016,20 +1146,30 @@ final class AppState: ObservableObject {
         Task.detached(priority: .userInitiated) {
             do {
                 let result = try operation { p in
-                    Task { @MainActor in self.progress = p }
+                    Task { @MainActor in
+                        if !self.isDisposed { self.progress = p }
+                    }
                 }
                 await MainActor.run {
+                    self.isCompletingTask = true
                     self.isBusy = false
-                    self.progress = 1
-                    self.toast = result
-                    onSuccess?(result)
+                    if self.isDisposed {
+                        onFailure?("文档已关闭，操作已取消")
+                    } else {
+                        self.progress = 1
+                        self.toast = result
+                        onSuccess?(result)
+                    }
+                    self.isCompletingTask = false
                     self.runNextQueuedTask()
                 }
             } catch {
                 await MainActor.run {
+                    self.isCompletingTask = true
                     self.isBusy = false
-                    self.errorMessage = error.localizedDescription
+                    if !self.isDisposed { self.errorMessage = error.localizedDescription }
                     onFailure?(error.localizedDescription)
+                    self.isCompletingTask = false
                     self.runNextQueuedTask()
                 }
             }
@@ -1037,9 +1177,25 @@ final class AppState: ObservableObject {
     }
 
     private func runNextQueuedTask() {
-        guard !isBusy, !taskQueue.isEmpty else { return }
+        guard !isDisposed, !isBusy, !isCompletingTask, !taskQueue.isEmpty else {
+            completeDrainedTaskQueueIfNeeded()
+            return
+        }
         let next = taskQueue.removeFirst()
         startTask(next.message, onSuccess: next.onSuccess, onFailure: next.onFailure, operation: next.operation)
+    }
+
+    private func completeWhenTaskQueueDrains(_ completion: (@MainActor () -> Void)?) {
+        guard let completion else { return }
+        taskQueueDrainedCallbacks.append(completion)
+        completeDrainedTaskQueueIfNeeded()
+    }
+
+    private func completeDrainedTaskQueueIfNeeded() {
+        guard !hasPendingTasks else { return }
+        let callbacks = taskQueueDrainedCallbacks
+        taskQueueDrainedCallbacks.removeAll()
+        for callback in callbacks { callback() }
     }
 
     func showToast(_ message: String) {
@@ -1092,45 +1248,64 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// 保存框选择钩子（测试用）；取消返回 nil，不改变未保存标记或保存目标。
+    var savePanelHandler: ((String, URL?) -> URL?)?
+
     /// ⇧⌘S：把当前文档另存为新文件，并切换到新文件。
     func saveDocumentAs() {
         if hasUnappliedRichMediaEdits {
             guard commitRichMediaDraftSynchronously(exitMode: false) else { return }
         }
-        guard let doc = document else { return }
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.pdf]
-        panel.nameFieldStringValue = displayFileName
-        if let anchorDir = outputAnchorURL?.deletingLastPathComponent(), !isTemporaryURL(anchorDir) {
-            panel.directoryURL = anchorDir
+        guard document != nil else { return }
+        let anchorDir = outputAnchorURL?.deletingLastPathComponent()
+        let out: URL?
+        if let handler = savePanelHandler {
+            out = handler(displayFileName, anchorDir)
+        } else {
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.pdf]
+            panel.nameFieldStringValue = displayFileName
+            if let anchorDir, !isTemporaryURL(anchorDir) { panel.directoryURL = anchorDir }
+            panel.canCreateDirectories = true
+            out = panel.runModal() == .OK ? panel.url : nil
         }
-        panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let out = panel.url else { return }
+        guard let out else { return }
+        _ = saveDocument(to: out)
+    }
+
+    /// 已明确选择的保存目标（合并并保存 / 另存为共用）；先原子暂存，失败不破坏已有正式文件。
+    @discardableResult
+    func saveDocument(to out: URL) -> Bool {
+        guard let doc = document, !needsPassword else { return false }
+        let tmp = out.deletingLastPathComponent().appendingPathComponent(".gerbee-saveas-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: tmp) }
         do {
             if let currentFile = documentURL,
                !doc.isEncrypted,
                FileManager.default.fileExists(atPath: currentFile.path),
                currentFile.standardizedFileURL != out.standardizedFileURL {
-                if FileManager.default.fileExists(atPath: out.path) {
-                    let tmp = out.deletingLastPathComponent().appendingPathComponent(".gerbee-saveas-\(UUID().uuidString).pdf")
-                    try FileManager.default.copyItem(at: currentFile, to: tmp)
-                    _ = try FileManager.default.replaceItemAt(out, withItemAt: tmp)
-                } else {
-                    try FileManager.default.copyItem(at: currentFile, to: out)
-                }
+                try FileManager.default.copyItem(at: currentFile, to: tmp)
             } else {
-                guard doc.write(to: out) else { throw PDFEngineError.writeFailed(out.lastPathComponent) }
+                guard doc.write(to: tmp) else { throw PDFEngineError.writeFailed(out.lastPathComponent) }
+            }
+            if FileManager.default.fileExists(atPath: out.path) {
+                _ = try FileManager.default.replaceItemAt(out, withItemAt: tmp)
+            } else {
+                try FileManager.default.moveItem(at: tmp, to: out)
             }
             saveTargetURL = out
             documentURL = out
+            suggestedOutputAnchorURL = nil
             originalDisplayName = nil
             sourceWasEncrypted = false
             hasUnsavedChanges = false
             summary = try? PDFDocumentService.summary(url: out)
             NSDocumentController.shared.noteNewRecentDocumentURL(out)
-            showToast("已另存为：\(out.lastPathComponent)")
+            showToast("已保存：\(out.lastPathComponent)")
+            return true
         } catch {
-            errorMessage = "另存为失败：\(error.localizedDescription)"
+            errorMessage = "保存失败：\(error.localizedDescription)"
+            return false
         }
     }
 

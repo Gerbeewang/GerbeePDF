@@ -51,6 +51,8 @@ public partial class TextEditorWorkspaceControl : UserControl
     private RenderedBitmapData? _cachedPreviewPageBgra;
     private EditableTextBlock? _selectedBlock;
     private TextBox? _activeTextBox;
+    private ScannedInlineTextEditor? _activeScannedEditor;
+    private Action? _refreshActiveScannedEditor;
     private CancellationTokenSource? _loadCts;
 
     private bool _suppressInspectorEvents;
@@ -341,6 +343,8 @@ public partial class TextEditorWorkspaceControl : UserControl
 
     private void RebuildCanvasOverlays()
     {
+        _refreshActiveScannedEditor = null;
+        _activeScannedEditor = null;
         BlocksOverlayCanvas.Children.Clear();
         _activeTextBox = null;
 
@@ -395,22 +399,14 @@ public partial class TextEditorWorkspaceControl : UserControl
     {
         if (block.IsModified)
         {
-            bool usedPureDeletionPreview = false;
-            if (block.IsScannedBlock && !block.IsNewBlock && block.IsPureDeletionEdit && _currentPageIndex < _pageDims.Count)
+            // 删除空格可能没有任何贴片；也必须保留原扫描像素，不能回退到整行字体重绘。
+            bool preservesScannedPixels = block.PreservesScannedPixels;
+            if (preservesScannedPixels)
             {
-                var dim = _pageDims[_currentPageIndex];
-                var patchRects = block.GetPureDeletionPatchRects(dim.WidthPt, dim.HeightPt);
-                if (patchRects is { Count: > 0 })
-                {
-                    foreach (var pr in patchRects)
-                    {
-                        AddScannedRepairPreviewRect(block.Id, pr, pxScale);
-                    }
-                    usedPureDeletionPreview = true;
-                }
+                AddScannedDeletionPreview(block, pxScale);
             }
 
-            if (!usedPureDeletionPreview)
+            if (!preservesScannedPixels)
             {
                 // 已修改/新增块：先覆盖旧位置（若未设透明），再渲染实时文字预览
                 if (block.IsScannedBlock && !block.IsNewBlock)
@@ -485,8 +481,10 @@ public partial class TextEditorWorkspaceControl : UserControl
         };
         hitBox.MouseLeftButtonDown += (_, ev) =>
         {
+            var point = ev.GetPosition(BlocksOverlayCanvas);
             ev.Handled = true;
-            SelectBlock(captured, focusEditor: true);
+            SelectBlock(captured, focusEditor: true,
+                displayPoint: new Point(point.X / pxScale, point.Y / pxScale));
         };
 
         Canvas.SetLeft(hitBox, Math.Max(0, (b.X - 2) * pxScale));
@@ -496,12 +494,13 @@ public partial class TextEditorWorkspaceControl : UserControl
 
     private void RenderSelectedBlock(EditableTextBlock block, double pxScale, double canvasW, double canvasH)
     {
-        // 扫描块：用局部背景修复贴片覆盖原字（不盖白块、无残影）；原生块：保留轻遮盖提示正在编辑的行
         if (block.IsScannedBlock && !block.IsNewBlock)
         {
-            AddScannedRepairPreview(block, pxScale);
+            RenderSelectedScannedBlock(block, pxScale, canvasW, canvasH);
+            return;
         }
-        else if (!block.IsNewBlock)
+        // 原生块沿用现有文字编辑外观；扫描块由独立透明输入控件保持原像素。
+        if (!block.IsNewBlock)
         {
             var ob = block.OriginalBoundsDisplay;
             var cover = new Rectangle
@@ -661,17 +660,158 @@ public partial class TextEditorWorkspaceControl : UserControl
         _activeTextBox = editorBox;
     }
 
-    private void AddScannedRepairPreview(EditableTextBlock block, double pxScale)
+    private void RenderSelectedScannedBlock(EditableTextBlock block, double pxScale, double canvasW, double canvasH)
+    {
+        var dim = _pageDims[_currentPageIndex];
+        // 修复层与输入层分离；每次输入只更新本块贴片，不重建 TextBox 或打断 IME。
+        var patchLayer = new Canvas { Width = canvasW, Height = canvasH, IsHitTestVisible = false };
+        BlocksOverlayCanvas.Children.Add(patchLayer);
+        var editor = new ScannedInlineTextEditor(block, dim.WidthPt, dim.HeightPt,
+            () => RecordDraftSnapshot(coalesceTyping: true),
+            () => { _refreshActiveScannedEditor?.Invoke(); UpdateModifiedSummaryOnly(); },
+            message => MessageBox.Show(Window.GetWindow(this), message, "扫描文字编辑", MessageBoxButton.OK, MessageBoxImage.Warning),
+            HandleGlobalUndoShortcut);
+        var resizeHandle = new Border
+        {
+            Width = 7,
+            Background = new SolidColorBrush(Color.FromRgb(37, 99, 235)),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Cursor = Cursors.SizeWE,
+            Opacity = 0.75,
+            ToolTip = "左右拖动调整宽度（将切换为字体重绘）"
+        };
+        var inputGrid = new Grid();
+        inputGrid.Children.Add(editor);
+        inputGrid.Children.Add(resizeHandle);
+        var frame = new Border
+        {
+            BorderBrush = new SolidColorBrush(Color.FromRgb(37, 99, 235)),
+            BorderThickness = new Thickness(1.5),
+            CornerRadius = new CornerRadius(2),
+            Child = inputGrid
+        };
+        var dragPill = new Border
+        {
+            Background = new SolidColorBrush(Color.FromRgb(37, 99, 235)),
+            CornerRadius = new CornerRadius(3, 3, 0, 0),
+            Padding = new Thickness(6, 1, 6, 1),
+            Cursor = Cursors.SizeAll,
+            ToolTip = "拖动移动文字位置（将切换为字体重绘）",
+            Child = new TextBlock { Text = "⋮⋮ 移动", Foreground = Brushes.White, FontSize = 10, FontWeight = FontWeights.SemiBold }
+        };
+        Panel.SetZIndex(frame, 50);
+        Panel.SetZIndex(dragPill, 51);
+        BlocksOverlayCanvas.Children.Add(frame);
+        BlocksOverlayCanvas.Children.Add(dragPill);
+        _activeTextBox = editor.Input;
+        _activeScannedEditor = editor;
+
+        void Refresh()
+        {
+            patchLayer.Children.Clear();
+            if (block.PreservesScannedPixels)
+                AddScannedDeletionPreview(block, pxScale, patchLayer);
+            else
+                AddScannedRepairPreview(block, pxScale, patchLayer);
+            var b = block.EditedBoundsDisplay;
+            double left = Math.Clamp((b.X - 2) * pxScale, 0, Math.Max(0, canvasW - 36));
+            double top = Math.Clamp((b.Y - 2) * pxScale, 0, Math.Max(0, canvasH - 24));
+            Canvas.SetLeft(frame, left);
+            Canvas.SetTop(frame, top);
+            Canvas.SetLeft(dragPill, left);
+            Canvas.SetTop(dragPill, Math.Max(0, top - 16));
+            editor.RefreshAppearance(pxScale, new Point((left + 1.5) / pxScale, (top + 1.5) / pxScale),
+                Math.Max(48, (b.Width + 12) * pxScale));
+        }
+        _refreshActiveScannedEditor = Refresh;
+        Refresh();
+
+        dragPill.MouseLeftButtonDown += (_, e) =>
+        {
+            RecordDraftSnapshot();
+            e.Handled = true;
+            _isDraggingBlock = true;
+            _dragStartCanvasPos = e.GetPosition(BlocksOverlayCanvas);
+            _dragStartBounds = block.EditedBoundsDisplay;
+            dragPill.CaptureMouse();
+        };
+        dragPill.MouseMove += (_, e) =>
+        {
+            if (!_isDraggingBlock || e.LeftButton != MouseButtonState.Pressed) return;
+            var p = e.GetPosition(BlocksOverlayCanvas);
+            block.EditedBoundsDisplay = _dragStartBounds with
+            {
+                X = Math.Clamp(_dragStartBounds.X + (p.X - _dragStartCanvasPos.X) / pxScale, 0, Math.Max(0, dim.WidthPt - 18)),
+                Y = Math.Clamp(_dragStartBounds.Y + (p.Y - _dragStartCanvasPos.Y) / pxScale, 0, Math.Max(0, dim.HeightPt - 12))
+            };
+            Refresh();
+            UpdateModifiedSummaryOnly();
+        };
+        dragPill.MouseLeftButtonUp += (_, e) =>
+        {
+            _isDraggingBlock = false;
+            dragPill.ReleaseMouseCapture();
+            e.Handled = true;
+        };
+        dragPill.LostMouseCapture += (_, _) => _isDraggingBlock = false;
+        resizeHandle.MouseLeftButtonDown += (_, e) =>
+        {
+            RecordDraftSnapshot();
+            e.Handled = true;
+            _isResizingBlock = true;
+            _resizeStartCanvasX = e.GetPosition(BlocksOverlayCanvas).X;
+            _resizeStartWidthPt = block.EditedBoundsDisplay.Width;
+            resizeHandle.CaptureMouse();
+        };
+        resizeHandle.MouseMove += (_, e) =>
+        {
+            if (!_isResizingBlock || e.LeftButton != MouseButtonState.Pressed) return;
+            double delta = (e.GetPosition(BlocksOverlayCanvas).X - _resizeStartCanvasX) / pxScale;
+            block.EditedBoundsDisplay = block.EditedBoundsDisplay with
+            {
+                Width = Math.Clamp(_resizeStartWidthPt + delta, 24, Math.Max(48, dim.WidthPt - block.EditedBoundsDisplay.X))
+            };
+            Refresh();
+            UpdateModifiedSummaryOnly();
+        };
+        resizeHandle.MouseLeftButtonUp += (_, e) =>
+        {
+            _isResizingBlock = false;
+            resizeHandle.ReleaseMouseCapture();
+            e.Handled = true;
+        };
+        resizeHandle.LostMouseCapture += (_, _) => _isResizingBlock = false;
+    }
+
+    private void AddScannedDeletionPreview(EditableTextBlock block, double pxScale, Canvas? target = null)
+    {
+        if (!block.IsModified) return;
+        try
+        {
+            var dim = _pageDims[_currentPageIndex];
+            foreach (var rect in block.GetPureDeletionPatchRects(dim.WidthPt, dim.HeightPt))
+                AddScannedRepairPreviewRect(block.Id, rect, pxScale, target);
+        }
+        catch (PdfEngineException ex)
+        {
+            // 缺少可靠框时禁止静默整行重绘，保存前的 Core 校验也会拒绝不安全擦除。
+            ScanBannerTitleText.Text = "无法安全预览局部删除";
+            ScanBannerDetailText.Text = ex.Message;
+            ScanBannerBorder.Visibility = Visibility.Visible;
+        }
+    }
+
+    private void AddScannedRepairPreview(EditableTextBlock block, double pxScale, Canvas? target = null)
     {
         var r = block.ErasePatchRect ?? new PdfRectPt(
             block.OriginalBoundsDisplay.X - 2, block.OriginalBoundsDisplay.Y - 2,
             block.OriginalBoundsDisplay.Width + 4, block.OriginalBoundsDisplay.Height + 4);
-        AddScannedRepairPreviewRect(block.Id, r, pxScale);
+        AddScannedRepairPreviewRect(block.Id, r, pxScale, target);
     }
 
-    private void AddScannedRepairPreviewRect(Guid blockId, PdfRectPt r, double pxScale)
+    private void AddScannedRepairPreviewRect(Guid blockId, PdfRectPt r, double pxScale, Canvas? target = null)
     {
-        const double previewDpi = 200.0;
+        const double previewDpi = ScannedTextEditSupport.PatchDpi;
         double ppPt = previewDpi / 72.0;
         string cacheKey = $"{blockId:N}:{_currentPageIndex}:{r.X:F1},{r.Y:F1},{r.Width:F1},{r.Height:F1}";
 
@@ -682,7 +822,7 @@ public partial class TextEditorWorkspaceControl : UserControl
                 var dim = _pageDims[_currentPageIndex];
                 if (_cachedPreviewPageBgra is null || _cachedPreviewPageIndex != _currentPageIndex || !string.Equals(_cachedPreviewPath, _activePath, StringComparison.Ordinal))
                 {
-                    _cachedPreviewPageBgra = PdfRenderService.RenderPageToBgra(_activePath, _currentPageIndex, dpi: previewDpi, false, false, 3200, _password);
+                    _cachedPreviewPageBgra = PdfRenderService.RenderPageToBgra(_activePath, _currentPageIndex, dpi: previewDpi, false, false, 12000, _password);
                     _cachedPreviewPageIndex = _currentPageIndex;
                     _cachedPreviewPath = _activePath;
                 }
@@ -691,8 +831,8 @@ public partial class TextEditorWorkspaceControl : UserControl
                 double sY = (double)fullBmp.Height / Math.Max(1, dim.HeightPt);
                 int ox0 = Math.Clamp((int)Math.Floor(r.X * sX), 0, fullBmp.Width - 1);
                 int oy0 = Math.Clamp((int)Math.Floor(r.Y * sY), 0, fullBmp.Height - 1);
-                int ox1 = Math.Clamp((int)Math.Ceiling((r.X + r.Width) * sX), ox0 + 4, fullBmp.Width);
-                int oy1 = Math.Clamp((int)Math.Ceiling((r.Y + r.Height) * sY), oy0 + 4, fullBmp.Height);
+                int ox1 = Math.Clamp((int)Math.Ceiling((r.X + r.Width) * sX), ox0 + 1, fullBmp.Width);
+                int oy1 = Math.Clamp((int)Math.Ceiling((r.Y + r.Height) * sY), oy0 + 1, fullBmp.Height);
                 int pw = ox1 - ox0, ph = oy1 - oy0;
                 var local = new byte[pw * ph * 4];
                 for (int y = 0; y < ph; y++) Buffer.BlockCopy(fullBmp.BgraPixels, (oy0 + y) * fullBmp.Stride + ox0 * 4, local, y * pw * 4, pw * 4);
@@ -716,33 +856,46 @@ public partial class TextEditorWorkspaceControl : UserControl
             IsHitTestVisible = false
         };
         RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-        double drawX = Math.Floor(r.X * ppPt) / ppPt;
-        double drawY = Math.Floor(r.Y * ppPt) / ppPt;
-        double drawW = (Math.Ceiling((r.X + r.Width) * ppPt) - Math.Floor(r.X * ppPt)) / ppPt;
-        double drawH = (Math.Ceiling((r.Y + r.Height) * ppPt) - Math.Floor(r.Y * ppPt)) / ppPt;
-        img.Width = drawW * pxScale;
-        img.Height = drawH * pxScale;
+        // RenderPageToBgra 可能触及 maxDimension；按实际位图比例反算位置，避免缩放偏移碰到存活字。
+        var pageDim = _pageDims[_currentPageIndex];
+        var cached = _cachedPreviewPageBgra;
+        double actualScaleX = cached is not null ? cached.Width / Math.Max(1, pageDim.WidthPt) : ppPt;
+        double actualScaleY = cached is not null ? cached.Height / Math.Max(1, pageDim.HeightPt) : ppPt;
+        double drawX = Math.Max(0, Math.Floor(r.X * actualScaleX)) / actualScaleX;
+        double drawY = Math.Max(0, Math.Floor(r.Y * actualScaleY)) / actualScaleY;
+        img.Width = (src is BitmapSource patch ? patch.PixelWidth / actualScaleX : r.Width) * pxScale;
+        img.Height = (src is BitmapSource patchHeight ? patchHeight.PixelHeight / actualScaleY : r.Height) * pxScale;
+        img.Clip = new RectangleGeometry(new Rect(
+            Math.Max(0, (r.X - drawX) * pxScale), Math.Max(0, (r.Y - drawY) * pxScale),
+            Math.Max(0, r.Width * pxScale), Math.Max(0, r.Height * pxScale)));
         Canvas.SetLeft(img, drawX * pxScale);
         Canvas.SetTop(img, drawY * pxScale);
-        BlocksOverlayCanvas.Children.Add(img);
+        (target ?? BlocksOverlayCanvas).Children.Add(img);
     }
 
-    private void SelectBlock(EditableTextBlock? block, bool focusEditor)
+    private void SelectBlock(EditableTextBlock? block, bool focusEditor, Point? displayPoint = null)
     {
         _selectedBlock = block;
         RebuildCanvasOverlays();
         if (focusEditor && _activeTextBox is not null)
         {
+            var input = _activeTextBox;
+            var scannedEditor = _activeScannedEditor;
             Dispatcher.BeginInvoke(() =>
             {
-                _activeTextBox?.Focus();
+                if (!ReferenceEquals(_activeTextBox, input)) return;
+                input.Focus();
                 if (_selectedBlock?.IsNewBlock == true)
                 {
-                    _activeTextBox?.SelectAll();
+                    input.SelectAll();
                 }
-                else if (_activeTextBox is not null)
+                else if (scannedEditor is not null && displayPoint is { } point && block?.PreservesScannedPixels == true)
                 {
-                    _activeTextBox.CaretIndex = _activeTextBox.Text.Length;
+                    scannedEditor.SelectAtDisplayPoint(point);
+                }
+                else
+                {
+                    input.CaretIndex = input.Text.Length;
                 }
             });
         }
@@ -842,7 +995,11 @@ public partial class TextEditorWorkspaceControl : UserControl
         _selectedBlock.ColorRgba = [r / 255.0, g / 255.0, b / 255.0, 1.0];
         var brush = new SolidColorBrush(Color.FromRgb(r, g, b));
         TextColorSwatch.Background = brush;
-        if (_activeTextBox is not null)
+        if (_activeScannedEditor is not null)
+        {
+            _refreshActiveScannedEditor?.Invoke();
+        }
+        else if (_activeTextBox is not null)
         {
             _activeTextBox.Foreground = brush;
         }
@@ -987,7 +1144,11 @@ public partial class TextEditorWorkspaceControl : UserControl
         {
             RecordDraftSnapshot();
             _selectedBlock.SelectedFamilyName = fam;
-            if (_activeTextBox is not null)
+            if (_activeScannedEditor is not null)
+            {
+                _refreshActiveScannedEditor?.Invoke();
+            }
+            else if (_activeTextBox is not null)
             {
                 _activeTextBox.FontFamily = new FontFamily(fam);
             }
@@ -1001,7 +1162,11 @@ public partial class TextEditorWorkspaceControl : UserControl
         RecordDraftSnapshot();
         _selectedBlock.IsBold = BtnBold.IsChecked == true;
         _selectedBlock.IsItalic = BtnItalic.IsChecked == true;
-        if (_activeTextBox is not null)
+        if (_activeScannedEditor is not null)
+        {
+            _refreshActiveScannedEditor?.Invoke();
+        }
+        else if (_activeTextBox is not null)
         {
             _activeTextBox.FontWeight = _selectedBlock.IsBold ? FontWeights.Bold : FontWeights.Normal;
             _activeTextBox.FontStyle = _selectedBlock.IsItalic ? FontStyles.Italic : FontStyles.Normal;
@@ -1014,7 +1179,11 @@ public partial class TextEditorWorkspaceControl : UserControl
         if (_selectedBlock is null) return;
         RecordDraftSnapshot(coalesceTyping: true);
         _selectedBlock.FontSize = Math.Clamp(sizePt, 6.0, 144.0);
-        if (_activeTextBox is not null)
+        if (_activeScannedEditor is not null)
+        {
+            _refreshActiveScannedEditor?.Invoke();
+        }
+        else if (_activeTextBox is not null)
         {
             var pxScale = (96.0 / 72.0) * _editorZoom;
             _activeTextBox.FontSize = Math.Max(4, _selectedBlock.FontSize * pxScale);
@@ -1117,6 +1286,7 @@ public partial class TextEditorWorkspaceControl : UserControl
     private void OnBgCoverChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressInspectorEvents || _selectedBlock is null) return;
+        RecordDraftSnapshot();
         var tag = (BgCoverCombo.SelectedItem as ComboBoxItem)?.Tag as string;
         _selectedBlock.BackgroundColorRgba = tag switch
         {
@@ -1124,7 +1294,9 @@ public partial class TextEditorWorkspaceControl : UserControl
             "transparent" => [0, 0, 0, 0],
             _ => [.. _selectedBlock.OriginalBackgroundColorRgba]
         };
-        RebuildCanvasOverlays();
+        if (_activeScannedEditor is not null) _refreshActiveScannedEditor?.Invoke();
+        else RebuildCanvasOverlays();
+        UpdateModifiedSummaryOnly();
     }
 
     private void OnResetBlockClick(object sender, RoutedEventArgs e)

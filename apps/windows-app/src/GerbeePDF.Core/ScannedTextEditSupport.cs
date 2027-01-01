@@ -387,84 +387,96 @@ public static class ScannedTextEditSupport
 
     // MARK: 纯删除字符级定位与局部修复范围计算（任务 2：仅删字不改其余原字）
 
-    /// <summary>判断 edited 是否为 original 仅删除部分字符所得，返回被删字符的闭开下标区间列表。</summary>
+    /// <summary>兼容程序化直接赋值：仅在子序列映射唯一时接受，AAA → AA 不猜删首还是删尾。</summary>
+    internal static List<int>? TryMapUnambiguousDeletion(string original, string edited)
+    {
+        if (edited.Length > original.Length) return null;
+        var left = new int[edited.Length];
+        var right = new int[edited.Length];
+        int oi = 0;
+        for (int i = 0; i < edited.Length; i++)
+        {
+            while (oi < original.Length && original[oi] != edited[i]) oi++;
+            if (oi >= original.Length) return null;
+            left[i] = oi++;
+        }
+        oi = original.Length - 1;
+        for (int i = edited.Length - 1; i >= 0; i--)
+        {
+            while (oi >= 0 && original[oi] != edited[i]) oi--;
+            if (oi < 0) return null;
+            right[i] = oi--;
+        }
+        if (!left.SequenceEqual(right)) return null;
+        var retained = left.ToHashSet();
+        var starts = StringInfo.ParseCombiningCharacters(original);
+        for (int n = 0; n < starts.Length; n++)
+        {
+            int start = starts[n], end = n + 1 < starts.Length ? starts[n + 1] : original.Length;
+            int kept = Enumerable.Range(start, end - start).Count(retained.Contains);
+            if (kept != 0 && kept != end - start) return null;
+        }
+        return left.ToList();
+    }
+
+    /// <summary>非交互兼容接口；歧义重复字必须由 ReplaceTextInUtf16Range 提供真实范围。</summary>
     public static List<(int Start, int End)>? ComputePureDeletionRanges(string original, string edited)
     {
-        if (string.IsNullOrEmpty(original) || string.IsNullOrEmpty(edited)) return null;
-        if (edited.Length >= original.Length) return null;
-
-        // 优先匹配单段连续删除（删前缀、删后缀、删中间某一段），与用户在输入框连续退格/选中删除完全一致
-        int prefix = 0;
-        while (prefix < edited.Length && original[prefix] == edited[prefix]) prefix++;
-        int suffix = 0;
-        int maxSuffix = edited.Length - prefix;
-        while (suffix < maxSuffix && original[original.Length - 1 - suffix] == edited[edited.Length - 1 - suffix]) suffix++;
-        if (prefix + suffix == edited.Length)
+        if (original.Length == 0 || edited.Length >= original.Length) return null;
+        var map = TryMapUnambiguousDeletion(original, edited);
+        if (map is null) return null;
+        var kept = map.ToHashSet();
+        var deleted = new List<(int, int)>();
+        int start = -1;
+        for (int i = 0; i <= original.Length; i++)
         {
-            int delStart = prefix;
-            int delEnd = original.Length - suffix;
-            if (delEnd > delStart) return [(delStart, delEnd)];
+            if (i < original.Length && !kept.Contains(i)) { if (start < 0) start = i; }
+            else if (start >= 0) { deleted.Add((start, i)); start = -1; }
         }
+        return deleted;
+    }
 
-        // 多段非连续删除回退：贪心子序列匹配
-        var deleted = new List<(int Start, int End)>();
-        int ei = 0;
-        int segStart = -1;
-        for (int oi = 0; oi < original.Length; oi++)
+    /// <summary>重绘字的统一几何；每个 grapheme 的框重复到所有 UTF16 单元，预览/metadata/隐藏层共用。</summary>
+    public static IReadOnlyList<PdfRectPt> LayoutCurrentCharacterBounds(EditableTextBlock block)
+    {
+        var boxes = new List<PdfRectPt>(block.EditedText.Length);
+        double size = Math.Clamp(block.FontSize, 4, 240);
+        double x = block.OriginalInkLeftX + block.EditedBoundsDisplay.X - block.OriginalBoundsDisplay.X - size * 0.04;
+        double baseline = block.OriginalBaselineYFromTop + block.EditedBoundsDisplay.Y - block.OriginalBoundsDisplay.Y;
+        if (baseline <= 0) baseline = block.EditedBoundsDisplay.Y + size;
+        var tf = new Typeface(new FontFamily(block.SelectedFamilyName), block.IsItalic ? FontStyles.Italic : FontStyles.Normal,
+            block.IsBold ? FontWeights.Bold : FontWeights.Normal, FontStretches.Normal);
+        var e = StringInfo.GetTextElementEnumerator(block.EditedText);
+        while (e.MoveNext())
         {
-            if (ei < edited.Length && original[oi] == edited[ei])
-            {
-                if (segStart >= 0)
-                {
-                    deleted.Add((segStart, oi));
-                    segStart = -1;
-                }
-                ei++;
-            }
-            else
-            {
-                if (segStart < 0) segStart = oi;
-            }
+            string text = e.GetTextElement();
+            if (text is "\r" or "\n" or "\r\n") { x = block.EditedBoundsDisplay.X; baseline += size * 1.2; }
+            var ft = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, tf, size, Brushes.Black, 1.0);
+            double width = Math.Max(0.1, ft.WidthIncludingTrailingWhitespace);
+            double skewY = Math.Tan(block.SkewAngleRadians) * (x - block.OriginalInkLeftX);
+            var rect = new PdfRectPt(x, baseline - ft.Baseline + skewY, width, Math.Max(1, ft.Height));
+            for (int i = 0; i < text.Length; i++) boxes.Add(rect);
+            x += width + block.CharacterSpacing;
         }
-        if (ei != edited.Length) return null;
-        if (segStart >= 0) deleted.Add((segStart, original.Length));
-        return deleted.Count > 0 ? deleted : null;
+        return boxes;
     }
 
     /// <summary>计算纯删除编辑需要局部背景修复的矩形列表（严格避让邻近未删字符像素）。</summary>
     public static List<PdfRectPt> ComputePureDeletionPatchRects(EditableTextBlock block, double pageWidthPt, double pageHeightPt)
     {
-        var ranges = ComputePureDeletionRanges(block.OriginalText, block.EditedText);
-        if (ranges is null || ranges.Count == 0) return [];
+        var ranges = block.GetDeletedOriginalUtf16Ranges();
+        if (ranges.Count == 0) return [];
+        if (!block.HasValidOriginalCharacterBounds)
+            throw new PdfEngineException("扫描文字缺少可靠的字符位置，不能安全地只擦除选中字。请重新识别此页后再试。");
 
         var charBoxes = block.OcrCharBoundsDisplay;
         int n = block.OriginalText.Length;
-        if (charBoxes.Count != n)
-        {
-            // 若外部手动构造测试块未填字符框，按字符宽度权重均匀切分 OriginalBoundsDisplay
-            var fallback = new List<PdfRectPt>(n);
-            double totalW = 0;
-            var weights = new double[n];
-            for (int i = 0; i < n; i++)
-            {
-                char ch = block.OriginalText[i];
-                weights[i] = ch == ' ' ? 0.55 : (ch is 'i' or 'l' or 'I' or '.' or ',' or ':' or ';' ? 0.48 : (ch >= 0x4E00 ? 1.55 : 1.0));
-                totalW += weights[i];
-            }
-            double curX = block.OriginalBoundsDisplay.X;
-            double inv = block.OriginalBoundsDisplay.Width / Math.Max(0.1, totalW);
-            for (int i = 0; i < n; i++)
-            {
-                double cw = weights[i] * inv;
-                fallback.Add(new PdfRectPt(curX, block.OriginalBoundsDisplay.Y, Math.Max(0.5, cw), block.OriginalBoundsDisplay.Height));
-                curX += cw;
-            }
-            charBoxes = fallback;
-        }
-
         var result = new List<PdfRectPt>();
+        var deletedUnits = ranges.SelectMany(r => Enumerable.Range(r.Start, r.End - r.Start)).ToHashSet();
         foreach (var (start, end) in ranges)
         {
+            // 删空格只更新文字映射，不生成会伤到两侧字形的视觉补丁。
+            if (Enumerable.Range(start, end - start).All(i => char.IsWhiteSpace(block.OriginalText[i]))) continue;
             double minX = double.MaxValue, minY = double.MaxValue, maxX = double.MinValue, maxY = double.MinValue;
             for (int i = start; i < end && i < charBoxes.Count; i++)
             {
@@ -477,35 +489,37 @@ public static class ScannedTextEditSupport
             }
             if (maxX <= minX || maxY <= minY) continue;
 
-            double leftLimit = 0;
-            for (int li = start - 1; li >= 0; li--)
+            // 显示坐标上的文字方向不一定左到右（/Rotate 90/180/270 后可竖排或反向）；按几何避让所有存活字。
+            var first = charBoxes[0];
+            var last = charBoxes[^1];
+            bool vertical = Math.Abs(last.Y + last.Height / 2 - first.Y - first.Height / 2)
+                > Math.Abs(last.X + last.Width / 2 - first.X - first.Width / 2);
+            double x0 = Math.Max(0, vertical ? Math.Min(minX, block.OriginalBoundsDisplay.X) - 2.5 : minX - 1.2);
+            double x1 = Math.Min(pageWidthPt, vertical ? Math.Max(maxX, block.OriginalBoundsDisplay.X + block.OriginalBoundsDisplay.Width) + 2.5 : maxX + 1.2);
+            double y0 = Math.Max(0, vertical ? minY - 1.2 : Math.Min(minY, block.OriginalBoundsDisplay.Y) - 2.5);
+            double y1 = Math.Min(pageHeightPt, vertical ? maxY + 1.2 : Math.Max(maxY, block.OriginalBoundsDisplay.Y + block.OriginalBoundsDisplay.Height) + 2.5);
+            for (int i = 0; i < n; i++)
             {
-                if (!char.IsWhiteSpace(block.OriginalText[li]))
+                if (deletedUnits.Contains(i) || char.IsWhiteSpace(block.OriginalText[i])) continue;
+                var kept = charBoxes[i];
+                if (vertical)
                 {
-                    leftLimit = charBoxes[li].X + charBoxes[li].Width + 0.35;
-                    break;
+                    if (kept.X >= x1 || kept.X + kept.Width <= x0) continue;
+                    if (kept.Y + kept.Height <= minY + 0.1) y0 = Math.Max(y0, kept.Y + kept.Height + 0.35);
+                    else if (kept.Y >= maxY - 0.1) y1 = Math.Min(y1, kept.Y - 0.35);
+                    else throw new PdfEngineException("扫描字符框与存活文字重叠，无法保证仅擦除选中字；请重新识别此页后再试。");
+                }
+                else
+                {
+                    if (kept.Y >= y1 || kept.Y + kept.Height <= y0) continue;
+                    if (kept.X + kept.Width <= minX + 0.1) x0 = Math.Max(x0, kept.X + kept.Width + 0.35);
+                    else if (kept.X >= maxX - 0.1) x1 = Math.Min(x1, kept.X - 0.35);
+                    else throw new PdfEngineException("扫描字符框与存活文字重叠，无法保证仅擦除选中字；请重新识别此页后再试。");
                 }
             }
-            double rightLimit = pageWidthPt;
-            for (int ri = end; ri < n; ri++)
-            {
-                if (!char.IsWhiteSpace(block.OriginalText[ri]))
-                {
-                    rightLimit = charBoxes[ri].X - 0.35;
-                    break;
-                }
-            }
-
-            double x0 = Math.Max(0, Math.Max(leftLimit, minX - 1.2));
-            double x1 = Math.Min(pageWidthPt, Math.Min(rightLimit, maxX + 1.2));
-            if (x1 <= x0 + 0.5)
-            {
-                x0 = Math.Clamp(minX, 0, Math.Max(0, pageWidthPt - 1));
-                x1 = Math.Clamp(maxX, x0 + 1, pageWidthPt);
-            }
-            double y0 = Math.Max(0, Math.Min(minY, block.OriginalBoundsDisplay.Y) - 2.5);
-            double y1 = Math.Min(pageHeightPt, Math.Max(maxY, block.OriginalBoundsDisplay.Y + block.OriginalBoundsDisplay.Height) + 2.5);
-            result.Add(new PdfRectPt(x0, y0, Math.Max(1.0, x1 - x0), Math.Max(1.0, y1 - y0)));
+            if (x1 <= x0 + 0.1 || y1 <= y0 + 0.1)
+                throw new PdfEngineException("扫描字符框与存活文字重叠，无法保证仅擦除选中字；请重新识别此页后再试。");
+            result.Add(new PdfRectPt(x0, y0, x1 - x0, y1 - y0));
         }
         return result;
     }
@@ -553,6 +567,19 @@ public static class ScannedTextEditSupport
             for (int r = i + 1; r < n; r++) if (boxes[r] is { } rb) { rightX = rb.X; break; }
             if (rightX <= leftX) rightX = leftX + Math.Max(1.0, avgW * 0.5);
             result.Add(new PdfRectPt(leftX, lineRect.Y, Math.Max(0.5, rightX - leftX), lineRect.Height));
+        }
+        // surrogate / 组合字符 / ZWJ 簇共享一个框，禁止后续选区或补丁拆开同一个字形。
+        var elementStarts = StringInfo.ParseCombiningCharacters(text);
+        for (int i = 0; i < elementStarts.Length; i++)
+        {
+            int start = elementStarts[i], end = i + 1 < elementStarts.Length ? elementStarts[i + 1] : n;
+            if (end - start <= 1) continue;
+            double x0 = result.Skip(start).Take(end - start).Min(r => r.X);
+            double y0 = result.Skip(start).Take(end - start).Min(r => r.Y);
+            double x1 = result.Skip(start).Take(end - start).Max(r => r.X + r.Width);
+            double y1 = result.Skip(start).Take(end - start).Max(r => r.Y + r.Height);
+            var union = new PdfRectPt(x0, y0, x1 - x0, y1 - y0);
+            for (int j = start; j < end; j++) result[j] = union;
         }
         return result;
     }
@@ -626,12 +653,14 @@ public static class ScannedTextEditSupport
         return list;
     }
 
-    /// <summary>识别 8-连通域中的细长微倾横线（水平跨度 >= max(90, w*0.30) 且中位列厚 <= 14px，返回需要标记的像素）。</summary>
-    private static bool[] DetectTiltedHorizontalRules(bool[] cand, int w, int h)
+    /// <summary>识别 8-连通域中的细长微倾横线；擦除补丁还须以端点检查框外连续延伸，样式估计仍仅按跨度/厚度过滤。</summary>
+    private static bool[] DetectTiltedHorizontalRules(bool[] cand, int w, int h,
+        Func<int, int, int, int, bool>? extendsOutside = null)
     {
         var ruleMask = new bool[w * h];
         var visited = new bool[w * h];
         int minSpan = Math.Max(90, (int)(w * 0.30));
+        if (extendsOutside is not null) minSpan = Math.Min(w, minSpan); // 单字宽补丁也必须保留贯穿且框外连通的微倾真线。
         var stack = new Stack<int>();
         var comp = new List<int>();
         var colMinY = new Dictionary<int, int>();
@@ -675,7 +704,9 @@ public static class ScannedTextEditSupport
             foreach (var kv in colMinY) thicks.Add(colMaxY[kv.Key] - kv.Value + 1);
             thicks.Sort();
             int medThick = thicks[thicks.Count / 2];
-            if (medThick <= 14)
+            int leftY = (colMinY[minX] + colMaxY[minX]) / 2;
+            int rightY = (colMinY[maxX] + colMaxY[maxX]) / 2;
+            if (medThick <= 14 && (extendsOutside is null || extendsOutside(minX, leftY, maxX, rightY)))
             {
                 foreach (int idx in comp)
                 {
@@ -1328,7 +1359,31 @@ public static class ScannedTextEditSupport
             }
 
         var protect = new bool[w * h];
-        // 横向规则线保护（水平连续 >= 55% patch 宽）
+        // 逐字补丁只有数十像素宽，D/E/C 的横笔也能超过长度阈值；必须从端点连续追到框外，
+        // 不能只因框内够长或框外附近另有文字就当表格线。按端点斜率允许 ±3° 微倾与 1px 抗锯齿偏移。
+        bool HorizontalLineExtendsOutside(int leftX, int leftY, int rightX, int rightY)
+        {
+            double slope = Math.Clamp((double)(rightY - leftY) / Math.Max(1, rightX - leftX), -0.06, 0.06);
+            int ExtensionLength(int startX, int startY, int direction)
+            {
+                if (direction < 0 && startX > 3) return 0;
+                if (direction > 0 && startX < w - 4) return 0;
+                int outside = 0;
+                for (int distance = 1; distance <= 28; distance++)
+                {
+                    int x = startX + distance * direction, gx = originX + x;
+                    if (gx < 0 || gx >= globalW) break;
+                    int gy = originY + startY + (int)Math.Round(slope * distance * direction);
+                    if (LumGlobal(gx, gy - 1) >= lineTh && LumGlobal(gx, gy) >= lineTh && LumGlobal(gx, gy + 1) >= lineTh) break;
+                    if (x < 0 || x >= w) outside++;
+                }
+                return outside;
+            }
+            int left = ExtensionLength(leftX, leftY, -1), right = ExtensionLength(rightX, rightY, 1);
+            return left >= 12 || right >= 12 || (left >= 6 && right >= 6);
+        }
+
+        // 横向规则线保护（水平连续 >= 55% patch 宽，且框外仍连通）。
         for (int y = 0; y < h; y++)
         {
             int x = 0;
@@ -1337,7 +1392,8 @@ public static class ScannedTextEditSupport
                 if (lineCand[y * w + x])
                 {
                     int e = x; while (e < w && lineCand[y * w + e]) e++;
-                    if (e - x >= Math.Max(45, (int)(w * 0.55)))
+                    if (e - x >= Math.Max(45, (int)(w * 0.55))
+                        && HorizontalLineExtendsOutside(x, y, e - 1, y))
                     {
                         for (int xx = x; xx < e; xx++)
                         {
@@ -1351,8 +1407,8 @@ public static class ScannedTextEditSupport
                 else x++;
             }
         }
-        // 微倾表格横线保护（8-连通域水平跨度 >= max(90, w*0.30) 且中位列厚 <= 14px）
-        var tiltedProtect = DetectTiltedHorizontalRules(lineCand, w, h);
+        // 微倾表格横线保护：8-连通域跨度/厚度合格后，仍须按两端真实行号检查框外延伸。
+        var tiltedProtect = DetectTiltedHorizontalRules(lineCand, w, h, HorizontalLineExtendsOutside);
         for (int i = 0; i < protect.Length; i++) if (tiltedProtect[i]) protect[i] = true;
 
         // 纵向规则线保护：补丁内必须 >=82% 垂直连续暗像素（最大断点 <=3px）且紧贴边界连续延伸 >=12px（或上下各 >=6px），
@@ -1480,7 +1536,105 @@ public static class ScannedTextEditSupport
         }
     }
 
-    // MARK: 矢量文字绘制（基线对齐 + 微倾斜角旋转 + Tc 字距 + Tz 横向缩放 + 不可见可搜索层 3 Tr）
+    // MARK: 扫描字形路径与按存活字符原框定位的独立隐藏层
+
+    internal static void DrawScannedVisibleGlyphPaths(XGraphics gfx, EditableTextBlock block)
+    {
+        var boxes = LayoutCurrentCharacterBounds(block);
+        var tf = new Typeface(new FontFamily(block.SelectedFamilyName), block.IsItalic ? FontStyles.Italic : FontStyles.Normal,
+            block.IsBold ? FontWeights.Bold : FontWeights.Normal, FontStretches.Normal);
+        var rgba = block.ColorRgba;
+        var brush = new XSolidBrush(XColor.FromArgb(
+            (byte)Math.Clamp((int)Math.Round((rgba.Length > 3 ? rgba[3] : 1) * 255), 0, 255),
+            (byte)Math.Clamp((int)Math.Round(rgba[0] * 255), 0, 255),
+            (byte)Math.Clamp((int)Math.Round(rgba[1] * 255), 0, 255),
+            (byte)Math.Clamp((int)Math.Round(rgba[2] * 255), 0, 255)));
+        var e = StringInfo.GetTextElementEnumerator(block.EditedText);
+        while (e.MoveNext())
+        {
+            string text = e.GetTextElement();
+            if (string.IsNullOrWhiteSpace(text)) continue;
+            var box = boxes[e.ElementIndex];
+            var ft = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, tf,
+                Math.Clamp(block.FontSize, 4, 240), Brushes.Black, 1.0);
+            var geometry = ft.BuildGeometry(new Point(box.X, box.Y));
+            if (Math.Abs(block.SkewAngleRadians) > 0.001)
+                geometry.Transform = new RotateTransform(block.SkewAngleRadians * 180 / Math.PI, box.X, box.Y + ft.Baseline);
+            var flat = geometry.GetFlattenedPathGeometry(0.1, ToleranceType.Absolute);
+            var path = new XGraphicsPath { FillMode = flat.FillRule == FillRule.EvenOdd ? XFillMode.Alternate : XFillMode.Winding };
+            foreach (var figure in flat.Figures)
+            {
+                path.StartFigure();
+                var current = figure.StartPoint;
+                foreach (var segment in figure.Segments)
+                {
+                    if (segment is LineSegment line)
+                    {
+                        path.AddLine(current.X, current.Y, line.Point.X, line.Point.Y);
+                        current = line.Point;
+                    }
+                    else if (segment is PolyLineSegment poly)
+                    {
+                        foreach (var point in poly.Points)
+                        {
+                            path.AddLine(current.X, current.Y, point.X, point.Y);
+                            current = point;
+                        }
+                    }
+                }
+                if (figure.IsClosed) path.CloseFigure();
+            }
+            if (flat.Figures.Count > 0) gfx.DrawPath(brush, path);
+        }
+    }
+
+    internal static void DrawScannedHiddenTextAtCurrentBounds(XGraphics gfx, EditableTextBlock block)
+    {
+        if (block.IsDeleted || block.EditedText.Length == 0) return;
+        var boxes = block.CurrentCharacterBoundsDisplay;
+        if (boxes.Count != block.EditedText.Length)
+            throw new PdfEngineException("扫描字符框长度无效，不能安全生成可搜索文字层。");
+        var style = (block.IsBold, block.IsItalic) switch
+        {
+            (true, true) => XFontStyleEx.BoldItalic,
+            (true, false) => XFontStyleEx.Bold,
+            (false, true) => XFontStyleEx.Italic,
+            _ => XFontStyleEx.Regular
+        };
+        double size = Math.Clamp(block.FontSize, 4, 240);
+        var font = new XFont(block.SelectedFamilyName, size, style, new XPdfFontOptions(PdfFontEncoding.Unicode));
+        var tf = new Typeface(new FontFamily(block.SelectedFamilyName), block.IsItalic ? FontStyles.Italic : FontStyles.Normal,
+            block.IsBold ? FontWeights.Bold : FontWeights.Normal, FontStretches.Normal);
+        var e = StringInfo.GetTextElementEnumerator(block.EditedText);
+        while (e.MoveNext())
+        {
+            string text = e.GetTextElement();
+            if (text.Contains('\r') || text.Contains('\n')) continue;
+            var box = boxes[e.ElementIndex];
+            var ft = new FormattedText(text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight, tf, size, Brushes.Black, 1.0);
+            double baseline = block.PreservesScannedPixels
+                ? block.OriginalBaselineYFromTop + Math.Tan(block.SkewAngleRadians) * (box.X - block.OriginalInkLeftX)
+                : box.Y + ft.Baseline;
+            // 旋转页旧 metadata 可保留竖向分布的字符框；单个行基线不能把所有字符压到首字的 Y。
+            if (baseline <= box.Y || baseline > box.Y + box.Height + 1)
+                baseline = box.Y + Math.Min(ft.Baseline, box.Height * 0.85);
+            double natural = Math.Max(0.01, gfx.MeasureString(text, font).Width);
+            double tz = Math.Clamp(box.Width / natural * 100, 1, 1000);
+            var sb = gfx.Internals.ContentStringBuilder
+                ?? throw new PdfEngineException("当前 PDF 绘制器不支持独立隐藏文字层。");
+            var state = gfx.Save();
+            int start = sb.Length;
+            gfx.DrawString(text, font, XBrushes.Black, box.X, baseline);
+            string segment = sb.ToString(start, sb.Length - start);
+            int tj = segment.LastIndexOf(" Tj", StringComparison.Ordinal);
+            if (tj < 0) throw new PdfEngineException("无法定位扫描隐藏字操作符，已停止保存以避免重复或可见旧字。");
+            int lineStart = segment.LastIndexOf('\n', tj) + 1;
+            sb.Insert(start + lineStart, "3 Tr\n0 Tc\n" + tz.ToString("0.###", CultureInfo.InvariantCulture) + " Tz\n");
+            gfx.Restore(state);
+        }
+    }
+
+    // MARK: 兼容既有扫描文字绘制接口
 
     public static void DrawScannedBlockText(XGraphics gfx, EditableTextBlock block, bool invisible = false)
     {

@@ -21,7 +21,7 @@ struct MergeSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("合并 PDF / 图片").font(.title2.bold())
-            Text("支持 PDF、JPG、PNG 混合选择；按列表顺序合并，图片各成一页。").font(.callout).foregroundStyle(.secondary)
+            Text("按列表顺序合并 PDF 与图片（含多页 TIFF）；默认仅在新标签预览，按 ⌘S 后再选择保存位置。").font(.callout).foregroundStyle(.secondary)
             List {
                 ForEach(Array(files.enumerated()), id: \.offset) { idx, url in
                     HStack {
@@ -42,16 +42,17 @@ struct MergeSheet: View {
                     .disabled(state.documentURL == nil)
                 Spacer()
                 if let out = outputURL {
-                    Text("输出：\(out.lastPathComponent)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text("保存到：\(out.path)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Button("仅预览") { outputURL = nil }
                 } else {
-                    Text("输出：同目录自动命名（防重名）").font(.caption).foregroundStyle(.secondary)
+                    Text("输出：新标签预览（尚未保存）").font(.caption).foregroundStyle(.secondary)
                 }
-                Button("选择输出…") { chooseOutput() }
+                Button("选择保存位置…") { chooseOutput() }
             }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                Button("开始合并") { runMerge() }
+                Button(outputURL == nil ? "合并并预览" : "合并并保存") { runMerge() }
                     .buttonStyle(.borderedProminent)
                     .disabled(files.count < 2)
             }
@@ -107,36 +108,20 @@ struct MergeSheet: View {
     private func chooseOutput() {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
-        panel.nameFieldStringValue = "合并结果.pdf"
+        let anchor = state.mergeSourceURL(for: files, fallback: defaultAnchorURL)
+        panel.nameFieldStringValue = anchor.map { $0.deletingPathExtension().lastPathComponent + "-合并.pdf" } ?? "合并结果.pdf"
+        panel.directoryURL = anchor?.deletingLastPathComponent()
+        panel.canCreateDirectories = true
         if panel.runModal() == .OK { outputURL = panel.url }
     }
 
     private func runMerge() {
+        guard files.count >= 2 else { return }
         let inputs = files
-        let defaultOutput: URL = {
-            let tmpPath = FileManager.default.temporaryDirectory.standardizedFileURL.path
-            func isTemp(_ u: URL) -> Bool {
-                let p = u.standardizedFileURL.path
-                return p.hasPrefix(tmpPath) || p.hasPrefix("/private/tmp/") || p.hasPrefix("/tmp/")
-            }
-            if !isTemp(inputs[0]) {
-                return OutputNaming.uniqueURL(basedOn: inputs[0], suffix: "-合并")
-            }
-            // 首位输入为转换生成的临时 PDF（如 Markdown/Word 混拖）：默认落到原始文件所在目录，避免埋进系统临时目录
-            let dir = defaultAnchorURL?.deletingLastPathComponent()
-                ?? inputs.first(where: { !isTemp($0) })?.deletingLastPathComponent()
-                ?? FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
-            return OutputNaming.uniqueURL(basedOn: inputs[0], suffix: "-合并", directory: dir)
-        }()
-        let output = outputURL ?? defaultOutput
-        let password = state.currentPassword
+        let output = outputURL
+        let anchor = state.mergeSourceURL(for: inputs, fallback: defaultAnchorURL)
         dismiss()
-        state.runTask("正在合并 \(inputs.count) 个文件…", onSuccess: { _ in
-            Task { @MainActor in state.openInNewTab(url: output, password: password) }
-        }) { progress in
-            try PDFDocumentService.merge(inputs: inputs, outputURL: output, password: password, progress: progress)
-            return "已合并为 \(output.lastPathComponent)（\(inputs.count) 个来源）"
-        }
+        state.mergeDocuments(inputs: inputs, outputURL: output, sourceURL: anchor)
     }
 }
 

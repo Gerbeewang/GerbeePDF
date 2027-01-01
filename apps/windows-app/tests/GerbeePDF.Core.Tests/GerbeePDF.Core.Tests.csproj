@@ -10,6 +10,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\GerbeePDF.Core\GerbeePDF.Core.csproj" />
     <ProjectReference Include="..\..\src\GerbeePDF.Ocr\GerbeePDF.Ocr.csproj" />
+    <Compile Include="..\..\src\GerbeePDF.Desktop\Controls\ScannedInlineTextEditor.cs" Link="Desktop\ScannedInlineTextEditor.cs" />
   </ItemGroup>
 
   <ItemGroup>
