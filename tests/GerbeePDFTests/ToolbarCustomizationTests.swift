@@ -571,6 +571,12 @@ final class ToolbarNativeAppKitRegressionTests: ToolbarDefaultsTestCase {
                 cancelButtons(in: fixture.sheet.contentView).count == 1
             }
             for _ in 0..<4 { fixture.attachment.periodicRefresh() }
+            // AppKit 在 sheet 失去 key 状态时临时清空默认 Return；须在相同激活状态比较。
+            fixture.sheet.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
+            try waitUntil("注入后测试宿主应真正激活") { NSApp.isActive }
+            fixture.sheet.makeKeyAndOrderFront(nil)
+            try waitUntil("注入后夹具 sheet 应重新成为 keyWindow") { NSApp.keyWindow === fixture.sheet }
             XCTAssertEqual(cancelButtons(in: fixture.sheet.contentView).count, 1)
             XCTAssertEqual(done.action, action)
             XCTAssertTrue(done.target === target)
