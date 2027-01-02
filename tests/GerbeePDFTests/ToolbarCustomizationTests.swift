@@ -233,6 +233,7 @@ private final class PaletteTimingFixture: NSObject {
                              styleMask: [.titled], backing: .buffered, defer: false)
         self.sheet = sheet
         window.isReleasedWhenClosed = false
+        window.toolbarStyle = .unified
         sheet.isReleasedWhenClosed = false
         let toolbar = PaletteTimingToolbar(identifier: "test.palette.timing.\(UUID().uuidString)")
         self.toolbar = toolbar
@@ -496,6 +497,26 @@ final class ToolbarNativeAppKitRegressionTests: ToolbarDefaultsTestCase {
     }
 
     @MainActor
+    func testNativeDisplayModeWindowStyleDiagnostics() {
+        for style in [NSWindow.ToolbarStyle.automatic, .unified, .expanded] {
+            for visibility in [NSWindow.TitleVisibility.visible, .hidden] {
+                let fixture = makeFixture()
+                defer { fixture.2.detach(); fixture.0.close() }
+                fixture.0.toolbarStyle = style
+                fixture.0.titleVisibility = visibility
+                if #available(macOS 15.0, *) {
+                    print("mode matrix before: style=\(style.rawValue) title=\(visibility.rawValue) allows=\(fixture.1.allowsDisplayModeCustomization)")
+                    fixture.1.allowsDisplayModeCustomization = true
+                }
+                for mode in [NSToolbar.DisplayMode.labelOnly, .iconAndLabel, .iconOnly] {
+                    fixture.1.displayMode = mode
+                    print("mode matrix: style=\(style.rawValue) title=\(visibility.rawValue) requested=\(mode.rawValue) effective=\(fixture.1.displayMode.rawValue)")
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testApplyLayoutUpdatesDisplayModeWhenItemOrderIsUnchanged() {
         let fixture = makeFixture()
         defer { fixture.2.detach(); fixture.0.close() }
@@ -669,6 +690,7 @@ final class ToolbarNativeAppKitRegressionTests: ToolbarDefaultsTestCase {
         let win = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1200, height: 760),
                            styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         win.isReleasedWhenClosed = false
+        win.toolbarStyle = .unified
         let tb = NSToolbar(identifier: "com.gerbee.gerbeepdf.testPalette.\(UUID().uuidString)")
         win.toolbar = tb
         win.orderFrontRegardless()
