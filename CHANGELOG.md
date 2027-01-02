@@ -2,6 +2,32 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.7.2 — 2027-01-02
+
+### 中文（`[仅 macOS]` · 工具栏定制稳定性、液体玻璃与集成测试隔离）
+
+- 修复原生工具栏定制面板「取消」按钮依赖固定短延时及单一视图层级的问题：按面板实际就绪状态重试注入，兼容普通底部容器；取消／Esc 恢复打开前布局与显示模式，原生「完成」仍按系统行为保存。
+- 收拢定制会话生命周期，隔离不同窗口的 Esc、延迟同步和关闭回调，避免快速完成、取消后重开或关窗时重复收尾及临时布局落盘；仅更改图标／文字显示模式也会同步至其他已打开窗口，取消不落盘；保持 macOS 14 兼容与原生弹性间距行为。
+- 液体玻璃强度采用 **0%–100% 连续映射**：0% 仍保留可读性保护底色而非全透明，100% 为实际不透明实底；固定使用原生 `Glass.regular`，不再中途硬切 `clear` / `regular`。窗口、侧栏、标签与胶囊统一曲线，不因 85% / 99% 阈值切换布局。
+- 沿用「设置 → 外观」入口，玻璃颜色默认「跟随系统」浅深中性色，也可选「自定义」并使用无 alpha 通道的颜色选择器；Hex 解析、混色与选色往返统一使用 sRGB，避免偏色和重复保存漂移。自定义色适量混合系统中性底色以保护对比度，「恢复默认」同时重置颜色与强度。仅影响界面外观，不改变 PDF 内容、页面滤镜、导出与打印；开启「减少透明度」时回退为不透明系统外观，开启「提高对比度」时增强底色与边界，窗口测试显式覆盖玻璃启用与辅助功能回退。
+- 修复顶部标签、文件标题、缩放与视图切换控件被玻璃材质覆盖而发虚的问题：原生玻璃直接承载真实前景，保护底色位于文字下方，不再把独立空玻璃背景交给融合容器提升层级；强度调节不淡化文字与图标。
+- 修复玻璃颜色面板关闭后再次打开会显示透明度滑块的问题：原生色井在激活和鼠标跟踪完成后，仅为仍活动的自身关闭 Alpha，不影响文档颜色控件的透明度支持；增加真实点击、连续三次 ⌘W 关闭重开、交替选色、SwiftUI 拆卸和 sRGB 往返回归。
+- 工具栏定制前确保布局就绪，定制期间装饰层不拦截拖放；原生面板没有公开拉宽接口，保留系统管理的尺寸，不强制拉宽。
+- 真实本地 GGUF 集成测试使用独立设置、模型注册表及临时日志目录；富媒体对象流／xref stream 往返测试改用自包含合法夹具，同时覆盖无压缩与 Flate 压缩输入，不再因未安装 qpdf 而跳过核心验证；真实扫描发票测试默认不保留私有输出，显式导出时拒绝覆盖旧结果。
+- 统一版本号为 `1.7.2`（Build 29），通过同一版本 Tag 触发 macOS Universal 与 Windows x64 双平台打包发布；本轮仅 macOS 改进，Windows 源码及功能不变，Windows 用户可跳过本版。
+
+### English (`[macOS only]` · Toolbar Customization Stability, Liquid Glass & Isolated Integration Tests)
+
+- Fix Cancel-button injection in the native toolbar customization palette: retry when the palette is actually ready instead of relying on two short delays or a single footer hierarchy. Cancel/Esc restores the original layout and display mode; native Done retains its system action and save behavior.
+- Unify customization-session cleanup and scope Escape, delayed synchronization and close callbacks to their owning window, avoiding duplicate completion and temporary-layout persistence during fast completion, cancellation/reopening or window closure. Synchronize icon/text display-mode-only changes to other open windows on Done, without persisting cancelled drafts. Preserve macOS 14 support and native flexible spaces.
+- Map glass strength **continuously from 0% to 100%**: 0% retains a readability-protecting base rather than becoming fully transparent, while 100% is actually opaque. Keep native `Glass.regular` throughout instead of abruptly switching between `clear` and `regular`. Windows, sidebars, tabs and capsules share one curve, with no layout transitions at 85% or 99%.
+- Reuse Settings → Appearance: glass color defaults to system light/dark neutrals, with Follow System / Custom selection and a color picker without an alpha channel. Use sRGB consistently for Hex parsing, mixing and picker round trips to prevent color shifts and repeated-save drift. Blend custom colors moderately with a system-neutral base to protect contrast; Restore Defaults resets both color and strength. These settings affect interface appearance only, not PDF content, page filters, exports or printing. Reduce Transparency falls back to an opaque system appearance; Increase Contrast strengthens backgrounds and boundaries, with explicit window-test coverage for active glass and accessibility fallbacks.
+- Fix glass covering and blurring document tabs, titles, zoom and view-switching controls: let native glass host the actual foreground with a protective fill below it, rather than promoting an independent empty glass background inside the merging container. Strength adjustments no longer fade text or icons.
+- Fix the alpha slider reappearing when the glass color panel is closed and reopened: after native activation and mouse tracking, disable alpha only while the glass well remains active, without affecting document color controls. Add real-click, three consecutive Cmd+W/reopen, alternating-color-control, SwiftUI teardown and sRGB round-trip regressions.
+- Ensure layout is ready before toolbar customization and prevent decorative layers from intercepting drag-and-drop during customization. The native palette has no public width-expansion API; retain its system-managed size rather than forcing it wider.
+- Isolate real-GGUF integration settings, model registration and temporary logs. Use self-contained valid ObjStm/xref-stream fixtures for both uncompressed and Flate-compressed inputs so core rich-media round-trip coverage runs without qpdf. Real-invoice tests discard private outputs by default and refuse to overwrite existing explicitly exported results.
+- Set the unified version to `1.7.2` (Build 29), with one version tag triggering macOS Universal and Windows x64 packaging and release. This patch improves macOS only; Windows source and functionality are unchanged, and Windows users can skip this patch.
+
 ## v1.7.1 — 2027-01-01
 
 ### 中文（`[双端]` · 扫描件文字编辑与合并保存流程修复）

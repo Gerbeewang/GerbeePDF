@@ -25,7 +25,7 @@ final class RichMediaTests: XCTestCase {
     // MARK: - 测试素材构造
 
     /// 构造带书签大纲、普通高亮批注、表单文本字段的测试 PDF（默认 2 页）
-    private func makeBasePDF(pageCount: Int = 2, rotationPage0: Int = 0) throws -> URL {
+    private func makeBasePDF(pageCount: Int = 2, rotationPage0: Int = 0, objectStreams: Bool = false, compressed: Bool = false) throws -> URL {
         let url = tmpDir.appendingPathComponent("base-\(UUID().uuidString.prefix(6)).pdf")
         var objs: [Int: Data] = [:]
         func strObj(_ n: Int, _ s: String) { objs[n] = Data(s.utf8) }
@@ -50,7 +50,11 @@ final class RichMediaTests: XCTestCase {
         strObj(20, "<< /Type /Annot /Subtype /Highlight /Rect [50 705 310 735] /C [1 1 0] /F 4 >>")
         strObj(fieldRefNum(pageCount), "<< /Type /Annot /Subtype /Widget /FT /Tx /T (userName) /V (Gerbee) /Rect [50 640 250 666] /F 4 /DA (/Helv 12 Tf 0 g) >>")
         strObj(50, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-        writeObjects(objs, rootNum: 1, to: url)
+        if objectStreams {
+            try writeObjectStreams(objs, streamNumbers: Set((0..<pageCount).map { 40 + $0 * 5 }), rootNum: 1, compressed: compressed, to: url)
+        } else {
+            writeObjects(objs, rootNum: 1, to: url)
+        }
         return url
     }
 
@@ -76,6 +80,79 @@ final class RichMediaTests: XCTestCase {
         xref += "trailer\n<< /Size \(maxN + 1) /Root \(rootNum) 0 R >>\nstartxref\n\(xrefOff)\n%%EOF\n"
         out.append(Data(xref.utf8))
         try! out.write(to: url)
+    }
+
+    /// 正常输入夹具：只有非流对象进入 ObjStm，内容流与 xref 流均保持独立间接对象。
+    private func writeObjectStreams(_ objs: [Int: Data], streamNumbers: Set<Int>, rootNum: Int, compressed: Bool = false, to url: URL) throws {
+        let objectStreamNumber = (objs.keys.max() ?? rootNum) + 1
+        let xrefNumber = objectStreamNumber + 1
+        let size = xrefNumber + 1
+        let packed = objs.keys.filter { !streamNumbers.contains($0) }.sorted()
+        var header = ""
+        var bodies = Data()
+        for number in packed {
+            header += "\(number) \(bodies.count) "
+            bodies.append(objs[number]!)
+            bodies.append(0x0A)
+        }
+        let first = header.utf8.count
+        var objectStream = Data(header.utf8)
+        objectStream.append(bodies)
+        let filter = compressed ? " /Filter /FlateDecode" : ""
+        // /First 按解压后的头计算，/Length 按实际编码字节计算；压缩失败不得退回无压缩输入。
+        let encodedObjects = try (compressed ? XCTUnwrap(PDFValueSerializer.deflateZlib(objectStream)) : objectStream)
+
+        var out = Data("%PDF-1.7\n".utf8)
+        out.append(contentsOf: [0x25, 0xE2, 0xE3, 0xCF, 0xD3, 0x0A])
+        var offsets: [Int: Int] = [:]
+        func appendObject(_ number: Int, _ body: Data) {
+            offsets[number] = out.count
+            out.append(Data("\(number) 0 obj\n".utf8))
+            out.append(body)
+            out.append(Data("\nendobj\n".utf8))
+        }
+        for number in streamNumbers.sorted() {
+            appendObject(number, try XCTUnwrap(objs[number]))
+        }
+        var packedBody = Data("<< /Type /ObjStm /N \(packed.count) /First \(first)\(filter) /Length \(encodedObjects.count) >>\nstream\n".utf8)
+        packedBody.append(encodedObjects)
+        packedBody.append(Data("\nendstream".utf8))
+        appendObject(objectStreamNumber, packedBody)
+
+        let xrefOffset = out.count
+        offsets[xrefNumber] = xrefOffset
+        let packedIndices = Dictionary(uniqueKeysWithValues: packed.enumerated().map { ($0.element, $0.offset) })
+        let freeNumbers = (1..<size).filter { offsets[$0] == nil && packedIndices[$0] == nil }
+        let freeNext = Dictionary(uniqueKeysWithValues: freeNumbers.enumerated().map {
+            ($0.element, $0.offset + 1 < freeNumbers.count ? freeNumbers[$0.offset + 1] : 0)
+        })
+        var xref = Data()
+        func entry(_ type: UInt8, _ field2: Int, _ field3: Int) {
+            xref.append(type)
+            for shift in stride(from: 24, through: 0, by: -8) {
+                xref.append(UInt8(truncatingIfNeeded: field2 >> shift))
+            }
+            xref.append(UInt8(truncatingIfNeeded: field3 >> 8))
+            xref.append(UInt8(truncatingIfNeeded: field3))
+        }
+        entry(0, freeNumbers.first ?? 0, 65535)
+        for number in 1..<size {
+            if let offset = offsets[number] {
+                entry(1, offset, 0)
+            } else if let index = packedIndices[number] {
+                entry(2, objectStreamNumber, index)
+            } else {
+                entry(0, freeNext[number] ?? 0, 0)
+            }
+        }
+        XCTAssertEqual(xref.count, size * 7, "/W [1 4 2] 的每项必须恰好 7 字节，且包含 xref 自身")
+        let encodedXRef = try (compressed ? XCTUnwrap(PDFValueSerializer.deflateZlib(xref)) : xref)
+        var xrefBody = Data("<< /Type /XRef /Size \(size) /W [1 4 2] /Root \(rootNum) 0 R\(filter) /Length \(encodedXRef.count) >>\nstream\n".utf8)
+        xrefBody.append(encodedXRef)
+        xrefBody.append(Data("\nendstream".utf8))
+        appendObject(xrefNumber, xrefBody)
+        out.append(Data("startxref\n\(xrefOffset)\n%%EOF\n".utf8))
+        try out.write(to: url)
     }
 
     private func makeSampleWAV() throws -> URL {
@@ -179,9 +256,23 @@ final class RichMediaTests: XCTestCase {
         }
     }
 
+    private func qpdfPath() -> String? {
+        let environment = ProcessInfo.processInfo.environment
+        if let override = environment["GERBEE_TEST_QPDF"] {
+            if override == "none" { return nil }
+            guard FileManager.default.isExecutableFile(atPath: override) else {
+                XCTFail("GERBEE_TEST_QPDF 指定的工具不可执行：\(override)")
+                return nil
+            }
+            return override
+        }
+        let pathCandidates = (environment["PATH"] ?? "").split(separator: ":").filter { $0.hasPrefix("/") }.map { "\($0)/qpdf" }
+        let candidates = pathCandidates + ["/Users/gerbee/.zcode/preinstalled-tools/production/bin/qpdf", "/opt/homebrew/bin/qpdf", "/usr/local/bin/qpdf"]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
     private func assertQPDFClean(_ url: URL, file: StaticString = #filePath, line: UInt = #line) {
-        let qpdf = ["/Users/gerbee/.zcode/preinstalled-tools/production/bin/qpdf", "/opt/homebrew/bin/qpdf", "/usr/local/bin/qpdf"].first { FileManager.default.isExecutableFile(atPath: $0) }
-        guard let q = qpdf else { return }
+        guard let q = qpdfPath() else { return }
         let (status, out) = runProcess(q, ["--check", url.path])
         // 允许退出码 0（无错误无警告）或 3（仅警告，但要确认不是结构性错误）
         if status != 0 {
@@ -507,23 +598,79 @@ final class RichMediaTests: XCTestCase {
     }
 
     func testObjStmAndXRefStreamRoundTrip() throws {
-        let base = try makeBasePDF(pageCount: 2)
-        // 用 qpdf 转成 ObjStm + xref stream 格式
-        let qpdf = ["/Users/gerbee/.zcode/preinstalled-tools/production/bin/qpdf", "/opt/homebrew/bin/qpdf"].first { FileManager.default.isExecutableFile(atPath: $0) }
-        guard let q = qpdf else { throw XCTSkip("qpdf 不可用，跳过 ObjStm 测试") }
-        let compressed = tmpDir.appendingPathComponent("objstm.pdf")
-        let (code, log) = runProcess(q, ["--object-streams=generate", base.path, compressed.path])
-        XCTAssertEqual(code, 0, "qpdf 转换失败：\(log)")
+        try assertObjStmAndXRefStreamRoundTrip(compressed: false)
+    }
+
+    func testFlateCompressedObjStmAndXRefStreamRoundTrip() throws {
+        try assertObjStmAndXRefStreamRoundTrip(compressed: true)
+    }
+
+    private func assertObjStmAndXRefStreamRoundTrip(compressed: Bool) throws {
+        let base = try makeBasePDF(pageCount: 2, objectStreams: true, compressed: compressed)
+        let original = try Data(contentsOf: base)
+        let before = try PDFIncrementalUpdater(data: original)
+        XCTAssertEqual(before.trailerExtras["Type"]?.asName, "XRef")
+        XCTAssertTrue(String(decoding: original, as: UTF8.self).contains("/Type /ObjStm"))
+        let objectStreams = (1..<before.size).compactMap { number -> [String: PDFValue]? in
+            guard let dict = before.object(number)?.asDictionary, dict["Type"]?.asName == "ObjStm" else { return nil }
+            return dict
+        }
+        XCTAssertEqual(objectStreams.count, 1, "输入夹具必须包含唯一的 ObjStm")
+        let objectStream = try XCTUnwrap(objectStreams.first)
+        if compressed {
+            XCTAssertEqual(objectStream["Filter"]?.asName, "FlateDecode", "压缩输入必须实际覆盖 ObjStm 解压")
+            XCTAssertEqual(before.trailerExtras["Filter"]?.asName, "FlateDecode", "压缩输入必须实际覆盖 xref 流解压")
+        } else {
+            XCTAssertNil(objectStream["Filter"], "无压缩基线不得引入 Filter")
+            XCTAssertNil(before.trailerExtras["Filter"], "无压缩基线不得引入 Filter")
+        }
+        let originalXRefHeader = String(decoding: original.dropFirst(Int(before.prevXRefOffset)).prefix(80), as: UTF8.self)
+        let originalXRefNumber = try XCTUnwrap(Int(originalXRefHeader.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""))
+        XCTAssertEqual(before.object(originalXRefNumber)?.asDictionary?["Type"]?.asName, "XRef", "输入 xref 流也必须登记自身条目")
+        assertQPDFClean(base)
+
+        func assertBaseContent(_ url: URL) throws {
+            let doc = try XCTUnwrap(PDFDocument(url: url), "对象流输入和增量输出都必须可被 PDFKit 打开")
+            XCTAssertEqual(doc.pageCount, 2)
+            XCTAssertEqual(doc.outlineRoot?.numberOfChildren, 2)
+            for index in 0..<2 {
+                let page = try XCTUnwrap(doc.page(at: index))
+                XCTAssertTrue((page.string ?? "").contains("Chapter \(index + 1) Hello PDF"))
+                let outline = try XCTUnwrap(doc.outlineRoot?.child(at: index))
+                XCTAssertEqual(outline.label, "Chapter \(index + 1)")
+                let target = try XCTUnwrap(outline.destination?.page)
+                XCTAssertEqual(doc.index(for: target), index, "书签目标不能被增量写回串页")
+            }
+            let annotations = try XCTUnwrap(doc.page(at: 0)).annotations
+            XCTAssertTrue(annotations.contains { $0.type == "Highlight" }, "原高亮批注丢失")
+            XCTAssertTrue(annotations.contains { $0.fieldName == "userName" && $0.widgetStringValue == "Gerbee" }, "原表单字段丢失")
+        }
+        try assertBaseContent(base)
 
         let wav = try makeSampleWAV()
         let snd = RichMediaObject(id: "stm-snd", kind: .sound, pageIndex: 1, rect: CGRect(x: 80, y: 120, width: 160, height: 60),
                                   title: "第2页音频", fileName: wav.lastPathComponent, mimeType: "audio/wav", sourceFileURL: wav)
-        let out = try apply(RichMediaPageDraft(objectsByPage: [1: [snd]], modifiedPageIndices: [1]), to: compressed)
+        let out = try apply(RichMediaPageDraft(objectsByPage: [1: [snd]], modifiedPageIndices: [1]), to: base)
         assertQPDFClean(out)
+        try assertBaseContent(out)
+        let updated = try Data(contentsOf: out)
+        XCTAssertEqual(Data(updated.prefix(original.count)), original, "增量写入必须完整保留原文件前缀")
+        let after = try PDFIncrementalUpdater(data: updated)
+        XCTAssertEqual(after.trailerExtras["Type"]?.asName, "XRef", "xref stream 输入的增量段仍须写 xref stream")
+        XCTAssertEqual(after.trailerExtras["Prev"]?.asInt, Int(before.prevXRefOffset))
+        XCTAssertGreaterThanOrEqual(after.prevXRefOffset, Int64(original.count))
+        XCTAssertLessThan(after.prevXRefOffset, Int64(updated.count))
+        let xrefHeader = String(decoding: updated.dropFirst(Int(after.prevXRefOffset)).prefix(80), as: UTF8.self)
+        let xrefNumber = try XCTUnwrap(Int(xrefHeader.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""))
+        XCTAssertEqual(after.object(xrefNumber)?.asDictionary?["Type"]?.asName, "XRef", "xref 流必须登记自身条目")
+
         let list = try PDFRichMediaService.listObjects(in: out)
         XCTAssertEqual(list.count, 1)
-        XCTAssertEqual(list[0].pageIndex, 1)
-        XCTAssertEqual(PDFDocument(url: out)?.outlineRoot?.numberOfChildren, 2)
+        let loaded = try XCTUnwrap(list.first)
+        XCTAssertEqual(loaded.id, snd.id)
+        XCTAssertEqual(loaded.pageIndex, 1)
+        let extracted = try PDFRichMediaService.materializePlayableFile(for: loaded, in: out)
+        XCTAssertEqual(try Data(contentsOf: extracted), try Data(contentsOf: wav))
     }
 
     // MARK: - 7. 视频海报 /AP /N 内嵌 /Im0 JPEG 回归测试

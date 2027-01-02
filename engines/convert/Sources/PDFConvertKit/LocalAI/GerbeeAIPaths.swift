@@ -5,7 +5,49 @@ import Foundation
 /// AI 助手相关本地目录与 Helper 路径解析。
 /// 模型独立于应用程序存放：删除/升级 App 不会丢失模型（与 GerbeeTranslate 设计一致）。
 public enum GerbeeAIPaths {
+    /// 真实 GGUF 测试只在进程启动时显式设置模型变量且加载 XCTest 时隔离。
+    /// 不在 setUp 中切换全局状态：同一执行器中其他测试可能更早访问 shared。
+    static let testStorage: TestStorage? = {
+        guard ProcessInfo.processInfo.environment["GERBEE_LLM_TEST_MODEL"] != nil,
+              NSClassFromString("XCTestCase") != nil else { return nil }
+        let storage = TestStorage()
+        atexit { GerbeeAIPaths.testStorage?.cleanUp() }
+        return storage
+    }()
+
+    static var defaults: UserDefaults { testStorage?.defaults ?? .standard }
+
+    final class TestStorage: @unchecked Sendable {
+        let suiteName: String
+        let defaults: UserDefaults
+        let root: URL
+        let appSupport: URL
+        fileprivate var cleanedUp = false // 由 logLock 保护，防止 Helper 的延迟日志重建目录。
+
+        init() {
+            let id = UUID().uuidString
+            suiteName = "GerbeePDF.tests.localLLM.\(id)"
+            guard let defaults = UserDefaults(suiteName: suiteName) else {
+                preconditionFailure("无法创建本地模型测试专用 defaults suite")
+            }
+            self.defaults = defaults
+            root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("gerbee-llm-storage-\(id)", isDirectory: true)
+            appSupport = root.appendingPathComponent("Application Support/GerbeePDF", isDirectory: true)
+        }
+
+        func cleanUp() {
+            GerbeeAIPaths.logLock.lock()
+            defer { GerbeeAIPaths.logLock.unlock() }
+            cleanedUp = true
+            defaults.removePersistentDomain(forName: suiteName)
+            _ = defaults.synchronize()
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
     public static let appSupport: URL = {
+        if let storage = testStorage { return storage.appSupport }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("GerbeePDF", isDirectory: true)
     }()
@@ -81,11 +123,13 @@ public enum GerbeeAIPaths {
     private static let logLock = NSLock()
 
     public static func log(_ message: String) {
+        let storage = testStorage
+        logLock.lock()
+        defer { logLock.unlock() }
+        guard storage?.cleanedUp != true else { return }
         ensureDirectories()
         let line = "[\(ISO8601DateFormatter().string(from: Date()))] \(message)\n"
         let url = logs.appendingPathComponent("ai.log")
-        logLock.lock()
-        defer { logLock.unlock() }
         if let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()

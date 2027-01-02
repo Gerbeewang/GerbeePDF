@@ -20,35 +20,37 @@ public final class LocalLLMService: ObservableObject {
 
     // 推理参数（持久化）
     @Published public var contextLength: Int {
-        didSet { UserDefaults.standard.set(contextLength, forKey: "GerbeePDF.llm.contextLength") }
+        didSet { defaults.set(contextLength, forKey: "GerbeePDF.llm.contextLength") }
     }
     @Published public var temperature: Double {
-        didSet { UserDefaults.standard.set(temperature, forKey: "GerbeePDF.llm.temperature") }
+        didSet { defaults.set(temperature, forKey: "GerbeePDF.llm.temperature") }
     }
     @Published public var topP: Double {
-        didSet { UserDefaults.standard.set(topP, forKey: "GerbeePDF.llm.topP") }
+        didSet { defaults.set(topP, forKey: "GerbeePDF.llm.topP") }
     }
     @Published public var topK: Int {
-        didSet { UserDefaults.standard.set(topK, forKey: "GerbeePDF.llm.topK") }
+        didSet { defaults.set(topK, forKey: "GerbeePDF.llm.topK") }
     }
     @Published public var maxTokens: Int {
-        didSet { UserDefaults.standard.set(maxTokens, forKey: "GerbeePDF.llm.maxTokens") }
+        didSet { defaults.set(maxTokens, forKey: "GerbeePDF.llm.maxTokens") }
     }
     @Published public var gpuLayers: Int {
-        didSet { UserDefaults.standard.set(gpuLayers, forKey: "GerbeePDF.llm.gpuLayers") }
+        didSet { defaults.set(gpuLayers, forKey: "GerbeePDF.llm.gpuLayers") }
     }
     /// 空闲多少秒后自动退出推理进程并释放内存
     @Published public var idleTimeout: Double {
         didSet {
-            UserDefaults.standard.set(idleTimeout, forKey: "GerbeePDF.llm.idleTimeout")
+            defaults.set(idleTimeout, forKey: "GerbeePDF.llm.idleTimeout")
             helper.setIdleTimeout(idleTimeout)
         }
     }
 
     public let helper: LLMHelperProcess
+    private let defaults: UserDefaults
 
     private init() {
-        let d = UserDefaults.standard
+        let d = GerbeeAIPaths.defaults
+        defaults = d
         contextLength = d.object(forKey: "GerbeePDF.llm.contextLength") as? Int ?? 8192
         temperature = d.object(forKey: "GerbeePDF.llm.temperature") as? Double ?? 0.2
         topP = d.object(forKey: "GerbeePDF.llm.topP") as? Double ?? 0.9

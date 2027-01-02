@@ -38,11 +38,15 @@ public enum AppAppearance: String, CaseIterable {
 
     public static let defaultsKey = "GerbeePDFAppearance"
     public static let liquidGlassOpacityDefaultsKey = "GerbeePDFLiquidGlassOpacity"
-    /// 液体玻璃默认不透明度（0.0 纯透镜面折射 ~ 1.0 完全不透明，默认 0.25 呈现原生 Apple 清透液态玻璃折射感）。
+    public static let liquidGlassTintDefaultsKey = "GerbeePDFLiquidGlassTintHex"
+    /// 0 为带可读性底色的最通透档，1 为实底；旧设置仍使用相同的 0...1 范围。
     public static let defaultLiquidGlassOpacity: Double = 0.25
+    /// 仅在用户首次选择「自定义」时使用；缺省不存颜色，始终跟随系统深浅色。
+    public static let defaultCustomLiquidGlassTintHex = "#7FAAD4"
 
     public static func clampLiquidGlassOpacity(_ value: Double) -> Double {
-        max(0.0, min(1.0, value))
+        guard value.isFinite else { return defaultLiquidGlassOpacity }
+        return max(0.0, min(1.0, value))
     }
 
     public static func loadLiquidGlassOpacity() -> Double {
@@ -54,6 +58,26 @@ public enum AppAppearance: String, CaseIterable {
 
     public static func saveLiquidGlassOpacity(_ value: Double) {
         UserDefaults.standard.set(clampLiquidGlassOpacity(value), forKey: liquidGlassOpacityDefaultsKey)
+    }
+
+    public static func normalizeLiquidGlassTintHex(_ value: String?) -> String? {
+        guard var hex = value?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        if hex.hasPrefix("#") { hex.removeFirst() }
+        guard hex.utf8.count == 6,
+              hex.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else { return nil }
+        return "#" + hex.uppercased()
+    }
+
+    public static func loadLiquidGlassTintHex() -> String? {
+        normalizeLiquidGlassTintHex(UserDefaults.standard.string(forKey: liquidGlassTintDefaultsKey))
+    }
+
+    public static func saveLiquidGlassTintHex(_ value: String?) {
+        if let hex = normalizeLiquidGlassTintHex(value) {
+            UserDefaults.standard.set(hex, forKey: liquidGlassTintDefaultsKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: liquidGlassTintDefaultsKey)
+        }
     }
 
     /// 系统是否满足原生 Liquid Glass 条件：macOS 26+ 且未开启「减少透明度」辅助功能。

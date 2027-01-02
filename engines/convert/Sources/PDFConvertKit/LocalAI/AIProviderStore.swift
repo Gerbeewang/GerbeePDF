@@ -140,7 +140,12 @@ public enum AIProviderPresets {
 /// 外部 API 配置存储：列表存 UserDefaults（JSON），每条配置的 API Key 存系统钥匙串。
 @MainActor
 public final class AIProviderStore: ObservableObject {
-    public static let shared = AIProviderStore()
+    public static let shared: AIProviderStore = {
+        if let storage = GerbeeAIPaths.testStorage {
+            return AIProviderStore(defaults: storage.defaults, keychainService: storage.suiteName)
+        }
+        return AIProviderStore()
+    }()
 
     private static let defaultsKey = "GerbeePDF.ai.providers"
     private static let defaultIDKey = "GerbeePDF.ai.defaultProviderID"

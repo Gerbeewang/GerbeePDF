@@ -326,6 +326,7 @@ final class AIAssistantConfigTests: XCTestCase {
         }
         // 外部 API 未被 uploadConfirmed 确认时绝不会出现在解析顺序中
         let apiOrder = await MainActor.run { AIEngineRouter.resolutionOrder(preference: .api) }
+        XCTAssertTrue(AIEngineRouter.providerStore === AIProviderStore.shared, "Router 与配置界面必须共用同一隔离 store")
         let confirmed = await MainActor.run { AIProviderStore.shared.uploadConfirmed }
         if !confirmed {
             XCTAssertFalse(apiOrder.contains(.externalAPI), "未确认上传时不得解析到外部 API")

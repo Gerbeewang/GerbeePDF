@@ -25,14 +25,16 @@ final class ScannedTextEditTests: XCTestCase {
             ("testScannedOverlaysKeepMediaCoordinatesWithNonzeroCropAndRotation", "rotated-crop"),
             ("testNestedLegacyAndOwnedHiddenFormsAreRemovedWithoutChangingSharedPage", "nested-hidden"),
             ("testRealInvoiceRangeDeletionPreservesOriginalInkAfterSaveReopenAndSecondDeletion", "invoice-range"),
+            ("testRealProformaInvoiceEndToEndScannedEditing", "invoice-edit"),
         ]
         guard let subdirectory = selected.first(where: { name.contains($0.0) })?.1 else { return }
         let output = URL(fileURLWithPath: directory, isDirectory: true).appendingPathComponent(subdirectory, isDirectory: true)
+        guard !FileManager.default.fileExists(atPath: output.path) else {
+            throw CocoaError(.fileWriteFileExists, userInfo: [NSFilePathErrorKey: output.path])
+        }
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        for file in try FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) where file.pathExtension == "pdf" {
-            let destination = output.appendingPathComponent(file.lastPathComponent)
-            if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
-            try FileManager.default.copyItem(at: file, to: destination)
+        for file in try FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) where ["pdf", "png"].contains(file.pathExtension) {
+            try FileManager.default.copyItem(at: file, to: output.appendingPathComponent(file.lastPathComponent))
         }
     }
 
@@ -260,6 +262,8 @@ final class ScannedTextEditTests: XCTestCase {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw XCTSkip("本机未提供该桌面测试发票，跳过实样用例")
         }
+        let sourceBytes = try Data(contentsOf: url)
+        defer { XCTAssertEqual(try? Data(contentsOf: url), sourceBytes, "用户发票原件必须保持只读、不入库、不上传") }
         let (blocks, info) = try PDFTextEditService.extractEditableBlocksWithScanInfo(url: url, pageIndex: 0)
         XCTAssertTrue(info.isScannedPage)
         XCTAssertGreaterThanOrEqual(blocks.count, 20, "真实发票应识别出至少 20 行文字，实际 \(blocks.count)")
@@ -323,13 +327,11 @@ final class ScannedTextEditTests: XCTestCase {
         try assertKeptGlyphPixels(before: origImg, after: outImg, bounds: neighborGlyphs,
                                  pageSize: try XCTUnwrap(origDoc.page(at: 0)).gerbeeDisplaySize)
 
-        // 保存测试输出副本与顶部四行对比图供目检
-        try? FileManager.default.createDirectory(atPath: "/tmp/gerbee_smoke", withIntermediateDirectories: true)
-        try? FileManager.default.removeItem(atPath: "/tmp/gerbee_smoke/real_invoice_engine_test.pdf")
-        try? FileManager.default.copyItem(at: out, to: URL(fileURLWithPath: "/tmp/gerbee_smoke/real_invoice_engine_test.pdf"))
-        if let crop = outImg.cropping(to: CGRect(x: 0, y: 0, width: outImg.width, height: min(outImg.height, 920))),
+        // 只在显式选择导出时保留私有实样的目检副本，默认随本测试临时目录清理。
+        if ProcessInfo.processInfo.environment["GERBEE_SCAN_TEST_OUTPUT_DIR"] != nil,
+           let crop = outImg.cropping(to: CGRect(x: 0, y: 0, width: outImg.width, height: min(outImg.height, 920))),
            let png = Rasterizer.encode(crop, format: .png) {
-            try? png.write(to: URL(fileURLWithPath: "/tmp/gerbee_smoke/real_invoice_top_check.png"))
+            try png.write(to: tmp.appendingPathComponent("real-invoice-top-check.png"))
         }
     }
 

@@ -838,21 +838,38 @@ struct SettingsView: View {
                             Text("\(Int(round(env.liquidGlassOpacity * 100)))%")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
-                            Button("默认") {
-                                env.liquidGlassOpacity = AppAppearance.defaultLiquidGlassOpacity
+                            Button("恢复默认") {
+                                env.resetLiquidGlassAppearance()
                             }
                             .controlSize(.mini)
                         }
                         HStack(spacing: 10) {
-                            Text("全透明")
+                            Text("通透")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Slider(value: $env.liquidGlassOpacity, in: 0.0...1.0)
-                            Text("不透明")
+                                .accessibilityLabel("玻璃不透明度")
+                            Text("实底")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        Label("已启用 Apple 原生液体玻璃（0% 全透明 ~ 100% 不透明连续可调，同步作用于顶栏、侧栏、标签栏与窗口主体）。可把本窗口移到一侧实时查看主窗口效果。", systemImage: "drop.fill")
+                        HStack(spacing: 12) {
+                            Picker("玻璃颜色", selection: Binding(
+                                get: { env.liquidGlassTintHex != nil },
+                                set: { env.liquidGlassTintHex = $0 ? AppAppearance.defaultCustomLiquidGlassTintHex : nil }
+                            )) {
+                                Text("跟随系统").tag(false)
+                                Text("自定义").tag(true)
+                            }
+                            .pickerStyle(.menu)
+                            .fixedSize()
+                            if env.liquidGlassTintHex != nil {
+                                Text("自定义色")
+                                LiquidGlassTintPicker(tintHex: $env.liquidGlassTintHex)
+                                    .frame(width: 44, height: 24)
+                            }
+                        }
+                        Label("0% 保留柔和底色以便阅读，100% 为实底。颜色会适量融入系统底色，自动保护文字对比度；只改变界面，不改变 PDF。可把本窗口移到一侧实时查看效果。", systemImage: "drop.fill")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -931,6 +948,86 @@ struct SettingsView: View {
             UpdateStatusSectionView()
             Spacer()
         }.padding(8)
+    }
+}
+
+/// SwiftUI ColorPicker 重新打开共享面板时可能恢复 Alpha；原生色井在激活和鼠标跟踪结束后维护自己的约束。
+struct LiquidGlassTintPicker: NSViewRepresentable {
+    @Binding var tintHex: String?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(tintHex: $tintHex)
+    }
+
+    func makeNSView(context: Context) -> LiquidGlassTintColorWell {
+        let well = LiquidGlassTintColorWell(frame: .zero)
+        well.target = context.coordinator
+        well.action = #selector(Coordinator.colorChanged(_:))
+        well.color = LiquidGlassPalette.customTintColor(tintHex: tintHex) ?? .windowBackgroundColor
+        return well
+    }
+
+    func updateNSView(_ well: LiquidGlassTintColorWell, context: Context) {
+        context.coordinator.tintHex = $tintHex
+        well.supportsAlpha = false
+        well.color = LiquidGlassPalette.customTintColor(tintHex: tintHex) ?? .windowBackgroundColor
+    }
+
+    static func dismantleNSView(_ well: LiquidGlassTintColorWell, coordinator: Coordinator) {
+        well.deactivate()
+        well.target = nil
+        well.action = nil
+    }
+
+    final class Coordinator: NSObject {
+        var tintHex: Binding<String?>
+
+        init(tintHex: Binding<String?>) {
+            self.tintHex = tintHex
+        }
+
+        @objc func colorChanged(_ sender: NSColorWell) {
+            guard let rgb = sender.color.usingColorSpace(.sRGB) else { return }
+            let channels = [rgb.redComponent, rgb.greenComponent, rgb.blueComponent]
+                .map { Int(round(max(0, min(1, $0)) * 255)) }
+            tintHex.wrappedValue = String(format: "#%02X%02X%02X", channels[0], channels[1], channels[2])
+        }
+    }
+}
+
+final class LiquidGlassTintColorWell: NSColorWell {
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        colorWellStyle = .default
+        supportsAlpha = false
+        setAccessibilityLabel("自定义色")
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        colorWellStyle = .default
+        supportsAlpha = false
+        setAccessibilityLabel("自定义色")
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        supportsAlpha = false
+        super.mouseDown(with: event)
+        hideAlphaForActivePanel()
+    }
+
+    override func activate(_ exclusive: Bool) {
+        supportsAlpha = false
+        super.activate(exclusive)
+        hideAlphaForActivePanel()
+    }
+
+    private func hideAlphaForActivePanel() {
+        // 原生 mouseDown 跟踪可能在 activate 返回后再次恢复 Alpha；只校正仍由本色井使用的可见面板。
+        guard isActive, window != nil, NSColorPanel.sharedColorPanelExists else { return }
+        let panel = NSColorPanel.shared
+        guard panel.isVisible else { return }
+        panel.showsAlpha = false
     }
 }
 

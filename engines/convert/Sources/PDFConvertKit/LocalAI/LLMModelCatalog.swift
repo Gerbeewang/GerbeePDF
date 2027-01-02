@@ -279,14 +279,17 @@ public final class LLMModelRegistry: ObservableObject {
 
     @Published public private(set) var models: [InstalledLLMModel] = []
     @Published public var selectedModelID: String {
-        didSet { UserDefaults.standard.set(selectedModelID, forKey: Self.selectedKey) }
+        didSet { defaults.set(selectedModelID, forKey: Self.selectedKey) }
     }
 
     static let selectedKey = "GerbeePDF.llm.selectedModelID"
     private static let registryKey = "GerbeePDF.llm.registry"
+    private let defaults: UserDefaults
 
     private init() {
-        selectedModelID = UserDefaults.standard.string(forKey: Self.selectedKey) ?? ""
+        let defaults = GerbeeAIPaths.defaults
+        self.defaults = defaults
+        selectedModelID = defaults.string(forKey: Self.selectedKey) ?? ""
         load()
         if selectedModel == nil {
             selectedModelID = models.first(where: \.exists)?.id ?? ""
@@ -306,7 +309,7 @@ public final class LLMModelRegistry: ObservableObject {
 
     public func load() {
         GerbeeAIPaths.ensureDirectories()
-        if let data = UserDefaults.standard.data(forKey: Self.registryKey),
+        if let data = defaults.data(forKey: Self.registryKey),
            let decoded = try? JSONDecoder().decode([InstalledLLMModel].self, from: data) {
             models = decoded.compactMap { stored in
                 guard FileManager.default.fileExists(atPath: stored.path) else { return nil }
@@ -326,7 +329,7 @@ public final class LLMModelRegistry: ObservableObject {
     private func save() {
         GerbeeAIPaths.ensureDirectories()
         if let data = try? JSONEncoder().encode(models) {
-            UserDefaults.standard.set(data, forKey: Self.registryKey)
+            defaults.set(data, forKey: Self.registryKey)
         }
     }
 
@@ -417,10 +420,11 @@ public final class LLMModelRegistry: ObservableObject {
         save()
     }
 
-    /// 仅供测试 / 恢复用：直接设置模型列表。
+    /// 仅供测试 / 恢复用：同时恢复内存和当前 defaults，避免 register 留下持久条目。
     public func setModelsForTesting(_ models: [InstalledLLMModel], selectedID: String?) {
         self.models = models
         self.selectedModelID = selectedID ?? models.first(where: \.exists)?.id ?? ""
+        save()
     }
 
     public func delete(_ model: InstalledLLMModel) throws {

@@ -406,9 +406,14 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
     private var stateTimer: Timer?
     private var isApplyingLayout = false
     private var pendingSyncWorkItem: DispatchWorkItem?
+    private var pendingCallbackGeneration: UInt = 0
+    private var isDetached = false
     private var ignoreNativeSyncUntil = Date.distantPast
     private var lastKnownDisplayMode: NSToolbar.DisplayMode = .iconOnly
-    private var wasCustomizationRunning = false
+    private var isOpeningCustomizationPalette = false
+    /// 只持有本次打开的 sheet；关闭后仍保留身份直到会话收尾，绝不改动后来挂载的其他 sheet。
+    private var customizationSheet: NSWindow?
+    private var hasRequestedPaletteEnd = false
     /// 避免跨窗口广播通知导致发出者自己重复重刷。
     private var isBroadcastingChange = false
     /// 打开原生定制面板前的布局与显示模式快照（供点击「取消」或按 Esc 无痕还原）。
@@ -428,8 +433,11 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
         observers.append(NotificationCenter.default.addObserver(
             forName: .gerbeeToolbarLayoutChanged, object: nil, queue: .main
         ) { [weak self] note in
-            Task { @MainActor in
-                guard let self, !self.isBroadcastingChange else { return }
+            // queue: .main 的通知同步处理，避免旧 Task 在取消/重开后覆盖新会话快照。
+            MainActor.assumeIsolated {
+                guard let self, !self.isDetached, !self.isBroadcastingChange,
+                      self.snapshotBeforeCustomization == nil,
+                      self.toolbar?.customizationPaletteIsRunning == false else { return }
                 if let arr = note.object as? [ToolbarSlotItem] {
                     self._items = ToolbarCatalog.normalize(arr)
                 } else {
@@ -448,19 +456,35 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
             observers.append(NotificationCenter.default.addObserver(
                 forName: name, object: toolbar, queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in
-                    self?.handleNativeToolbarMutation()
+                MainActor.assumeIsolated { self?.handleNativeToolbarMutation() }
+            })
+        }
+        // macOS 14 不保证 customizationPaletteIsRunning 的 KVO；用公开窗口通知 + 周期检查。
+        for name in [NSWindow.willBeginSheetNotification, NSWindow.didEndSheetNotification] {
+            observers.append(NotificationCenter.default.addObserver(
+                forName: name, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isDetached, self.snapshotBeforeCustomization != nil else { return }
+                    self.schedulePendingRefresh()
                 }
             })
         }
+        observers.append(NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.detach() }
+        })
 
         // 注册中文右键菜单本地化（保留原生「自定义工具栏…」动作）
         ToolbarContextMenuInterceptor.shared.register(self)
 
-        stateTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.periodicRefresh() }
+        let timer = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.periodicRefresh() }
         }
-        stateTimer?.tolerance = 0.1
+        timer.tolerance = 0.1
+        stateTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     deinit {
@@ -492,11 +516,12 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
     }
 
     func detach() {
+        guard !isDetached else { return }
+        isDetached = true
         stateTimer?.invalidate()
         stateTimer = nil
-        pendingSyncWorkItem?.cancel()
-        pendingSyncWorkItem = nil
-        removeCustomizationEscapeMonitor()
+        invalidatePendingRefresh()
+        finishCustomizationSession(abandoning: true)
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
         ToolbarContextMenuInterceptor.shared.unregister(self)
@@ -606,7 +631,8 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
     }
 
     private func applyBadgeVisibility() {
-        guard let toolbar, !toolbar.customizationPaletteIsRunning else { return }
+        guard !isDetached, snapshotBeforeCustomization == nil,
+              let toolbar, !toolbar.customizationPaletteIsRunning else { return }
         let hasUpdate = UpdateChecker.shared.availableUpdate != nil
         let existingIdx = toolbar.items.firstIndex(where: { $0.itemIdentifier == Self.updateBadgeIdentifier })
         if hasUpdate {
@@ -629,7 +655,8 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
 
     /// 把当前 `items` 布局应用到原生 `NSToolbar`（在定制面板运行期间绝不打断用户拖拽）。
     func applyLayout() {
-        guard let toolbar, let window else { return }
+        guard !isDetached, snapshotBeforeCustomization == nil,
+              let toolbar, let window else { return }
         if window.toolbar !== toolbar { return }
         if toolbar.customizationPaletteIsRunning { return }
 
@@ -651,13 +678,16 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
         // 若当前工具栏顺序已与目标完全一致，不反复拆插，避免闪烁
         let currentIDs = toolbar.items.map(\.itemIdentifier)
         if currentIDs == targetIDs {
+            // 布局未变也要接收其他窗口已提交的显示模式，且不能拆插现有工具项。
+            let mode = ToolbarLayoutStore.shared.displayMode
+            if toolbar.displayMode != mode { toolbar.displayMode = mode }
+            lastKnownDisplayMode = toolbar.displayMode
             refreshEnabledStates()
             return
         }
 
         isApplyingLayout = true
-        pendingSyncWorkItem?.cancel()
-        pendingSyncWorkItem = nil
+        invalidatePendingRefresh()
         ignoreNativeSyncUntil = Date().addingTimeInterval(0.8)
         defer { isApplyingLayout = false }
 
@@ -673,42 +703,62 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
         refreshEnabledStates()
     }
 
-    func handleNativeToolbarMutation() {
-        guard let toolbar, !toolbar.customizationPaletteIsRunning else { return }
-        guard !isApplyingLayout, Date() >= ignoreNativeSyncUntil else { return }
+    private func invalidatePendingRefresh() {
+        pendingCallbackGeneration &+= 1
         pendingSyncWorkItem?.cancel()
+        pendingSyncWorkItem = nil
+    }
+
+    /// 复用已有 work item；每次失效递增 generation，已入队/已开始的旧回调也不能串入新会话。
+    private func schedulePendingRefresh(after delay: TimeInterval = 0, syncNativeOrder: Bool = false) {
+        guard !isDetached else { return }
+        invalidatePendingRefresh()
+        let generation = pendingCallbackGeneration
         let work = DispatchWorkItem { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
+            MainActor.assumeIsolated {
+                guard let self, !self.isDetached, self.pendingCallbackGeneration == generation else { return }
                 self.pendingSyncWorkItem = nil
-                guard !self.isApplyingLayout, Date() >= self.ignoreNativeSyncUntil else { return }
+                self.periodicRefresh()
+                guard syncNativeOrder, self.pendingCallbackGeneration == generation else { return }
                 self.syncFromNativeOrderNow()
             }
         }
         pendingSyncWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func handleNativeToolbarMutation() {
+        guard !isDetached, snapshotBeforeCustomization == nil,
+              let toolbar, !toolbar.customizationPaletteIsRunning else { return }
+        guard !isApplyingLayout, Date() >= ignoreNativeSyncUntil else { return }
+        schedulePendingRefresh(after: 0.12, syncNativeOrder: true)
     }
 
     /// 把用户通过原生定制面板或 ⌘+拖动 调整后的真实工具栏顺序写回持久化并同步其他窗口。
     func syncFromNativeOrderNow() {
-        guard let toolbar, Date() >= ignoreNativeSyncUntil, !isApplyingLayout else { return }
-        var parsed: [ToolbarSlotItem] = []
-        for it in toolbar.items where isManagedItemIdentifier(it.itemIdentifier) {
-            if let s = ToolbarItemMapping.slot(from: it.itemIdentifier, searchID: Self.searchItemIdentifier) {
-                parsed.append(s)
-            }
+        guard !isDetached, snapshotBeforeCustomization == nil,
+              let window, let toolbar, window.toolbar === toolbar,
+              !toolbar.customizationPaletteIsRunning,
+              Date() >= ignoreNativeSyncUntil, !isApplyingLayout else { return }
+        let normalized = nativeSlotItems(in: toolbar)
+        // 同步通知会立即让其他窗口重建布局，必须先写入本次显示模式。
+        lastKnownDisplayMode = toolbar.displayMode
+        let displayModeChanged = toolbar.displayMode != ToolbarLayoutStore.shared.displayMode
+        if displayModeChanged {
+            ToolbarLayoutStore.shared.displayMode = toolbar.displayMode
         }
-        let normalized = ToolbarCatalog.normalize(parsed)
-        if normalized != items {
+        if displayModeChanged || normalized != items || normalized != ToolbarLayoutStore.shared.load() {
             _items = normalized
             isBroadcastingChange = true
             ToolbarLayoutStore.shared.save(normalized, notify: true)
             isBroadcastingChange = false
         }
-        if toolbar.displayMode != ToolbarLayoutStore.shared.displayMode {
-            lastKnownDisplayMode = toolbar.displayMode
-            ToolbarLayoutStore.shared.displayMode = toolbar.displayMode
-        }
+    }
+
+    private func nativeSlotItems(in toolbar: NSToolbar) -> [ToolbarSlotItem] {
+        ToolbarCatalog.normalize(toolbar.items.compactMap {
+            ToolbarItemMapping.slot(from: $0.itemIdentifier, searchID: Self.searchItemIdentifier)
+        })
     }
 
     func makeSearchToolbarItem(willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem {
@@ -815,22 +865,31 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
     }
 
     func periodicRefresh() {
-        guard let toolbar else { return }
+        guard !isDetached, let toolbar else { return }
         if let win = window, win.toolbar !== toolbar {
+            finishCustomizationSession(abandoning: true)
             GerbeeToolbarAttachmentRegistry.reattachIfNeeded(to: win)
             return
         }
 
-        // 监测原生定制面板的开启与关闭：运行中不干扰拖拽与写盘；关闭后区分「取消 / Esc」回滚或「完成」持久化！
-        let running = toolbar.customizationPaletteIsRunning
-        if running {
-            wasCustomizationRunning = true
-            return
-        }
-        if wasCustomizationRunning {
-            wasCustomizationRunning = false
+        if snapshotBeforeCustomization != nil {
+            guard !isOpeningCustomizationPalette else { return }
+            if toolbar.customizationPaletteIsRunning {
+                // sheet 与 footer 可以晚于 runToolbarCustomizationPalette 返回才就绪，持续按真实布局重试。
+                if customizationSheet == nil, let sheet = window?.attachedSheet {
+                    customizationSheet = sheet
+                }
+                if customizationCancelledByUser {
+                    endOwnedCustomizationSheetIfNeeded()
+                } else {
+                    injectCancelButtonIntoNativePaletteSheet()
+                }
+                return
+            }
             finishCustomizationSession()
+            if snapshotBeforeCustomization != nil { return }
         }
+        guard !toolbar.customizationPaletteIsRunning else { return }
 
         let cur = toolbar.displayMode
         if cur != lastKnownDisplayMode {
@@ -842,7 +901,8 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
     }
 
     func refreshEnabledStates() {
-        guard let toolbar, !toolbar.customizationPaletteIsRunning else { return }
+        guard !isDetached, snapshotBeforeCustomization == nil,
+              let toolbar, !toolbar.customizationPaletteIsRunning else { return }
         let st = activeState()
         let hasDoc = st?.document != nil
         let needsPw = st?.needsPassword ?? false
@@ -887,6 +947,8 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
     /// 供外部或单测调用：在指定索引处插入一项并立即持久化。
     @discardableResult
     func insertSlotFromDrop(_ slot: ToolbarSlotItem, at index: Int) -> Bool {
+        guard !isDetached, snapshotBeforeCustomization == nil,
+              toolbar?.customizationPaletteIsRunning == false else { return false }
         var draft = items
         let idx = max(0, min(index, draft.count))
         if !slot.allowsMultipleInstances, let existing = draft.firstIndex(of: slot), existing < idx {
@@ -905,38 +967,50 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
 
     /// 打开 macOS 原生工具栏自定义面板（同时注入「取消」按钮并拦截 Esc 键放弃本次更改不保存）。
     func openCustomizationPanel() {
-        guard let window, let toolbar else { return }
+        guard !isDetached, let window, let toolbar, window.toolbar === toolbar else { return }
+        // 已停止但尚未来得及被 timer 观察到的上一会话，先统一收尾，再决定能否重新打开。
+        if snapshotBeforeCustomization != nil {
+            periodicRefresh()
+            guard snapshotBeforeCustomization == nil else { return }
+        }
+        guard !toolbar.customizationPaletteIsRunning, window.sheets.isEmpty else { return }
+        // 先提交会话之前的原生重排，取消只能回滚本次面板内的改动，不能吞掉待 debounce 的 ⌘+拖动。
+        syncFromNativeOrderNow()
+        invalidatePendingRefresh()
         if !window.isVisible {
             window.makeKeyAndOrderFront(nil)
         }
         toolbar.isVisible = true
-        // 拍下打开前的布局与显示模式快照；定制期间临时暂停 .fullSizeContentView 确保整个工具栏拖拽热区无遮挡
-        LiquidGlassWindowCoordinator.shared.setToolbarCustomizationActive(true, for: window)
+        // 拍下原生真实布局（也覆盖尚未 debounce 写盘的 ⌘+拖动）；重复 open 不覆盖快照。
+        _items = nativeSlotItems(in: toolbar)
         snapshotBeforeCustomization = items
         displayModeBeforeCustomization = toolbar.displayMode
         customizationCancelledByUser = false
+        hasRequestedPaletteEnd = false
+        LiquidGlassWindowCoordinator.shared.setToolbarCustomizationActive(true, for: window)
         installCustomizationEscapeMonitor()
+        isOpeningCustomizationPalette = true
         window.runToolbarCustomizationPalette(nil)
-        // 在原生定制面板 sheet 挂载后，把「取消」按钮插入底部「完成」按钮左侧
-        DispatchQueue.main.async { [weak self] in
-            self?.injectCancelButtonIntoNativePaletteSheet()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            self?.injectCancelButtonIntoNativePaletteSheet()
-        }
+        isOpeningCustomizationPalette = false
+        periodicRefresh()
+        if snapshotBeforeCustomization != nil { schedulePendingRefresh() }
     }
 
     private func installCustomizationEscapeMonitor() {
         removeCustomizationEscapeMonitor()
         customizationEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            // keyCode 53 = Esc：在工具栏定制面板打开期间，按 Esc 等同于点击「取消」（放弃修改、恢复原布局）
-            if event.keyCode == 53, let self, self.toolbar?.customizationPaletteIsRunning == true {
-                Task { @MainActor in
-                    self.cancelCustomizationPalette()
-                }
-                return nil
+            guard event.keyCode == 53 else { return event }
+            let consumed = MainActor.assumeIsolated {
+                guard let self, !self.isDetached,
+                      self.snapshotBeforeCustomization != nil,
+                      self.toolbar?.customizationPaletteIsRunning == true,
+                      let eventWindow = event.window, let window = self.window,
+                      eventWindow === window || eventWindow === self.customizationSheet else { return false }
+                // 本地 monitor 已在主线程；同步标记取消，不能把旧 Esc Task 留给下一次会话。
+                self.cancelCustomizationPalette()
+                return true
             }
-            return event
+            return consumed ? nil : event
         }
     }
 
@@ -947,74 +1021,139 @@ final class GerbeeToolbarAttachment: NSObject, NSToolbarItemValidation, NSMenuIt
         }
     }
 
-    private func injectCancelButtonIntoNativePaletteSheet() {
-        guard injectedCancelButton == nil,
-              let sheet = window?.attachedSheet,
-              let contentView = sheet.contentView else { return }
+    static let customizationCancelButtonIdentifier = NSUserInterfaceItemIdentifier("gerbee.toolbar.customization.cancel")
 
-        // 查找底部包含「完成 / Done」按钮的 NSStackView
-        func findDoneButton(in view: NSView) -> NSButton? {
-            if let btn = view as? NSButton {
-                let t = btn.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                if t == "完成" || t == "Done" { return btn }
-            }
-            for sub in view.subviews {
-                if let found = findDoneButton(in: sub) { return found }
-            }
-            return nil
+    /// 只使用默认按钮/Return 的公开语义，不依赖系统语言、私有 action 或私有视图类。
+    static func nativePaletteDoneButton(in sheet: NSWindow) -> NSButton? {
+        guard let content = sheet.contentView else { return nil }
+        func buttons(in view: NSView) -> [NSButton] {
+            let own = (view as? NSButton).map { [$0] } ?? []
+            return own + view.subviews.flatMap { buttons(in: $0) }
         }
-
-        guard let doneButton = findDoneButton(in: contentView),
-              let footerStack = doneButton.superview as? NSStackView,
-              let doneIdx = footerStack.arrangedSubviews.firstIndex(of: doneButton) else { return }
-
-        let cancelBtn = NSButton(title: "取消", target: self, action: #selector(cancelCustomizationButtonClicked(_:)))
-        cancelBtn.bezelStyle = doneButton.bezelStyle
-        cancelBtn.controlSize = doneButton.controlSize
-        cancelBtn.keyEquivalent = "\u{1b}"
-        cancelBtn.toolTip = "放弃本次工具栏更改并恢复原布局（Esc）"
-        footerStack.insertArrangedSubview(cancelBtn, at: doneIdx)
-        injectedCancelButton = cancelBtn
+        let candidates = buttons(in: content).filter {
+            $0.identifier != customizationCancelButtonIdentifier && !$0.isHiddenOrHasHiddenAncestor && $0.isEnabled
+        }
+        if let cell = sheet.defaultButtonCell, let button = candidates.first(where: { $0.cell === cell }) {
+            return button
+        }
+        let returnButtons = candidates.filter { $0.keyEquivalent == "\r" || $0.keyEquivalent == "\n" }
+        return returnButtons.count == 1 ? returnButtons.first : nil
     }
 
-    @objc private func cancelCustomizationButtonClicked(_ sender: Any?) {
+    private func injectCancelButtonIntoNativePaletteSheet() {
+        guard !isDetached, snapshotBeforeCustomization != nil, !customizationCancelledByUser,
+              toolbar?.customizationPaletteIsRunning == true,
+              let window, let sheet = customizationSheet, sheet.sheetParent === window,
+              let content = sheet.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        // footer 被 AppKit 重建时移除旧按钮，再在新 footer 注入；重复检查不会累加按钮。
+        if let button = injectedCancelButton {
+            if button.window === sheet, button.superview != nil { return }
+            removeInjectedCancelButton()
+        }
+        guard let doneButton = Self.nativePaletteDoneButton(in: sheet), doneButton.window === sheet,
+              doneButton.bounds.width > 0, doneButton.bounds.height > 0,
+              content.bounds.width > 0, content.bounds.height > 0 else { return }
+
+        let cancel = NSButton(title: "取消", target: self, action: #selector(cancelCustomizationButtonClicked(_:)))
+        cancel.identifier = Self.customizationCancelButtonIdentifier
+        cancel.bezelStyle = doneButton.bezelStyle
+        cancel.controlSize = doneButton.controlSize
+        cancel.keyEquivalent = "\u{1b}"
+        cancel.toolTip = "放弃本次工具栏更改并恢复原布局（Esc）"
+
+        var branch: NSView = doneButton
+        while let footer = branch.superview {
+            if let stack = footer as? NSStackView, stack.orientation == .horizontal,
+               let index = stack.arrangedSubviews.firstIndex(of: branch) {
+                stack.insertArrangedSubview(cancel, at: index)
+                injectedCancelButton = cancel
+                return
+            }
+            // macOS 14 等版本也可能使用普通 NSView footer；不搬动、不替换原生 Done。
+            let doneFrame = doneButton.convert(doneButton.bounds, to: footer)
+            if footer.bounds.width > 0, footer.bounds.height > 0,
+               doneFrame.minX - footer.bounds.minX >= cancel.fittingSize.width + 8 {
+                cancel.translatesAutoresizingMaskIntoConstraints = false
+                footer.addSubview(cancel)
+                NSLayoutConstraint.activate([
+                    cancel.trailingAnchor.constraint(equalTo: doneButton.leadingAnchor, constant: -8),
+                    cancel.centerYAnchor.constraint(equalTo: doneButton.centerYAnchor),
+                ])
+                injectedCancelButton = cancel
+                return
+            }
+            if footer === content { return }
+            branch = footer
+        }
+    }
+
+    private func removeInjectedCancelButton() {
+        guard let button = injectedCancelButton else { return }
+        button.target = nil
+        button.action = nil
+        if let stack = button.superview as? NSStackView { stack.removeArrangedSubview(button) }
+        button.removeFromSuperview()
+        injectedCancelButton = nil
+    }
+
+    @objc private func cancelCustomizationButtonClicked(_ sender: NSButton) {
+        guard sender === injectedCancelButton else { return }
         cancelCustomizationPalette()
     }
 
-    /// 放弃本次工具栏修改、关闭原生定制面板并立即恢复快照布局（绝不写入 UserDefaults）。
-    func cancelCustomizationPalette() {
-        customizationCancelledByUser = true
-        removeCustomizationEscapeMonitor()
-        injectedCancelButton = nil
-        if let win = window, let sheet = win.attachedSheet {
-            win.endSheet(sheet)
-        }
-        DispatchQueue.main.async { [weak self] in
-            self?.finishCustomizationSession()
-        }
+    private func endOwnedCustomizationSheetIfNeeded() {
+        guard !hasRequestedPaletteEnd, let window, let sheet = customizationSheet,
+              sheet.sheetParent === window else { return }
+        hasRequestedPaletteEnd = true
+        window.endSheet(sheet, returnCode: .cancel)
     }
 
-    private func finishCustomizationSession() {
-        removeCustomizationEscapeMonitor()
-        injectedCancelButton = nil
-        if let win = window {
-            LiquidGlassWindowCoordinator.shared.setToolbarCustomizationActive(false, for: win)
+    /// 只请求结束本次 sheet；原生 palette 真正停止后才能恢复，不能提前消费快照或保存临时布局。
+    func cancelCustomizationPalette() {
+        guard !isDetached, snapshotBeforeCustomization != nil else { return }
+        guard toolbar?.customizationPaletteIsRunning == true else {
+            finishCustomizationSession()
+            return
         }
-        guard let toolbar else { return }
-        if customizationCancelledByUser {
-            customizationCancelledByUser = false
-            let restoreItems = snapshotBeforeCustomization ?? ToolbarLayoutStore.shared.load()
-            let restoreMode = displayModeBeforeCustomization ?? ToolbarLayoutStore.shared.displayMode
-            snapshotBeforeCustomization = nil
-            displayModeBeforeCustomization = nil
+        customizationCancelledByUser = true
+        if customizationSheet == nil { customizationSheet = window?.attachedSheet }
+        endOwnedCustomizationSheetIfNeeded()
+        finishCustomizationSession()
+        if snapshotBeforeCustomization != nil { schedulePendingRefresh() }
+    }
+
+    /// 唯一、幂等的收尾入口。detach/关窗只清理，不恢复运行中的 toolbar，更不写盘。
+    private func finishCustomizationSession(abandoning: Bool = false) {
+        guard let restoreItems = snapshotBeforeCustomization else { return }
+        if !abandoning {
+            guard !isDetached, !isOpeningCustomizationPalette,
+                  toolbar?.customizationPaletteIsRunning == false else { return }
+        }
+        let cancelled = customizationCancelledByUser
+        let restoreMode = displayModeBeforeCustomization ?? lastKnownDisplayMode
+        if abandoning { endOwnedCustomizationSheetIfNeeded() }
+        invalidatePendingRefresh()
+        removeCustomizationEscapeMonitor()
+        removeInjectedCancelButton()
+        snapshotBeforeCustomization = nil
+        displayModeBeforeCustomization = nil
+        customizationSheet = nil
+        customizationCancelledByUser = false
+        hasRequestedPaletteEnd = false
+        if let window {
+            LiquidGlassWindowCoordinator.shared.setToolbarCustomizationActive(false, for: window)
+        }
+        guard !abandoning, let toolbar else { return }
+        if cancelled {
             _items = restoreItems
+            ignoreNativeSyncUntil = Date().addingTimeInterval(0.8)
+            applyLayout()
+            // applyLayout 使用已保存显示模式初始化，所以快照显示模式必须在它之后恢复。
             toolbar.displayMode = restoreMode
             lastKnownDisplayMode = restoreMode
-            applyLayout()
             activeState()?.toast = "已取消工具栏更改"
         } else {
-            snapshotBeforeCustomization = nil
-            displayModeBeforeCustomization = nil
             ignoreNativeSyncUntil = Date.distantPast
             syncFromNativeOrderNow()
         }

@@ -97,6 +97,85 @@ final class LiquidGlassEnvironmentState: ObservableObject {
     }
 }
 
+/// 统一连续映射：颜色层负责不透明度，材质仅作背景，不淡化文字或改变窗口布局。
+struct LiquidGlassProfile: Equatable {
+    let opacity: Double
+    let backgroundOpacity: Double
+    let materialOpacity: Double
+    let tintOpacity: Double
+    let borderOpacity: Double
+    let borderWidth: CGFloat
+
+    init(opacity: Double, increaseContrast: Bool = false, reduceTransparency: Bool = false) {
+        let p = AppAppearance.clampLiquidGlassOpacity(opacity)
+        let progress = p * p * (3 - 2 * p)
+        let minimum = increaseContrast ? 0.38 : 0.18
+        self.opacity = p
+        backgroundOpacity = reduceTransparency ? 1 : minimum + (1 - minimum) * progress
+        materialOpacity = reduceTransparency ? 0 : 1 - progress
+        tintOpacity = 0.18 + 0.32 * progress
+        borderOpacity = increaseContrast ? 0.35 : 0.14
+        borderWidth = increaseContrast ? 1.4 : 1
+    }
+}
+
+enum LiquidGlassPalette {
+    static func customTintColor(tintHex: String?) -> NSColor? {
+        guard let hex = AppAppearance.normalizeLiquidGlassTintHex(tintHex),
+              let value = UInt32(hex.dropFirst(), radix: 16) else { return nil }
+        // Hex 偏好与颜色选择器统一使用 sRGB，避免 calibrated RGB 转换造成色值漂移。
+        return NSColor(srgbRed: CGFloat((value >> 16) & 0xFF) / 255,
+                       green: CGFloat((value >> 8) & 0xFF) / 255,
+                       blue: CGFloat(value & 0xFF) / 255, alpha: 1)
+    }
+
+    static func backgroundColor(tintHex: String?, appearance: NSAppearance, increaseContrast: Bool = false) -> NSColor {
+        var neutral = NSColor.windowBackgroundColor
+        var foreground = NSColor.labelColor
+        appearance.performAsCurrentDrawingAppearance {
+            neutral = NSColor.windowBackgroundColor.usingColorSpace(.sRGB) ?? .gray
+            foreground = NSColor.labelColor.usingColorSpace(.sRGB) ?? .black
+        }
+        guard let tint = customTintColor(tintHex: tintHex) else { return neutral }
+        func mixed(_ amount: CGFloat) -> NSColor {
+            NSColor(srgbRed: neutral.redComponent * (1 - amount) + tint.redComponent * amount,
+                    green: neutral.greenComponent * (1 - amount) + tint.greenComponent * amount,
+                    blue: neutral.blueComponent * (1 - amount) + tint.blueComponent * amount, alpha: 1)
+        }
+        func luminance(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat) -> Double {
+            func linear(_ channel: CGFloat) -> Double {
+                let c = Double(channel)
+                return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+        }
+        func contrast(_ background: NSColor) -> Double {
+            let a = foreground.alphaComponent
+            let front = luminance(foreground.redComponent * a + background.redComponent * (1 - a),
+                                  foreground.greenComponent * a + background.greenComponent * (1 - a),
+                                  foreground.blueComponent * a + background.blueComponent * (1 - a))
+            let back = luminance(background.redComponent, background.greenComponent, background.blueComponent)
+            return (max(front, back) + 0.05) / (min(front, back) + 0.05)
+        }
+        // 极亮/极暗自定义色适量着色；若影响主文字对比度，降低着色比例而不是改变文字语义色。
+        let target = min(increaseContrast ? 7.0 : 4.5, contrast(neutral))
+        var low: CGFloat = 0
+        var high: CGFloat = increaseContrast ? 0.18 : 0.35
+        if contrast(mixed(high)) >= target { return mixed(high) }
+        for _ in 0..<20 {
+            let middle = (low + high) / 2
+            if contrast(mixed(middle)) >= target { low = middle } else { high = middle }
+        }
+        return mixed(low)
+    }
+
+    static func dynamicColor(tintHex: String?, increaseContrast: Bool = false) -> NSColor {
+        NSColor(name: nil) { appearance in
+            backgroundColor(tintHex: tintHex, appearance: appearance, increaseContrast: increaseContrast)
+        }
+    }
+}
+
 /// 窗口级液体玻璃协调器：根据当前外观模式自动切换窗口的通透标题栏、`.fullSizeContentView` 与分隔线样式。
 /// 切换至「液体玻璃」时激活全窗口通透玻璃底层；切回「跟随系统 / 浅色 / 深色」或开启减少透明度时自动还原。
 @MainActor
@@ -104,22 +183,30 @@ final class LiquidGlassWindowCoordinator {
     static let shared = LiquidGlassWindowCoordinator()
     private var windows: [ObjectIdentifier: WeakWindowBox] = [:]
     private var customizingWindows: Set<ObjectIdentifier> = []
+    private let accessibilityOptions: @MainActor () -> (reduceTransparency: Bool, increaseContrast: Bool)
+    private var appearanceObserver: NSObjectProtocol?
 
     private final class WeakWindowBox {
         weak var window: NSWindow?
         init(_ w: NSWindow) { self.window = w }
     }
 
-    private init() {
-        NotificationCenter.default.addObserver(
+    init(accessibilityOptions: @escaping @MainActor () -> (reduceTransparency: Bool, increaseContrast: Bool) = {
+        let state = LiquidGlassEnvironmentState.shared
+        return (state.reduceTransparency, state.increaseContrast)
+    }) {
+        self.accessibilityOptions = accessibilityOptions
+        appearanceObserver = NotificationCenter.default.addObserver(
             forName: .gerbeeAppearanceChanged,
             object: nil,
             queue: .main
-        ) { _ in
-            Task { @MainActor in
-                LiquidGlassWindowCoordinator.shared.applyToAllWindows()
-            }
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyToAllWindows() }
         }
+    }
+
+    deinit {
+        if let appearanceObserver { NotificationCenter.default.removeObserver(appearanceObserver) }
     }
 
     func register(_ window: NSWindow) {
@@ -138,6 +225,7 @@ final class LiquidGlassWindowCoordinator {
             customizingWindows.remove(key)
         }
         apply(to: window)
+        if active { window.contentView?.superview?.layoutSubtreeIfNeeded() }
     }
 
     func applyToAllWindows() {
@@ -151,29 +239,29 @@ final class LiquidGlassWindowCoordinator {
 
     func apply(to window: NSWindow) {
         let key = ObjectIdentifier(window)
-        let glassActive = LiquidGlassEnvironmentState.shared.isActive(for: AppEnvironment.shared.appearance)
-        let opacity = AppAppearance.clampLiquidGlassOpacity(AppEnvironment.shared.liquidGlassOpacity)
+        let env = AppEnvironment.shared
+        let options = accessibilityOptions()
+        let glassActive = env.appearance == .liquidGlass
+            && AppAppearance.isLiquidGlassSupported(reduceTransparency: options.reduceTransparency)
+        let contrast = options.increaseContrast
+        let profile = LiquidGlassProfile(opacity: env.liquidGlassOpacity, increaseContrast: contrast)
         let isCustomizing = customizingWindows.contains(key)
         window.titleVisibility = .hidden
 
         if glassActive {
-            let isFullyOpaque = opacity >= 0.99
-            // 正常使用液体玻璃时开启 .fullSizeContentView，让 PDF 内容真正滚动穿过顶部 NSToolbar 胶囊下方产生苹果原生光学镜面折射；
-            // 工具栏定制期间临时关闭，避免干扰拖拽落点热区。
-            if !isCustomizing && !isFullyOpaque {
+            // 透明度只更新颜色，不再反复重建标题栏；原生定制期间单独暂停内容延伸。
+            if !isCustomizing {
                 if !window.styleMask.contains(.fullSizeContentView) {
                     window.styleMask.insert(.fullSizeContentView)
                 }
-            } else {
-                if window.styleMask.contains(.fullSizeContentView) {
-                    window.styleMask.remove(.fullSizeContentView)
-                }
+            } else if window.styleMask.contains(.fullSizeContentView) {
+                window.styleMask.remove(.fullSizeContentView)
             }
-            window.titlebarAppearsTransparent = !isFullyOpaque
-            window.titlebarSeparatorStyle = opacity >= 0.85 ? .automatic : .none
-            window.isOpaque = isFullyOpaque
-            let winAlpha: CGFloat = isFullyOpaque ? 1.0 : CGFloat(max(0.02, opacity))
-            window.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(winAlpha)
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
+            window.isOpaque = profile.opacity == 1
+            window.backgroundColor = LiquidGlassPalette.dynamicColor(tintHex: env.liquidGlassTintHex, increaseContrast: contrast)
+                .withAlphaComponent(CGFloat(profile.backgroundOpacity))
         } else {
             if window.styleMask.contains(.fullSizeContentView) {
                 window.styleMask.remove(.fullSizeContentView)
@@ -186,31 +274,18 @@ final class LiquidGlassWindowCoordinator {
     }
 }
 
-/// 窗口背后透射材质底衬（仅在液体玻璃激活时启用）：随 `liquidGlassOpacity` 在 0%（全透明）到 100%（完全不透明）之间平滑连续过渡。
+/// 窗口只在 NSWindow.backgroundColor 着色；底衬保持同一视图，连续衰减，不重复叠加同色 alpha。
 struct LiquidGlassWindowBackdrop: View {
     @EnvironmentObject private var env: AppEnvironment
     @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
 
     var body: some View {
         if glassState.isActive(for: env.appearance) {
-            let op = AppAppearance.clampLiquidGlassOpacity(env.liquidGlassOpacity)
-            ZStack {
-                // 中间段提供温和的系统毛玻璃折射（0% 全透明时归零，100% 不透明时由实底完全覆盖）
-                if op > 0.02 && op < 0.98 {
-                    let vibrancyAlpha = min(1.0, op * 1.45) * (1.0 - max(0.0, (op - 0.65) / 0.35))
-                    BehindWindowVibrancyView()
-                        .opacity(vibrancyAlpha)
-                }
-                if op > 0.01 {
-                    // 平滑叠加窗口语义背景色，直到 100% 成为完全不透明实底
-                    Color(nsColor: .windowBackgroundColor)
-                        .opacity(op >= 0.99 ? 1.0 : pow(op, 1.35))
-                } else {
-                    Color.clear
-                }
-            }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
+            let profile = LiquidGlassProfile(opacity: env.liquidGlassOpacity, increaseContrast: glassState.increaseContrast)
+            BehindWindowVibrancyView()
+                .opacity(profile.materialOpacity)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
         } else {
             Color(nsColor: .windowBackgroundColor)
                 .ignoresSafeArea()
@@ -315,93 +390,79 @@ private struct LiquidGlassGlossOverlay<S: Shape>: View {
     }
 }
 
-/// 根据用户设置的 `liquidGlassOpacity`（0.0 纯透镜面折射 ~ 1.0 完全不透明）生成纯净的 macOS 26 原生 `Glass` 材质。
-/// 绝不在原生 `.glassEffect(...)` 内部叠画伪背景渐变，让 Apple Metal 光学折射与动态边缘镜面反射 100% 原汁原味呈现。
+/// 原生材质始终为 regular，由内容下方的着色底层连续覆盖，不在中间档切换材质类型。
 #if compiler(>=6.2)
 @available(macOS 26.0, *)
-func gerbeeAdaptiveNativeGlass(opacity: Double, interactive: Bool) -> Glass {
-    let clamped = AppAppearance.clampLiquidGlassOpacity(opacity)
-    if clamped < 0.48 {
-        // 0% ~ 28%：纯净 Apple Glass.clear（光学弯曲、透镜折射与镜面高光反射最强，完全对齐系统设置 Liquid Glass 演示效果）
-        // 28% ~ 48%：清透基础上叠加极淡柔和 tint 提升文字可读性
-        var g = Glass.clear
-        if clamped > 0.28 {
-            let tintAlpha = (clamped - 0.28) / 0.20 * 0.24
-            g = g.tint(Color(nsColor: .windowBackgroundColor).opacity(tintAlpha))
-        }
-        return interactive ? g.interactive() : g
-    } else {
-        // 48% ~ 98%：Apple Glass.regular（磨砂质感逐步加强，对齐系统设置滑块右侧）
-        var g = Glass.regular
-        if clamped > 0.65 {
-            let tintAlpha = min(0.88, (clamped - 0.65) / 0.35 * 0.88)
-            g = g.tint(Color(nsColor: .windowBackgroundColor).opacity(tintAlpha))
-        }
-        return interactive ? g.interactive() : g
-    }
+func gerbeeAdaptiveNativeGlass(profile: LiquidGlassProfile, color: Color, interactive: Bool) -> Glass {
+    Glass.regular.tint(color.opacity(profile.tintOpacity)).interactive(interactive)
 }
 #endif
 
-private struct LiquidGlassSurfaceModifier: ViewModifier {
+/// 真实内容必须由玻璃承载，避免融合容器把独立背景提升到文字上方。透明度只属于内容下方的底色。
+private struct LiquidGlassContentModifier<S: InsettableShape>: ViewModifier {
     @EnvironmentObject private var env: AppEnvironment
     @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
+    let shape: S
+    var interactive = false
 
+    func body(content: Content) -> some View {
+        let active = glassState.isActive(for: env.appearance)
+        let profile = LiquidGlassProfile(opacity: env.liquidGlassOpacity,
+                                         increaseContrast: glassState.increaseContrast,
+                                         reduceTransparency: !active)
+        let color = Color(nsColor: active
+            ? LiquidGlassPalette.dynamicColor(tintHex: env.liquidGlassTintHex, increaseContrast: glassState.increaseContrast)
+            : .windowBackgroundColor)
+        return Group {
+            if active {
+                #if compiler(>=6.2)
+                if #available(macOS 26.0, *) {
+                    content
+                        .background(shape.fill(color.opacity(profile.backgroundOpacity)).allowsHitTesting(false))
+                        .glassEffect(gerbeeAdaptiveNativeGlass(profile: profile, color: color, interactive: interactive), in: shape)
+                } else {
+                    content.background {
+                        fallbackBackground(profile: profile, color: color)
+                    }
+                }
+                #else
+                content.background {
+                    fallbackBackground(profile: profile, color: color)
+                }
+                #endif
+            } else {
+                content.background(shape.fill(color).allowsHitTesting(false))
+            }
+        }
+        .overlay {
+            shape.strokeBorder(Color.primary.opacity(profile.borderOpacity), lineWidth: profile.borderWidth)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func fallbackBackground(profile: LiquidGlassProfile, color: Color) -> some View {
+        ZStack {
+            shape.fill(.regularMaterial).opacity(profile.materialOpacity)
+            shape.fill(color.opacity(profile.backgroundOpacity))
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+private struct LiquidGlassSurfaceModifier: ViewModifier {
+    @EnvironmentObject private var env: AppEnvironment
     var cornerRadius: CGFloat
     var paddingH: CGFloat
     var paddingV: CGFloat
     var interactive: Bool
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        let active = glassState.isActive(for: env.appearance)
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let op = AppAppearance.clampLiquidGlassOpacity(env.liquidGlassOpacity)
-        if active {
-            if op >= 0.99 {
-                content
-                    .padding(.horizontal, paddingH)
-                    .padding(.vertical, paddingV)
-                    .background(shape.fill(Color(nsColor: .windowBackgroundColor)))
-                    .overlay(shape.stroke(Color.primary.opacity(0.14), lineWidth: 1).allowsHitTesting(false))
-            } else {
-                #if compiler(>=6.2)
-                if #available(macOS 26.0, *) {
-                    content
-                        .padding(.horizontal, paddingH)
-                        .padding(.vertical, paddingV)
-                        .glassEffect(
-                            gerbeeAdaptiveNativeGlass(opacity: op, interactive: interactive),
-                            in: shape
-                        )
-                } else {
-                    content
-                        .padding(.horizontal, paddingH)
-                        .padding(.vertical, paddingV)
-                        .background(NativeGlassBackground(cornerRadius: cornerRadius).opacity(max(0.08, op)))
-                }
-                #else
-                content
-                    .padding(.horizontal, paddingH)
-                    .padding(.vertical, paddingV)
-                    .background(NativeGlassBackground(cornerRadius: cornerRadius).opacity(max(0.08, op)))
-                #endif
-            }
-        } else if env.appearance == .liquidGlass {
-            // 系统不支持或开启「减少透明度」时的安全高对比回退
+        if env.appearance == .liquidGlass {
             content
                 .padding(.horizontal, paddingH)
                 .padding(.vertical, paddingV)
-                .background(
-                    shape
-                        .fill(Color(nsColor: .controlBackgroundColor))
-                )
-                .overlay(
-                    shape
-                        .stroke(Color.primary.opacity(glassState.increaseContrast ? 0.35 : 0.14), lineWidth: 1)
-                        .allowsHitTesting(false)
-                )
+                .modifier(LiquidGlassContentModifier(shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous), interactive: interactive))
         } else {
-            // 跟随系统 / 浅色 / 深色：完全保持原有视图与背景不变
             content
         }
     }
@@ -409,29 +470,11 @@ private struct LiquidGlassSurfaceModifier: ViewModifier {
 
 private struct LiquidGlassCapsuleModifier: ViewModifier {
     @EnvironmentObject private var env: AppEnvironment
-    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
     var interactive: Bool
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        let op = AppAppearance.clampLiquidGlassOpacity(env.liquidGlassOpacity)
-        if glassState.isActive(for: env.appearance) {
-            if op >= 0.99 {
-                content
-                    .background(Capsule().fill(Color(nsColor: .controlBackgroundColor)))
-                    .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 1).allowsHitTesting(false))
-            } else {
-                #if compiler(>=6.2)
-                if #available(macOS 26.0, *) {
-                    content
-                        .glassEffect(gerbeeAdaptiveNativeGlass(opacity: op, interactive: interactive), in: Capsule())
-                } else {
-                    content.background(.regularMaterial, in: Capsule())
-                }
-                #else
-                content.background(.regularMaterial, in: Capsule())
-                #endif
-            }
+        if env.appearance == .liquidGlass {
+            content.modifier(LiquidGlassContentModifier(shape: Capsule(), interactive: interactive))
         } else {
             content
         }
@@ -440,88 +483,32 @@ private struct LiquidGlassCapsuleModifier: ViewModifier {
 
 private struct LiquidGlassBarBackgroundModifier: ViewModifier {
     @EnvironmentObject private var env: AppEnvironment
-    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 15, style: .continuous)
-        let op = AppAppearance.clampLiquidGlassOpacity(env.liquidGlassOpacity)
-        if glassState.isActive(for: env.appearance) {
-            if op >= 0.99 {
-                content
-                    .background(shape.fill(Color(nsColor: .windowBackgroundColor)))
-                    .overlay(shape.stroke(Color.primary.opacity(0.14), lineWidth: 1).allowsHitTesting(false))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-            } else {
-                #if compiler(>=6.2)
-                if #available(macOS 26.0, *) {
-                    content
-                        .glassEffect(gerbeeAdaptiveNativeGlass(opacity: op, interactive: false), in: shape)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                } else {
-                    content.background(NativeGlassBackground(cornerRadius: 12).opacity(max(0.08, op)))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                }
-                #else
-                content.background(NativeGlassBackground(cornerRadius: 12).opacity(max(0.08, op)))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                #endif
-            }
+        if env.appearance == .liquidGlass {
+            content
+                .modifier(LiquidGlassContentModifier(shape: RoundedRectangle(cornerRadius: 15, style: .continuous)))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
         } else {
-            // 非液体玻璃模式保持系统标准窗口背景
             content
         }
     }
 }
 
-/// 液体玻璃模式下侧栏容器：转为 macOS 26 标志性的悬浮圆角液体玻璃侧栏卡片（纯原生玻璃折射）。
+/// 侧栏与其他表面共享底色曲线，保留悬浮圆角及原有内边距。
 private struct LiquidGlassSidebarContainerModifier: ViewModifier {
     @EnvironmentObject private var env: AppEnvironment
-    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let op = AppAppearance.clampLiquidGlassOpacity(env.liquidGlassOpacity)
-        if glassState.isActive(for: env.appearance) {
-            if op >= 0.99 {
-                content
-                    .scrollContentBackground(.hidden)
-                    .background(shape.fill(Color(nsColor: .windowBackgroundColor)))
-                    .clipShape(shape)
-                    .overlay(shape.stroke(Color.primary.opacity(0.14), lineWidth: 1).allowsHitTesting(false))
-                    .padding(.leading, 10)
-                    .padding(.vertical, 8)
-            } else {
-                #if compiler(>=6.2)
-                if #available(macOS 26.0, *) {
-                    content
-                        .scrollContentBackground(.hidden)
-                        .clipShape(shape)
-                        .glassEffect(gerbeeAdaptiveNativeGlass(opacity: op, interactive: false), in: shape)
-                        .padding(.leading, 10)
-                        .padding(.vertical, 8)
-                } else {
-                    content
-                        .scrollContentBackground(.hidden)
-                        .background(NativeGlassBackground(cornerRadius: 16).opacity(max(0.08, op)))
-                        .clipShape(shape)
-                        .padding(.leading, 10)
-                        .padding(.vertical, 8)
-                }
-                #else
-                content
-                    .scrollContentBackground(.hidden)
-                    .background(NativeGlassBackground(cornerRadius: 16).opacity(max(0.08, op)))
-                    .clipShape(shape)
-                    .padding(.leading, 10)
-                    .padding(.vertical, 8)
-                #endif
-            }
+        if env.appearance == .liquidGlass {
+            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+            content
+                .scrollContentBackground(.hidden)
+                .clipShape(shape)
+                .modifier(LiquidGlassContentModifier(shape: shape))
+                .padding(.leading, 10)
+                .padding(.vertical, 8)
         } else {
             content
         }

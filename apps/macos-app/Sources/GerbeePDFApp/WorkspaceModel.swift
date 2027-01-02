@@ -24,14 +24,24 @@ final class AppEnvironment: ObservableObject {
     @Published var liquidGlassOpacity: Double = AppAppearance.loadLiquidGlassOpacity() {
         didSet {
             let clamped = AppAppearance.clampLiquidGlassOpacity(liquidGlassOpacity)
-            if abs(clamped - liquidGlassOpacity) > 0.0001 {
-                liquidGlassOpacity = clamped
-                return
-            }
+            if liquidGlassOpacity != clamped { liquidGlassOpacity = clamped }
             AppAppearance.saveLiquidGlassOpacity(clamped)
             NotificationCenter.default.post(name: .gerbeeAppearanceChanged, object: appearance)
         }
     }
+    @Published var liquidGlassTintHex: String? = AppAppearance.loadLiquidGlassTintHex() {
+        didSet {
+            let normalized = AppAppearance.normalizeLiquidGlassTintHex(liquidGlassTintHex)
+            if normalized != liquidGlassTintHex { liquidGlassTintHex = normalized }
+            AppAppearance.saveLiquidGlassTintHex(normalized)
+            NotificationCenter.default.post(name: .gerbeeAppearanceChanged, object: appearance)
+        }
+    }
+    func resetLiquidGlassAppearance() {
+        liquidGlassTintHex = nil
+        liquidGlassOpacity = AppAppearance.defaultLiquidGlassOpacity
+    }
+
     @Published var pdfDisplayMode: GerbeePDFDisplayMode = GerbeePDFDisplayMode.load() {
         didSet {
             pdfDisplayMode.save()
@@ -1207,23 +1217,14 @@ private struct TabItemGlassBackgroundModifier: ViewModifier {
     let isActive: Bool
 
     func body(content: Content) -> some View {
-        if glassState.isActive(for: env.appearance) {
-            let op = AppAppearance.clampLiquidGlassOpacity(env.liquidGlassOpacity)
-            #if compiler(>=6.2)
-            if #available(macOS 26.0, *), op < 0.99 {
-                content
-                    .glassEffect(gerbeeAdaptiveNativeGlass(opacity: op, interactive: true), in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .stroke(isActive ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
-                            .allowsHitTesting(false)
-                    )
-            } else {
-                content.background(Capsule().fill(isActive ? Color(nsColor: .controlBackgroundColor) : Color(nsColor: .controlBackgroundColor).opacity(0.6)))
-            }
-            #else
-            content.background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
-            #endif
+        if env.appearance == .liquidGlass {
+            content
+                .gerbeeLiquidGlassCapsule(interactive: true)
+                .overlay(
+                    Capsule()
+                        .stroke(isActive ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
+                        .allowsHitTesting(false)
+                )
         } else {
             content
                 .background(

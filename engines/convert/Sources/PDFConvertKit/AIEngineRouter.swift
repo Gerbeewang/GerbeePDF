@@ -26,13 +26,13 @@ public enum AIEnginePreference: String, Codable, CaseIterable, Sendable {
     public static let defaultsKey = "GerbeePDF.ai.enginePreference"
 
     public static func loadPreference() -> AIEnginePreference {
-        if let raw = UserDefaults.standard.string(forKey: defaultsKey),
+        if let raw = GerbeeAIPaths.defaults.string(forKey: defaultsKey),
            let p = AIEnginePreference(rawValue: raw) { return p }
         return .local
     }
 
     public func savePreference() {
-        UserDefaults.standard.set(rawValue, forKey: Self.defaultsKey)
+        GerbeeAIPaths.defaults.set(rawValue, forKey: Self.defaultsKey)
     }
 }
 
@@ -135,16 +135,26 @@ public enum AIEngineError: LocalizedError {
 
 public enum AIEngineRouter {
 
+    /// 与配置界面及 API 测试共用同一实例；shared 自身负责真实 GGUF 测试的存储隔离。
+    @MainActor
+    static var providerStore: AIProviderStore { AIProviderStore.shared }
+
     @MainActor
     public static func status(preference: AIEnginePreference = AIEnginePreference.loadPreference(),
                               providerID: UUID? = nil) -> AIEngineStatus {
-        let registry = LLMModelRegistry.shared
-        let store = AIProviderStore.shared
+        let localModel = LLMModelRegistry.shared.selectedModel
+        // 本地状态不需要在线配置；尤其不能因此初始化 shared 并同步查询钥匙串。
+        if preference == .local {
+            return AIEngineStatus(preference: preference, localModelName: localModel?.name,
+                                  localModelInstalled: localModel != nil, apiProviderName: nil,
+                                  apiReady: false, uploadConfirmed: false)
+        }
+        let store = providerStore
         let provider = providerID.flatMap { store.config(id: $0) } ?? store.defaultConfig
         return AIEngineStatus(
             preference: preference,
-            localModelName: registry.selectedModel?.name,
-            localModelInstalled: registry.selectedModel != nil,
+            localModelName: localModel?.name,
+            localModelInstalled: localModel != nil,
             apiProviderName: provider?.name,
             apiReady: provider.map { store.isReady($0) } ?? false,
             uploadConfirmed: provider.map { store.uploadConfirmed(for: $0) } ?? false
@@ -155,20 +165,15 @@ public enum AIEngineRouter {
     @MainActor
     public static func resolutionOrder(preference: AIEnginePreference,
                                        providerID: UUID? = nil) -> [AIEngineKind] {
-        let registry = LLMModelRegistry.shared
-        let store = AIProviderStore.shared
+        if preference == .local {
+            return LLMModelRegistry.shared.selectedModel != nil ? [.localLLM] : []
+        }
+        let store = providerStore
         let provider = providerID.flatMap { store.config(id: $0) } ?? store.defaultConfig
         // 按 provider 判断确认状态：新增服务商必须重新确认上传，不能沿用旧服务商的确认。
         let apiReady = (provider.map { store.uploadConfirmed(for: $0) } ?? false)
             && (provider.map { store.isReady($0) } ?? false)
-        let localReady = registry.selectedModel != nil
-
-        switch preference {
-        case .local:
-            return localReady ? [.localLLM] : []
-        case .api:
-            return apiReady ? [.externalAPI] : []
-        }
+        return apiReady ? [.externalAPI] : []
     }
 
     /// 统一生成入口：
@@ -248,7 +253,7 @@ public enum AIEngineRouter {
 
     static func generateWithAPI(_ request: AIGenerateRequest, providerID: UUID?) async throws -> String {
         let snapshot = await MainActor.run { () -> (provider: AIAPIProvider?, key: String?, confirmed: Bool, store: AIProviderStore) in
-            let store = AIProviderStore.shared
+            let store = providerStore
             let provider = providerID.flatMap { store.config(id: $0) } ?? store.defaultConfig
             let key = provider.flatMap { store.apiKey(for: $0) }
             let confirmed = provider.map { store.uploadConfirmed(for: $0) } ?? false
