@@ -408,8 +408,11 @@ final class ToolbarNativeAppKitRegressionTests: ToolbarDefaultsTestCase {
         let (_, _, nextDone) = try openReadyPalette(fixture)
         tb.insertItem(withItemIdentifier: .space, at: tb.items.count)
         tb.displayMode = .iconAndLabel
+        XCTAssertEqual(tb.displayMode, .iconAndLabel, "提交前原生工具栏须已接受模式")
         let committed: [ToolbarSlotItem] = initial + [.space]
+        defer { print(paletteDiagnostics(fixture)) }
         nextDone.performClick(nil)
+        print("immediately after Done: \(paletteDiagnostics(fixture))")
         try waitUntil("原生 Done 应保存首中尾间距及显示模式") {
             !tb.customizationPaletteIsRunning && ToolbarLayoutStore.shared.load() == committed
                 && ToolbarLayoutStore.shared.displayMode == .iconAndLabel
@@ -473,6 +476,8 @@ final class ToolbarNativeAppKitRegressionTests: ToolbarDefaultsTestCase {
 
         let (_, nextCancel, done) = try openReadyPalette(first)
         first.1.displayMode = .iconAndLabel
+        XCTAssertEqual(first.1.displayMode, .iconAndLabel, "提交前原生工具栏须已接受模式")
+        defer { print(paletteDiagnostics(first)) }
         first.2.periodicRefresh()
         first.2.syncFromNativeOrderNow()
         XCTAssertNil(UserDefaults.standard.object(forKey: ToolbarLayoutStore.displayModeKey))
@@ -522,6 +527,8 @@ final class ToolbarNativeAppKitRegressionTests: ToolbarDefaultsTestCase {
         // 与真实 ⌘+拖动一样只改原生 toolbar，立即打开面板，不等待 0.12 秒 debounce。
         fixture.toolbar.insertItem(withItemIdentifier: .space, at: fixture.toolbar.items.count)
         fixture.toolbar.displayMode = .labelOnly
+        XCTAssertEqual(fixture.toolbar.displayMode, .labelOnly, "打开前应接受原生模式更改")
+        defer { print(paletteDiagnostics((fixture.window, fixture.toolbar, fixture.attachment))) }
         fixture.attachment.handleNativeToolbarMutation()
         let reordered = initial + [.space]
         XCTAssertEqual(ToolbarLayoutStore.shared.load(), initial)
@@ -686,6 +693,13 @@ final class ToolbarNativeAppKitRegressionTests: ToolbarDefaultsTestCase {
         let cancel = try XCTUnwrap(cancelButtons(in: sheet.contentView).first)
         let done = try XCTUnwrap(GerbeeToolbarAttachment.nativePaletteDoneButton(in: sheet))
         return (sheet, cancel, done)
+    }
+
+    @MainActor
+    private func paletteDiagnostics(_ fixture: (NSWindow, NSToolbar, GerbeeToolbarAttachment)) -> String {
+        let (window, toolbar, attachment) = fixture
+        let sheet = window.attachedSheet
+        return "palette diagnostics: os=\(ProcessInfo.processInfo.operatingSystemVersionString) running=\(toolbar.customizationPaletteIsRunning) sheets=\(window.sheets.count) mode=\(toolbar.displayMode.rawValue) storedMode=\(ToolbarLayoutStore.shared.displayMode.rawValue) style=\(window.toolbarStyle.rawValue) nativeItems=\(toolbar.items.map { $0.itemIdentifier.rawValue }) attachmentItems=\(attachment.items) storedItems=\(ToolbarLayoutStore.shared.load()) done=\(String(describing: sheet.flatMap { GerbeeToolbarAttachment.nativePaletteDoneButton(in: $0) }))"
     }
 
     @MainActor

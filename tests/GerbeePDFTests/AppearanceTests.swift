@@ -800,14 +800,17 @@ private final class AppearanceTintPickerEventFixture {
         try makeKey(window)
         host.layoutSubtreeIfNeeded()
         XCTAssertTrue(well.window === window)
-        // .default 的中间色块用于拖色；距左边缘 2pt 的外框才是打开/切换面板的原生点击区。
-        let point = NSPoint(x: well.bounds.minX + 2, y: well.bounds.midY)
+        // SwiftUI 按 alignment rect 布局；旧系统色井 frame 的光学外扩区可能不参与宿主命中。
+        // 点击对齐框左边缘内侧的原生外框，避开中间用于拖色的色块。
+        let alignmentFrame = well.alignmentRect(forFrame: well.frame)
+        let alignmentBounds = well.convert(alignmentFrame, from: well.superview)
+        let point = NSPoint(x: alignmentBounds.minX + 2, y: alignmentBounds.midY)
         let location = well.convert(point, to: nil)
         let root = try XCTUnwrap(window.contentView)
         let hitPoint = root.superview?.convert(location, from: nil) ?? location
         let hit = try XCTUnwrap(root.hitTest(hitPoint), "事件坐标必须实际命中色井外框")
         guard hit === well || hit.isDescendant(of: well) else {
-            XCTFail("鼠标命中了 \(type(of: hit))，而不是 \(type(of: well)) 的外框")
+            XCTFail("鼠标命中了 \(type(of: hit))，而不是 \(type(of: well)) 的外框；frame=\(well.frame) bounds=\(well.bounds) alignment=\(alignmentBounds) point=\(point) location=\(location) hostFrame=\(root.frame) hostFlipped=\(root.isFlipped)")
             throw AppearanceTintPickerEventError.wrongHitTarget
         }
         eventNumber += 1
