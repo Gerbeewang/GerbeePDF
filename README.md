@@ -71,8 +71,8 @@ GerbeePDF/
 ├── scripts/check-version-sync.sh          # [双端门禁] 版本一致、PDFsharp 许可红线与 CRLF 换行符校验
 ├── .github/workflows/
 │   ├── ci-check.yml                       # push / PR 常驻保护（门禁 + 按路径触发 macOS/Windows 测试）
-│   └── build-release.yml                  # 统一 Tag (v*) 双平台并行打包并汇总发布到同一 GitHub Release
-├── VERSION                                # 双端统一版本号基准（X.Y.Z）
+│   └── build-release.yml                  # Tag / 手动出包流水线（当前仍双端构建，单端发布须先完成适配）
+├── VERSION                                # 全局发布编号（X.Y.Z），不等于两端均已发布该版本
 ├── AGENTS.md                              # 唯一权威工程规则（CLAUDE.md / Copilot / Cursor 均指向此处）
 ├── FEATURES_GUIDE.md                      # 唯一功能使用教程与功能索引
 ├── LICENSE                                # MITNC-1.1
@@ -134,9 +134,16 @@ bash packaging/macos/build.sh
 3. 若右键菜单未刷新：在 App 内「访达右键菜单」面板点 **重新注册扩展 / 重启访达**，或重新登录系统。
 4. 扩展无法启用时的兜底：运行 `bash packaging/macos/create-quick-action.sh` 安装 Automator 快速操作（合并 / 压缩），也可以把文件拖到主窗口/Dock 图标。
 
+## 平台开发与发布策略
+
+- **macOS 优先、Windows 按需维护**：新增功能默认只做 macOS，通过实机验收后可单独发布；Windows 默认修 Bug / 打补丁，不再自动跟做每个 macOS 新功能。
+- **共用版本序列，独立发包**：一次发布可为「仅 macOS / 仅 Windows / 双端」，没有改动的平台不重新打包、不提醒空更新，保留上次实际发布版本；相同版本号不代表功能完全一致，平台差异以 [FEATURES_GUIDE.md](FEATURES_GUIDE.md) 和更新日志为准。
+- **允许跳号，不改旧版**：例如 macOS 连续升级至 `2.0.0`，Windows 可仍为 `1.5.6`；之后 Windows 修复 Bug 时直接发布下一全局版本（如仅 Windows 的 `2.0.1`），不补发中间版本，也不向已公开的 `v2.0.0` Release 事后补包或改写 Tag。
+- **实施前置条件**：当前 CI 和客户端仍依赖双端发包与共用 latest。首次单端正式发版前，必须先完成选择平台构建、按平台发现最新可用更新、国内镜像双平台独立指针及旧客户端兼容迁移，并完成回归与实际检查更新冒烟。**本节是目标策略，不表示这些适配已经完成。**所有 Agent 的完整执行规则以 [AGENTS.md](AGENTS.md) 为准。
+
 ## 检查更新与打赏
 
-- 关于弹窗与设置页均有“检查更新”，请求 GitHub Releases API 对比 `vX.Y.Z`，展示更新日志与下载进度；离线时给出提示和手动 Releases 链接。
+- 关于弹窗与设置页均有“检查更新”，请求 GitHub Releases API 对比 `vX.Y.Z`，展示更新日志与下载进度；离线时给出提示和手动 Releases 链接。单端发布启用后，检查更新必须只提示本平台实际可用的新版，不能把另一平台的新版本当成本平台更新。
 - “请作者喝咖啡”展示微信支付 / 支付宝收款码（`assets/donate-qr-placeholder/`），由项目维护者提供，仅用于自愿打赏。
 
 ## 命令行工具 `gerbeepdf`

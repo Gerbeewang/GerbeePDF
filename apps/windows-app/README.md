@@ -1,6 +1,6 @@
 # GerbeePDF for Windows (x64)
 
-> 本目录承载 GerbeePDF 的 **Windows x64 桌面客户端与命令行伴侣**，与仓库内现有 macOS 客户端（`Package.swift`、`engines/`、`apps/macos-app/`、`apps/cli/`、`packaging/macos/`、`tests/`）**严格物理隔离**、共仓维护、统一版本号并同步发版。
+> 本目录承载 GerbeePDF 的 **Windows x64 桌面客户端与命令行伴侣**，与仓库内现有 macOS 客户端（`Package.swift`、`engines/`、`apps/macos-app/`、`apps/cli/`、`packaging/macos/`、`tests/`）**严格物理隔离**、共仓维护；共用全局版本序列，按平台独立发包，允许 Windows 跳过中间版本（启用前须完成下文所述的更新通道与 CI 适配）。
 >
 > 动手开发前请先完整阅读根目录 [`AGENTS.md`](../../AGENTS.md) 与 [`FEATURES_GUIDE.md`](../../FEATURES_GUIDE.md)。
 
@@ -55,17 +55,19 @@
 
 ---
 
-## 四、统一版本号与双端更新隔离机制
+## 四、全局版本序列与按平台发布策略
 
-- **版本号来源**：根目录 `VERSION`（`X.Y.Z`）由 `Directory.Build.props` 与 `packaging/windows/build.ps1` 编译期自动读取；CI 强校验其与 macOS `GerbeePDFInfo.swift` 及 Git Tag（`vX.Y.Z`）一致。
-- **统一 GitHub Release 产物**（推 `v*` Tag 时由 [`build-release.yml`](../../.github/workflows/build-release.yml) 汇总发布到同一 Release）：
-  - `GerbeePDF-macOS-Universal.dmg`
-  - `GerbeePDF-Windows-x64-Setup.exe`（不再打包 `Portable.zip`，所有 Windows 用户统一安装）
-  - `SHA256SUMS.txt`（统一覆盖上述 2 个安装包）
-- **更新资产白名单隔离**（见 `UpdateAssetSelector.cs`）：
+完整约定以根目录 [`AGENTS.md`](../../AGENTS.md) 的「全局发布版本号与平台实际版本分离」「双端独立开发与按需发包」「独立发布的更新通道与 CI 前置门槛」为准。
+
+- **开发范围**：新功能默认只做 macOS；Windows 默认维护现有功能、修 Bug / 打补丁，仅在用户明确要求时移植新功能。Windows 不必等功能齐平才发布，也不因 macOS 发版而重打无改动安装包。
+- **版本号来源不变，语义改为全局序列**：根目录 `VERSION`（`X.Y.Z`）仍由 `Directory.Build.props` 与 `packaging/windows/build.ps1` 编译期读取，与 `GerbeePDFInfo.swift` 及本次 Git Tag（`vX.Y.Z`）保持一致；未发包平台的已安装版本不随源码元数据变化。Windows 下次有实际更新时可直接跳到当前全局版本系列，例如从 `1.5.6` 升到仅 Windows 的 `2.0.1`，期间 macOS 已发布 `2.0.0` 则保持不动；同号不表示功能齐平。
+- **只发布本次目标平台产物（适配后的要求）**：macOS 对应 `GerbeePDF-macOS-Universal.dmg`，Windows 对应 `GerbeePDF-Windows-x64-Setup.exe`，可单端或双端发布；标准名 `SHA256SUMS.txt` 覆盖本次实际安装包。不得复用旧安装包冒充新版，不改写旧 Tag、不事后向旧单端 Release 补包，也不再打包 `Portable.zip`。
+- **当前实现限制与启用门槛**：[`build-release.yml`](../../.github/workflows/build-release.yml) 目前仍无条件双端构建并要求两端产物；双端更新器读取共用 `/releases/latest` 或镜像 `latest.json`。在完成 CI 显式选择平台、双端按本平台资产查找最新稳定 Release、镜像独立维护各平台最新版本及旧客户端兼容迁移前，**不能直接按新策略执行首个单端正式发布**。仅对白名单 latest 结果检查缺包后停止查询仍不够，必须能继续找到较早但比本机新的本平台版本。
+- **现有更新资产白名单隔离**（`UpdateAssetSelector.cs`；不等于已实现按平台查找 Release）：
   - 安装版仅匹配 `Windows` + `x64` + `Setup*.exe`；
-  - 便携版（检测到程序目录存在 `.portable`）仅匹配 `Windows` + `x64` + `Portable*.zip`；
-  - 绝不回退下载 `.dmg` 或 `SHA256SUMS.txt`。
+  - 早期便携版（检测到程序目录存在 `.portable`）仅匹配 `Windows` + `x64` + `Portable*.zip`，缺包时保留打开 Releases 页面改下安装版的兼容路径；
+  - 绝不回退下载 `.dmg` 或把 `SHA256SUMS.txt` 当安装包；镜像安装包继续强制校验标准 `SHA256SUMS.txt`，本地构建的 `SHA256SUMS-windows.txt` 不能直接替代正式发布清单。
+- **发版验收**：覆盖单端发版不误报另一端、Windows 多版本跳号、全局最新无 Windows 包仍可找到较早可用更新、GitHub / 镜像一致性；实际操作客户端检查更新并验证包和校验文件来自选中的同一 Release。
 
 ---
 

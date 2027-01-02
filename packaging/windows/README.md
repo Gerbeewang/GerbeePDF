@@ -16,7 +16,9 @@ pwsh -File packaging/windows/build.ps1
 产出位于 `dist/`：
 
 - `dist/GerbeePDF-Windows-x64-Setup.exe`：Inno Setup 6 安装包（默认免管理员权限按用户安装，可选管理员安装，支持 PDF 右键菜单与干净卸载；不再打包 `Portable.zip`）
-- `dist/SHA256SUMS-windows.txt`：本地校验清单（正式 GitHub Release 由 CI `release` Job 生成覆盖双端的统一 `SHA256SUMS.txt`）
+- `dist/SHA256SUMS-windows.txt`：本地校验清单（正式 GitHub Release 必须由 CI `release` Job 生成标准名称 `SHA256SUMS.txt`，只覆盖本次实际发布的安装包；双端发布覆盖两包，仅 Windows 发布只覆盖 Setup EXE）
+
+发布策略遵循根目录 [`AGENTS.md`](../../AGENTS.md)：共用全局版本序列、按平台独立发包，Windows 没有改动就不重打包；下次更新可跳过中间版本，但不能改写旧 Tag 或向已公开的旧 Release 补包。**当前 CI 仍强制双端产物，首次单端正式发版前必须先完成 CI、双端按平台检查更新、镜像与旧客户端迁移适配**，不能把本地 Windows 包直接当作已具备单端发布能力。
 
 ## Authenticode 代码签名钩子（预留）
 
