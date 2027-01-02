@@ -2,6 +2,13 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.7.4 — 2027-01-02
+<!-- release-platforms: macos -->
+
+**[仅 macOS] 收紧顶部为两行、彻底隔离正文与顶栏，保留苹果原生玻璃边缘高光，并上线按平台独立更新通道。** 删除标签下方重复的文件信息栏，改为标签悬停查看完整文件名、页数、文件大小、当前页尺寸及未保存状态；将搜索匹配计数与上下导航、抓手／缩放／显示模式及「阅读／组织」移至标签行右侧并适配窄窗紧凑布局。移除阅读态穿顶覆盖与 `NSScrollView.contentInsets` 伪留白，`.fullSizeContentView` 仅服务于 `.behindWindow` 背景延伸，新增 `PDFViewportContainerView` 共同裁剪 `PDFView` 与富媒体叠层，滚动与回弹时正文和黄色高亮始终停留在标签行下方；普通对比度下移除压暗原生 `.glassEffect` 亮边的平面描边，并拆分滚动标签区与右侧控件的 `GlassEffectContainer` 防止窄窗重叠。同步上线按平台筛选的更新器（跳过草稿／预发布及缺包版本，回退镜像 `latest-macos.json`）。Windows 本次未发布，最新可用 Windows 安装包仍为 `v1.7.3`。
+
+**[macOS only] Compact the top chrome to two rows, strictly isolate document content below the top bar, preserve native Liquid Glass specular edges, and enable per-platform update channels.** Remove the duplicate file-info bar below tabs and show full filename, page count, file size, page dimensions, and unsaved status in the tab tooltip. Move search hit count/navigation, hand/zoom/display controls, and Reader/Organizer mode switching onto the tab row with compact narrow-window menus. Remove top-overlay PDF penetration and fake `NSScrollView.contentInsets` padding; `.fullSizeContentView` now extends only the `.behindWindow` background while `PDFViewportContainerView` clips both `PDFView` and the rich-media overlay strictly below the tab row. Remove flat borders obscuring native `.glassEffect` specular edges in standard contrast, isolate scrollable tabs in their own `GlassEffectContainer` to prevent narrow-window overlap, and ship platform-filtered updates via `/releases?per_page=30` and mirror `latest-macos.json`. Windows is not released in this version; the latest available Windows installer remains `v1.7.3`.
+
 ## v1.7.3 — 2027-01-02
 
 **[仅 macOS] 修复旧系统原生事件回归的测试宿主，恢复双平台自动发布。** 色井真实点击改为命中控件 alignment rect 内的外框，避免 macOS 15 上点到 SwiftUI 宿主；保留连续三次 ⌘W 关闭重开、与允许 Alpha 的色井交替及实际拆卸验证。工具栏测试窗口与真实主窗口统一使用 `.unified`，避免旧系统在 `.automatic` + 隐藏标题时把显示模式强制限制为仅图标；保留取消／Esc 恢复、完成保存、间距和多窗口同步断言，并新增显隐标题下三种显示模式的回归。不跳过旧系统、不放宽断言。
