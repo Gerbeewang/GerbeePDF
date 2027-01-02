@@ -2,6 +2,16 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.7.3 — 2027-01-02
+
+**[仅 macOS] 修复旧系统原生事件回归的测试宿主，恢复双平台自动发布。** 色井真实点击改为命中控件 alignment rect 内的外框，避免 macOS 15 上点到 SwiftUI 宿主；保留连续三次 ⌘W 关闭重开、与允许 Alpha 的色井交替及实际拆卸验证。工具栏测试窗口与真实主窗口统一使用 `.unified`，避免旧系统在 `.automatic` + 隐藏标题时把显示模式强制限制为仅图标；保留取消／Esc 恢复、完成保存、间距和多窗口同步断言，并新增显隐标题下三种显示模式的回归。不跳过旧系统、不放宽断言。
+
+**[macOS only] Fix native-event test hosts on older systems and restore dual-platform automated releases.** Real color-well clicks now target the border inside its alignment rect instead of hitting the SwiftUI host on macOS 15. Retain three consecutive Cmd+W/reopen cycles, alternating alpha-enabled wells, and actual teardown coverage. Match toolbar test windows to the real main window's `.unified` style, avoiding the older system's icon-only restriction with `.automatic` and a hidden title. Retain Cancel/Esc rollback, Done persistence, spacing and multi-window synchronization assertions, and add regression coverage for all three display modes with visible and hidden titles. Do not skip older systems or relax assertions.
+
+本版包含此前 v1.7.2 的工具栏定制、液体玻璃前景清晰度、连续强度与无 Alpha 选色改进（详见下节）；`v1.7.2` Tag 保持原样，该版本未生成正式安装包。统一版本号为 `1.7.3`（Build 30），同一个 Release 发布 macOS Universal 与 Windows x64 安装包；Windows 源码及功能不变，Windows 用户可跳过本版。
+
+This release includes the toolbar customization, sharper Liquid Glass foreground, continuous strength and alpha-free color-picker improvements recorded under v1.7.2 below. The existing `v1.7.2` tag is unchanged; that version did not produce a published installer. Set the unified version to `1.7.3` (Build 30), with macOS Universal and Windows x64 installers in one release. Windows source and functionality are unchanged; Windows users may skip this patch.
+
 ## v1.7.2 — 2027-01-02
 
 ### 中文（`[仅 macOS]` · 工具栏定制稳定性、液体玻璃与集成测试隔离）

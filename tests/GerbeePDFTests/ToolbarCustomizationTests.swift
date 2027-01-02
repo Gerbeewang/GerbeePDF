@@ -411,9 +411,7 @@ final class ToolbarNativeAppKitRegressionTests: ToolbarDefaultsTestCase {
         tb.displayMode = .iconAndLabel
         XCTAssertEqual(tb.displayMode, .iconAndLabel, "提交前原生工具栏须已接受模式")
         let committed: [ToolbarSlotItem] = initial + [.space]
-        defer { print(paletteDiagnostics(fixture)) }
         nextDone.performClick(nil)
-        print("immediately after Done: \(paletteDiagnostics(fixture))")
         try waitUntil("原生 Done 应保存首中尾间距及显示模式") {
             !tb.customizationPaletteIsRunning && ToolbarLayoutStore.shared.load() == committed
                 && ToolbarLayoutStore.shared.displayMode == .iconAndLabel
@@ -478,7 +476,6 @@ final class ToolbarNativeAppKitRegressionTests: ToolbarDefaultsTestCase {
         let (_, nextCancel, done) = try openReadyPalette(first)
         first.1.displayMode = .iconAndLabel
         XCTAssertEqual(first.1.displayMode, .iconAndLabel, "提交前原生工具栏须已接受模式")
-        defer { print(paletteDiagnostics(first)) }
         first.2.periodicRefresh()
         first.2.syncFromNativeOrderNow()
         XCTAssertNil(UserDefaults.standard.object(forKey: ToolbarLayoutStore.displayModeKey))
@@ -497,21 +494,18 @@ final class ToolbarNativeAppKitRegressionTests: ToolbarDefaultsTestCase {
     }
 
     @MainActor
-    func testNativeDisplayModeWindowStyleDiagnostics() {
-        for style in [NSWindow.ToolbarStyle.automatic, .unified, .expanded] {
-            for visibility in [NSWindow.TitleVisibility.visible, .hidden] {
-                let fixture = makeFixture()
-                defer { fixture.2.detach(); fixture.0.close() }
-                fixture.0.toolbarStyle = style
-                fixture.0.titleVisibility = visibility
-                if #available(macOS 15.0, *) {
-                    print("mode matrix before: style=\(style.rawValue) title=\(visibility.rawValue) allows=\(fixture.1.allowsDisplayModeCustomization)")
-                    fixture.1.allowsDisplayModeCustomization = true
-                }
-                for mode in [NSToolbar.DisplayMode.labelOnly, .iconAndLabel, .iconOnly] {
-                    fixture.1.displayMode = mode
-                    print("mode matrix: style=\(style.rawValue) title=\(visibility.rawValue) requested=\(mode.rawValue) effective=\(fixture.1.displayMode.rawValue)")
-                }
+    func testUnifiedToolbarPreservesDisplayModesWithVisibleAndHiddenTitles() {
+        for visibility in [NSWindow.TitleVisibility.visible, .hidden] {
+            let fixture = makeFixture()
+            defer { fixture.2.detach(); fixture.0.close() }
+            XCTAssertEqual(fixture.0.toolbarStyle, .unified, "宿主必须沿用真实主窗口样式")
+            fixture.0.titleVisibility = visibility
+            if #available(macOS 15.0, *) {
+                XCTAssertTrue(fixture.1.allowsDisplayModeCustomization)
+            }
+            for mode in [NSToolbar.DisplayMode.labelOnly, .iconAndLabel, .iconOnly] {
+                fixture.1.displayMode = mode
+                XCTAssertEqual(fixture.1.displayMode, mode, "隐藏标题不能将统一工具栏限制为仅图标；title=\(visibility.rawValue)")
             }
         }
     }
@@ -549,7 +543,6 @@ final class ToolbarNativeAppKitRegressionTests: ToolbarDefaultsTestCase {
         fixture.toolbar.insertItem(withItemIdentifier: .space, at: fixture.toolbar.items.count)
         fixture.toolbar.displayMode = .labelOnly
         XCTAssertEqual(fixture.toolbar.displayMode, .labelOnly, "打开前应接受原生模式更改")
-        defer { print(paletteDiagnostics((fixture.window, fixture.toolbar, fixture.attachment))) }
         fixture.attachment.handleNativeToolbarMutation()
         let reordered = initial + [.space]
         XCTAssertEqual(ToolbarLayoutStore.shared.load(), initial)
@@ -715,13 +708,6 @@ final class ToolbarNativeAppKitRegressionTests: ToolbarDefaultsTestCase {
         let cancel = try XCTUnwrap(cancelButtons(in: sheet.contentView).first)
         let done = try XCTUnwrap(GerbeeToolbarAttachment.nativePaletteDoneButton(in: sheet))
         return (sheet, cancel, done)
-    }
-
-    @MainActor
-    private func paletteDiagnostics(_ fixture: (NSWindow, NSToolbar, GerbeeToolbarAttachment)) -> String {
-        let (window, toolbar, attachment) = fixture
-        let sheet = window.attachedSheet
-        return "palette diagnostics: os=\(ProcessInfo.processInfo.operatingSystemVersionString) running=\(toolbar.customizationPaletteIsRunning) sheets=\(window.sheets.count) mode=\(toolbar.displayMode.rawValue) storedMode=\(ToolbarLayoutStore.shared.displayMode.rawValue) style=\(window.toolbarStyle.rawValue) nativeItems=\(toolbar.items.map { $0.itemIdentifier.rawValue }) attachmentItems=\(attachment.items) storedItems=\(ToolbarLayoutStore.shared.load()) done=\(String(describing: sheet.flatMap { GerbeeToolbarAttachment.nativePaletteDoneButton(in: $0) }))"
     }
 
     @MainActor
