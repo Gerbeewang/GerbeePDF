@@ -10,9 +10,9 @@ import CryptoKit
 
 /// PDF 富媒体核心服务：
 /// - 纯增量更新（Incremental Update）写回，原页内容、书签（Outlines）、批注、元数据 100% 保留；
-/// - 视频：`/Screen` 批注（`/A` Rendition 动作 `/OP 0` PLAY_OR_RESUME + `/R /MR` MediaRendition + `/C /MCD` MediaClipData + `/D` FileSpec `/EF` EmbeddedFile），
-///   并附带标准 `/RichMediaContent`（`/Video`）提升在 Acrobat 与 PDF.js 中的兼容覆盖；
-/// - 声音：同样使用 `/Screen` + Rendition（`audio/*`）与 `/RichMediaContent`（`/Sound`），PDF.js / 现代阅读器原生 `<audio>` 播放；
+/// - 视频：纯 ISO 32000-1 `/Screen` 批注（`/A` Rendition 动作 `/OP 0` + `/Type /Rendition` `/S /MR` + `/Type /MediaClip` `/S /MCD` + `/MediaPermissions /TF (TEMPALWAYS)` + `/MediaPlayParams` `/BE` + `/MediaScreenParams` `/BE` + FileSpec `/EF` EmbeddedFile），
+///   绝不在 `/Screen` 批注上混写仅属于 `/Subtype /RichMedia` 的 `/RichMediaContent`/`/RichMediaSettings`；读取时仍完整兼容第三方 `/RichMedia` 与旧版文档；
+/// - 声音：同样使用纯 ISO 32000-1 `/Screen` + Rendition（`audio/*`）；
 ///   读取时同时兼容老式 `/Sound`（PCM 原始样本流，自动封装 WAV）与第三方 `/RichMedia` 音频；
 /// - 3D：`/Subtype /3D` 批注 + `/3DD`（`/Type /3D`、`/Subtype /U3D` 或 `/PRC`）流 + `/3DA` 激活字典；
 /// - 按钮：`/Widget` + `/FT /Btn` + `/Ff 65536` pushbutton，矢量字形外观流（中文不依赖外部字体），支持播放/暂停/停止富媒体、打开链接、跳页、打开附件动作；
@@ -922,18 +922,46 @@ public enum PDFRichMediaService {
             let title = obj.title.isEmpty ? (fname as NSString).lastPathComponent : obj.title
 
             let clipRef = updater.addObject(.dictionary([
+                "Type": .name("MediaClip"),
                 "S": .name("MCD"),
                 "N": .pdfString(title),
                 "CT": .pdfString(mime),
-                "D": .ref(fsRef)
+                "D": .ref(fsRef),
+                // ISO 32000-1 Table 274/276：未声明 /P 时 /TF 默认为 (TEMPNEVER)，会阻止 Acrobat/WPS 提取临时文件播放
+                "P": .dictionary([
+                    "Type": .name("MediaPermissions"),
+                    "TF": .pdfString("TEMPALWAYS")
+                ]),
+                "Alt": .array([.pdfString(""), .pdfString(title)])
             ]))
-            let playParamsRef = updater.addObject(.dictionary(["V": .integer(100)]))
+            // 使用 /BE（Best Effort）而非 /MH（Must Honour），避免严格阅读器因单一参数不支持而直接中断并弹窗报错
+            let playParamsRef = updater.addObject(.dictionary([
+                "Type": .name("MediaPlayParams"),
+                "BE": .dictionary([
+                    "V": .integer(100),
+                    "C": .bool(true),
+                    "A": .bool(true)
+                ])
+            ]))
+            // ISO 32000-1 Table 280：/W 3 = 批注矩形内播放，/B = RGB 颜色数组（严禁布尔值），/O = 不透明度 1
+            let bgColor: [PDFValue] = subKind == .sound
+                ? [.integer(1), .integer(1), .integer(1)]
+                : [.integer(0), .integer(0), .integer(0)]
+            let screenParamsRef = updater.addObject(.dictionary([
+                "Type": .name("MediaScreenParams"),
+                "BE": .dictionary([
+                    "W": .integer(3),
+                    "B": .array(bgColor),
+                    "O": .integer(1)
+                ])
+            ]))
             let renditionRef = updater.addObject(.dictionary([
+                "Type": .name("Rendition"),
                 "S": .name("MR"),
                 "N": .pdfString(title),
                 "C": .ref(clipRef),
-                "P": .dictionary(["MH": .ref(playParamsRef)]),
-                "SP": .dictionary(["MH": .dictionary(["W": .integer(1), "B": .bool(true), "O": .integer(0)])])
+                "P": .ref(playParamsRef),
+                "SP": .ref(screenParamsRef)
             ]))
             let actRef = updater.addObject(.dictionary([
                 "Type": .name("Action"), "S": .name("Rendition"), "OP": .integer(0), "R": .ref(renditionRef)
@@ -942,23 +970,15 @@ public enum PDFRichMediaService {
 
             d["Subtype"] = .name("Screen")
             d["T"] = .pdfString(title)
+            d["Contents"] = .pdfString(title)
             d["A"] = .ref(actRef)
-            // 进入页面时自动播放（若 autoActivate），/PV 与 /PI 必须包含 /AN 指向自身批注
+            // 进入页面时自动播放（若 autoActivate），/PV 与 /PI 必须包含 /AN 指向自身批注；OP=1（停止）按 Table 245 不携带冗余 /R
             if obj.autoActivate {
                 d["AA"] = .dictionary([
                     "PV": .dictionary(["Type": .name("Action"), "S": .name("Rendition"), "OP": .integer(0), "R": .ref(renditionRef), "AN": .ref(annotRef)]),
-                    "PI": .dictionary(["Type": .name("Action"), "S": .name("Rendition"), "OP": .integer(1), "R": .ref(renditionRef), "AN": .ref(annotRef)])
+                    "PI": .dictionary(["Type": .name("Action"), "S": .name("Rendition"), "OP": .integer(1), "AN": .ref(annotRef)])
                 ])
             }
-            // 同时提供标准 RichMediaContent（让只支持 RichMedia 或富媒体面板的阅读器也能识别）
-            let rmcRef = try buildRichMediaContent(filespecRef: fsRef, instanceSubtype: subKind == .sound ? "Sound" : "Video",
-                                                   configSubtype: subKind == .sound ? "Sound" : "Video",
-                                                   condition: obj.autoActivate ? "PV" : "XA", updater: updater)
-            d["RichMediaContent"] = .ref(rmcRef)
-            d["RichMediaSettings"] = .dictionary([
-                "Activation": .dictionary(["Condition": .name(obj.autoActivate ? "PV" : "XA")]),
-                "Deactivation": .dictionary(["Condition": .name("PI")])
-            ])
 
             d["GerbeeKind"] = .pdfString(subKind == .sound ? "sound" : "video")
             d["GerbeeFileName"] = .pdfString(fname)
@@ -1093,26 +1113,19 @@ public enum PDFRichMediaService {
         return bytes
     }
 
-    private static func buildRichMediaContent(filespecRef: PDFIndirectRef, instanceSubtype: String, configSubtype: String, condition: String, updater: PDFIncrementalUpdater) throws -> PDFIndirectRef {
-        let instRef = updater.addObject(.dictionary([
-            "Type": .name("RichMediaInstance"),
-            "Subtype": .name(instanceSubtype),
-            "Asset": .ref(filespecRef)
-        ]))
-        let configRef = updater.addObject(.dictionary([
-            "Type": .name("RichMediaConfiguration"),
-            "Subtype": .name(configSubtype),
-            "Name": .pdfString("Default"),
-            "Instances": .array([.ref(instRef)])
-        ]))
-        let assetKey = "gerbee-asset-\(filespecRef.number)"
-        let rmcRef = updater.addObject(.dictionary([
-            "Type": .name("RichMediaContent"),
-            "Configurations": .array([.ref(configRef)]),
-            "Assets": .dictionary(["Names": .array([.pdfString(assetKey), .ref(filespecRef)])])
-        ]))
-        _ = condition
-        return rmcRef
+    /// ISO 32000-1 Table 44：Filespec `/F` 必须是 PDFDocEncoding/ASCII 兼容文件名，Unicode 文件名写入 `/UF`。
+    private static func asciiSafeFilespecName(_ name: String, streamNumber: Int, mime: String, kind: RichMediaKind) -> String {
+        let forbidden: Set<Character> = ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"]
+        let isSafeASCII = !name.isEmpty && name.unicodeScalars.allSatisfy { s in
+            s.value >= 0x20 && s.value <= 0x7E
+        } && !name.contains(where: { forbidden.contains($0) })
+        if isSafeASCII { return name }
+        let rawExt = (name as NSString).pathExtension.lowercased()
+        let isSafeExt = !rawExt.isEmpty && rawExt.unicodeScalars.allSatisfy { s in
+            (s.value >= 0x30 && s.value <= 0x39) || (s.value >= 0x61 && s.value <= 0x7A)
+        }
+        let ext = isSafeExt ? rawExt : defaultExtension(forMime: mime, kind: kind)
+        return "media_\(streamNumber).\(ext)"
     }
 
     private static func ensureEmbeddedMediaFileSpec(for obj: RichMediaObject, updater: PDFIncrementalUpdater) throws -> (filespecRef: PDFIndirectRef, data: Data, streamRef: PDFIndirectRef) {
@@ -1123,9 +1136,12 @@ public enum PDFRichMediaService {
            prevObj.isStream {
             let sd = prevObj.asDictionary
             let fname = obj.fileName.isEmpty ? (sd?["F"]?.asString ?? "media.bin") : obj.fileName
+            let mime = obj.mimeType.isEmpty ? mimeType(for: URL(fileURLWithPath: fname), kind: obj.kind) : obj.mimeType
+            let asciiName = asciiSafeFilespecName(fname, streamNumber: prev, mime: mime, kind: obj.kind)
             let fsRef = updater.addObject(.dictionary([
                 "Type": .name("Filespec"),
-                "F": .pdfString(fname), "UF": .pdfString(fname),
+                "F": .pdfString(asciiName), "UF": .pdfString(fname),
+                "Desc": .pdfString("Embedded media via GerbeePDF"),
                 "EF": .dictionary(["F": .ref(PDFIndirectRef(prev)), "UF": .ref(PDFIndirectRef(prev))])
             ]))
             registerEmbeddedFileInCatalogNames(updater: updater, name: fname, filespecRef: fsRef)
@@ -1145,9 +1161,10 @@ public enum PDFRichMediaService {
                 "Params": .dictionary(["Size": .integer(Int(sz))])
             ]
             let streamRef = updater.addObject(.fileStream(dict: streamDict, fileURL: src, compressed: isCompressible))
+            let asciiName = asciiSafeFilespecName(fname, streamNumber: streamRef.number, mime: mime, kind: obj.kind)
             let fsRef = updater.addObject(.dictionary([
                 "Type": .name("Filespec"),
-                "F": .pdfString(fname), "UF": .pdfString(fname),
+                "F": .pdfString(asciiName), "UF": .pdfString(fname),
                 "Desc": .pdfString("Embedded media via GerbeePDF"),
                 "EF": .dictionary(["F": .ref(streamRef), "UF": .ref(streamRef)])
             ]))
@@ -1185,9 +1202,10 @@ public enum PDFRichMediaService {
             "Params": .dictionary(["Size": .integer(rawData.count)])
         ]
         let streamRef = updater.addObject(.stream(dict: streamDict, data: rawData, compressed: isCompressible))
+        let asciiName = asciiSafeFilespecName(fname, streamNumber: streamRef.number, mime: mime, kind: obj.kind)
         let fsRef = updater.addObject(.dictionary([
             "Type": .name("Filespec"),
-            "F": .pdfString(fname), "UF": .pdfString(fname),
+            "F": .pdfString(asciiName), "UF": .pdfString(fname),
             "Desc": .pdfString("Embedded media via GerbeePDF"),
             "EF": .dictionary(["F": .ref(streamRef), "UF": .ref(streamRef)])
         ]))
@@ -1345,9 +1363,11 @@ public enum PDFRichMediaService {
             }
             if let rVal = extractRenditionFromTarget(tDict, updater: updater) {
                 let op: Int = obj.buttonAction == .stopMedia ? 1 : (obj.buttonAction == .pauseMedia ? 2 : 4)
-                d["A"] = .ref(updater.addObject(.dictionary([
-                    "Type": .name("Action"), "S": .name("Rendition"), "OP": .integer(op), "R": rVal, "AN": .ref(targetRef)
-                ])))
+                var actDict: [String: PDFValue] = [
+                    "Type": .name("Action"), "S": .name("Rendition"), "OP": .integer(op), "AN": .ref(targetRef)
+                ]
+                if op == 4 { actDict["R"] = rVal }
+                d["A"] = .ref(updater.addObject(.dictionary(actDict)))
             }
         case .openFile:
             guard let targetRef = resolveTargetRef(for: obj, idToRef: idToRef, updater: updater) else { return }

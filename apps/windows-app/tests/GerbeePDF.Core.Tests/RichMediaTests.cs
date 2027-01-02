@@ -762,4 +762,107 @@ public sealed class RichMediaTests : IDisposable
         Assert.DoesNotContain($"0 0 {w} {barH.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} re f", formText);
         Assert.DoesNotContain("0.15 0.39 0.92 rg", formText);
     }
+
+    [Fact]
+    public void ScreenAnnotation_UsesStrictIso32000RenditionWithoutHybridRichMediaKeys()
+    {
+        var basePdf = MakeBasePdf(1);
+        var mp4 = MakeSampleMp4Bytes(out var mp4Bytes);
+        const string chineseName = "演示视频_第一集.mp4";
+        var video = new RichMediaObjectInfo
+        {
+            Id = "vid-iso", Kind = RichMediaKind.Video, PageIndex = 0,
+            X = 60, Y = 380, Width = 280, Height = 180,
+            Title = "中文标题视频", FileName = chineseName,
+            MimeType = "video/mp4", AutoActivate = true, SourceFilePath = mp4
+        };
+        var outPath = Apply(new RichMediaPageDraft
+        {
+            ObjectsByPage = new() { [0] = new() { video } },
+            ModifiedPageIndices = new() { 0 }
+        }, basePdf);
+
+        AssertPdfSharpOpens(outPath, 1);
+        var outBytes = File.ReadAllBytes(outPath);
+        var up = new PdfIncrementalUpdater(outBytes);
+        var loaded = Assert.Single(PdfRichMediaService.ListObjects(outBytes));
+        Assert.Equal(chineseName, loaded.FileName);
+        Assert.NotNull(loaded.AnnotationObjectNumber);
+
+        var annot = up.Object(loaded.AnnotationObjectNumber!.Value)?.AsDict;
+        Assert.NotNull(annot);
+        Assert.Equal("Screen", annot!.GetValueOrDefault("Subtype")?.AsName);
+        Assert.False(annot.ContainsKey("RichMediaContent"), "Screen 批注不应混写 /RichMediaContent");
+        Assert.False(annot.ContainsKey("RichMediaSettings"), "Screen 批注不应混写 /RichMediaSettings");
+        Assert.Equal("中文标题视频", annot.GetValueOrDefault("Contents")?.AsString);
+
+        var act = up.ResolvedDict(annot.GetValueOrDefault("A"));
+        Assert.Equal("Action", act?.GetValueOrDefault("Type")?.AsName);
+        Assert.Equal("Rendition", act?.GetValueOrDefault("S")?.AsName);
+        Assert.Equal(0L, act?.GetValueOrDefault("OP")?.AsInt);
+        Assert.Equal(loaded.AnnotationObjectNumber.Value, act?.GetValueOrDefault("AN")?.RefValue.Number);
+
+        var aa = up.ResolvedDict(annot.GetValueOrDefault("AA"));
+        var pi = up.ResolvedDict(aa?.GetValueOrDefault("PI"));
+        Assert.Equal(1L, pi?.GetValueOrDefault("OP")?.AsInt);
+        Assert.False(pi!.ContainsKey("R"), "OP=1 停止动作不应携带冗余 /R");
+
+        var rendition = up.ResolvedDict(act?.GetValueOrDefault("R"));
+        Assert.Equal("Rendition", rendition?.GetValueOrDefault("Type")?.AsName);
+        Assert.Equal("MR", rendition?.GetValueOrDefault("S")?.AsName);
+
+        var clip = up.ResolvedDict(rendition?.GetValueOrDefault("C"));
+        Assert.Equal("MediaClip", clip?.GetValueOrDefault("Type")?.AsName);
+        Assert.Equal("MCD", clip?.GetValueOrDefault("S")?.AsName);
+        Assert.Equal("video/mp4", clip?.GetValueOrDefault("CT")?.AsString);
+        var perms = up.ResolvedDict(clip?.GetValueOrDefault("P"));
+        Assert.Equal("MediaPermissions", perms?.GetValueOrDefault("Type")?.AsName);
+        Assert.Equal("TEMPALWAYS", perms?.GetValueOrDefault("TF")?.AsString);
+
+        var playParams = up.ResolvedDict(rendition?.GetValueOrDefault("P"));
+        Assert.Equal("MediaPlayParams", playParams?.GetValueOrDefault("Type")?.AsName);
+        Assert.False(playParams!.ContainsKey("MH"));
+        var playBe = up.ResolvedDict(playParams.GetValueOrDefault("BE"));
+        Assert.Equal(100L, playBe?.GetValueOrDefault("V")?.AsInt);
+        Assert.True(playBe?.GetValueOrDefault("C")?.AsBool);
+        Assert.True(playBe?.GetValueOrDefault("A")?.AsBool);
+
+        var screenParams = up.ResolvedDict(rendition?.GetValueOrDefault("SP"));
+        Assert.Equal("MediaScreenParams", screenParams?.GetValueOrDefault("Type")?.AsName);
+        Assert.False(screenParams!.ContainsKey("MH"));
+        var screenBe = up.ResolvedDict(screenParams.GetValueOrDefault("BE"));
+        Assert.Equal(3L, screenBe?.GetValueOrDefault("W")?.AsInt);
+        var bg = up.ResolvedArray(screenBe?.GetValueOrDefault("B"));
+        Assert.NotNull(bg);
+        Assert.Equal(3, bg!.Count);
+        Assert.Equal(1L, screenBe?.GetValueOrDefault("O")?.AsInt);
+
+        var fs = up.ResolvedDict(clip?.GetValueOrDefault("D"));
+        Assert.Equal("Filespec", fs?.GetValueOrDefault("Type")?.AsName);
+        var fAscii = fs?.GetValueOrDefault("F")?.AsString ?? "";
+        Assert.True(fAscii.All(c => c >= 0x20 && c <= 0x7E));
+        Assert.EndsWith(".mp4", fAscii, StringComparison.Ordinal);
+        Assert.Equal(chineseName, fs?.GetValueOrDefault("UF")?.AsString);
+
+        // 移动后复用现有流也应保持 ASCII /F + Unicode /UF
+        var moved = loaded.Clone();
+        moved.X = 120;
+        var out2 = Apply(new RichMediaPageDraft
+        {
+            ObjectsByPage = new() { [0] = new() { moved } },
+            ModifiedPageIndices = new() { 0 }
+        }, outPath);
+        var up2 = new PdfIncrementalUpdater(File.ReadAllBytes(out2));
+        var loaded2 = Assert.Single(PdfRichMediaService.ListObjects(out2));
+        Assert.Equal(chineseName, loaded2.FileName);
+        var ann2 = up2.Object(loaded2.AnnotationObjectNumber!.Value)?.AsDict;
+        var rend2 = up2.ResolvedDict(up2.ResolvedDict(ann2?.GetValueOrDefault("A"))?.GetValueOrDefault("R"));
+        var fs2 = up2.ResolvedDict(up2.ResolvedDict(rend2?.GetValueOrDefault("C"))?.GetValueOrDefault("D"));
+        var fAscii2 = fs2?.GetValueOrDefault("F")?.AsString ?? "";
+        Assert.True(fAscii2.All(c => c >= 0x20 && c <= 0x7E));
+        Assert.Equal(chineseName, fs2?.GetValueOrDefault("UF")?.AsString);
+
+        var extracted = PdfRichMediaService.MaterializePlayableFile(loaded2, out2);
+        Assert.Equal(mp4Bytes, File.ReadAllBytes(extracted));
+    }
 }

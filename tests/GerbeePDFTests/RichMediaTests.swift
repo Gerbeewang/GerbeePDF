@@ -347,7 +347,8 @@ final class RichMediaTests: XCTestCase {
         let raw = try Data(contentsOf: out)
         let latin = String(data: raw, encoding: .isoLatin1)!
         XCTAssertTrue(latin.contains("/Subtype /Screen"), "缺少 Screen 批注")
-        XCTAssertTrue(latin.contains("/Subtype /RichMedia") || latin.contains("/RichMediaContent"), "缺少 RichMedia 结构")
+        XCTAssertFalse(latin.contains("/RichMediaContent"), "Screen 批注不应混写仅属于 RichMedia 批注的 /RichMediaContent")
+        XCTAssertFalse(latin.contains("/RichMediaSettings"), "Screen 批注不应混写仅属于 RichMedia 批注的 /RichMediaSettings")
         XCTAssertTrue(latin.contains("/Subtype /3D"), "缺少 3D 批注")
         XCTAssertTrue(latin.contains("/U3D"), "缺少 U3D 流标识")
         XCTAssertTrue(latin.contains("/Ff 65536"), "缺少 pushbutton Ff 65536")
@@ -963,6 +964,117 @@ final class RichMediaTests: XCTestCase {
         let phText = String(data: builtPlaceholder.form.streamData, encoding: .utf8) ?? ""
         XCTAssertTrue(phText.contains("0 \(expectedBarY)"), "占位视频外观标题栏也应在顶部 Y=\(expectedBarY)")
         XCTAssertFalse(phText.contains("0.15 0.39 0.92 rg"), "占位视频 /AP 外观流也不应烘焙静态蓝色播放按钮")
+    }
+
+    // MARK: - 10. ISO 32000-1 Screen/Rendition 严格合规（Adobe / WPS 兼容）
+
+    func testScreenAnnotationStrictISO32000RenditionAndUnicodeFilespec() throws {
+        let base = try makeBasePDF(pageCount: 1)
+        let mp4 = try makeSampleMP4()
+        let posterJPEG = try XCTUnwrap(PDFRichMediaService.videoPosterAndSuggestedSize(url: mp4).jpeg)
+        let chineseName = "演示视频_第一集.mp4"
+        let video = RichMediaObject(
+            id: "vid-iso", kind: .video, pageIndex: 0,
+            rect: CGRect(x: 60, y: 380, width: 280, height: 180),
+            title: "中文标题视频", fileName: chineseName,
+            mimeType: "video/mp4", autoActivate: true,
+            sourceFileURL: mp4, posterJPEGData: posterJPEG
+        )
+        let out = try apply(RichMediaPageDraft(objectsByPage: [0: [video]], modifiedPageIndices: [0]), to: base)
+        assertQPDFClean(out)
+
+        let raw = try Data(contentsOf: out)
+        let up = try PDFIncrementalUpdater(data: raw)
+        let loaded = try XCTUnwrap(PDFRichMediaService.listObjects(in: out).first)
+        XCTAssertEqual(loaded.fileName, chineseName, "Unicode 文件名应经 /UF 完整回读")
+        let annotNum = try XCTUnwrap(loaded.annotationObjectNumber)
+        let annot = try XCTUnwrap(up.resolvedObject(annotNum)?.asDictionary)
+
+        // 1) 纯 /Screen 批注：不得混写 /RichMediaContent / /RichMediaSettings
+        XCTAssertEqual(annot["Subtype"]?.asName, "Screen")
+        XCTAssertNil(annot["RichMediaContent"])
+        XCTAssertNil(annot["RichMediaSettings"])
+        XCTAssertEqual(annot["Contents"]?.asString, "中文标题视频")
+
+        // 2) /A Rendition 动作完整指向 /Rendition 与自身 /AN；/AA /PI OP=1 不携带冗余 /R
+        let action = try XCTUnwrap(annot["A"].flatMap { if case .ref(let r) = $0 { return up.resolvedObject(r.number)?.asDictionary }; return $0.asDictionary })
+        XCTAssertEqual(action["Type"]?.asName, "Action")
+        XCTAssertEqual(action["S"]?.asName, "Rendition")
+        XCTAssertEqual(action["OP"]?.asInt, 0)
+        if case .ref(let anRef) = action["AN"] {
+            XCTAssertEqual(anRef, PDFIndirectRef(annotNum, 0))
+        } else {
+            XCTFail("/A 缺少指向自身批注的 /AN")
+        }
+        let aa = try XCTUnwrap(annot["AA"]?.asDictionary)
+        let pi = try XCTUnwrap(aa["PI"]?.asDictionary)
+        XCTAssertEqual(pi["OP"]?.asInt, 1)
+        XCTAssertNil(pi["R"], "OP=1 停止动作不应携带冗余 /R")
+
+        // 3) MediaRendition / MediaClipData / MediaPermissions / MediaPlayParams / MediaScreenParams
+        let rendition = try XCTUnwrap(action["R"].flatMap { if case .ref(let r) = $0 { return up.resolvedObject(r.number)?.asDictionary }; return $0.asDictionary })
+        XCTAssertEqual(rendition["Type"]?.asName, "Rendition")
+        XCTAssertEqual(rendition["S"]?.asName, "MR")
+
+        let clip = try XCTUnwrap(rendition["C"].flatMap { if case .ref(let r) = $0 { return up.resolvedObject(r.number)?.asDictionary }; return $0.asDictionary })
+        XCTAssertEqual(clip["Type"]?.asName, "MediaClip")
+        XCTAssertEqual(clip["S"]?.asName, "MCD")
+        XCTAssertEqual(clip["CT"]?.asString, "video/mp4")
+        let perms = try XCTUnwrap(clip["P"]?.asDictionary)
+        XCTAssertEqual(perms["Type"]?.asName, "MediaPermissions")
+        XCTAssertEqual(perms["TF"]?.asString, "TEMPALWAYS")
+        let alt = try XCTUnwrap(clip["Alt"]?.asArray)
+        XCTAssertEqual(alt.count, 2)
+        XCTAssertEqual(alt[1].asString, "中文标题视频")
+
+        let playParams = try XCTUnwrap(rendition["P"].flatMap { if case .ref(let r) = $0 { return up.resolvedObject(r.number)?.asDictionary }; return $0.asDictionary })
+        XCTAssertEqual(playParams["Type"]?.asName, "MediaPlayParams")
+        XCTAssertNil(playParams["MH"], "不应在 /MH 中放可选播放参数导致严格阅读器中断")
+        let playBE = try XCTUnwrap(playParams["BE"]?.asDictionary)
+        XCTAssertEqual(playBE["V"]?.asInt, 100)
+        XCTAssertEqual(playBE["C"]?.asBool, true)
+        XCTAssertEqual(playBE["A"]?.asBool, true)
+
+        let screenParams = try XCTUnwrap(rendition["SP"].flatMap { if case .ref(let r) = $0 { return up.resolvedObject(r.number)?.asDictionary }; return $0.asDictionary })
+        XCTAssertEqual(screenParams["Type"]?.asName, "MediaScreenParams")
+        XCTAssertNil(screenParams["MH"], "不应在 /MH 中放窗口参数导致严格阅读器中断")
+        let screenBE = try XCTUnwrap(screenParams["BE"]?.asDictionary)
+        XCTAssertEqual(screenBE["W"]?.asInt, 3, "视频应在批注矩形内播放 (/W 3)")
+        let bg = try XCTUnwrap(screenBE["B"]?.asArray)
+        XCTAssertEqual(bg.count, 3, "/B 必须是 3 元素 RGB 数组，不能是布尔值")
+        XCTAssertEqual(screenBE["O"]?.asInt, 1, "/O 应为不透明 (1)")
+
+        // 4) Filespec /F 为纯 ASCII 文件名，/UF 保留中文 Unicode 文件名
+        let fs = try XCTUnwrap(clip["D"].flatMap { if case .ref(let r) = $0 { return up.resolvedObject(r.number)?.asDictionary }; return $0.asDictionary })
+        XCTAssertEqual(fs["Type"]?.asName, "Filespec")
+        let fAscii = try XCTUnwrap(fs["F"]?.asString)
+        XCTAssertTrue(fAscii.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value <= 0x7E }, "/F 必须是 ASCII 兼容文件名，实际：\(fAscii)")
+        XCTAssertTrue(fAscii.hasSuffix(".mp4"), "/F 应保留 .mp4 扩展名，实际：\(fAscii)")
+        XCTAssertEqual(fs["UF"]?.asString, chineseName)
+
+        // 5) 暂停/停止按钮不应在 OP=1/2 时携带冗余 /R；播放按钮应保留 /R
+        let pauseBtn = RichMediaObject(id: "btn-pause", kind: .button, pageIndex: 0, rect: CGRect(x: 60, y: 300, width: 100, height: 32),
+                                       title: "暂停", buttonAction: .pauseMedia, targetMediaID: "vid-iso")
+        let stopBtn = RichMediaObject(id: "btn-stop", kind: .button, pageIndex: 0, rect: CGRect(x: 180, y: 300, width: 100, height: 32),
+                                      title: "停止", buttonAction: .stopMedia, targetMediaID: "vid-iso")
+        let playBtn = RichMediaObject(id: "btn-play", kind: .button, pageIndex: 0, rect: CGRect(x: 300, y: 300, width: 100, height: 32),
+                                      title: "播放", buttonAction: .playMedia, targetMediaID: "vid-iso")
+        let out2 = try apply(RichMediaPageDraft(objectsByPage: [0: [loaded, pauseBtn, stopBtn, playBtn]], modifiedPageIndices: [0]), to: out)
+        assertQPDFClean(out2)
+
+        let up2 = try PDFIncrementalUpdater(data: try Data(contentsOf: out2))
+        let list2 = try PDFRichMediaService.listObjects(in: out2)
+        for (btnID, expectedOP, expectsR) in [("btn-pause", 2, false), ("btn-stop", 1, false), ("btn-play", 4, true)] {
+            let bObj = try XCTUnwrap(list2.first(where: { $0.id == btnID }))
+            let bDict = try XCTUnwrap(up2.resolvedObject(try XCTUnwrap(bObj.annotationObjectNumber))?.asDictionary)
+            let bAct = try XCTUnwrap(bDict["A"].flatMap { if case .ref(let r) = $0 { return up2.resolvedObject(r.number)?.asDictionary }; return $0.asDictionary })
+            XCTAssertEqual(bAct["OP"]?.asInt, expectedOP)
+            XCTAssertEqual(bAct["R"] != nil, expectsR)
+        }
+
+        // 6) 字节级精确回读
+        let extracted = try PDFRichMediaService.materializePlayableFile(for: loaded, in: out)
+        XCTAssertEqual(try Data(contentsOf: extracted), try Data(contentsOf: mp4))
     }
 }
 

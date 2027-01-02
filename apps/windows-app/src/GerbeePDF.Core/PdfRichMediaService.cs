@@ -10,7 +10,8 @@ namespace GerbeePDF.Core;
 /// <summary>
 /// PDF 富媒体核心服务（Windows，与 macOS PDFRichMediaService 字典结构完全一致，文件互通）：
 /// - 纯增量更新写回，原页面内容、书签、批注、普通表单字段 100% 保留；
-/// - 视频/声音：/Screen 批注（/A Rendition + /MR + /MCD + FileSpec /EF EmbeddedFile）+ RichMediaContent；
+/// - 视频/声音：纯 ISO 32000-1 /Screen 批注（/A Rendition + /Type /Rendition /S /MR + /Type /MediaClip /S /MCD + /MediaPermissions /TF (TEMPALWAYS) + /MediaPlayParams /BE + /MediaScreenParams /BE + FileSpec /EF EmbeddedFile），
+///   绝不在 /Screen 批注上混写仅属于 /Subtype /RichMedia 的 /RichMediaContent /RichMediaSettings；读取时仍完整兼容第三方 /RichMedia 与旧版文档；
 /// - 3D：/Subtype /3D + /3DD（/Type /3D、/Subtype /U3D 或 /PRC）+ /3DA；
 /// - 按钮：/Widget + /FT /Btn + /Ff 65536 pushbutton + 矢量外观流 + 动作（Rendition/URI/GoTo/Launch）；
 /// - 坐标约定：RichMediaObjectInfo 的 X/Y/Width/Height 为「显示坐标 pt、左下角原点」（已应用 /Rotate 与 MediaBox 归一化）。
@@ -999,12 +1000,52 @@ public static class PdfRichMediaService
                 var (fsRef, _) = EnsureEmbeddedMediaFileSpec(obj, updater);
                 var clipRef = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
                 {
-                    ["S"] = PdfVal.Name("MCD"), ["N"] = PdfVal.Str(title), ["CT"] = PdfVal.Str(mime), ["D"] = PdfVal.Ref(fsRef.Number)
+                    ["Type"] = PdfVal.Name("MediaClip"),
+                    ["S"] = PdfVal.Name("MCD"),
+                    ["N"] = PdfVal.Str(title),
+                    ["CT"] = PdfVal.Str(mime),
+                    ["D"] = PdfVal.Ref(fsRef.Number),
+                    // ISO 32000-1 Table 274/276：未声明 /P 时 /TF 默认为 (TEMPNEVER)，会阻止 Acrobat/WPS 提取临时文件播放
+                    ["P"] = PdfVal.Dict(new Dictionary<string, PdfVal>
+                    {
+                        ["Type"] = PdfVal.Name("MediaPermissions"),
+                        ["TF"] = PdfVal.Str("TEMPALWAYS")
+                    }),
+                    ["Alt"] = PdfVal.Arr(new[] { PdfVal.Str(""), PdfVal.Str(title) })
+                }));
+                // 使用 /BE（Best Effort）而非 /MH（Must Honour），避免严格阅读器因单一参数不支持而中断并弹窗报错
+                var playParamsRef = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
+                {
+                    ["Type"] = PdfVal.Name("MediaPlayParams"),
+                    ["BE"] = PdfVal.Dict(new Dictionary<string, PdfVal>
+                    {
+                        ["V"] = PdfVal.Int(100),
+                        ["C"] = PdfVal.Bool(true),
+                        ["A"] = PdfVal.Bool(true)
+                    })
+                }));
+                // ISO 32000-1 Table 280：/W 3 = 批注矩形内播放，/B = RGB 颜色数组，/O = 不透明度 1
+                var bgColor = obj.Kind == RichMediaKind.Sound
+                    ? new[] { PdfVal.Int(1), PdfVal.Int(1), PdfVal.Int(1) }
+                    : new[] { PdfVal.Int(0), PdfVal.Int(0), PdfVal.Int(0) };
+                var screenParamsRef = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
+                {
+                    ["Type"] = PdfVal.Name("MediaScreenParams"),
+                    ["BE"] = PdfVal.Dict(new Dictionary<string, PdfVal>
+                    {
+                        ["W"] = PdfVal.Int(3),
+                        ["B"] = PdfVal.Arr(bgColor),
+                        ["O"] = PdfVal.Int(1)
+                    })
                 }));
                 var renditionRef = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
                 {
-                    ["S"] = PdfVal.Name("MR"), ["N"] = PdfVal.Str(title), ["C"] = PdfVal.Ref(clipRef.Number),
-                    ["P"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["MH"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["V"] = PdfVal.Int(100) }) })
+                    ["Type"] = PdfVal.Name("Rendition"),
+                    ["S"] = PdfVal.Name("MR"),
+                    ["N"] = PdfVal.Str(title),
+                    ["C"] = PdfVal.Ref(clipRef.Number),
+                    ["P"] = PdfVal.Ref(playParamsRef.Number),
+                    ["SP"] = PdfVal.Ref(screenParamsRef.Number)
                 }));
                 var actRef = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
                 {
@@ -1014,6 +1055,7 @@ public static class PdfRichMediaService
 
                 d["Subtype"] = PdfVal.Name("Screen");
                 d["T"] = PdfVal.Str(title);
+                d["Contents"] = PdfVal.Str(title);
                 d["A"] = PdfVal.Ref(actRef.Number);
                 if (obj.AutoActivate)
                 {
@@ -1028,17 +1070,11 @@ public static class PdfRichMediaService
                         ["PI"] = PdfVal.Dict(new Dictionary<string, PdfVal>
                         {
                             ["Type"] = PdfVal.Name("Action"), ["S"] = PdfVal.Name("Rendition"),
-                            ["OP"] = PdfVal.Int(1), ["R"] = PdfVal.Ref(renditionRef.Number),
+                            ["OP"] = PdfVal.Int(1),
                             ["AN"] = PdfVal.Ref(annotRef.Number)
                         })
                     });
                 }
-                d["RichMediaContent"] = PdfVal.Ref(BuildRichMediaContent(fsRef, obj.Kind == RichMediaKind.Sound ? "Sound" : "Video", obj.Kind == RichMediaKind.Sound ? "Sound" : "Video", updater).Number);
-                d["RichMediaSettings"] = PdfVal.Dict(new Dictionary<string, PdfVal>
-                {
-                    ["Activation"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["Condition"] = PdfVal.Name(obj.AutoActivate ? "PV" : "XA") }),
-                    ["Deactivation"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["Condition"] = PdfVal.Name("PI") })
-                });
                 d["GerbeeKind"] = PdfVal.Str(obj.Kind == RichMediaKind.Sound ? "sound" : "video");
                 d["GerbeeFileName"] = PdfVal.Str(fname);
                 d["GerbeeMIME"] = PdfVal.Str(mime);
@@ -1191,26 +1227,16 @@ public static class PdfRichMediaService
         return updater.AddObject(PdfVal.Stream(dict, content, compress: true));
     }
 
-    private static PdfIndirectRef BuildRichMediaContent(PdfIndirectRef filespecRef, string instanceSubtype, string configSubtype, PdfIncrementalUpdater updater)
+    /// <summary>ISO 32000-1 Table 44：Filespec /F 必须是 PDFDocEncoding/ASCII 兼容文件名，Unicode 文件名写入 /UF。</summary>
+    private static string AsciiSafeFilespecName(string name, int streamNumber, string mime, RichMediaKind kind)
     {
-        var instRef = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
-        {
-            ["Type"] = PdfVal.Name("RichMediaInstance"), ["Subtype"] = PdfVal.Name(instanceSubtype), ["Asset"] = PdfVal.Ref(filespecRef.Number)
-        }));
-        var cfgRef = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
-        {
-            ["Type"] = PdfVal.Name("RichMediaConfiguration"), ["Subtype"] = PdfVal.Name(configSubtype),
-            ["Name"] = PdfVal.Str("Default"), ["Instances"] = PdfVal.Arr(new[] { PdfVal.Ref(instRef.Number) })
-        }));
-        return updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
-        {
-            ["Type"] = PdfVal.Name("RichMediaContent"),
-            ["Configurations"] = PdfVal.Arr(new[] { PdfVal.Ref(cfgRef.Number) }),
-            ["Assets"] = PdfVal.Dict(new Dictionary<string, PdfVal>
-            {
-                ["Names"] = PdfVal.Arr(new[] { PdfVal.Str($"gerbee-asset-{filespecRef.Number}"), PdfVal.Ref(filespecRef.Number) })
-            })
-        }));
+        bool isSafeAscii = !string.IsNullOrEmpty(name) &&
+            name.All(c => c >= 0x20 && c <= 0x7E && c is not ('/' or '\\' or ':' or '*' or '?' or '"' or '<' or '>' or '|'));
+        if (isSafeAscii) return name;
+        var rawExt = Path.GetExtension(name).TrimStart('.').ToLowerInvariant();
+        bool isSafeExt = !string.IsNullOrEmpty(rawExt) && rawExt.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z'));
+        var ext = isSafeExt ? "." + rawExt : DefaultExtensionForMime(mime, kind);
+        return $"media_{streamNumber}{ext}";
     }
 
     private static (PdfIndirectRef FilespecRef, int StreamNum) EnsureEmbeddedMediaFileSpec(RichMediaObjectInfo obj, PdfIncrementalUpdater updater)
@@ -1219,11 +1245,15 @@ public static class PdfRichMediaService
         if (string.IsNullOrEmpty(obj.SourceFilePath) && obj.MediaStreamObjectNumber is int prev && updater.Object(prev) is { IsStream: true })
         {
             var fnamePrev = string.IsNullOrEmpty(obj.FileName) ? "media.bin" : obj.FileName;
-            var fsPrev = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
+            var mimePrev = string.IsNullOrEmpty(obj.MimeType) ? MimeTypeFor(fnamePrev, obj.Kind) : obj.MimeType;
+            var asciiPrev = AsciiSafeFilespecName(fnamePrev, prev, mimePrev, obj.Kind);
+            var fsPrev = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>(StringComparer.Ordinal)
             {
-                ["Type"] = PdfVal.Name("Filespec"), ["F"] = PdfVal.Str(fnamePrev), ["UF"] = PdfVal.Str(fnamePrev),
+                ["Type"] = PdfVal.Name("Filespec"), ["F"] = PdfVal.Str(asciiPrev), ["UF"] = PdfVal.Str(fnamePrev),
+                ["Desc"] = PdfVal.Str("Embedded media via GerbeePDF"),
                 ["EF"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["F"] = PdfVal.Ref(prev), ["UF"] = PdfVal.Ref(prev) })
             }));
+            RegisterEmbeddedFileInCatalogNames(updater, fnamePrev, fsPrev);
             return (fsPrev, prev);
         }
 
@@ -1236,10 +1266,11 @@ public static class PdfRichMediaService
             var mimeSrc = string.IsNullOrEmpty(obj.MimeType) ? MimeTypeFor(fnameSrc, obj.Kind) : obj.MimeType;
             var compressSrc = !new[] { ".mp4", ".mp3", ".m4a", ".aac", ".mov", ".m4v", ".webm", ".ogg", ".flac", ".avi", ".mkv", ".mpg", ".mpeg", ".ogv", ".jpg", ".jpeg" }.Contains(Path.GetExtension(fnameSrc).ToLowerInvariant());
             var sRefSrc = AddFileStreamObject(updater, mimeSrc, info.Length, obj.SourceFilePath!, compressSrc);
+            var asciiSrc = AsciiSafeFilespecName(fnameSrc, sRefSrc.Number, mimeSrc, obj.Kind);
             var fsRefSrc = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>(StringComparer.Ordinal)
             {
                 ["Type"] = PdfVal.Name("Filespec"),
-                ["F"] = PdfVal.Str(fnameSrc), ["UF"] = PdfVal.Str(fnameSrc),
+                ["F"] = PdfVal.Str(asciiSrc), ["UF"] = PdfVal.Str(fnameSrc),
                 ["Desc"] = PdfVal.Str("Embedded media via GerbeePDF"),
                 ["EF"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["F"] = PdfVal.Ref(sRefSrc.Number), ["UF"] = PdfVal.Ref(sRefSrc.Number) })
             }));
@@ -1268,10 +1299,11 @@ public static class PdfRichMediaService
             ["Params"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["Size"] = PdfVal.Int(rawData.Length) })
         }, rawData, compress: isCompressible));
 
+        var asciiName = AsciiSafeFilespecName(fname, sRef.Number, mime, obj.Kind);
         var fsRef = updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>(StringComparer.Ordinal)
         {
             ["Type"] = PdfVal.Name("Filespec"),
-            ["F"] = PdfVal.Str(fname), ["UF"] = PdfVal.Str(fname),
+            ["F"] = PdfVal.Str(asciiName), ["UF"] = PdfVal.Str(fname),
             ["Desc"] = PdfVal.Str("Embedded media via GerbeePDF"),
             ["EF"] = PdfVal.Dict(new Dictionary<string, PdfVal> { ["F"] = PdfVal.Ref(sRef.Number), ["UF"] = PdfVal.Ref(sRef.Number) })
         }));
@@ -1545,11 +1577,13 @@ public static class PdfRichMediaService
                 if (rVal != null)
                 {
                     var op = obj.ButtonAction == RichMediaButtonAction.StopMedia ? 1 : (obj.ButtonAction == RichMediaButtonAction.PauseMedia ? 2 : 4);
-                    d["A"] = PdfVal.Ref(updater.AddObject(PdfVal.Dict(new Dictionary<string, PdfVal>
+                    var actDict = new Dictionary<string, PdfVal>
                     {
                         ["Type"] = PdfVal.Name("Action"), ["S"] = PdfVal.Name("Rendition"), ["OP"] = PdfVal.Int(op),
-                        ["R"] = rVal, ["AN"] = PdfVal.Ref(targetRef.Value.Number)
-                    })).Number);
+                        ["AN"] = PdfVal.Ref(targetRef.Value.Number)
+                    };
+                    if (op == 4) actDict["R"] = rVal;
+                    d["A"] = PdfVal.Ref(updater.AddObject(PdfVal.Dict(actDict)).Number);
                 }
                 break;
             }
