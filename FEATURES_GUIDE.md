@@ -1,6 +1,6 @@
 # GerbeePDF 功能使用教程
 
-> 适用版本：v1.7.4（`[仅 macOS]`：顶部两行合并、正文与顶栏彻底隔离、保留原生玻璃边缘高光及按平台更新通道；Windows 本次未发布，最新可用版本仍为 v1.7.3；Issue #36 扫描件文字编辑为 macOS + Windows 双端齐平；Issue #35 液体玻璃外观与 Issue #37 自定义工具栏为 macOS 专属；Issue #29 自动 OCR 划词复制为 Windows 专属）。所有功能均本地离线运行，不上传文件、不需要账号（在线 API 为可选功能，首次使用需明确确认上传）。
+> 适用版本：v1.7.5（`[双端]`：修复富媒体视频/音频 `/Screen` + `/Rendition` 的 ISO 32000-1 合规问题以兼容 Adobe Acrobat / WPS PDF；Windows 自 v1.7.3 跟进至 v1.7.5；v1.7.4 顶部两行合并、正文与顶栏隔离、原生玻璃边缘高光及按平台更新通道仍为 macOS 专属；Issue #36 扫描件文字编辑为 macOS + Windows 双端齐平；Issue #35 液体玻璃外观与 Issue #37 自定义工具栏为 macOS 专属；Issue #29 自动 OCR 划词复制为 Windows 专属）。所有功能均本地离线运行，不上传文件、不需要账号（在线 API 为可选功能，首次使用需明确确认上传）。
 > 快捷键对照：macOS 使用 `⌘`（如 `⌘O`/`⌘S`/`⌘Z`/`⌃⌘F`/`⇧⌘E`），Windows 使用 `Ctrl`（如 `Ctrl+O`/`Ctrl+S`/`Ctrl+Z`/`F11` 全屏/`Ctrl+Shift+E`）。
 > 下文从打开 GerbeePDF 开始：打开 App 后点击工具栏「打开」或把 PDF / 图片拖进窗口，即可看到左侧缩略图侧栏与中间阅读区。
 

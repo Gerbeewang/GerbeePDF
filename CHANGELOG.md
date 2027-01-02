@@ -2,6 +2,13 @@
 
 所有重要变更都会记录在此文件。版本号遵循 `vX.Y.Z`。
 
+## v1.7.5 — 2027-01-02
+<!-- release-platforms: both -->
+
+**[双端] 修复富媒体视频／音频在 Adobe Acrobat 与 WPS PDF 中弹窗报错的 ISO 32000-1 兼容性问题。** 移除 `/Subtype /Screen` 批注上非法混写的 `/RichMediaContent` 与 `/RichMediaSettings`（读取端仍完整兼容第三方 `/RichMedia` 与旧版文档）；补齐 `/Type /MediaClip`、`/P << /Type /MediaPermissions /TF (TEMPALWAYS) >>`（防止默认 `TEMPNEVER` 阻止阅读器提取临时文件播放）与 `/Alt`；补齐 `/Type /Rendition`、`/Type /MediaPlayParams` 与 `/Type /MediaScreenParams` 并将播放与窗口参数统一放入 `/BE`（Best Effort），修复 macOS 此前写入 `/B true`（应为 RGB 三元数组）、`/W 1`（改为 `/W 3` 批注矩形内播放）与 `/O 0`（改为 `/O 1` 不透明）以及 Windows 缺失 `/SP` 的问题；`Filespec /F` 保证纯 ASCII 文件名（中文等非 ASCII 文件名保留在 `/UF` 与 `/Names /EmbeddedFiles`），停止／暂停动作（`OP=1/2`）按 Table 245 不再携带冗余 `/R`。注：Chrome、Edge、macOS 预览等内置 PDF 引擎原生不支持播放内嵌视频批注，仅显示静态封面；跨全平台浏览器播放需使用封面／按钮 + `OpenURL` 网页链接。Windows 自 `v1.7.3` 直接跟进至 `v1.7.5`（跳过仅 macOS 的 `v1.7.4`）。
+
+**[Dual-Platform] Fix ISO 32000-1 compatibility bugs causing embedded rich media video/audio to pop up errors in Adobe Acrobat and WPS PDF.** Stop mixing `/RichMediaContent` and `/RichMediaSettings` (which belong only to `/Subtype /RichMedia`) onto `/Subtype /Screen` annotations while preserving full read compatibility for third-party `/RichMedia` and legacy documents. Add `/Type /MediaClip`, `/P << /Type /MediaPermissions /TF (TEMPALWAYS) >>` (preventing the default `TEMPNEVER` restriction from blocking temp-file extraction during playback), and `/Alt`. Add `/Type /Rendition`, `/Type /MediaPlayParams`, and `/Type /MediaScreenParams` with parameters moved under `/BE` (Best Effort), fixing macOS writing `/B true` (must be a 3-number RGB array), `/W 1` (changed to `/W 3` for annotation rect), and `/O 0` (changed to `/O 1` opaque), as well as Windows missing `/SP`. Keep `Filespec /F` strictly ASCII-safe (preserving Unicode filenames in `/UF` and `/Names /EmbeddedFiles`), and omit redundant `/R` on stop/pause rendition actions (`OP=1/2`) per Table 245. Note: Chrome, Edge, and macOS Preview built-in PDF viewers do not natively play embedded video annotations and only render the static cover appearance; use a cover/button with an `OpenURL` link for universal browser playback. Windows advances directly from `v1.7.3` to `v1.7.5` (skipping macOS-only `v1.7.4`).
+
 ## v1.7.4 — 2027-01-02
 <!-- release-platforms: macos -->
 
