@@ -274,7 +274,10 @@ public sealed class UpdateFallbackTests : IDisposable
             LatestVersion: "1.6.0",
             ReleaseNotes: "## v1.6.0 — 2026-12-31\n\n### 中文（`[双端]` · 自动更新提醒）\n- **启动自动弹窗**：检测新版本后自动提醒\n- **顶栏绿色圆标**：悬停展示更新日志\n\n### English\n- Auto update popup",
             ReleasePageUrl: "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v1.6.0",
-            RecommendedAsset: null,
+            RecommendedAsset: new ReleaseAssetInfo(
+                "GerbeePDF-Windows-x64-Setup.exe",
+                "https://github.com/Gerbeewang/GerbeePDF/releases/download/v1.6.0/GerbeePDF-Windows-x64-Setup.exe",
+                1024),
             IsPortableMode: false,
             PublishedAt: new DateTimeOffset(2026, 12, 31, 4, 0, 0, TimeSpan.Zero));
 
@@ -282,6 +285,8 @@ public sealed class UpdateFallbackTests : IDisposable
         Assert.False(UpdateCheckerService.ShouldAutoPrompt(check, loaded, userInitiated: false));
         Assert.True(UpdateCheckerService.ShouldAutoPrompt(check, loaded, userInitiated: true));
         Assert.True(UpdateCheckerService.ShouldAutoPrompt(check, new UpdatePreferences(), userInitiated: false));
+        // 安装版缺少可用 Windows 资产时不误弹窗
+        Assert.False(UpdateCheckerService.ShouldAutoPrompt(check with { RecommendedAsset = null }, new UpdatePreferences(), userInitiated: false));
 
         var dateStr = UpdateCheckerService.FormatReleaseDate(check.PublishedAt);
         Assert.NotNull(dateStr);
