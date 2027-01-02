@@ -64,7 +64,7 @@ public sealed class UpdateFallbackTests : IDisposable
         }));
 
         var res = await UpdateCheckerService.CheckForUpdateAsync(httpClient: client);
-        Assert.Equal([GerbeeAppInfo.ReleasesApiUrl], seen);
+        Assert.Equal([GerbeeAppInfo.ReleasesListApiUrl], seen);
         Assert.Equal(UpdateReleaseSource.GitHub, res.Source);
         Assert.True(res.HasUpdate);
         Assert.Equal("9.9.0", res.LatestVersion);
@@ -97,7 +97,7 @@ public sealed class UpdateFallbackTests : IDisposable
         {
             var url = req.RequestUri!.ToString();
             seen.Add(url);
-            if (url == GerbeeAppInfo.ReleasesApiUrl)
+            if (url == GerbeeAppInfo.ReleasesListApiUrl)
             {
                 await Task.Delay(TimeSpan.FromSeconds(5), ct);
             }
@@ -112,7 +112,7 @@ public sealed class UpdateFallbackTests : IDisposable
             primaryTimeout: TimeSpan.FromMilliseconds(150),
             mirrorTimeout: TimeSpan.FromSeconds(5));
 
-        Assert.Equal([GerbeeAppInfo.ReleasesApiUrl, GerbeeAppInfo.MirrorReleasesApiUrl], seen);
+        Assert.Equal([GerbeeAppInfo.ReleasesListApiUrl, GerbeeAppInfo.MirrorWindowsReleasesApiUrl], seen);
         Assert.Equal(UpdateReleaseSource.Mirror, res.Source);
         Assert.Equal("9.9.0", res.LatestVersion);
         var candidates = UpdateCheckerService.BuildDownloadCandidates(res.RecommendedAsset!, res.Source);
@@ -293,5 +293,173 @@ public sealed class UpdateFallbackTests : IDisposable
         Assert.Contains("启动自动弹窗", items[0]);
         Assert.DoesNotContain("**", items[0]);
         Assert.DoesNotContain("Auto update popup", string.Join("\n", items));
+    }
+
+    [Fact]
+    public async Task CheckForUpdate_SkipsMacOnlyDraftAndPrereleaseAndSelectsWindowsRelease()
+    {
+        var listPayload = """
+            [
+              {
+                "tag_name": "v2.2.0",
+                "body": "draft win",
+                "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v2.2.0",
+                "draft": true,
+                "prerelease": false,
+                "assets": [
+                  {
+                    "name": "GerbeePDF-Windows-x64-Setup.exe",
+                    "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.2.0/GerbeePDF-Windows-x64-Setup.exe",
+                    "size": 100
+                  }
+                ]
+              },
+              {
+                "tag_name": "v2.1.0-beta.1",
+                "body": "pre win",
+                "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v2.1.0-beta.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                  {
+                    "name": "GerbeePDF-Windows-x64-Setup.exe",
+                    "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.1.0-beta.1/GerbeePDF-Windows-x64-Setup.exe",
+                    "size": 100
+                  }
+                ]
+              },
+              {
+                "tag_name": "v2.0.5",
+                "body": "macOS only release",
+                "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v2.0.5",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                  {
+                    "name": "GerbeePDF-macOS-Universal.dmg",
+                    "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.0.5/GerbeePDF-macOS-Universal.dmg",
+                    "size": 500
+                  },
+                  {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.0.5/SHA256SUMS.txt",
+                    "size": 90
+                  }
+                ]
+              },
+              {
+                "tag_name": "v2.0.1",
+                "body": "windows jump patch",
+                "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v2.0.1",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                  {
+                    "name": "GerbeePDF-Windows-x64-Setup.exe",
+                    "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.0.1/GerbeePDF-Windows-x64-Setup.exe",
+                    "size": 1024
+                  },
+                  {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.0.1/SHA256SUMS.txt",
+                    "size": 95
+                  }
+                ]
+              }
+            ]
+            """;
+
+        using var client = new HttpClient(new StubHttpHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(listPayload, Encoding.UTF8, "application/json")
+            })));
+
+        var res = await UpdateCheckerService.CheckForUpdateAsync(
+            httpClient: client,
+            isPortableOverride: false,
+            currentVersionOverride: "1.5.6");
+
+        Assert.True(res.HasUpdate);
+        Assert.Equal("2.0.1", res.LatestVersion);
+        Assert.Equal("v2.0.1", res.TagName);
+        Assert.Equal("windows jump patch", res.ReleaseNotes);
+        Assert.Equal("https://github.com/Gerbeewang/GerbeePDF/releases/tag/v2.0.1", res.ReleasePageUrl);
+        Assert.Equal("GerbeePDF-Windows-x64-Setup.exe", res.RecommendedAsset?.Name);
+        Assert.Contains(res.AllAssets!, a => a.Name == "SHA256SUMS.txt" && a.DownloadUrl.Contains("/v2.0.1/"));
+        Assert.True(UpdateCheckerService.ShouldAutoPrompt(res, new UpdatePreferences(), userInitiated: false));
+    }
+
+    [Fact]
+    public async Task CheckForUpdate_MacOnlyDoesNotAlertWindowsAndMirrorFallsBackToLegacyLatest()
+    {
+        var macOnlyList = """
+            [
+              {
+                "tag_name": "v2.0.0",
+                "body": "macOS only",
+                "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v2.0.0",
+                "assets": [
+                  {
+                    "name": "GerbeePDF-macOS-Universal.dmg",
+                    "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.0.0/GerbeePDF-macOS-Universal.dmg",
+                    "size": 500
+                  }
+                ]
+              }
+            ]
+            """;
+
+        using var macOnlyClient = new HttpClient(new StubHttpHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(macOnlyList, Encoding.UTF8, "application/json")
+            })));
+
+        var macRes = await UpdateCheckerService.CheckForUpdateAsync(
+            httpClient: macOnlyClient,
+            isPortableOverride: false,
+            currentVersionOverride: "1.5.6");
+        Assert.False(macRes.HasUpdate);
+        Assert.Null(macRes.RecommendedAsset);
+        Assert.False(UpdateCheckerService.ShouldAutoPrompt(macRes, new UpdatePreferences(), userInitiated: false));
+
+        var legacyMirrorPayload = """
+            {
+              "tag_name": "v1.8.0",
+              "body": "legacy mirror win",
+              "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v1.8.0",
+              "assets": [
+                {
+                  "name": "GerbeePDF-Windows-x64-Setup.exe",
+                  "browser_download_url": "http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeePDF/releases/v1.8.0/GerbeePDF-Windows-x64-Setup.exe",
+                  "size": 1024
+                }
+              ]
+            }
+            """;
+        var seen = new List<string>();
+        using var fallbackClient = new HttpClient(new StubHttpHandler((req, _) =>
+        {
+            var url = req.RequestUri!.ToString();
+            seen.Add(url);
+            if (url == GerbeeAppInfo.ReleasesListApiUrl)
+                throw new HttpRequestException("github down");
+            if (url == GerbeeAppInfo.MirrorWindowsReleasesApiUrl)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(legacyMirrorPayload, Encoding.UTF8, "application/json")
+            });
+        }));
+
+        var fallbackRes = await UpdateCheckerService.CheckForUpdateAsync(
+            httpClient: fallbackClient,
+            isPortableOverride: false,
+            currentVersionOverride: "1.5.6");
+        Assert.Equal([GerbeeAppInfo.ReleasesListApiUrl, GerbeeAppInfo.MirrorWindowsReleasesApiUrl, GerbeeAppInfo.MirrorReleasesApiUrl], seen);
+        Assert.Equal(UpdateReleaseSource.Mirror, fallbackRes.Source);
+        Assert.True(fallbackRes.HasUpdate);
+        Assert.Equal("1.8.0", fallbackRes.LatestVersion);
     }
 }

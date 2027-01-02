@@ -180,7 +180,14 @@ final class UpdateChecker: ObservableObject {
         let body: String?
         let html_url: String
         let published_at: String?
+        let draft: Bool?
+        let prerelease: Bool?
         let assets: [AssetDTO]?
+    }
+
+    enum FetchReleaseOutcome: Equatable, Sendable {
+        case found(UpdateInfo)
+        case noCompatibleRelease
     }
 
     /// 跳过此版本（仅对后台自动检查生效；用户手动点「检查更新」仍会弹出）。
@@ -319,16 +326,120 @@ final class UpdateChecker: ObservableObject {
         return try await session.data(for: request)
     }
 
-    /// 拉取最新 Release 元数据：优先 GitHub（10 秒超时），超时或异常自动切到国内镜像站。
-    nonisolated static func fetchLatestRelease(
-        primaryURL: URL = GerbeePDFInfo.releasesAPIURL,
-        mirrorURL: URL = GerbeePDFInfo.mirrorReleasesAPIURL,
+    /// 从单个 Release DTO 构造并校验 `UpdateInfo`；自动跳过 Draft 与 Prerelease。
+    nonisolated private static func buildUpdateInfo(
+        from dto: ReleaseDTO,
+        source: ReleaseSource,
+        mirrorBaseURL: URL
+    ) throws -> UpdateInfo? {
+        if dto.draft == true || dto.prerelease == true {
+            return nil
+        }
+        let latest = normalize(dto.tag_name)
+        guard isValidVersionString(latest) else {
+            throw NSError(
+                domain: "GerbeePDFUpdate",
+                code: 1003,
+                userInfo: [NSLocalizedDescriptionKey: "\(source.displayName) 返回了不合法的版本号：\(dto.tag_name)"]
+            )
+        }
+        let assets: [UpdateInfo.Asset] = (dto.assets ?? []).compactMap { a in
+            guard let primaryAssetURL = URL(string: a.browser_download_url),
+                  isAllowedDownloadURL(primaryAssetURL, for: source, mirrorBaseURL: mirrorBaseURL) else {
+                return nil
+            }
+            let fallback: URL?
+            if source == .github {
+                let candidate = mirrorAssetURL(tag: dto.tag_name, assetName: a.name, mirrorBase: mirrorBaseURL)
+                fallback = (candidate == primaryAssetURL) ? nil : candidate
+            } else {
+                fallback = nil
+            }
+            return UpdateInfo.Asset(name: a.name, downloadURL: primaryAssetURL, size: a.size, fallbackURL: fallback)
+        }
+        let fallbackHTMLURL = source == .mirror ? GerbeePDFInfo.mirrorPageURL : GerbeePDFInfo.releasesURL
+        let validatedHTMLURL: URL
+        if let parsedHTML = URL(string: dto.html_url),
+           isAllowedReleaseHTMLURL(parsedHTML, mirrorBaseURL: mirrorBaseURL) {
+            validatedHTMLURL = parsedHTML
+        } else {
+            validatedHTMLURL = fallbackHTMLURL
+        }
+        return UpdateInfo(
+            version: latest,
+            tagName: dto.tag_name,
+            name: dto.name ?? "v\(latest)",
+            notes: dto.body ?? "",
+            htmlURL: validatedHTMLURL,
+            publishedAt: ISO8601DateFormatter().date(from: dto.published_at ?? ""),
+            assets: assets,
+            source: source
+        )
+    }
+
+    /// 在候选稳定版列表中选出「含本平台可用 macOS DMG」且版本号最高的那一个 Release。
+    nonisolated static func selectLatestCompatibleRelease(from releases: [UpdateInfo]) -> UpdateInfo? {
+        let eligible = releases.filter { preferredAsset(from: $0) != nil }
+        return eligible.max { lhs, rhs in
+            let cmp = compareVersions(lhs.version, rhs.version)
+            if cmp != 0 { return cmp < 0 }
+            let ld = lhs.publishedAt ?? .distantPast
+            let rd = rhs.publishedAt ?? .distantPast
+            return ld < rd
+        }
+    }
+
+    /// 解析 GitHub / 镜像返回的 Release JSON（兼容 `[ReleaseDTO]` 列表与单个 `ReleaseDTO` 对象），
+    /// 跳过 Draft / Prerelease 与缺少 macOS `.dmg` 的版本；单对象遇非法版本号时报错。
+    nonisolated private static func decodePlatformReleaseOutcome(
+        data: Data,
+        source: ReleaseSource,
+        mirrorBaseURL: URL
+    ) throws -> FetchReleaseOutcome {
+        let decoder = JSONDecoder()
+        if let list = try? decoder.decode([ReleaseDTO].self, from: data) {
+            var parsed: [UpdateInfo] = []
+            var invalidError: Error?
+            for dto in list {
+                do {
+                    if let info = try buildUpdateInfo(from: dto, source: source, mirrorBaseURL: mirrorBaseURL) {
+                        parsed.append(info)
+                    }
+                } catch {
+                    invalidError = invalidError ?? error
+                }
+            }
+            if let best = selectLatestCompatibleRelease(from: parsed) {
+                return .found(best)
+            }
+            if parsed.isEmpty, let invalidError {
+                throw invalidError
+            }
+            return .noCompatibleRelease
+        }
+
+        let single = try decoder.decode(ReleaseDTO.self, from: data)
+        guard let info = try buildUpdateInfo(from: single, source: source, mirrorBaseURL: mirrorBaseURL) else {
+            return .noCompatibleRelease
+        }
+        guard preferredAsset(from: info) != nil else {
+            return .noCompatibleRelease
+        }
+        return .found(info)
+    }
+
+    /// 拉取含 macOS 安装包的最新稳定 Release：
+    /// 优先 GitHub 列表接口（10 秒超时），失败切国内镜像 `latest-macos.json`（缺失再回退旧版 `latest.json` 并同样过滤平台资产）。
+    nonisolated static func fetchLatestReleaseOutcome(
+        primaryURL: URL = GerbeePDFInfo.releasesListAPIURL,
+        mirrorURL: URL = GerbeePDFInfo.mirrorMacOSReleasesAPIURL,
+        legacyMirrorURL: URL? = GerbeePDFInfo.mirrorReleasesAPIURL,
         mirrorBaseURL: URL = GerbeePDFInfo.mirrorBaseURL,
         primaryTimeout: TimeInterval = primaryTimeoutSeconds,
         mirrorTimeout: TimeInterval = mirrorTimeoutSeconds,
         dataLoader: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil
-    ) async throws -> UpdateInfo {
-        func requestRelease(from url: URL, source: ReleaseSource, timeout: TimeInterval) async throws -> UpdateInfo {
+    ) async throws -> FetchReleaseOutcome {
+        func requestOutcome(from url: URL, source: ReleaseSource, timeout: TimeInterval) async throws -> FetchReleaseOutcome {
             var request = URLRequest(url: url)
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             request.setValue("GerbeePDF/\(GerbeePDFInfo.version)", forHTTPHeaderField: "User-Agent")
@@ -349,73 +460,79 @@ final class UpdateChecker: ObservableObject {
                     userInfo: [NSLocalizedDescriptionKey: "\(source.displayName) 返回状态码 HTTP \(code)"]
                 )
             }
-            let dto = try JSONDecoder().decode(ReleaseDTO.self, from: data)
-            let latest = normalize(dto.tag_name)
-            guard isValidVersionString(latest) else {
-                throw NSError(
-                    domain: "GerbeePDFUpdate",
-                    code: 1003,
-                    userInfo: [NSLocalizedDescriptionKey: "\(source.displayName) 返回了不合法的版本号：\(dto.tag_name)"]
-                )
-            }
-            let assets: [UpdateInfo.Asset] = (dto.assets ?? []).compactMap { a in
-                guard let primaryAssetURL = URL(string: a.browser_download_url),
-                      isAllowedDownloadURL(primaryAssetURL, for: source, mirrorBaseURL: mirrorBaseURL) else {
-                    return nil
-                }
-                let fallback: URL?
-                if source == .github {
-                    let candidate = mirrorAssetURL(tag: dto.tag_name, assetName: a.name, mirrorBase: mirrorBaseURL)
-                    fallback = (candidate == primaryAssetURL) ? nil : candidate
-                } else {
-                    fallback = nil
-                }
-                return UpdateInfo.Asset(name: a.name, downloadURL: primaryAssetURL, size: a.size, fallbackURL: fallback)
-            }
-            let fallbackHTMLURL = source == .mirror ? GerbeePDFInfo.mirrorPageURL : GerbeePDFInfo.releasesURL
-            let validatedHTMLURL: URL
-            if let parsedHTML = URL(string: dto.html_url),
-               isAllowedReleaseHTMLURL(parsedHTML, mirrorBaseURL: mirrorBaseURL) {
-                validatedHTMLURL = parsedHTML
-            } else {
-                validatedHTMLURL = fallbackHTMLURL
-            }
-            return UpdateInfo(
-                version: latest,
-                tagName: dto.tag_name,
-                name: dto.name ?? "v\(latest)",
-                notes: dto.body ?? "",
-                htmlURL: validatedHTMLURL,
-                publishedAt: ISO8601DateFormatter().date(from: dto.published_at ?? ""),
-                assets: assets,
-                source: source
-            )
+            return try decodePlatformReleaseOutcome(data: data, source: source, mirrorBaseURL: mirrorBaseURL)
         }
 
         let primaryError: Error
         do {
-            return try await requestRelease(from: primaryURL, source: .github, timeout: primaryTimeout)
+            return try await requestOutcome(from: primaryURL, source: .github, timeout: primaryTimeout)
         } catch {
             primaryError = error
         }
 
-        do {
-            return try await requestRelease(from: mirrorURL, source: .mirror, timeout: mirrorTimeout)
-        } catch let mirrorError {
+        var mirrorErrors: [String] = []
+        var mirrorURLs: [URL] = [mirrorURL]
+        if let legacyMirrorURL, legacyMirrorURL != mirrorURL {
+            mirrorURLs.append(legacyMirrorURL)
+        }
+        for url in mirrorURLs {
+            do {
+                return try await requestOutcome(from: url, source: .mirror, timeout: mirrorTimeout)
+            } catch {
+                mirrorErrors.append(error.localizedDescription)
+            }
+        }
+
+        throw NSError(
+            domain: "GerbeePDFUpdate",
+            code: -1,
+            userInfo: [
+                NSLocalizedDescriptionKey: "GitHub 连接失败（\(primaryError.localizedDescription)），备用国内镜像站也无法访问（\(mirrorErrors.joined(separator: "；"))）"
+            ]
+        )
+    }
+
+    /// 兼容旧调用点：返回命中的 macOS 稳定版；若全部候选均不含 macOS `.dmg` 则抛出错误。
+    nonisolated static func fetchLatestRelease(
+        primaryURL: URL = GerbeePDFInfo.releasesListAPIURL,
+        mirrorURL: URL = GerbeePDFInfo.mirrorMacOSReleasesAPIURL,
+        legacyMirrorURL: URL? = GerbeePDFInfo.mirrorReleasesAPIURL,
+        mirrorBaseURL: URL = GerbeePDFInfo.mirrorBaseURL,
+        primaryTimeout: TimeInterval = primaryTimeoutSeconds,
+        mirrorTimeout: TimeInterval = mirrorTimeoutSeconds,
+        dataLoader: (@Sendable (URLRequest) async throws -> (Data, URLResponse))? = nil
+    ) async throws -> UpdateInfo {
+        let outcome = try await fetchLatestReleaseOutcome(
+            primaryURL: primaryURL,
+            mirrorURL: mirrorURL,
+            legacyMirrorURL: legacyMirrorURL,
+            mirrorBaseURL: mirrorBaseURL,
+            primaryTimeout: primaryTimeout,
+            mirrorTimeout: mirrorTimeout,
+            dataLoader: dataLoader
+        )
+        switch outcome {
+        case .found(let info):
+            return info
+        case .noCompatibleRelease:
             throw NSError(
                 domain: "GerbeePDFUpdate",
-                code: -1,
-                userInfo: [
-                    NSLocalizedDescriptionKey: "GitHub 连接失败（\(primaryError.localizedDescription)），备用国内镜像站也无法访问（\(mirrorError.localizedDescription)）"
-                ]
+                code: 1005,
+                userInfo: [NSLocalizedDescriptionKey: "暂未找到包含 macOS 安装包的稳定版本"]
             )
         }
     }
 
     private func fetchLatest(userInitiated: Bool) async {
         do {
-            let info = try await Self.fetchLatestRelease()
-            applyFetchedRelease(info, currentVersion: GerbeePDFInfo.version, userInitiated: userInitiated)
+            let outcome = try await Self.fetchLatestReleaseOutcome()
+            switch outcome {
+            case .found(let info):
+                applyFetchedRelease(info, currentVersion: GerbeePDFInfo.version, userInitiated: userInitiated)
+            case .noCompatibleRelease:
+                state = .upToDate(current: GerbeePDFInfo.version, latest: GerbeePDFInfo.version)
+                if userInitiated { presentUpdateSheet() }
+            }
         } catch {
             if userInitiated {
                 state = .failed(message: error.localizedDescription, manualURL: GerbeePDFInfo.mirrorPageURL)
@@ -436,6 +553,12 @@ final class UpdateChecker: ObservableObject {
         allowAutoStartDownload: Bool = true
     ) {
         let current = Self.normalize(currentVersion)
+        // 更新提示前再次核对存在本平台可用 DMG，防止无包版本误报提醒。
+        guard Self.preferredAsset(from: info) != nil else {
+            state = .upToDate(current: currentVersion, latest: currentVersion)
+            if userInitiated { presentUpdateSheet() }
+            return
+        }
         if Self.compareVersions(info.version, current) > 0 {
             let skipped = skippedVersionOverride ?? UserDefaults.standard.string(forKey: Self.skippedVersionKey)
             if !userInitiated && skipped == info.version {
@@ -444,7 +567,7 @@ final class UpdateChecker: ObservableObject {
                 return
             }
             state = .available(info)
-            if !userInitiated && autoDownloadAndInstall && allowAutoStartDownload && Self.preferredAsset(from: info) != nil {
+            if !userInitiated && autoDownloadAndInstall && allowAutoStartDownload {
                 presentUpdateSheet()
                 download(info)
             } else {
@@ -657,7 +780,7 @@ final class UpdateChecker: ObservableObject {
     }
 
     /// 当前平台可用的 DMG 资产（优先 Universal；绝不回退到 Windows .exe 或 SHA256SUMS.txt）。
-    static func preferredAsset(from info: UpdateInfo) -> UpdateInfo.Asset? {
+    nonisolated static func preferredAsset(from info: UpdateInfo) -> UpdateInfo.Asset? {
         if let universal = info.assets.first(where: { $0.name.lowercased().contains("universal") && $0.name.lowercased().hasSuffix(".dmg") }) {
             return universal
         }

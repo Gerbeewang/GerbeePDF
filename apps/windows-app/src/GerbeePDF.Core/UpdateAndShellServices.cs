@@ -197,19 +197,25 @@ public static class UpdateCheckerService
         string? mirrorApiUrl = null,
         string? mirrorBaseUrl = null,
         TimeSpan? primaryTimeout = null,
-        TimeSpan? mirrorTimeout = null)
+        TimeSpan? mirrorTimeout = null,
+        string? legacyMirrorApiUrl = null,
+        bool? isPortableOverride = null,
+        string? currentVersionOverride = null)
     {
         var client = httpClient ?? Http;
-        var primary = string.IsNullOrWhiteSpace(primaryApiUrl) ? GerbeeAppInfo.ReleasesApiUrl : primaryApiUrl;
-        var mirror = string.IsNullOrWhiteSpace(mirrorApiUrl) ? GerbeeAppInfo.MirrorReleasesApiUrl : mirrorApiUrl;
+        var primary = string.IsNullOrWhiteSpace(primaryApiUrl) ? GerbeeAppInfo.ReleasesListApiUrl : primaryApiUrl;
+        var mirror = string.IsNullOrWhiteSpace(mirrorApiUrl) ? GerbeeAppInfo.MirrorWindowsReleasesApiUrl : mirrorApiUrl;
+        var legacyMirror = legacyMirrorApiUrl ?? (string.IsNullOrWhiteSpace(mirrorApiUrl) ? GerbeeAppInfo.MirrorReleasesApiUrl : null);
         var mBase = string.IsNullOrWhiteSpace(mirrorBaseUrl) ? GerbeeAppInfo.MirrorBaseUrl : mirrorBaseUrl;
         var ghTimeout = primaryTimeout ?? PrimaryTimeout;
         var mTimeout = mirrorTimeout ?? MirrorTimeout;
+        var isPortable = isPortableOverride ?? GerbeeAppInfo.IsPortableMode();
+        var current = string.IsNullOrWhiteSpace(currentVersionOverride) ? GerbeeAppInfo.Version : currentVersionOverride;
 
         Exception? primaryError = null;
         try
         {
-            return await FetchReleaseFromUrlAsync(client, primary, UpdateReleaseSource.GitHub, mBase, ghTimeout, ct);
+            return await FetchReleaseFromUrlAsync(client, primary, UpdateReleaseSource.GitHub, mBase, ghTimeout, isPortable, current, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -220,41 +226,50 @@ public static class UpdateCheckerService
             primaryError = ex;
         }
 
-        try
+        var mirrorUrls = new List<string> { mirror };
+        if (!string.IsNullOrWhiteSpace(legacyMirror) &&
+            !string.Equals(legacyMirror, mirror, StringComparison.OrdinalIgnoreCase))
         {
-            return await FetchReleaseFromUrlAsync(client, mirror, UpdateReleaseSource.Mirror, mBase, mTimeout, ct);
+            mirrorUrls.Add(legacyMirror);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+
+        var mirrorErrors = new List<string>();
+        foreach (var candidateUrl in mirrorUrls)
         {
-            throw;
+            try
+            {
+                return await FetchReleaseFromUrlAsync(client, candidateUrl, UpdateReleaseSource.Mirror, mBase, mTimeout, isPortable, current, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception mirrorError)
+            {
+                mirrorErrors.Add(mirrorError.Message);
+            }
         }
-        catch (Exception mirrorError)
-        {
-            throw new InvalidOperationException(
-                $"GitHub 连接失败（{primaryError?.Message}），备用国内镜像站也无法访问（{mirrorError.Message}）",
-                mirrorError);
-        }
+
+        throw new InvalidOperationException(
+            $"GitHub 连接失败（{primaryError?.Message}），备用国内镜像站也无法访问（{string.Join("；", mirrorErrors)}）");
     }
 
-    private static async Task<UpdateCheckResult> FetchReleaseFromUrlAsync(
-        HttpClient client,
-        string apiUrl,
+    private static UpdateCheckResult? ParseReleaseElement(
+        JsonElement root,
         UpdateReleaseSource source,
         string mirrorBaseUrl,
-        TimeSpan timeout,
-        CancellationToken ct)
+        bool isPortable,
+        string current)
     {
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        cts.CancelAfter(timeout);
-        using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
-        req.Headers.UserAgent.TryParseAdd($"GerbeePDF-Windows/{GerbeeAppInfo.Version}");
-        req.Headers.Accept.TryParseAdd("application/vnd.github+json");
-        using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
-        resp.EnsureSuccessStatusCode();
-        await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token);
-        using var json = await JsonDocument.ParseAsync(stream, cancellationToken: cts.Token);
+        if (root.TryGetProperty("draft", out var draftProp) && draftProp.ValueKind == JsonValueKind.True)
+        {
+            return null;
+        }
+        if (root.TryGetProperty("prerelease", out var preProp) && preProp.ValueKind == JsonValueKind.True)
+        {
+            return null;
+        }
 
-        var root = json.RootElement;
         var tag = root.TryGetProperty("tag_name", out var t) ? t.GetString() ?? "" : "";
         var body = root.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
         DateTimeOffset? publishedAt = null;
@@ -299,19 +314,93 @@ public static class UpdateCheckerService
             }
         }
 
-        var current = GerbeeAppInfo.Version;
         var latest = UpdateAssetSelector.NormalizeVersion(tag);
-        var hasUpdate = !string.IsNullOrEmpty(latest) && UpdateAssetSelector.CompareVersions(latest, current) > 0;
-        var isPortable = GerbeeAppInfo.IsPortableMode();
+        if (string.IsNullOrEmpty(latest) || latest.Contains("..", StringComparison.Ordinal)
+            || latest.Contains('/') || latest.Contains('\\'))
+        {
+            return null;
+        }
+
+        var hasUpdate = UpdateAssetSelector.CompareVersions(latest, current) > 0;
         var preferred = UpdateAssetSelector.SelectPreferredWindowsAsset(assets, isPortable);
 
         return new UpdateCheckResult(hasUpdate, current, latest, body, htmlUrl, preferred, isPortable, assets, source, tag, publishedAt);
     }
 
-    /// <summary>判断是否需要弹出更新提醒（后台自动检查会尊重「跳过此版本」，手动检查始终弹出）。</summary>
+    private static bool IsEligibleWindowsRelease(UpdateCheckResult candidate)
+    {
+        if (candidate.RecommendedAsset is not null)
+        {
+            return true;
+        }
+        // 早期便携版允许命中含 Windows 安装包的稳定 Release，保留打开 Releases 页面改下 Setup.exe 的兼容路径
+        if (candidate.IsPortableMode && candidate.AllAssets is not null)
+        {
+            return UpdateAssetSelector.SelectPreferredWindowsAsset(candidate.AllAssets, isPortable: false) is not null;
+        }
+        return false;
+    }
+
+    private static async Task<UpdateCheckResult> FetchReleaseFromUrlAsync(
+        HttpClient client,
+        string apiUrl,
+        UpdateReleaseSource source,
+        string mirrorBaseUrl,
+        TimeSpan timeout,
+        bool isPortable,
+        string current,
+        CancellationToken ct)
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(timeout);
+        using var req = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+        req.Headers.UserAgent.TryParseAdd($"GerbeePDF-Windows/{GerbeeAppInfo.Version}");
+        req.Headers.Accept.TryParseAdd("application/vnd.github+json");
+        using var resp = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+        resp.EnsureSuccessStatusCode();
+        await using var stream = await resp.Content.ReadAsStreamAsync(cts.Token);
+        using var json = await JsonDocument.ParseAsync(stream, cancellationToken: cts.Token);
+
+        var defaultPage = source == UpdateReleaseSource.Mirror ? GerbeeAppInfo.MirrorPageUrl : GerbeeAppInfo.ReleasesUrl;
+        if (json.RootElement.ValueKind == JsonValueKind.Array)
+        {
+            UpdateCheckResult? best = null;
+            foreach (var elem in json.RootElement.EnumerateArray())
+            {
+                if (elem.ValueKind != JsonValueKind.Object) continue;
+                var candidate = ParseReleaseElement(elem, source, mirrorBaseUrl, isPortable, current);
+                if (candidate is null || !IsEligibleWindowsRelease(candidate)) continue;
+                if (best is null)
+                {
+                    best = candidate;
+                    continue;
+                }
+                var cmp = UpdateAssetSelector.CompareVersions(candidate.LatestVersion, best.LatestVersion);
+                if (cmp > 0 || (cmp == 0 && (candidate.PublishedAt ?? DateTimeOffset.MinValue) > (best.PublishedAt ?? DateTimeOffset.MinValue)))
+                {
+                    best = candidate;
+                }
+            }
+            return best ?? new UpdateCheckResult(false, current, current, "", defaultPage, null, isPortable, [], source, $"v{current}");
+        }
+
+        var single = ParseReleaseElement(json.RootElement, source, mirrorBaseUrl, isPortable, current);
+        if (single is null)
+        {
+            return new UpdateCheckResult(false, current, current, "", defaultPage, null, isPortable, [], source, $"v{current}");
+        }
+        if (!IsEligibleWindowsRelease(single))
+        {
+            return new UpdateCheckResult(false, current, current, "", single.ReleasePageUrl, null, isPortable, single.AllAssets, source, $"v{current}", single.PublishedAt);
+        }
+        return single;
+    }
+
+    /// <summary>判断是否需要弹出更新提醒（后台自动检查会尊重「跳过此版本」，手动检查始终弹出；缺可用资产时安装版不误报）。</summary>
     public static bool ShouldAutoPrompt(UpdateCheckResult result, UpdatePreferences prefs, bool userInitiated)
     {
         if (!result.HasUpdate) return false;
+        if (!result.IsPortableMode && result.RecommendedAsset is null) return false;
         if (userInitiated) return true;
         var latestNorm = UpdateAssetSelector.NormalizeVersion(result.LatestVersion);
         var skippedNorm = UpdateAssetSelector.NormalizeVersion(prefs.SkippedVersion ?? "");

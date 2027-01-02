@@ -492,7 +492,13 @@ final class UpdateCheckerTests: XCTestCase {
             notes: "### 中文（问题修复）\n- 修复远程问题",
             htmlURL: URL(string: "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v9.9.9")!,
             publishedAt: Date(),
-            assets: [],
+            assets: [
+                .init(
+                    name: "GerbeePDF-macOS-Universal.dmg",
+                    downloadURL: URL(string: "https://github.com/Gerbeewang/GerbeePDF/releases/download/v9.9.9/GerbeePDF-macOS-Universal.dmg")!,
+                    size: 12345
+                )
+            ],
             source: .github
         )
 
@@ -518,6 +524,179 @@ final class UpdateCheckerTests: XCTestCase {
         updater.applyFetchedRelease(info, currentVersion: "1.5.2", userInitiated: true, allowAutoStartDownload: false)
         XCTAssertTrue(updater.showUpdateSheet)
         XCTAssertEqual(updater.availableUpdate?.version, "9.9.9")
+
+        // 5) 缺少 macOS .dmg 的版本（如仅 Windows 发布）不得误弹窗
+        let winOnlyInfo = UpdateChecker.UpdateInfo(
+            version: "10.0.0",
+            name: "v10.0.0",
+            notes: "Windows only",
+            htmlURL: URL(string: "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v10.0.0")!,
+            publishedAt: Date(),
+            assets: [
+                .init(
+                    name: "GerbeePDF-Windows-x64-Setup.exe",
+                    downloadURL: URL(string: "https://github.com/Gerbeewang/GerbeePDF/releases/download/v10.0.0/GerbeePDF-Windows-x64-Setup.exe")!,
+                    size: 12345
+                )
+            ],
+            source: .github
+        )
+        updater.showUpdateSheet = false
+        updater.applyFetchedRelease(winOnlyInfo, currentVersion: "1.5.2", userInitiated: false, allowAutoStartDownload: false)
+        XCTAssertFalse(updater.showUpdateSheet)
+        XCTAssertNil(updater.availableUpdate)
+    }
+
+    func testFetchLatestReleaseSelectsOlderMacOSReleaseSkippingDraftPrereleaseAndWindowsOnly() async throws {
+        let listURL = GerbeePDFInfo.releasesListAPIURL
+        let mirrorMacURL = GerbeePDFInfo.mirrorMacOSReleasesAPIURL
+        let payload = """
+        [
+          {
+            "tag_name": "v2.2.0",
+            "name": "v2.2.0",
+            "body": "draft mac",
+            "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v2.2.0",
+            "draft": true,
+            "prerelease": false,
+            "assets": [
+              { "name": "GerbeePDF-macOS-Universal.dmg", "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.2.0/GerbeePDF-macOS-Universal.dmg", "size": 1 }
+            ]
+          },
+          {
+            "tag_name": "v2.1.0-beta.1",
+            "name": "v2.1.0-beta.1",
+            "body": "pre mac",
+            "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v2.1.0-beta.1",
+            "draft": false,
+            "prerelease": true,
+            "assets": [
+              { "name": "GerbeePDF-macOS-Universal.dmg", "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.1.0-beta.1/GerbeePDF-macOS-Universal.dmg", "size": 1 }
+            ]
+          },
+          {
+            "tag_name": "v2.0.1",
+            "name": "v2.0.1",
+            "body": "windows only patch",
+            "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v2.0.1",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+              { "name": "GerbeePDF-Windows-x64-Setup.exe", "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.0.1/GerbeePDF-Windows-x64-Setup.exe", "size": 200 },
+              { "name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.0.1/SHA256SUMS.txt", "size": 90 }
+            ]
+          },
+          {
+            "tag_name": "v2.0.0",
+            "name": "v2.0.0",
+            "body": "macOS release notes",
+            "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v2.0.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+              { "name": "GerbeePDF-macOS-Universal.dmg", "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.0.0/GerbeePDF-macOS-Universal.dmg", "size": 500 },
+              { "name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.0.0/SHA256SUMS.txt", "size": 95 }
+            ]
+          },
+          {
+            "tag_name": "v1.5.6",
+            "name": "v1.5.6",
+            "body": "old dual",
+            "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v1.5.6",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+              { "name": "GerbeePDF-macOS-Universal.dmg", "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v1.5.6/GerbeePDF-macOS-Universal.dmg", "size": 400 }
+            ]
+          }
+        ]
+        """.data(using: .utf8)!
+
+        let outcome = try await UpdateChecker.fetchLatestReleaseOutcome(
+            primaryURL: listURL,
+            mirrorURL: mirrorMacURL,
+            dataLoader: { req in
+                XCTAssertEqual(req.url, listURL)
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (payload, resp)
+            }
+        )
+        guard case .found(let selected) = outcome else {
+            return XCTFail("必须跳过草稿、预发布和仅 Windows 版本，并命中 v2.0.0")
+        }
+        XCTAssertEqual(selected.version, "2.0.0")
+        XCTAssertEqual(selected.tagName, "v2.0.0")
+        XCTAssertEqual(selected.notes, "macOS release notes")
+        XCTAssertEqual(selected.htmlURL.absoluteString, "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v2.0.0")
+        XCTAssertEqual(UpdateChecker.preferredAsset(from: selected)?.downloadURL.absoluteString,
+                       "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.0.0/GerbeePDF-macOS-Universal.dmg")
+        XCTAssertEqual(selected.assets.first(where: { $0.name == "SHA256SUMS.txt" })?.downloadURL.absoluteString,
+                       "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.0.0/SHA256SUMS.txt")
+    }
+
+    func testWindowsOnlyListDoesNotAlertMacOSAndMirrorFallsBackToLegacyLatest() async throws {
+        let listURL = GerbeePDFInfo.releasesListAPIURL
+        let mirrorMacURL = GerbeePDFInfo.mirrorMacOSReleasesAPIURL
+        let legacyMirrorURL = GerbeePDFInfo.mirrorReleasesAPIURL
+
+        let winOnlyList = """
+        [
+          {
+            "tag_name": "v2.0.1",
+            "name": "v2.0.1",
+            "body": "win only",
+            "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v2.0.1",
+            "assets": [
+              { "name": "GerbeePDF-Windows-x64-Setup.exe", "browser_download_url": "https://github.com/Gerbeewang/GerbeePDF/releases/download/v2.0.1/GerbeePDF-Windows-x64-Setup.exe", "size": 200 }
+            ]
+          }
+        ]
+        """.data(using: .utf8)!
+
+        let noMac = try await UpdateChecker.fetchLatestReleaseOutcome(
+            primaryURL: listURL,
+            mirrorURL: mirrorMacURL,
+            legacyMirrorURL: legacyMirrorURL,
+            dataLoader: { req in
+                XCTAssertEqual(req.url, listURL)
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (winOnlyList, resp)
+            }
+        )
+        XCTAssertEqual(noMac, .noCompatibleRelease)
+
+        let legacyPayload = """
+        {
+          "tag_name": "v1.8.0",
+          "name": "v1.8.0",
+          "body": "mirror legacy mac",
+          "html_url": "https://github.com/Gerbeewang/GerbeePDF/releases/tag/v1.8.0",
+          "assets": [
+            { "name": "GerbeePDF-macOS-Universal.dmg", "browser_download_url": "http://www.gerbee.top:18888/mirror/Gerbeewang/GerbeePDF/releases/v1.8.0/GerbeePDF-macOS-Universal.dmg", "size": 500 }
+          ]
+        }
+        """.data(using: .utf8)!
+        let seen = LockedBox<[URL]>([])
+        let fallback = try await UpdateChecker.fetchLatestReleaseOutcome(
+            primaryURL: listURL,
+            mirrorURL: mirrorMacURL,
+            legacyMirrorURL: legacyMirrorURL,
+            dataLoader: { req in
+                let url = req.url!
+                seen.withValue { $0.append(url) }
+                if url == listURL { throw URLError(.timedOut) }
+                if url == mirrorMacURL {
+                    return (Data(), HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!)
+                }
+                return (legacyPayload, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+        XCTAssertEqual(seen.snapshot(), [listURL, mirrorMacURL, legacyMirrorURL])
+        guard case .found(let selected) = fallback else {
+            return XCTFail("latest-macos.json 返回 404 时应回退到旧版 latest.json 并校验 macOS 资产")
+        }
+        XCTAssertEqual(selected.source, .mirror)
+        XCTAssertEqual(selected.version, "1.8.0")
     }
 }
 

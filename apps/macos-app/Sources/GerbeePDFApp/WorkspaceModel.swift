@@ -297,10 +297,12 @@ final class WorkspaceCoordinator: ObservableObject {
         windows.first(where: { $0.nsWindow === window })
     }
 
-    /// 当前 key window 对应的窗口模型；没有时回退主窗口。
+    /// 当前 key window 对应的窗口模型；没有时回退主窗口（命令行测试尚未启动 NSApp 时安全跳过）。
     var keyWindowModel: WorkspaceWindowModel {
-        if let key = NSApp.keyWindow, let model = windowModel(for: key) { return model }
-        if let main = NSApp.mainWindow, let model = windowModel(for: main) { return model }
+        if let app = NSApp {
+            if let key = app.keyWindow, let model = windowModel(for: key) { return model }
+            if let main = app.mainWindow, let model = windowModel(for: main) { return model }
+        }
         return mainWindow
     }
 
@@ -885,11 +887,13 @@ struct WorkspaceShellView: View {
         if let targetID = env.modalWindowID {
             return windowModel.id == targetID
         }
-        if let key = NSApp.keyWindow, let model = coordinator.windowModel(for: key) {
-            return windowModel.id == model.id
-        }
-        if let main = NSApp.mainWindow, let model = coordinator.windowModel(for: main) {
-            return windowModel.id == model.id
+        if let app = NSApp {
+            if let key = app.keyWindow, let model = coordinator.windowModel(for: key) {
+                return windowModel.id == model.id
+            }
+            if let main = app.mainWindow, let model = coordinator.windowModel(for: main) {
+                return windowModel.id == model.id
+            }
         }
         if let mainModel = coordinator.windows.first(where: { $0.isMain }) {
             return windowModel.id == mainModel.id

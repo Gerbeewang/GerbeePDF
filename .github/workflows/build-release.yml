@@ -1,30 +1,135 @@
-name: Build & Release (macOS Universal + Windows x64)
+name: Build & Release (macOS / Windows / Dual)
 
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      target_platform:
+        description: '构建与发布目标平台（macos / windows / both）'
+        required: false
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - macos
+          - windows
 
 permissions:
   contents: write
 
 jobs:
   verify-sync:
-    name: Verify Version Sync & License Gate
+    name: Verify Version Sync, License Gate & Target Platform
     runs-on: ubuntu-latest
+    outputs:
+      target_platform: ${{ steps.target.outputs.target_platform }}
+      build_macos: ${{ steps.target.outputs.build_macos }}
+      build_windows: ${{ steps.target.outputs.build_windows }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Run version sync & license compliance gate
         run: |
           chmod +x scripts/check-version-sync.sh
           bash scripts/check-version-sync.sh
 
+      - name: Resolve target platform (supports tag push & workflow_dispatch)
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PLATFORM: ${{ inputs.target_platform }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          input_platform = (os.environ.get("INPUT_PLATFORM") or "").strip().lower()
+          ref = os.environ.get("GITHUB_REF", "")
+
+          def emit(target: str, source: str):
+              build_mac = "true" if target in ("macos", "both") else "false"
+              build_win = "true" if target in ("windows", "both") else "false"
+              print(f"Resolved target_platform={target} (source={source}, macos={build_mac}, windows={build_win})")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"target_platform={target}\n")
+                  out.write(f"build_macos={build_mac}\n")
+                  out.write(f"build_windows={build_win}\n")
+
+          def normalize(val: str):
+              v = val.strip().lower()
+              mapping = {
+                  "macos": "macos", "mac": "macos", "darwin": "macos", "仅 macos": "macos", "macos only": "macos",
+                  "windows": "windows", "win": "windows", "仅 windows": "windows", "windows only": "windows",
+                  "both": "both", "dual": "both", "all": "both", "双端": "both", "dual-platform": "both",
+              }
+              return mapping.get(v)
+
+          if event_name == "workflow_dispatch":
+              target = normalize(input_platform or "both")
+              if not target:
+                  print(f"ERROR: invalid workflow_dispatch target_platform: {input_platform}", file=sys.stderr)
+                  sys.exit(1)
+              emit(target, "workflow_dispatch")
+              sys.exit(0)
+
+          if not ref.startswith("refs/tags/v"):
+              print(f"ERROR: unexpected ref {ref}", file=sys.stderr)
+              sys.exit(1)
+
+          tag = ref[len("refs/tags/"):]
+          # 1) 优先读取 annotated tag 中的 Platform: macos|windows|both 声明
+          try:
+              tag_msg = subprocess.check_output(
+                  ["git", "tag", "-l", "--format=%(contents)", tag],
+                  text=True,
+              )
+          except Exception:
+              tag_msg = ""
+          m_tag = re.search(r"^\s*Platform:\s*([A-Za-z\-]+)\s*$", tag_msg, re.M | re.I)
+          if m_tag:
+              target = normalize(m_tag.group(1))
+              if target:
+                  emit(target, f"tag-message:{tag}")
+                  sys.exit(0)
+              print(f"ERROR: invalid Platform directive in tag {tag}: {m_tag.group(1)}", file=sys.stderr)
+              sys.exit(1)
+
+          # 2) 读取 CHANGELOG.md 对应版本章节中的 <!-- release-platforms: macos|windows|both --> 声明
+          with open("CHANGELOG.md", encoding="utf-8") as f:
+              changelog = f.read()
+          sec_pat = re.compile(rf"^##\s+{re.escape(tag)}\b.*?(?=^##\s+v|\Z)", re.M | re.S)
+          sec_m = sec_pat.search(changelog)
+          if sec_m:
+              sec = sec_m.group(0)
+              m_html = re.search(r"<!--\s*release-platforms:\s*([A-Za-z\-]+)\s*-->", sec, re.I)
+              if m_html:
+                  target = normalize(m_html.group(1))
+                  if target:
+                      emit(target, f"changelog-directive:{tag}")
+                      sys.exit(0)
+                  print(f"ERROR: invalid release-platforms directive in CHANGELOG for {tag}: {m_html.group(1)}", file=sys.stderr)
+                  sys.exit(1)
+
+          print(
+              f"ERROR: Tag {tag} 缺少显式目标平台声明。\n"
+              f"请在 CHANGELOG.md 的 ## {tag} 章节中添加 <!-- release-platforms: macos|windows|both -->，\n"
+              f"或在 annotated tag 说明中添加 'Platform: macos|windows|both' 后再发布。",
+              file=sys.stderr,
+          )
+          sys.exit(1)
+          PY
+
   build-macos:
     name: Build macOS Universal (.dmg)
     needs: verify-sync
+    if: needs.verify-sync.outputs.build_macos == 'true'
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -79,6 +184,7 @@ jobs:
   build-windows:
     name: Build Windows x64 (.exe)
     needs: verify-sync
+    if: needs.verify-sync.outputs.build_windows == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -112,44 +218,62 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Assemble Unified Checksums & Publish Release
+    name: Assemble Checksums & Publish Release
     needs: [verify-sync, build-macos, build-windows]
+    if: >-
+      always() &&
+      needs.verify-sync.result == 'success' &&
+      (needs.verify-sync.outputs.build_macos != 'true' || needs.build-macos.result == 'success') &&
+      (needs.verify-sync.outputs.build_windows != 'true' || needs.build-windows.result == 'success') &&
+      (needs.verify-sync.outputs.build_macos == 'true' || needs.verify-sync.outputs.build_windows == 'true')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Download macOS artifact
+        if: needs.verify-sync.outputs.build_macos == 'true'
         uses: actions/download-artifact@v4
         with:
           name: GerbeePDF-macOS-Universal
           path: release-assets
 
-      - name: Download Windows artifacts
+      - name: Download Windows artifact
+        if: needs.verify-sync.outputs.build_windows == 'true'
         uses: actions/download-artifact@v4
         with:
           name: GerbeePDF-Windows-x64
           path: release-assets
 
-      - name: Verify dual-platform assets & generate unified SHA256SUMS.txt
+      - name: Verify target assets & generate SHA256SUMS.txt
+        env:
+          BUILD_MACOS: ${{ needs.verify-sync.outputs.build_macos }}
+          BUILD_WINDOWS: ${{ needs.verify-sync.outputs.build_windows }}
         run: |
           set -euo pipefail
           cd release-assets
-          for f in \
-            GerbeePDF-macOS-Universal.dmg \
-            GerbeePDF-Windows-x64-Setup.exe; do
+          FILES=()
+          if [ "$BUILD_MACOS" = "true" ]; then
+            FILES+=("GerbeePDF-macOS-Universal.dmg")
+          fi
+          if [ "$BUILD_WINDOWS" = "true" ]; then
+            FILES+=("GerbeePDF-Windows-x64-Setup.exe")
+          fi
+          if [ "${#FILES[@]}" -eq 0 ]; then
+            echo "ERROR: 本次发布没有任何目标平台产物" >&2
+            exit 1
+          fi
+          for f in "${FILES[@]}"; do
             if [ ! -s "$f" ]; then
               echo "ERROR: 缺少或为空的发布产物: $f" >&2
               ls -la >&2
               exit 1
             fi
           done
-          sha256sum \
-            GerbeePDF-macOS-Universal.dmg \
-            GerbeePDF-Windows-x64-Setup.exe > SHA256SUMS.txt
+          sha256sum "${FILES[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Upload unified release bundle artifact
+      - name: Upload release bundle artifact
         uses: actions/upload-artifact@v4
         with:
           name: GerbeePDF-Release-Bundle
@@ -169,8 +293,9 @@ jobs:
           pattern = re.compile(rf"^##\s+{re.escape(tag)}\b.*?(?=^##\s+v|\Z)", re.M | re.S)
           m = pattern.search(text)
           if m:
+              body = re.sub(r"<!--\s*release-platforms:.*?-->\s*\n?", "", m.group(0), flags=re.I)
               with open("release-notes.md", "w", encoding="utf-8") as out:
-                  out.write(m.group(0).strip() + "\n")
+                  out.write(body.strip() + "\n")
               print("Extracted release notes for", tag)
           else:
               print("No matching CHANGELOG section for", tag)
@@ -186,20 +311,14 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           body_path: release-notes.md
-          files: |
-            release-assets/GerbeePDF-macOS-Universal.dmg
-            release-assets/GerbeePDF-Windows-x64-Setup.exe
-            release-assets/SHA256SUMS.txt
+          files: release-assets/*
 
       - name: Create GitHub Release with auto notes fallback (tag push)
         if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.has_notes != 'true'
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: |
-            release-assets/GerbeePDF-macOS-Universal.dmg
-            release-assets/GerbeePDF-Windows-x64-Setup.exe
-            release-assets/SHA256SUMS.txt
+          files: release-assets/*
 
       - name: Trigger mirror sync (tag push, optional)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -207,19 +326,22 @@ jobs:
         env:
           MIRROR_SYNC_URL: ${{ secrets.MIRROR_SYNC_URL }}
           MIRROR_SYNC_TOKEN: ${{ secrets.MIRROR_SYNC_TOKEN }}
+          TARGET_PLATFORM: ${{ needs.verify-sync.outputs.target_platform }}
+          GITHUB_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
           if [ -z "${MIRROR_SYNC_URL:-}" ] || [ -z "${MIRROR_SYNC_TOKEN:-}" ]; then
             echo "MIRROR_SYNC_URL 或 MIRROR_SYNC_TOKEN 未配置，跳过实时镜像同步触发。"
             exit 0
           fi
-          echo "Triggering mirror sync for ${GITHUB_REPOSITORY}..."
+          TAG="${GITHUB_REF#refs/tags/}"
+          echo "Triggering mirror sync for ${GITHUB_REPOSITORY} (${TAG}, platform=${TARGET_PLATFORM})..."
           HTTP_CODE=$(curl -sS -o /tmp/mirror-sync-resp.txt -w "%{http_code}" \
             --max-time 20 \
             -X POST "${MIRROR_SYNC_URL}" \
             -H "Authorization: Bearer ${MIRROR_SYNC_TOKEN}" \
             -H "Content-Type: application/json" \
-            -d "{\"repo\":\"${GITHUB_REPOSITORY}\"}")
+            -d "{\"repo\":\"${GITHUB_REPOSITORY}\",\"tag\":\"${TAG}\",\"target_platform\":\"${TARGET_PLATFORM}\"}")
           cat /tmp/mirror-sync-resp.txt || true
           echo ""
           echo "Mirror webhook HTTP status: ${HTTP_CODE}"
