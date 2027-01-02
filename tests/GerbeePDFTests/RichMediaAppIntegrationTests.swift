@@ -316,6 +316,70 @@ final class RichMediaAppRegressionTests: XCTestCase {
         state.dispose()
     }
 
+    @MainActor
+    func testReaderOverlayClipsAndDoesNotHitTestAboveViewport() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gerbee-rm-clip-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let basePDF = tmpDir.appendingPathComponent("base.pdf")
+        let outPDF = tmpDir.appendingPathComponent("with-btn-top.pdf")
+        try makeSinglePagePDF(to: basePDF)
+
+        let btn = RichMediaObject(
+            id: "btn-top-clip",
+            kind: .button,
+            pageIndex: 0,
+            rect: CGRect(x: 100, y: 20, width: 180, height: 80),
+            title: "顶部裁剪",
+            buttonAction: .none
+        )
+        let draft = RichMediaPageDraft(objectsByPage: [0: [btn]], modifiedPageIndices: [0])
+        _ = try PDFRichMediaService.applyDraft(draft, to: basePDF, outputURL: outPDF)
+
+        let state = AppState()
+        state.open(url: outPDF)
+        let doc = try XCTUnwrap(state.document)
+
+        let parentHost = NSView(frame: NSRect(x: 0, y: 0, width: 612, height: 900))
+        let container = PDFViewportContainerView(frame: NSRect(x: 0, y: 0, width: 612, height: 700))
+        parentHost.addSubview(container)
+
+        container.pdfView.document = doc
+        container.pdfView.autoScales = false
+        container.pdfView.scaleFactor = 1.0
+
+        let overlay = RichMediaReaderOverlayView(frame: container.bounds)
+        overlay.bind(pdfView: container.pdfView, state: state)
+        container.installOverlay(overlay)
+        overlay.refresh()
+
+        XCTAssertTrue(container.clipsToBounds)
+        XCTAssertEqual(container.layer?.masksToBounds, true)
+        XCTAssertTrue(container.pdfView.clipsToBounds)
+        XCTAssertTrue(overlay.clipsToBounds)
+        XCTAssertTrue(overlay.superview === container)
+
+        // 把页面滚上去，使按钮上半部分越出视口顶部（进入模拟顶栏 y=720 区域）
+        if let sv = container.pdfView.subviews.compactMap({ $0 as? NSScrollView }).first,
+           let dv = sv.documentView {
+            sv.contentView.scroll(to: NSPoint(x: 0, y: max(0, dv.bounds.height - sv.contentView.bounds.height + 50)))
+            sv.reflectScrolledClipView(sv.contentView)
+        }
+        overlay.refresh()
+
+        // 视口顶部之上的点（y = 740 > container.frame.maxY = 700）绝不能被 overlay 命中
+        let aboveViewportPoint = NSPoint(x: 190, y: 740)
+        XCTAssertNil(overlay.hitTest(aboveViewportPoint), "越过视口顶部的区域不得被富媒体叠加层拦截")
+        // 即使直接用 superview 坐标传入负/越界本地坐标也必须返回 nil
+        XCTAssertNil(overlay.hitTest(NSPoint(x: 190, y: -10)))
+        XCTAssertNil(overlay.hitTest(NSPoint(x: 190, y: 710)))
+
+        overlay.teardown()
+        state.dispose()
+    }
+
     // MARK: - Helpers
 
     private func makeSinglePagePDF(to url: URL) throws {

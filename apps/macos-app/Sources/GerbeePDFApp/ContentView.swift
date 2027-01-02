@@ -523,8 +523,6 @@ struct MainWorkspace: View {
 
     var body: some View {
         let isGlass = glassState.isActive(for: env.appearance)
-        let isGlassReader = isGlass && state.document != nil && !state.needsPassword
-            && !state.isSelectionMode && !state.isTextEditMode && !state.isRichMediaMode
         HStack(spacing: 0) {
             if sidebarVisible {
                 VStack(spacing: 0) {
@@ -541,8 +539,6 @@ struct MainWorkspace: View {
                 }
                 .frame(width: 250)
                 .gerbeeLiquidGlassSidebarContainer()
-                // 液体玻璃阅读态中 ContentView 延伸至顶栏下方，侧栏让出顶部工具栏与标签胶囊高度
-                .padding(.top, isGlassReader ? 98 : 0)
                 if !isGlass {
                     Divider()
                 }
@@ -551,70 +547,38 @@ struct MainWorkspace: View {
                 if state.needsPassword {
                     PasswordPromptView()
                 } else if let doc = state.document {
-                    if isGlassReader {
-                        // 液体玻璃阅读态：PDF 画布一路铺满至顶部原生 NSToolbar 胶囊与悬浮胶囊正下方，
-                        // 滚动页面时文字、表格线与彩色内容从玻璃胶囊边缘滑过，呈现真正的 Apple Liquid Glass 镜面折射！
-                        ZStack(alignment: .top) {
-                            ZStack(alignment: .bottomLeading) {
-                                PDFViewWrapper(doc: doc, liquidGlassTopInset: 152)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                if state.shouldShowPageSizeHUD, let dim = state.currentPageDimension {
-                                    PageDimensionHUDView(
-                                        dimension: dim,
-                                        pageIndex: state.currentPageIndex,
-                                        pageCount: doc.pageCount,
-                                        zoomScale: state.currentZoomScale
-                                    )
-                                    .padding(.leading, 14)
-                                    .padding(.bottom, 14)
-                                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                                    .allowsHitTesting(false)
-                                }
-                            }
-                            .animation(.easeOut(duration: 0.16), value: state.shouldShowPageSizeHUD)
-
-                            DocumentHeaderBar()
-                                .padding(.top, 98)
-                        }
+                    if state.isSelectionMode {
+                        PageOrganizerGridView(doc: doc)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if state.isTextEditMode {
+                        PDFTextEditorWorkspaceView(doc: doc)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if state.isRichMediaMode {
+                        RichMediaWorkspaceView(doc: doc)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        VStack(spacing: 0) {
-                            DocumentHeaderBar()
-                            if !isGlass {
-                                Divider()
-                            }
-                            if state.isSelectionMode {
-                                PageOrganizerGridView(doc: doc)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            } else if state.isTextEditMode {
-                                PDFTextEditorWorkspaceView(doc: doc)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            } else if state.isRichMediaMode {
-                                RichMediaWorkspaceView(doc: doc)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            } else {
-                                ZStack(alignment: .bottomLeading) {
-                                    PDFViewWrapper(doc: doc, liquidGlassTopInset: 0)
-                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                    if state.shouldShowPageSizeHUD, let dim = state.currentPageDimension {
-                                        PageDimensionHUDView(
-                                            dimension: dim,
-                                            pageIndex: state.currentPageIndex,
-                                            pageCount: doc.pageCount,
-                                            zoomScale: state.currentZoomScale
-                                        )
-                                        .padding(.leading, 14)
-                                        .padding(.bottom, 14)
-                                        .transition(.opacity.combined(with: .move(edge: .bottom)))
-                                        .allowsHitTesting(false)
-                                    }
-                                }
-                                .animation(.easeOut(duration: 0.16), value: state.shouldShowPageSizeHUD)
+                        ZStack(alignment: .bottomLeading) {
+                            PDFViewWrapper(doc: doc)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            if state.shouldShowPageSizeHUD, let dim = state.currentPageDimension {
+                                PageDimensionHUDView(
+                                    dimension: dim,
+                                    pageIndex: state.currentPageIndex,
+                                    pageCount: doc.pageCount,
+                                    zoomScale: state.currentZoomScale
+                                )
+                                .padding(.leading, 14)
+                                .padding(.bottom, 14)
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                                .allowsHitTesting(false)
                             }
                         }
+                        .animation(.easeOut(duration: 0.16), value: state.shouldShowPageSizeHUD)
                     }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
             .onDrop(of: [UTType.fileURL], delegate: MainWorkspaceExternalDropDelegate(state: state))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -696,215 +660,7 @@ struct PasswordPromptView: View {
     }
 }
 
-private struct HeaderZoomGlassContainerModifier: ViewModifier {
-    @EnvironmentObject private var env: AppEnvironment
-    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
-
-    func body(content: Content) -> some View {
-        let active = glassState.isActive(for: env.appearance)
-        return Group {
-            if active {
-                content
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .gerbeeLiquidGlassCapsule(interactive: true)
-            } else {
-                content
-                    .fixedSize(horizontal: true, vertical: false)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-            }
-        }
-    }
-}
-
-struct DocumentHeaderBar: View {
-    @EnvironmentObject var state: AppState
-    @EnvironmentObject var env: AppEnvironment
-    @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
-
-    var body: some View {
-        let isGlass = glassState.isActive(for: env.appearance)
-        if isGlass {
-            // 液体玻璃模式：拆分为独立悬浮高曲率玻璃胶囊（中间完全敞开，PDF 文字与线条在胶囊周围与下方产生 Apple 原生透镜弯曲折射）
-            GerbeeGlassContainer(spacing: 10) {
-                HStack(spacing: 10) {
-                    docInfoBlock
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .gerbeeLiquidGlassCapsule(interactive: false)
-
-                    Spacer(minLength: 12)
-
-                    if !state.searchHits.isEmpty || !state.searchQuery.isEmpty {
-                        searchNavigatorBlock
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .gerbeeLiquidGlassCapsule(interactive: true)
-                    }
-
-                    if !state.isSelectionMode && !state.isTextEditMode && !state.isRichMediaMode {
-                        zoomControlsBlock
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .gerbeeLiquidGlassCapsule(interactive: true)
-                            .layoutPriority(1)
-                    }
-
-                    viewModePickerBlock
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
-                        .gerbeeLiquidGlassCapsule(interactive: true)
-                        .layoutPriority(1)
-                }
-                .padding(.horizontal, 12)
-            }
-        } else {
-            HStack(spacing: 12) {
-                docInfoBlock
-                Spacer(minLength: 4)
-                if !state.searchHits.isEmpty || !state.searchQuery.isEmpty {
-                    searchNavigatorBlock
-                }
-                if !state.isSelectionMode && !state.isTextEditMode && !state.isRichMediaMode {
-                    zoomControlsBlock
-                        .modifier(HeaderZoomGlassContainerModifier())
-                        .layoutPriority(1)
-                }
-                viewModePickerBlock
-                    .layoutPriority(1)
-            }
-            .padding(.horizontal, 14).padding(.vertical, 7)
-        }
-    }
-
-    private var docInfoBlock: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Text(state.displayFileName)
-                    .font(.headline).lineLimit(1)
-                    .truncationMode(.middle)
-                if state.hasUnsavedChanges || state.hasUnappliedRichMediaEdits {
-                    Text("未保存")
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Color.orange.opacity(0.16), in: Capsule())
-                        .foregroundStyle(.orange)
-                        .help("保存到原文件或撤销（快捷键可在 设置 → 快捷键 中自定义）")
-                    Button("保存") { state.saveDocument() }
-                        .controlSize(.mini)
-                        .buttonStyle(.borderedProminent)
-                        .help("保存当前修改" + ShortcutCenter.shared.keyHint(for: .fileSave))
-                }
-            }
-            if let s = state.summary {
-                let dimSuffix = state.currentPageDimension.map { " · \($0.mmText)（\($0.badgeText)）" } ?? ""
-                Text("\(s.pageCount) 页 · \(PDFCompressor.formatBytes(s.fileSizeBytes))\(dimSuffix)" + (s.title.map { " · \($0)" } ?? ""))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            }
-        }
-    }
-
-    private var searchNavigatorBlock: some View {
-        HStack(spacing: 4) {
-            Text(searchPositionText).font(.caption).foregroundStyle(.secondary)
-            Button { state.stepSearchHit(-1) } label: { Image(systemName: "chevron.up") }
-                .buttonStyle(.borderless).disabled(state.searchHits.isEmpty)
-                .help("上一个匹配" + ShortcutCenter.shared.keyHint(for: .viewSearchPrev))
-            Button { state.stepSearchHit(1) } label: { Image(systemName: "chevron.down") }
-                .buttonStyle(.borderless).disabled(state.searchHits.isEmpty)
-                .help("下一个匹配" + ShortcutCenter.shared.keyHint(for: .viewSearchNext))
-        }
-    }
-
-    private var zoomControlsBlock: some View {
-        HStack(spacing: 4) {
-            Toggle(isOn: $state.isHandPanTool) {
-                Image(systemName: "hand.raised")
-            }
-            .toggleStyle(.button)
-            .buttonStyle(.borderless)
-            .help("抓手拖动（放大后可拖拽页面，阅读时按住空格键也可临时拖动）")
-
-            Button { state.zoomOut() } label: {
-                Image(systemName: "minus.magnifyingglass")
-            }
-            .buttonStyle(.borderless)
-            .help("缩小（支持 ⌘+滚轮）" + ShortcutCenter.shared.keyHint(for: .viewZoomOut))
-
-            Menu {
-                Button("适合页面" + ShortcutCenter.shared.keyHint(for: .viewZoomFitPage)) { ShortcutCenter.shared.perform(.viewZoomFitPage) }
-                Button("适合宽度") { state.zoomFitWidth() }
-                Button("实际大小 100%" + ShortcutCenter.shared.keyHint(for: .viewZoomActual)) { ShortcutCenter.shared.perform(.viewZoomActual) }
-                Divider()
-                ForEach([50, 75, 100, 125, 150, 200, 400, 800, 1600, 3200, 6400], id: \.self) { pct in
-                    Button("\(pct)%") { state.zoomToScale(CGFloat(pct) / 100.0) }
-                }
-            } label: {
-                Text("\(Int(round(state.currentZoomScale * 100)))%")
-                    .font(.caption.monospacedDigit())
-                    .frame(minWidth: 46)
-            }
-            .menuStyle(.borderlessButton)
-            .help("选择缩放比例（最高支持 6400%）")
-
-            Menu {
-                ForEach(GerbeePDFDisplayMode.allCases, id: \.self) { mode in
-                    Button {
-                        env.pdfDisplayMode = mode
-                    } label: {
-                        HStack {
-                            Text(mode.displayName)
-                            if env.pdfDisplayMode == mode { Image(systemName: "checkmark") }
-                        }
-                    }
-                }
-            } label: {
-                Image(systemName: env.pdfDisplayMode == .original ? "eye" : "eye.trianglebadge.exclamationmark")
-            }
-            .menuStyle(.borderlessButton)
-            .help("页面显示模式（仅显示层，不影响文档颜色/打印/导出）")
-
-            Button { state.zoomIn() } label: {
-                Image(systemName: "plus.magnifyingglass")
-            }
-            .buttonStyle(.borderless)
-            .help("放大（支持 ⌘+滚轮，最高 6400%）" + ShortcutCenter.shared.keyHint(for: .viewZoomIn))
-        }
-    }
-
-    private var viewModePickerBlock: some View {
-        Picker("视图", selection: Binding(
-            get: { state.isSelectionMode },
-            set: { newVal in
-                if newVal { ShortcutCenter.shared.perform(.pageOrganizerMode) }
-                else { ShortcutCenter.shared.perform(.viewReaderMode) }
-            }
-        )) {
-            Label("阅读", systemImage: "doc.text").tag(false)
-            Label("组织", systemImage: "square.grid.2x2").tag(true)
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .frame(width: 128)
-        .fixedSize()
-    }
-
-    private var searchPositionText: String {
-        if state.searchHits.isEmpty {
-            return state.searchInProgress ? "搜索中…" : "0 处匹配"
-        }
-        if let active = state.activeSearchHit,
-           let idx = state.searchHits.firstIndex(where: { $0.pageIndex == active.pageIndex && $0.characterOffset == active.characterOffset && $0.occurrenceIndex == active.occurrenceIndex }) {
-            return "第 \(idx + 1) / \(state.searchHits.count) 处"
-        }
-        return "\(state.searchHits.count) 处匹配"
-    }
-}
+// 文档信息栏已并入顶部合并标签行（DocumentTabBar），不再在阅读区上方额外占用一行。
 
 // MARK: - 侧边栏（缩略图虚拟滚动 + 页间横线 + 拖入插入 + 拖出提取 + ⌘/⇧ 多选）
 
@@ -1577,16 +1333,70 @@ final class GerbeePDFView: PDFView {
     }
 }
 
+/// 共同裁剪宿主：同时容纳 `GerbeePDFView` 与阅读态富媒体叠加层，
+/// 确保滚动、回弹及叠加层绘制/命中都被严格限制在顶部标签行以下的文档视口内。
+final class PDFViewportContainerView: NSView {
+    let pdfView: GerbeePDFView
+    weak var overlayView: RichMediaReaderOverlayView?
+
+    override init(frame frameRect: NSRect) {
+        self.pdfView = GerbeePDFView(frame: frameRect)
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        self.pdfView = GerbeePDFView(frame: .zero)
+        super.init(coder: coder)
+        setup()
+    }
+
+    private func setup() {
+        wantsLayer = true
+        layer?.masksToBounds = true
+        clipsToBounds = true
+        pdfView.wantsLayer = true
+        pdfView.layer?.masksToBounds = true
+        pdfView.clipsToBounds = true
+        pdfView.frame = bounds
+        pdfView.autoresizingMask = [.width, .height]
+        addSubview(pdfView)
+    }
+
+    func installOverlay(_ overlay: RichMediaReaderOverlayView) {
+        overlayView = overlay
+        overlay.frame = bounds
+        overlay.autoresizingMask = [.width, .height]
+        overlay.wantsLayer = true
+        overlay.layer?.masksToBounds = true
+        overlay.clipsToBounds = true
+        if overlay.superview !== self {
+            addSubview(overlay, positioned: .above, relativeTo: pdfView)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        if pdfView.frame != bounds {
+            pdfView.frame = bounds
+        }
+        if let overlayView, overlayView.frame != bounds {
+            overlayView.frame = bounds
+            overlayView.refresh()
+        }
+    }
+}
+
 struct PDFViewWrapper: NSViewRepresentable {
     let doc: PDFDocument
-    var liquidGlassTopInset: CGFloat = 0
     @EnvironmentObject var state: AppState
     @EnvironmentObject var env: AppEnvironment
 
     func makeCoordinator() -> Coordinator { Coordinator(state: state) }
 
-    func makeNSView(context: Context) -> GerbeePDFView {
-        let view = GerbeePDFView()
+    func makeNSView(context: Context) -> PDFViewportContainerView {
+        let container = PDFViewportContainerView(frame: .zero)
+        let view = container.pdfView
         view.documentState = state
         state.pdfView = view
         view.autoScales = true
@@ -1621,20 +1431,20 @@ struct PDFViewWrapper: NSViewRepresentable {
             view.go(to: page)
         }
         context.coordinator.lastSyncedPage = initialPage
-        context.coordinator.attachRichMediaOverlay(to: view, state: state)
+        context.coordinator.attachRichMediaOverlay(to: container, state: state)
         Task { @MainActor in
             state.currentZoomScale = view.scaleFactor
             state.flashPageSizeHUD()
         }
-        return view
+        return container
     }
 
-    func updateNSView(_ nsView: GerbeePDFView, context: Context) {
+    func updateNSView(_ container: PDFViewportContainerView, context: Context) {
+        let nsView = container.pdfView
         nsView.documentState = state
         state.pdfView = nsView
         context.coordinator.state = state
-        context.coordinator.attachRichMediaOverlay(to: nsView, state: state)
-        context.coordinator.state = state
+        context.coordinator.attachRichMediaOverlay(to: container, state: state)
         nsView.isHandToolEnabled = state.isHandPanTool
         nsView.applyDisplayMode(env.pdfDisplayMode)
         applyGlassChrome(to: nsView)
@@ -1675,31 +1485,28 @@ struct PDFViewWrapper: NSViewRepresentable {
     }
 
     private func applyGlassChrome(to view: GerbeePDFView) {
-        let isGlass = LiquidGlassEnvironmentState.shared.isActive(for: env.appearance) && liquidGlassTopInset > 0
+        let isGlass = LiquidGlassEnvironmentState.shared.isActive(for: env.appearance)
         let targetBg: NSColor = isGlass ? .clear : .underPageBackgroundColor
         if view.backgroundColor != targetBg {
             view.backgroundColor = targetBg
         }
         if let scroll = view.subviews.compactMap({ $0 as? NSScrollView }).first {
             scroll.drawsBackground = !isGlass
-            if isGlass {
-                scroll.automaticallyAdjustsContentInsets = false
-                let desired = NSEdgeInsets(top: liquidGlassTopInset, left: 0, bottom: 20, right: 0)
-                if abs(scroll.contentInsets.top - desired.top) > 0.5 {
-                    scroll.contentInsets = desired
-                    scroll.scrollerInsets = NSEdgeInsets(top: liquidGlassTopInset, left: 0, bottom: 0, right: 0)
-                }
-            } else {
-                scroll.automaticallyAdjustsContentInsets = true
-                if scroll.contentInsets.top != 0 {
-                    scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-                    scroll.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-                }
+            // 正文视口已严格位于顶部工具栏与标签行下方，禁止再注入伪顶部留白
+            scroll.automaticallyAdjustsContentInsets = false
+            if scroll.contentInsets.top != 0 || scroll.contentInsets.bottom != 0
+                || scroll.contentInsets.left != 0 || scroll.contentInsets.right != 0 {
+                scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+            }
+            if scroll.scrollerInsets.top != 0 || scroll.scrollerInsets.bottom != 0
+                || scroll.scrollerInsets.left != 0 || scroll.scrollerInsets.right != 0 {
+                scroll.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
             }
         }
     }
 
-    static func dismantleNSView(_ nsView: GerbeePDFView, coordinator: Coordinator) {
+    static func dismantleNSView(_ container: PDFViewportContainerView, coordinator: Coordinator) {
+        let nsView = container.pdfView
         coordinator.teardownRichMediaOverlay()
         coordinator.state.notifications.removeObserver(coordinator)
         NotificationCenter.default.removeObserver(coordinator)
@@ -1733,42 +1540,29 @@ struct PDFViewWrapper: NSViewRepresentable {
         }
 
         @MainActor
-        func attachRichMediaOverlay(to view: GerbeePDFView, state: AppState) {
+        func attachRichMediaOverlay(to container: PDFViewportContainerView, state: AppState) {
+            let view = container.pdfView
             self.state = state
             self.pdfView = view
-            let applyFrame = { [weak view] (ov: RichMediaReaderOverlayView) in
-                guard let view, let parent = view.superview else { return }
-                let f = view.convert(view.bounds, to: parent)
-                if ov.frame != f { ov.frame = f }
-            }
-            if richMediaOverlay == nil || richMediaOverlay?.superview !== view.superview {
+            if richMediaOverlay == nil || richMediaOverlay?.superview !== container {
                 if let old = richMediaOverlay {
                     old.teardown()
                     richMediaOverlay = nil
                 }
-                let ov = RichMediaReaderOverlayView(frame: .zero)
+                let ov = RichMediaReaderOverlayView(frame: container.bounds)
                 ov.bind(pdfView: view, state: state)
-                if let parent = view.superview {
-                    parent.addSubview(ov, positioned: .above, relativeTo: view)
-                } else {
-                    DispatchQueue.main.async { [weak self, weak view, weak ov] in
-                        guard let self, let view, let ov, let parent = view.superview, self.richMediaOverlay === ov else { return }
-                        ov.frame = view.convert(view.bounds, to: parent)
-                        parent.addSubview(ov, positioned: .above, relativeTo: view)
-                        ov.refresh()
-                    }
-                }
+                container.installOverlay(ov)
                 richMediaOverlay = ov
             }
             if let ov = richMediaOverlay {
                 ov.bind(pdfView: view, state: state)
-                applyFrame(ov)
+                if ov.frame != container.bounds { ov.frame = container.bounds }
                 if frameObserver == nil {
                     view.postsFrameChangedNotifications = true
-                    frameObserver = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: view, queue: .main) { [weak ov, weak view] _ in
+                    frameObserver = NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: view, queue: .main) { [weak ov, weak container] _ in
                         Task { @MainActor in
-                            guard let ov, let view, let parent = view.superview else { return }
-                            ov.frame = view.convert(view.bounds, to: parent)
+                            guard let ov, let container else { return }
+                            if ov.frame != container.bounds { ov.frame = container.bounds }
                             ov.refresh()
                         }
                     }

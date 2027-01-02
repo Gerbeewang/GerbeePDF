@@ -177,7 +177,9 @@ enum LiquidGlassPalette {
 }
 
 /// 窗口级液体玻璃协调器：根据当前外观模式自动切换窗口的通透标题栏、`.fullSizeContentView` 与分隔线样式。
-/// 切换至「液体玻璃」时激活全窗口通透玻璃底层；切回「跟随系统 / 浅色 / 深色」或开启减少透明度时自动还原。
+/// 切换至「液体玻璃」时 `.fullSizeContentView` 仅延伸 `.behindWindow` 窗口背景至顶栏下方（透出桌面/后方窗口），
+/// 前景、侧栏与 PDF/富媒体视口严格遵守原生顶部安全区（`contentLayoutRect`），正文绝不进入顶部。
+/// 切回「跟随系统 / 浅色 / 深色」或开启减少透明度时自动还原。
 @MainActor
 final class LiquidGlassWindowCoordinator {
     static let shared = LiquidGlassWindowCoordinator()
@@ -216,7 +218,7 @@ final class LiquidGlassWindowCoordinator {
     }
 
     /// 打开原生工具栏定制面板期间临时暂停 `.fullSizeContentView`，保证顶部 NSToolbar 整个区域 100% 易于拖放吸附；
-    /// 面板关闭后立即恢复全尺寸延伸，让滚动 PDF 内容回到顶部工具栏胶囊背后产生原生镜面折射。
+    /// 面板关闭后恢复背景延伸，让顶部低强度玻璃继续透出软件背后的桌面/窗口（正文仍位于顶栏与标签行以下）。
     func setToolbarCustomizationActive(_ active: Bool, for window: NSWindow) {
         let key = ObjectIdentifier(window)
         if active {
@@ -413,6 +415,15 @@ private struct LiquidGlassContentModifier<S: InsettableShape>: ViewModifier {
         let color = Color(nsColor: active
             ? LiquidGlassPalette.dynamicColor(tintHex: env.liquidGlassTintHex, increaseContrast: glassState.increaseContrast)
             : .windowBackgroundColor)
+        let usesNativeGlass: Bool = {
+            #if compiler(>=6.2)
+            if active, #available(macOS 26.0, *) { return true }
+            #endif
+            return false
+        }()
+        // 原生 macOS 26+ Liquid Glass 自带光学边缘高光与折射，普通对比度下不再叠加平面描边压暗亮边；
+        // 仅在「提高对比度」或旧系统/回退模式下保留辅助描边。
+        let showFallbackBorder = !usesNativeGlass || glassState.increaseContrast
         return Group {
             if active {
                 #if compiler(>=6.2)
@@ -435,8 +446,10 @@ private struct LiquidGlassContentModifier<S: InsettableShape>: ViewModifier {
             }
         }
         .overlay {
-            shape.strokeBorder(Color.primary.opacity(profile.borderOpacity), lineWidth: profile.borderWidth)
-                .allowsHitTesting(false)
+            if showFallbackBorder {
+                shape.strokeBorder(Color.primary.opacity(profile.borderOpacity), lineWidth: profile.borderWidth)
+                    .allowsHitTesting(false)
+            }
         }
     }
 

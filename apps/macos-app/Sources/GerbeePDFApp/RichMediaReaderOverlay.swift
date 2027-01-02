@@ -163,6 +163,7 @@ final class RichMediaReaderOverlayView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
 
         if let container = inlinePlayerContainer, !container.isHidden, container.frame.contains(local) {
             return container.hitTest(local) ?? container

@@ -23,7 +23,7 @@ enum SmokeScenarioDriver {
             return args[idx + 1]
         }
         let scenario = env["GERBEE_SMOKE_SCENARIO"] ?? argVal("--smoke-scenario")
-        guard scenario == "issue35_36_37" || scenario == "probe_toolbar" || scenario == "probe_persistence" || scenario == "probe_drag" else { return }
+        guard scenario == "issue35_36_37" || scenario == "probe_toolbar" || scenario == "probe_persistence" || scenario == "probe_drag" || scenario == "probe_top_layout" else { return }
         hasStarted = true
         let inputPath = env["GERBEE_SMOKE_PDF"] ?? argVal("--smoke-pdf") ?? "/Users/gerbee/Desktop/PROFORMA INVOICE -Shanghai Texfuture Exhibition Co.,Ltd.( 2026 October) .pdf"
         let outDir = env["GERBEE_SMOKE_OUT_DIR"] ?? argVal("--smoke-out") ?? "/tmp/gerbee_app_smoke"
@@ -31,6 +31,14 @@ enum SmokeScenarioDriver {
 
         Task { @MainActor in
             FileHandle.standardError.write("[SMOKE] task started\n".data(using: .utf8)!)
+            if scenario == "probe_top_layout" {
+                await runTopLayoutProbe(inputPath: env["GERBEE_SMOKE_PDF"] ?? argVal("--smoke-pdf"), outDir: outDir)
+                for w in WorkspaceCoordinator.shared.windows {
+                    for t in w.tabs { t.state.hasUnsavedChanges = false }
+                }
+                NSApp.terminate(nil)
+                return
+            }
             // 等待主窗口与初始视图就绪
             try? await Task.sleep(nanoseconds: 2_500_000_000)
             if scenario == "probe_drag" {
@@ -337,6 +345,326 @@ enum SmokeScenarioDriver {
             }
             NSApp.terminate(nil)
         }
+    }
+
+    /// 只读顶部布局、裁剪边界与液体玻璃视觉验收场景：不修改用户原 PDF，结束时恢复原有外观与工具栏偏好。
+    @MainActor
+    private static func runTopLayoutProbe(inputPath: String?, outDir: String) async {
+        func log(_ s: String) {
+            FileHandle.standardError.write("[LAYOUT-PROBE] \(s)\n".data(using: .utf8)!)
+        }
+        @discardableResult
+        func waitFor(_ label: String, timeout: TimeInterval = 5.0, condition: () -> Bool) async -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if condition() { return true }
+                try? await Task.sleep(nanoseconds: 30_000_000)
+            }
+            log("WAIT_TIMEOUT: \(label)")
+            return condition()
+        }
+        func pumpLayout(_ window: NSWindow, rounds: Int = 6) async {
+            for _ in 0..<rounds {
+                window.contentView?.superview?.layoutSubtreeIfNeeded()
+                window.contentView?.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+                try? await Task.sleep(nanoseconds: 45_000_000)
+            }
+        }
+        func snap(_ name: String, window: NSWindow, includeBehindWindowRegion: Bool = false) async {
+            await pumpLayout(window, rounds: 5)
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            let task = Process()
+            task.launchPath = "/usr/sbin/screencapture"
+            if includeBehindWindowRegion, let screen = window.screen ?? NSScreen.main {
+                let f = window.frame
+                let topY = Int(round(screen.frame.maxY - f.maxY))
+                let region = "\(Int(round(f.minX))),\(topY),\(Int(round(f.width))),\(Int(round(f.height)))"
+                task.arguments = ["-x", "-o", "-R", region, "\(outDir)/\(name).png"]
+            } else {
+                task.arguments = ["-x", "-o", "-l", "\(window.windowNumber)", "\(outDir)/\(name).png"]
+            }
+            try? task.run()
+            task.waitUntilExit()
+            log("SNAP \(name) exit=\(task.terminationStatus) winNum=\(window.windowNumber) behind=\(includeBehindWindowRegion)")
+        }
+        func findViewport(in root: NSView?) -> PDFViewportContainerView? {
+            guard let root else { return nil }
+            if let v = root as? PDFViewportContainerView { return v }
+            for sub in root.subviews {
+                if let found = findViewport(in: sub) { return found }
+            }
+            return nil
+        }
+        func findScrollView(in root: NSView?) -> NSScrollView? {
+            guard let root else { return nil }
+            if let sv = root as? NSScrollView { return sv }
+            for sub in root.subviews {
+                if let found = findScrollView(in: sub) { return found }
+            }
+            return nil
+        }
+        func makeSyntheticSamplePDF(at url: URL) throws {
+            var mediaBox = CGRect(x: 0, y: 0, width: 595, height: 842)
+            guard let ctx = CGContext(url as CFURL, mediaBox: &mediaBox, nil) else {
+                throw NSError(domain: "TopLayoutProbe", code: 1)
+            }
+            for pageNum in 1...6 {
+                ctx.beginPDFPage(nil)
+                ctx.setFillColor(NSColor.white.cgColor)
+                ctx.fill(mediaBox)
+                // 彩色顶带与黄色高亮块，便于实机截图检查是否越过标签行
+                let headerColor = pageNum % 2 == 0
+                    ? NSColor(srgbRed: 0.14, green: 0.38, blue: 0.78, alpha: 1)
+                    : NSColor(srgbRed: 0.85, green: 0.25, blue: 0.22, alpha: 1)
+                ctx.setFillColor(headerColor.cgColor)
+                ctx.fill(CGRect(x: 36, y: 740, width: 523, height: 64))
+                let title = "第 \(pageNum) 页 · 顶部隔离与玻璃反射验收样本" as NSString
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.boldSystemFont(ofSize: 22),
+                    .foregroundColor: NSColor.white
+                ]
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+                title.draw(at: NSPoint(x: 52, y: 760), withAttributes: attrs)
+                for row in 0..<18 {
+                    let y = CGFloat(690 - row * 36)
+                    if row % 2 == 0 {
+                        NSColor(srgbRed: 1.0, green: 0.94, blue: 0.25, alpha: 1).setFill()
+                        NSRect(x: 42, y: y - 4, width: 510, height: 24).fill()
+                    }
+                    let line = "行 \(row + 1)：滚动后正文与黄色高亮必须停留在标签行下方，绝不能进入顶栏。GerbeePDF SearchToken" as NSString
+                    line.draw(at: NSPoint(x: 48, y: y), withAttributes: [
+                        .font: NSFont.systemFont(ofSize: 13),
+                        .foregroundColor: NSColor.black
+                    ])
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                ctx.endPDFPage()
+            }
+            ctx.closePDF()
+        }
+        func checkGeometry(_ label: String, window: NSWindow, model: WorkspaceWindowModel) async -> [String: Any] {
+            await pumpLayout(window, rounds: 5)
+            await waitFor("\(label) strip ready", timeout: 1.5) {
+                model.tabBarGeometry.stripFrameInWindow(window) != nil
+            }
+            let contentLayout = window.contentLayoutRect
+            let strip = model.tabBarGeometry.stripFrameInWindow(window)
+            let viewport = findViewport(in: window.contentView)
+            let vpFrame = viewport.map { $0.convert($0.bounds, to: nil) }
+            let scrollTop = viewport.flatMap { findScrollView(in: $0.pdfView)?.contentInsets.top }
+            let vpBelowStrip: Bool = {
+                guard let strip, let vpFrame else { return false }
+                return vpFrame.maxY <= strip.minY + 1.5
+            }()
+            let stripBelowToolbar: Bool = {
+                guard let strip else { return false }
+                return strip.maxY <= contentLayout.maxY + 1.5
+            }()
+            let entry: [String: Any] = [
+                "label": label,
+                "window_size": "\(Int(window.frame.width))x\(Int(window.frame.height))",
+                "content_layout_max_y": Double(contentLayout.maxY),
+                "strip_min_y": strip.map { Double($0.minY) } ?? -1,
+                "strip_max_y": strip.map { Double($0.maxY) } ?? -1,
+                "strip_width": strip.map { Double($0.width) } ?? -1,
+                "viewport_max_y": vpFrame.map { Double($0.maxY) } ?? -1,
+                "scroll_top_inset": scrollTop.map { Double($0) } ?? -1,
+                "viewport_clips_to_bounds": viewport?.clipsToBounds ?? false,
+                "viewport_below_strip": vpBelowStrip,
+                "strip_below_toolbar": stripBelowToolbar,
+                "full_size_content_view": window.styleMask.contains(.fullSizeContentView),
+                "window_bg_alpha": Double(window.backgroundColor.alphaComponent)
+            ]
+            log("GEOM \(label) strip=(\(entry["strip_width"]!), y=[\(entry["strip_min_y"]!)..\(entry["strip_max_y"]!)]) vpMaxY=\(entry["viewport_max_y"]!) clMaxY=\(entry["content_layout_max_y"]!) ok=\(vpBelowStrip && stripBelowToolbar) inset=\(entry["scroll_top_inset"]!)")
+            return entry
+        }
+
+        let env = AppEnvironment.shared
+        let savedAppearance = env.appearance
+        let savedOpacity = env.liquidGlassOpacity
+        let savedTint = env.liquidGlassTintHex
+        let savedNSAppearance = NSApp.appearance
+        let savedSidebar = UserDefaults.standard.object(forKey: "GerbeePDFSidebarVisible")
+        defer {
+            env.appearance = savedAppearance
+            env.liquidGlassOpacity = savedOpacity
+            env.liquidGlassTintHex = savedTint
+            NSApp.appearance = savedNSAppearance
+            if let savedSidebar {
+                UserDefaults.standard.set(savedSidebar, forKey: "GerbeePDFSidebarVisible")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "GerbeePDFSidebarVisible")
+            }
+        }
+
+        var report: [String: Any] = ["scenario": "probe_top_layout", "macos": ProcessInfo.processInfo.operatingSystemVersionString]
+        var checks: [[String: Any]] = []
+
+        NSApp.setActivationPolicy(.regular)
+        let mainWin = MainWindowController.shared.ensureMainWindow()
+        _ = await waitFor("main window visible") { mainWin.isVisible && mainWin.toolbar != nil }
+        mainWin.setFrame(NSRect(x: 80, y: 120, width: 1280, height: 840), display: true)
+        NSApp.activate(ignoringOtherApps: true)
+        mainWin.makeKeyAndOrderFront(nil)
+
+        // 生成彩色背景窗口放在后方，便于视觉确认顶部低透明度时透出软件背后内容而非 PDF
+        let bgWin = NSWindow(
+            contentRect: NSRect(x: 40, y: 80, width: 1360, height: 920),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        bgWin.title = "后方背景验证窗口"
+        let bgView = NSView(frame: NSRect(x: 0, y: 0, width: 1360, height: 920))
+        bgView.wantsLayer = true
+        let grad = CAGradientLayer()
+        grad.frame = bgView.bounds
+        grad.colors = [
+            NSColor(srgbRed: 0.12, green: 0.65, blue: 0.58, alpha: 1).cgColor,
+            NSColor(srgbRed: 0.92, green: 0.42, blue: 0.18, alpha: 1).cgColor,
+            NSColor(srgbRed: 0.28, green: 0.24, blue: 0.82, alpha: 1).cgColor
+        ]
+        grad.startPoint = CGPoint(x: 0, y: 1)
+        grad.endPoint = CGPoint(x: 1, y: 0)
+        bgView.layer?.addSublayer(grad)
+        bgWin.contentView = bgView
+        bgWin.order(.below, relativeTo: mainWin.windowNumber)
+        defer { bgWin.orderOut(nil); bgWin.close() }
+
+        let pdfURL: URL
+        if let inputPath, FileManager.default.fileExists(atPath: inputPath) {
+            pdfURL = URL(fileURLWithPath: inputPath)
+        } else {
+            let synthetic = URL(fileURLWithPath: "\(outDir)/样本甲-主文档.pdf")
+            try? makeSyntheticSamplePDF(at: synthetic)
+            pdfURL = synthetic
+        }
+        let pdfURL2 = URL(fileURLWithPath: "\(outDir)/样本乙-长文件名文档.pdf")
+        try? makeSyntheticSamplePDF(at: pdfURL2)
+        let pdfURL3 = URL(fileURLWithPath: "\(outDir)/样本丙-横向滚动验证.pdf")
+        try? makeSyntheticSamplePDF(at: pdfURL3)
+        report["pdf_path"] = pdfURL.path
+
+        env.appearance = .liquidGlass
+        env.liquidGlassOpacity = 0.0
+        env.liquidGlassTintHex = nil
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+
+        let model = WorkspaceCoordinator.shared.mainWindow
+        guard let tab1 = WorkspaceCoordinator.shared.openFile(pdfURL, in: model, activate: true) else {
+            report["fatal"] = "failed to open pdf"
+            writeReport(report, outDir: outDir)
+            return
+        }
+        _ = WorkspaceCoordinator.shared.openFile(pdfURL2, in: model, activate: false)
+        _ = WorkspaceCoordinator.shared.openFile(pdfURL3, in: model, activate: false)
+        _ = await waitFor("viewport ready") { findViewport(in: mainWin.contentView) != nil }
+        tab1.state.zoomFitWidth()
+
+        // 1. 初始打开（0% 极透 + 深色，含屏幕区域实拍验证背后彩色窗透出）
+        checks.append(await checkGeometry("01_glass0_dark_initial", window: mainWin, model: model))
+        await snap("01_glass0_dark_initial", window: mainWin, includeBehindWindowRegion: true)
+
+        // 2. 滚动到中段（第 3 页顶部附近），验证黄色高亮与标题绝不进入顶栏
+        if let vp = findViewport(in: mainWin.contentView), let p3 = tab1.state.document?.page(at: 2) {
+            vp.pdfView.go(to: p3)
+            if let sv = findScrollView(in: vp.pdfView), let dv = sv.documentView {
+                var origin = sv.contentView.bounds.origin
+                origin.y = min(max(0, origin.y + 180), max(0, dv.bounds.height - sv.contentView.bounds.height))
+                sv.contentView.scroll(to: origin)
+                sv.reflectScrolledClipView(sv.contentView)
+            }
+        }
+        checks.append(await checkGeometry("02_glass0_dark_scrolled_mid", window: mainWin, model: model))
+        await snap("02_glass0_dark_scrolled_mid", window: mainWin, includeBehindWindowRegion: true)
+
+        // 3. 默认 25% 玻璃强度 + 深色 / 浅色对比（实拍屏幕合成效果）
+        env.liquidGlassOpacity = 0.25
+        checks.append(await checkGeometry("03_glass25_dark_scrolled", window: mainWin, model: model))
+        await snap("03_glass25_dark_scrolled", window: mainWin, includeBehindWindowRegion: true)
+
+        NSApp.appearance = NSAppearance(named: .aqua)
+        checks.append(await checkGeometry("04_glass25_light_scrolled", window: mainWin, model: model))
+        await snap("04_glass25_light_scrolled", window: mainWin, includeBehindWindowRegion: true)
+
+        // 4. 0% 浅色（验证后方彩色窗口透出顶部）
+        env.liquidGlassOpacity = 0.0
+        checks.append(await checkGeometry("05_glass0_light_scrolled", window: mainWin, model: model))
+        await snap("05_glass0_light_scrolled", window: mainWin, includeBehindWindowRegion: true)
+
+        // 5. 65% 与 100% 实底验证
+        env.liquidGlassOpacity = 0.65
+        checks.append(await checkGeometry("06_glass65_light", window: mainWin, model: model))
+        await snap("06_glass65_light", window: mainWin, includeBehindWindowRegion: true)
+
+        env.liquidGlassOpacity = 1.0
+        checks.append(await checkGeometry("07_glass100_light", window: mainWin, model: model))
+        await snap("07_glass100_light", window: mainWin, includeBehindWindowRegion: true)
+
+        // 6. 搜索活跃（验证匹配计数与上下箭头位于同一合并行）
+        env.liquidGlassOpacity = 0.25
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        tab1.state.searchQuery = "SearchToken"
+        tab1.state.performSearch()
+        _ = await waitFor("search hits or done", timeout: 4.0) { !tab1.state.searchInProgress && !tab1.state.searchHits.isEmpty }
+        checks.append(await checkGeometry("08_search_active_1280", window: mainWin, model: model))
+        await snap("08_search_active_1280", window: mainWin, includeBehindWindowRegion: true)
+
+        // 7. 窄窗口 760 与 640（含 3 个标签，验证横向滚动裁剪不盖住右侧控件）
+        mainWin.setFrame(NSRect(x: 80, y: 120, width: 760, height: 760), display: true)
+        checks.append(await checkGeometry("09_width_760_search", window: mainWin, model: model))
+        await snap("09_width_760_search", window: mainWin, includeBehindWindowRegion: true)
+
+        mainWin.setFrame(NSRect(x: 80, y: 120, width: 640, height: 760), display: true)
+        checks.append(await checkGeometry("10_width_640_search", window: mainWin, model: model))
+        await snap("10_width_640_search", window: mainWin, includeBehindWindowRegion: true)
+
+        // 清空搜索并回到 1280
+        tab1.state.searchQuery = ""
+        mainWin.setFrame(NSRect(x: 80, y: 120, width: 1280, height: 840), display: true)
+
+        // 8. 组织模式与工具栏定制前后
+        tab1.state.isSelectionMode = true
+        await pumpLayout(mainWin, rounds: 5)
+        await snap("11_organizer_mode", window: mainWin)
+        tab1.state.isSelectionMode = false
+
+        // 工具栏定制打开与取消
+        if let ctrl = GerbeeToolbarAttachmentRegistry.controller(for: mainWin) {
+            ctrl.openCustomizationPanel()
+            _ = await waitFor("palette running", timeout: 3.0) { mainWin.toolbar?.customizationPaletteIsRunning == true }
+            checks.append(await checkGeometry("12_palette_open", window: mainWin, model: model))
+            ctrl.cancelCustomizationPalette()
+            _ = await waitFor("palette closed", timeout: 3.0) { mainWin.toolbar?.customizationPaletteIsRunning == false }
+            checks.append(await checkGeometry("13_after_palette_cancel", window: mainWin, model: model))
+        }
+
+        // 9. 独立窗口（NSHostingView）
+        if let detached = WorkspaceCoordinator.shared.openInNewWindow(tab: model.tabs.last!, from: model),
+           let detachedModel = WorkspaceCoordinator.shared.windowModel(for: detached) {
+            _ = await waitFor("detached viewport ready") { findViewport(in: detached.contentView) != nil }
+            checks.append(await checkGeometry("14_detached_window", window: detached, model: detachedModel))
+            await snap("14_detached_window", window: detached, includeBehindWindowRegion: true)
+            detached.delegate = nil
+            detached.close()
+        }
+
+        // 10. 切回普通外观（非液体玻璃）对照
+        env.appearance = .system
+        NSApp.appearance = NSAppearance(named: .aqua)
+        checks.append(await checkGeometry("15_system_light_1280", window: mainWin, model: model))
+        await snap("15_system_light_1280", window: mainWin)
+
+        let allOK = checks.allSatisfy { ($0["viewport_below_strip"] as? Bool == true) && ($0["strip_below_toolbar"] as? Bool == true) }
+        report["checks"] = checks
+        report["all_geometry_checks_passed"] = allOK
+        report["completed"] = true
+        writeReport(report, outDir: outDir)
+        log("COMPLETED all_geometry_checks_passed=\(allOK)")
     }
 
     private static func writeReport(_ report: [String: Any], outDir: String) {

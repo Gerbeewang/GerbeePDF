@@ -7,6 +7,7 @@ import AppKit
 import UniformTypeIdentifiers
 import PDFKit
 import PDFCoreKit
+import PDFCompressKit
 import PDFExtrasKit
 
 // MARK: - #30 多文档标签页：应用级环境（跨窗口/标签共享）
@@ -149,6 +150,8 @@ final class WorkspaceWindowModel: ObservableObject, Identifiable {
     var hasPendingTasks: Bool {
         activeImportCount > 0 || fallbackState?.hasPendingTasks == true || tabs.contains { $0.state.hasPendingTasks }
     }
+    /// 标签栏真实几何追踪器（仅保存弱引用 NSView，拖放结束时实时读取 window 坐标系 frame）。
+    let tabBarGeometry = TabBarGeometryTracker()
     weak var nsWindow: NSWindow?
     /// 主窗口标记（SwiftUI 单 `Window` 场景创建的那个窗口）
     let isMain: Bool
@@ -636,6 +639,7 @@ final class WorkspaceCoordinator: ObservableObject {
         window.contentView = hosting
         let delegate = DetachedWindowDelegate(model: model)
         window.delegate = delegate
+        model.nsWindow = window
         windowDelegates[model.id] = delegate
         detachedWindows[model.id] = window
         windows.append(model)
@@ -878,8 +882,19 @@ struct WorkspaceShellView: View {
 
     /// 多窗口隔离：全局弹窗只由当前指定窗口（或 key window）弹出一次，避免所有窗口同时弹出重复 sheet（M-03）。
     private var isModalHost: Bool {
-        let targetID = env.modalWindowID ?? coordinator.keyWindowModel.id
-        return windowModel.id == targetID
+        if let targetID = env.modalWindowID {
+            return windowModel.id == targetID
+        }
+        if let key = NSApp.keyWindow, let model = coordinator.windowModel(for: key) {
+            return windowModel.id == model.id
+        }
+        if let main = NSApp.mainWindow, let model = coordinator.windowModel(for: main) {
+            return windowModel.id == model.id
+        }
+        if let mainModel = coordinator.windows.first(where: { $0.isMain }) {
+            return windowModel.id == mainModel.id
+        }
+        return windowModel.isMain || windowModel.id == coordinator.windows.first?.id
     }
 
     private func modalBinding(_ keyPath: ReferenceWritableKeyPath<AppEnvironment, Bool>) -> Binding<Bool> {
@@ -907,36 +922,18 @@ struct WorkspaceShellView: View {
 
     var body: some View {
         let isGlass = glassState.isActive(for: env.appearance)
-        let isGlassReaderOverlay: Bool = {
-            guard isGlass, let tab = windowModel.activeTab, tab.state.document != nil else { return false }
-            return !tab.state.needsPassword && !tab.state.isSelectionMode && !tab.state.isTextEditMode && !tab.state.isRichMediaMode
-        }()
         ZStack {
             LiquidGlassWindowBackdrop()
-            if isGlassReaderOverlay, let tab = windowModel.activeTab {
-                // 液体玻璃阅读态：PDF 内容一路延伸到顶部原生 NSToolbar 胶囊和悬浮标签/控制胶囊正下方，
-                // 滚动页面时文字、表格线与图片在玻璃胶囊边缘产生真正的 Apple Liquid Glass 光学弯曲与镜面反射。
-                ZStack(alignment: .top) {
-                    ContentView()
-                        .environmentObject(tab.state)
-                        .environmentObject(env)
-                        .environmentObject(updater)
-                        .id(tab.id)
-                        .ignoresSafeArea(.container, edges: .top)
-
-                    if !windowModel.tabs.isEmpty {
-                        DocumentTabBar(windowModel: windowModel)
-                            .padding(.top, 4)
+            // 前景严格遵守原生顶部安全区（位于 NSToolbar / contentLayoutRect 以下）；
+            // 低强度液体玻璃时背景透出桌面或后方窗口，PDF 正文绝不进入顶部工具栏或标签行。
+            VStack(spacing: 0) {
+                if !windowModel.tabs.isEmpty {
+                    DocumentTabBar(windowModel: windowModel)
+                    if !isGlass {
+                        Divider()
                     }
                 }
-            } else {
-                VStack(spacing: 0) {
-                    if !windowModel.tabs.isEmpty {
-                        DocumentTabBar(windowModel: windowModel)
-                        if !isGlass {
-                            Divider()
-                        }
-                    }
+                Group {
                     if let tab = windowModel.activeTab {
                         ContentView()
                             .environmentObject(tab.state)
@@ -949,6 +946,8 @@ struct WorkspaceShellView: View {
                             .environmentObject(updater)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
             }
             if let importMsg = windowModel.importProgressMessage {
                 VStack {
@@ -1121,92 +1120,488 @@ extension NSPasteboard.PasteboardType {
     static let gerbeeTabDrag = NSPasteboard.PasteboardType("com.gerbee.gerbeepdf.tab-drag")
 }
 
-/// 窗口顶部标签栏：标签切换 / 关闭 / 新建 + 拖动重排 / 拖出独立窗口 / 拖入合并。
+/// 零命中拦截的视图位置探针，用于读取标签区与各标签在 window 坐标系中的真实 frame。
+struct WindowFrameProbeView: NSViewRepresentable {
+    let onMount: (NSView) -> Void
+
+    final class ProbeNSView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> ProbeNSView {
+        let view = ProbeNSView()
+        onMount(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeNSView, context: Context) {
+        onMount(nsView)
+    }
+}
+
+/// 标签栏真实几何追踪器：仅用标签区与各标签的真实 window 坐标计算落点，右侧按钮永不算作标签落区。
+@MainActor
+final class TabBarGeometryTracker {
+    private final class WeakViewBox {
+        weak var view: NSView?
+        init(_ view: NSView) { self.view = view }
+    }
+
+    private weak var stripView: NSView?
+    private var tabViews: [UUID: WeakViewBox] = [:]
+
+    func setStripView(_ view: NSView) {
+        stripView = view
+    }
+
+    func setTabView(_ view: NSView, for tabID: UUID) {
+        tabViews[tabID] = WeakViewBox(view)
+    }
+
+    func removeTabView(for tabID: UUID, matching view: NSView? = nil) {
+        if let view, let existing = tabViews[tabID]?.view, existing !== view { return }
+        tabViews.removeValue(forKey: tabID)
+    }
+
+    func stripFrameInWindow(_ window: NSWindow) -> CGRect? {
+        guard let stripView, stripView.window === window, !stripView.isHiddenOrHasHiddenAncestor else { return nil }
+        let frame = stripView.convert(stripView.bounds, to: nil)
+        return frame.width > 0 && frame.height > 0 ? frame : nil
+    }
+
+    func tabFramesInWindow(_ window: NSWindow, orderedTabIDs: [UUID]) -> [(id: UUID, frame: CGRect)] {
+        tabViews = tabViews.filter { $0.value.view != nil }
+        return orderedTabIDs.compactMap { id in
+            guard let v = tabViews[id]?.view, v.window === window, !v.isHiddenOrHasHiddenAncestor else { return nil }
+            let frame = v.convert(v.bounds, to: nil)
+            guard frame.width > 0, frame.height > 0 else { return nil }
+            return (id: id, frame: frame)
+        }
+    }
+
+    /// 纯几何插入槽位解析（返回值范围为 `0...tabFrames.count`，供同窗重排、跨窗插入与单元测试共用）：
+    /// - 落在 `stripFrame` 外（如右侧操作按钮、工具栏或下方 PDF）一律返回 `nil`；
+    /// - 落在 `stripFrame` 内时，只参考当前与 `stripFrame` 相交的可见标签中点，正确支持横向滚动。
+    nonisolated static func resolveTabDrop(
+        windowPoint: NSPoint,
+        stripFrame: CGRect,
+        tabFrames: [(id: UUID, frame: CGRect)]
+    ) -> Int? {
+        guard stripFrame.width > 0, stripFrame.height > 0, stripFrame.contains(windowPoint) else {
+            return nil
+        }
+        guard !tabFrames.isEmpty else { return 0 }
+        let visible = tabFrames.enumerated().compactMap { index, entry -> (index: Int, visibleRect: CGRect)? in
+            let clipped = entry.frame.intersection(stripFrame)
+            guard !clipped.isNull, clipped.width > 0, clipped.height > 0 else { return nil }
+            return (index: index, visibleRect: clipped)
+        }.sorted { $0.visibleRect.minX < $1.visibleRect.minX }
+
+        guard let last = visible.last else {
+            return tabFrames.count
+        }
+        for entry in visible where windowPoint.x < entry.visibleRect.midX {
+            return entry.index
+        }
+        return min(last.index + 1, tabFrames.count)
+    }
+}
+
+/// 窗口顶部合并行：左侧可滚动文档标签，右侧分组放置「＋/新窗口 │ 搜索匹配 │ 抓手/缩放/显示模式 │ 阅读/组织」。
 struct DocumentTabBar: View {
     @ObservedObject var windowModel: WorkspaceWindowModel
     @EnvironmentObject var coordinator: WorkspaceCoordinator
     @EnvironmentObject var env: AppEnvironment
     @ObservedObject private var glassState = LiquidGlassEnvironmentState.shared
+    @State private var barWidth: CGFloat = 1280
+
+    private var isCompact: Bool { barWidth < 960 }
+    private var isUltraCompact: Bool { barWidth < 760 }
+
+    static func tabTooltip(for tab: DocumentTab) -> String {
+        let state = tab.state
+        var lines: [String] = [tab.title]
+        if let s = state.summary {
+            var meta = "\(s.pageCount) 页 · \(PDFCompressor.formatBytes(s.fileSizeBytes))"
+            if let dim = state.currentPageDimension {
+                meta += " · \(dim.mmText)（\(dim.badgeText)）"
+            }
+            lines.append(meta)
+            if let docTitle = s.title, !docTitle.isEmpty, docTitle != tab.title {
+                lines.append(docTitle)
+            }
+        } else if state.needsPassword {
+            lines.append("加密文档（需要密码解锁）")
+        }
+        if tab.isDirty {
+            lines.append("有未保存的修改（⌘S 保存）")
+        }
+        return lines.joined(separator: "\n")
+    }
 
     var body: some View {
         let isGlass = glassState.isActive(for: env.appearance)
-        if isGlass {
-            // 液体玻璃模式下使用独立悬浮胶囊组，中间敞开让 PDF 内容直接流过顶栏与标签栏之间产生镜面折射
-            GerbeeGlassContainer(spacing: 8) {
-                HStack(spacing: 8) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
+        let activeDocState: AppState? = {
+            guard let state = windowModel.activeTab?.state, state.document != nil, !state.needsPassword else { return nil }
+            return state
+        }()
+        rowContent(isGlass: isGlass, activeDocState: activeDocState)
+            .padding(.horizontal, isGlass ? 12 : 8)
+            .padding(.vertical, isGlass ? 2 : 2)
+            .frame(height: isGlass ? 46 : 40)
+            .frame(maxWidth: .infinity)
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear {
+                            if geo.size.width > 0 { barWidth = geo.size.width }
+                        }
+                        .onChange(of: geo.size.width) { _, newWidth in
+                            if newWidth > 0 && abs(newWidth - barWidth) > 0.5 {
+                                barWidth = newWidth
+                            }
+                        }
+                }
+            )
+    }
+
+    @ViewBuilder
+    private func rowContent(isGlass: Bool, activeDocState: AppState?) -> some View {
+        HStack(spacing: isGlass ? 8 : 6) {
+            // 标签区：独立 GlassEffectContainer + 严格裁剪在 ScrollView 内，防止窄窗口下玻璃标签越界盖住右侧控件
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    GerbeeGlassContainer(spacing: 6) {
+                        HStack(spacing: isGlass ? 6 : 3) {
                             ForEach(windowModel.tabs) { tab in
                                 DocumentTabItem(tab: tab, windowModel: windowModel)
+                                    .id(tab.id)
                             }
                         }
-                        .padding(.horizontal, 2)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, isGlass ? 3 : 2)
+                        .padding(.vertical, isGlass ? 4 : 2)
                     }
-                    .fixedSize(horizontal: false, vertical: true)
-
-                    HStack(spacing: 4) {
-                        Button {
-                            OpenPanel.openDocuments(for: windowModel)
-                        } label: {
-                            Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                                .frame(width: 28, height: 26)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("打开新文件为新标签（⌘T）")
-
-                        if let active = windowModel.activeTab {
-                            Button {
-                                coordinator.openInNewWindow(tab: active, from: windowModel)
-                            } label: {
-                                Image(systemName: "rectangle.on.rectangle").font(.system(size: 11, weight: .semibold))
-                                    .frame(width: 28, height: 26)
-                            }
-                            .buttonStyle(.borderless)
-                            .help("将当前标签在新窗口中打开（也可直接把标签拖到窗口外）")
-                        }
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .gerbeeLiquidGlassCapsule(interactive: true)
                 }
-                .padding(.horizontal, 12)
-                .frame(height: 36)
+                .onAppear {
+                    if let id = windowModel.activeTabID ?? windowModel.tabs.first?.id {
+                        proxy.scrollTo(id, anchor: .center)
+                    }
+                }
+                .onChange(of: windowModel.activeTabID) { _, newID in
+                    guard let id = newID else { return }
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        proxy.scrollTo(id, anchor: .center)
+                    }
+                }
             }
-        } else {
-            HStack(spacing: 4) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 2) {
-                        ForEach(windowModel.tabs) { tab in
-                            DocumentTabItem(tab: tab, windowModel: windowModel)
-                        }
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            .clipShape(RoundedRectangle(cornerRadius: isGlass ? 16 : 6, style: .continuous))
+            .background(WindowFrameProbeView { view in
+                windowModel.tabBarGeometry.setStripView(view)
+            })
+
+            // 右侧操作与阅读控件：独立 GlassEffectContainer，不与左侧可滚动标签区共享提升层
+            GerbeeGlassContainer(spacing: isGlass ? 8 : 6) {
+                HStack(spacing: isGlass ? 8 : 6) {
+                    tabActionsGroup(isGlass: isGlass)
+
+                    if let docState = activeDocState {
+                        Rectangle()
+                            .fill(Color.primary.opacity(isGlass ? 0.16 : 0.14))
+                            .frame(width: 1, height: 16)
+                        DocumentTabBarReadingControls(
+                            state: docState,
+                            isGlass: isGlass,
+                            isCompact: isCompact,
+                            isUltraCompact: isUltraCompact
+                        )
+                        .id(docState.id)
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 5)
                 }
+            }
+            .layoutPriority(1)
+        }
+    }
+
+    @ViewBuilder
+    private func tabActionsGroup(isGlass: Bool) -> some View {
+        let controls = HStack(spacing: 2) {
+            Button {
+                OpenPanel.openDocuments(for: windowModel)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 26, height: 24)
+            }
+            .buttonStyle(.borderless)
+            .help("打开新文件为新标签（⌘T）")
+
+            if isUltraCompact {
+                if let active = windowModel.activeTab {
+                    Menu {
+                        Button {
+                            coordinator.openInNewWindow(tab: active, from: windowModel)
+                        } label: {
+                            Label("在新窗口中打开当前标签", systemImage: "rectangle.on.rectangle")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 22, height: 24)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("更多标签操作")
+                }
+            } else if let active = windowModel.activeTab {
                 Button {
-                    OpenPanel.openDocuments(for: windowModel)
+                    coordinator.openInNewWindow(tab: active, from: windowModel)
                 } label: {
-                    Image(systemName: "plus").font(.system(size: 12, weight: .semibold))
-                        .frame(width: 28, height: 26)
+                    Image(systemName: "rectangle.on.rectangle")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 26, height: 24)
                 }
                 .buttonStyle(.borderless)
-                .help("打开新文件为新标签（⌘T）")
-                Spacer(minLength: 8)
-                if let active = windowModel.activeTab {
-                    Button {
-                        coordinator.openInNewWindow(tab: active, from: windowModel)
-                    } label: {
-                        Image(systemName: "rectangle.on.rectangle").font(.system(size: 11, weight: .semibold))
-                            .frame(width: 28, height: 26)
-                    }
-                    .buttonStyle(.borderless)
-                    .help("将当前标签在新窗口中打开（也可直接把标签拖到窗口外）")
-                    .padding(.trailing, 6)
+                .help("将当前标签在新窗口中打开（也可直接把标签拖到窗口外）")
+            }
+        }
+        if isGlass {
+            controls
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .gerbeeLiquidGlassCapsule(interactive: true)
+        } else {
+            controls
+        }
+    }
+}
+
+/// 合并到标签行右侧的阅读控件（复用现有搜索计数/导航、抓手/缩放/显示模式、阅读/组织切换）。
+private struct DocumentTabBarReadingControls: View {
+    @ObservedObject var state: AppState
+    @EnvironmentObject var env: AppEnvironment
+    let isGlass: Bool
+    let isCompact: Bool
+    let isUltraCompact: Bool
+
+    var body: some View {
+        HStack(spacing: isGlass ? 8 : 6) {
+            if !state.searchHits.isEmpty || !state.searchQuery.isEmpty {
+                wrapGroup(searchNavigatorBlock)
+            }
+            if !state.isSelectionMode && !state.isTextEditMode && !state.isRichMediaMode {
+                if isCompact {
+                    wrapGroup(compactZoomControlsBlock)
+                } else {
+                    wrapGroup(fullZoomControlsBlock)
                 }
             }
-            .frame(height: 40)
+            wrapModePicker(viewModePickerBlock)
         }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    @ViewBuilder
+    private func wrapGroup<V: View>(_ content: V) -> some View {
+        if isGlass {
+            content
+                .padding(.horizontal, isCompact ? 6 : 8)
+                .padding(.vertical, 3)
+                .gerbeeLiquidGlassCapsule(interactive: true)
+        } else {
+            content
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+        }
+    }
+
+    @ViewBuilder
+    private func wrapModePicker<V: View>(_ content: V) -> some View {
+        if isGlass {
+            content
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .gerbeeLiquidGlassCapsule(interactive: true)
+        } else {
+            content
+        }
+    }
+
+    private var searchNavigatorBlock: some View {
+        HStack(spacing: 3) {
+            Text(searchPositionText)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Button { state.stepSearchHit(-1) } label: {
+                Image(systemName: "chevron.up").font(.system(size: 10, weight: .semibold))
+            }
+            .buttonStyle(.borderless)
+            .disabled(state.searchHits.isEmpty)
+            .help("上一个匹配" + ShortcutCenter.shared.keyHint(for: .viewSearchPrev))
+            Button { state.stepSearchHit(1) } label: {
+                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+            }
+            .buttonStyle(.borderless)
+            .disabled(state.searchHits.isEmpty)
+            .help("下一个匹配" + ShortcutCenter.shared.keyHint(for: .viewSearchNext))
+        }
+    }
+
+    private var fullZoomControlsBlock: some View {
+        HStack(spacing: 4) {
+            Toggle(isOn: $state.isHandPanTool) {
+                Image(systemName: "hand.raised")
+            }
+            .toggleStyle(.button)
+            .buttonStyle(.borderless)
+            .help("抓手拖动（放大后可拖拽页面，阅读时按住空格键也可临时拖动）")
+
+            Button { state.zoomOut() } label: {
+                Image(systemName: "minus.magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .help("缩小（支持 ⌘+滚轮）" + ShortcutCenter.shared.keyHint(for: .viewZoomOut))
+
+            zoomPercentMenu
+
+            displayModeMenu
+
+            Button { state.zoomIn() } label: {
+                Image(systemName: "plus.magnifyingglass")
+            }
+            .buttonStyle(.borderless)
+            .help("放大（支持 ⌘+滚轮，最高 6400%）" + ShortcutCenter.shared.keyHint(for: .viewZoomIn))
+        }
+    }
+
+    private var compactZoomControlsBlock: some View {
+        Menu {
+            Button {
+                state.isHandPanTool.toggle()
+            } label: {
+                HStack {
+                    Text("抓手拖动")
+                    if state.isHandPanTool { Image(systemName: "checkmark") }
+                }
+            }
+            Divider()
+            Button("放大" + ShortcutCenter.shared.keyHint(for: .viewZoomIn)) { state.zoomIn() }
+            Button("缩小" + ShortcutCenter.shared.keyHint(for: .viewZoomOut)) { state.zoomOut() }
+            Button("适合页面" + ShortcutCenter.shared.keyHint(for: .viewZoomFitPage)) { ShortcutCenter.shared.perform(.viewZoomFitPage) }
+            Button("适合宽度") { state.zoomFitWidth() }
+            Button("实际大小 100%" + ShortcutCenter.shared.keyHint(for: .viewZoomActual)) { ShortcutCenter.shared.perform(.viewZoomActual) }
+            Menu("缩放比例") {
+                ForEach([50, 75, 100, 125, 150, 200, 400, 800, 1600, 3200, 6400], id: \.self) { pct in
+                    Button("\(pct)%") { state.zoomToScale(CGFloat(pct) / 100.0) }
+                }
+            }
+            Divider()
+            Menu("页面显示模式") {
+                ForEach(GerbeePDFDisplayMode.allCases, id: \.self) { mode in
+                    Button {
+                        env.pdfDisplayMode = mode
+                    } label: {
+                        HStack {
+                            Text(mode.displayName)
+                            if env.pdfDisplayMode == mode { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if state.isHandPanTool {
+                    Image(systemName: "hand.raised").font(.system(size: 11))
+                }
+                Text("\(Int(round(state.currentZoomScale * 100)))%")
+                    .font(.caption.monospacedDigit())
+                    .lineLimit(1)
+            }
+            .frame(minWidth: 44)
+        }
+        .menuStyle(.borderlessButton)
+        .help("抓手、缩放与页面显示模式")
+    }
+
+    private var zoomPercentMenu: some View {
+        Menu {
+            Button("适合页面" + ShortcutCenter.shared.keyHint(for: .viewZoomFitPage)) { ShortcutCenter.shared.perform(.viewZoomFitPage) }
+            Button("适合宽度") { state.zoomFitWidth() }
+            Button("实际大小 100%" + ShortcutCenter.shared.keyHint(for: .viewZoomActual)) { ShortcutCenter.shared.perform(.viewZoomActual) }
+            Divider()
+            ForEach([50, 75, 100, 125, 150, 200, 400, 800, 1600, 3200, 6400], id: \.self) { pct in
+                Button("\(pct)%") { state.zoomToScale(CGFloat(pct) / 100.0) }
+            }
+        } label: {
+            Text("\(Int(round(state.currentZoomScale * 100)))%")
+                .font(.caption.monospacedDigit())
+                .frame(minWidth: 44)
+        }
+        .menuStyle(.borderlessButton)
+        .help("选择缩放比例（最高支持 6400%）")
+    }
+
+    private var displayModeMenu: some View {
+        Menu {
+            ForEach(GerbeePDFDisplayMode.allCases, id: \.self) { mode in
+                Button {
+                    env.pdfDisplayMode = mode
+                } label: {
+                    HStack {
+                        Text(mode.displayName)
+                        if env.pdfDisplayMode == mode { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: env.pdfDisplayMode == .original ? "eye" : "eye.trianglebadge.exclamationmark")
+        }
+        .menuStyle(.borderlessButton)
+        .help("页面显示模式（仅显示层，不影响文档颜色/打印/导出）")
+    }
+
+    @ViewBuilder
+    private var viewModePickerBlock: some View {
+        let binding = Binding(
+            get: { state.isSelectionMode },
+            set: { newVal in
+                if newVal { ShortcutCenter.shared.perform(.pageOrganizerMode) }
+                else { ShortcutCenter.shared.perform(.viewReaderMode) }
+            }
+        )
+        if isUltraCompact {
+            Picker("视图", selection: binding) {
+                Image(systemName: "doc.text").tag(false).help("阅读模式")
+                Image(systemName: "square.grid.2x2").tag(true).help("组织页面")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 68)
+            .fixedSize()
+        } else {
+            Picker("视图", selection: binding) {
+                Label("阅读", systemImage: "doc.text").tag(false)
+                Label("组织", systemImage: "square.grid.2x2").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 120)
+            .fixedSize()
+        }
+    }
+
+    private var searchPositionText: String {
+        if state.searchHits.isEmpty {
+            return state.searchInProgress ? (isCompact ? "…" : "搜索中…") : (isCompact ? "0" : "0 处匹配")
+        }
+        if let active = state.activeSearchHit,
+           let idx = state.searchHits.firstIndex(where: { $0.pageIndex == active.pageIndex && $0.characterOffset == active.characterOffset && $0.occurrenceIndex == active.occurrenceIndex }) {
+            return isCompact ? "\(idx + 1)/\(state.searchHits.count)" : "第 \(idx + 1) / \(state.searchHits.count) 处"
+        }
+        return isCompact ? "\(state.searchHits.count)" : "\(state.searchHits.count) 处匹配"
     }
 }
 
@@ -1218,13 +1613,14 @@ private struct TabItemGlassBackgroundModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         if env.appearance == .liquidGlass {
+            // 活动标签用内容下方的轻柔强调色底表示，不再在外沿覆盖平面描边以保留苹果原生玻璃边缘高光
             content
-                .gerbeeLiquidGlassCapsule(interactive: true)
-                .overlay(
+                .background(
                     Capsule()
-                        .stroke(isActive ? Color.accentColor.opacity(0.55) : Color.clear, lineWidth: 1)
+                        .fill(isActive ? Color.accentColor.opacity(0.14) : Color.clear)
                         .allowsHitTesting(false)
                 )
+                .gerbeeLiquidGlassCapsule(interactive: true)
         } else {
             content
                 .background(
@@ -1293,7 +1689,12 @@ struct DocumentTabItem: View {
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
         .modifier(TabItemGlassBackgroundModifier(isActive: isActive))
+        .background(WindowFrameProbeView { view in
+            windowModel.tabBarGeometry.setTabView(view, for: tab.id)
+        })
+        .help(DocumentTabBar.tabTooltip(for: tab))
         .onDisappear {
+            windowModel.tabBarGeometry.removeTabView(for: tab.id)
             dragPreview?.close()
             dragPreview = nil
         }
@@ -1318,23 +1719,27 @@ struct DocumentTabItem: View {
         }
     }
 
-    /// 拖拽结束：按可见窗口 Z 序匹配标签栏 → 同窗口重排 / 跨窗口合并；落在标签栏之外 → 拖出为独立窗口（M-12）。
+    /// 拖拽结束：按可见窗口 Z 序匹配各窗口真实标签区 frame（排除右侧按钮），命中则重排/跨窗合并，否则拖出为独立窗口（M-12）。
     private func handleTabDragEnded() {
         let screenPoint = NSEvent.mouseLocation
         for win in NSApp.orderedWindows where win.isVisible && !win.isMiniaturized {
             guard let model = coordinator.windowModel(for: win) else { continue }
+            guard let stripFrame = model.tabBarGeometry.stripFrameInWindow(win) else { continue }
             let inWin = win.convertPoint(fromScreen: screenPoint)
-            let contentH = win.contentView?.bounds.height ?? win.frame.height
-            let inTabBar = inWin.y >= contentH - 52 && inWin.y <= contentH && inWin.x >= 0 && inWin.x <= win.frame.width
-            guard inTabBar else { continue }
+            let tabFrames = model.tabBarGeometry.tabFramesInWindow(win, orderedTabIDs: model.tabs.map(\.id))
+            guard let dropSlot = TabBarGeometryTracker.resolveTabDrop(
+                windowPoint: inWin,
+                stripFrame: stripFrame,
+                tabFrames: tabFrames
+            ) else { continue }
             if model.id == windowModel.id {
-                // 同窗口重排：按横向位置估算插入索引
-                let count = max(1, model.tabs.count)
-                let frac = max(0, min(1, inWin.x / max(1, win.frame.width)))
-                let idx = min(model.tabs.count - 1, max(0, Int(frac * CGFloat(count))))
-                coordinator.moveTab(tab.id, toIndex: idx, in: model)
+                if let from = model.tabs.firstIndex(where: { $0.id == tab.id }) {
+                    let targetIndex = min(max(0, from < dropSlot ? dropSlot - 1 : dropSlot), max(0, model.tabs.count - 1))
+                    coordinator.moveTab(tab.id, toIndex: targetIndex, in: model)
+                }
             } else {
-                coordinator.attach(tab: tab, to: model, at: nil)
+                let targetIdx = min(max(0, dropSlot), model.tabs.count)
+                coordinator.attach(tab: tab, to: model, at: targetIdx)
                 win.makeKeyAndOrderFront(nil)
             }
             return

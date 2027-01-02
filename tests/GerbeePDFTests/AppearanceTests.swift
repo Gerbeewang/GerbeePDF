@@ -586,6 +586,161 @@ extension AppearanceTests {
             for window in [first, second] { try assertAppearanceWindow(window) }
         }
     }
+
+    @MainActor
+    func testTopBarAndViewportStayStrictlySeparatedAcrossHostsWidthsAndScroll() throws {
+        let savedState = AppearanceEnvironmentSnapshot()
+        defer { savedState.restore() }
+        let env = AppEnvironment.shared
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gerbee-top-layout-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let pdfURL = tmpDir.appendingPathComponent("sample.pdf")
+        try makeMultiPageLayoutPDF(at: pdfURL, pageCount: 4)
+
+        func findViewport(in root: NSView?) -> PDFViewportContainerView? {
+            guard let root else { return nil }
+            if let vp = root as? PDFViewportContainerView { return vp }
+            for sub in root.subviews {
+                if let found = findViewport(in: sub) { return found }
+            }
+            return nil
+        }
+        func findScroll(in root: NSView?) -> NSScrollView? {
+            guard let root else { return nil }
+            if let sv = root as? NSScrollView { return sv }
+            for sub in root.subviews {
+                if let found = findScroll(in: sub) { return found }
+            }
+            return nil
+        }
+        func waitUntilReady(_ label: String, timeout: TimeInterval = 5.0, condition: () -> Bool) throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if condition() { return }
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertTrue(condition(), label)
+        }
+        func verifyHost(name: String, useHostingController: Bool) throws {
+            let model = WorkspaceWindowModel(isMain: false)
+            let state = AppState()
+            state.open(url: pdfURL)
+            let doc = try XCTUnwrap(state.document)
+            model.append(DocumentTab(state: state), activate: true)
+            defer { state.dispose() }
+
+            let root = WorkspaceShellView(windowModel: model)
+                .environmentObject(WorkspaceCoordinator.shared)
+                .environmentObject(env)
+                .environmentObject(UpdateChecker.shared)
+
+            let win = NSWindow(
+                contentRect: NSRect(x: 80, y: 120, width: 1280, height: 840),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.titleVisibility = .hidden
+            win.minSize = NSSize(width: 640, height: 520)
+            win.toolbarStyle = .unified
+            win.toolbar = NSToolbar(identifier: "test.topLayout.\(UUID().uuidString)")
+            if useHostingController {
+                let hc = NSHostingController(rootView: root)
+                hc.sizingOptions = [.minSize]
+                win.contentViewController = hc
+                win.setContentSize(NSSize(width: 1280, height: 840))
+            } else {
+                win.contentView = NSHostingView(rootView: root)
+            }
+            defer {
+                LiquidGlassWindowCoordinator.shared.setToolbarCustomizationActive(false, for: win)
+                win.orderOut(nil)
+                win.close()
+            }
+            LiquidGlassWindowCoordinator.shared.register(win)
+
+            for appearance in [AppAppearance.liquidGlass, .system] {
+                env.appearance = appearance
+                for opacity in (appearance == .liquidGlass ? [0.0, 0.25, 1.0] : [0.25]) {
+                    env.liquidGlassOpacity = opacity
+                    for width in [CGFloat(1280), 760, 640] {
+                        win.setContentSize(NSSize(width: width, height: 760))
+                        try waitUntilReady("\(name) \(appearance) w=\(width) 视口与标签区就绪") {
+                            win.contentView?.superview?.layoutSubtreeIfNeeded()
+                            win.contentView?.layoutSubtreeIfNeeded()
+                            return model.tabBarGeometry.stripFrameInWindow(win) != nil
+                                && findViewport(in: win.contentView) != nil
+                        }
+                        let strip = try XCTUnwrap(model.tabBarGeometry.stripFrameInWindow(win))
+                        let vp = try XCTUnwrap(findViewport(in: win.contentView))
+                        let vpFrame = vp.convert(vp.bounds, to: nil)
+                        let layoutRect = win.contentLayoutRect
+                        XCTAssertGreaterThan(strip.width, 80, "\(name) w=\(width) 标签区必须保留正宽度")
+                        XCTAssertLessThanOrEqual(strip.maxY, layoutRect.maxY + 1.5, "\(name) w=\(width) 标签行必须位于工具栏下方")
+                        XCTAssertLessThanOrEqual(vpFrame.maxY, strip.minY + 1.5, "\(name) w=\(width) PDF 视口顶部不得进入标签行")
+                        XCTAssertTrue(vp.clipsToBounds)
+                        XCTAssertEqual(vp.layer?.masksToBounds, true)
+                        if let sv = findScroll(in: vp.pdfView) {
+                            XCTAssertEqual(sv.contentInsets.top, 0, accuracy: 0.5, "\(name) 禁止再注入伪顶部留白")
+                            if let p3 = doc.page(at: 2) {
+                                vp.pdfView.go(to: p3)
+                                vp.layoutSubtreeIfNeeded()
+                                let scrolledVP = vp.convert(vp.bounds, to: nil)
+                                XCTAssertLessThanOrEqual(scrolledVP.maxY, strip.minY + 1.5, "\(name) 滚动到中页后视口顶部仍不得越界")
+                                XCTAssertEqual(sv.contentInsets.top, 0, accuracy: 0.5)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        try verifyHost(name: "NSHostingController", useHostingController: true)
+        try verifyHost(name: "NSHostingView", useHostingController: false)
+    }
+
+    func testTabDropResolutionUsesVisibleStripAndExcludesRightControls() {
+        let strip = CGRect(x: 12, y: 740, width: 500, height: 34)
+        let idA = UUID(), idB = UUID(), idC = UUID(), idD = UUID()
+        let tabs: [(id: UUID, frame: CGRect)] = [
+            (idA, CGRect(x: -120, y: 742, width: 100, height: 30)), // 完全滚出左侧
+            (idB, CGRect(x: 20, y: 742, width: 140, height: 30)),   // midX = 90
+            (idC, CGRect(x: 170, y: 742, width: 140, height: 30)),  // midX = 240
+            (idD, CGRect(x: 320, y: 742, width: 240, height: 30)),  // 被右侧裁成 [320, 512]，visible midX = 416
+        ]
+
+        // 右侧按钮区、工具栏上方、正文下方一律不算标签落区
+        XCTAssertNil(TabBarGeometryTracker.resolveTabDrop(windowPoint: NSPoint(x: 620, y: 756), stripFrame: strip, tabFrames: tabs))
+        XCTAssertNil(TabBarGeometryTracker.resolveTabDrop(windowPoint: NSPoint(x: 200, y: 790), stripFrame: strip, tabFrames: tabs))
+        XCTAssertNil(TabBarGeometryTracker.resolveTabDrop(windowPoint: NSPoint(x: 200, y: 700), stripFrame: strip, tabFrames: tabs))
+        // 可见标签内按 visible midX 定位插入槽位
+        XCTAssertEqual(TabBarGeometryTracker.resolveTabDrop(windowPoint: NSPoint(x: 40, y: 756), stripFrame: strip, tabFrames: tabs), 1)
+        XCTAssertEqual(TabBarGeometryTracker.resolveTabDrop(windowPoint: NSPoint(x: 160, y: 756), stripFrame: strip, tabFrames: tabs), 2)
+        XCTAssertEqual(TabBarGeometryTracker.resolveTabDrop(windowPoint: NSPoint(x: 380, y: 756), stripFrame: strip, tabFrames: tabs), 3)
+        XCTAssertEqual(TabBarGeometryTracker.resolveTabDrop(windowPoint: NSPoint(x: 460, y: 756), stripFrame: strip, tabFrames: tabs), 4)
+        // 空标签列表落在 strip 内返回 0
+        XCTAssertEqual(TabBarGeometryTracker.resolveTabDrop(windowPoint: NSPoint(x: 80, y: 756), stripFrame: strip, tabFrames: []), 0)
+    }
+
+    private func makeMultiPageLayoutPDF(at url: URL, pageCount: Int) throws {
+        var box = CGRect(x: 0, y: 0, width: 595, height: 842)
+        guard let ctx = CGContext(url as CFURL, mediaBox: &box, nil) else {
+            throw NSError(domain: "AppearanceTests", code: 1)
+        }
+        for _ in 0..<pageCount {
+            ctx.beginPDFPage(nil)
+            ctx.setFillColor(NSColor.white.cgColor)
+            ctx.fill(box)
+            ctx.setFillColor(NSColor.yellow.cgColor)
+            ctx.fill(CGRect(x: 40, y: 700, width: 500, height: 40))
+            ctx.endPDFPage()
+        }
+        ctx.closePDF()
+    }
 }
 
 extension AppearanceTests {
